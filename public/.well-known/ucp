@@ -1,0 +1,96 @@
+{
+  "merchant": {
+    "name": "OpenCap Stack",
+    "domain": "opencapstack.com",
+    "description": "Cap table management for startups: stakeholders, share classes, SAFEs, equity grants, 409A valuations, dilution and waterfall modeling.",
+    "contact_email": "support@opencapstack.com",
+    "terms_url": "https://opencapstack.com/terms",
+    "privacy_url": "https://opencapstack.com/privacy"
+  },
+  "ucp": {
+    "version": "2026-08-25",
+    "services": {
+      "com.opencapstack.api": [
+        {
+          "id": "opencapstack_rest_v1",
+          "version": "2026-08-25",
+          "spec": "https://opencapstack.com/developers",
+          "transport": "rest",
+          "endpoint": "https://api.opencapstack.com/api/v1",
+          "schema": "https://api.opencapstack.com/.well-known/openapi.json"
+        },
+        {
+          "id": "opencapstack_mcp",
+          "version": "2026-08-25",
+          "spec": "https://modelcontextprotocol.io/specification",
+          "transport": "mcp",
+          "endpoint": "https://api.opencapstack.com/api/v1/mcp",
+          "schema": "https://api.opencapstack.com/.well-known/mcp-servers.json"
+        }
+      ]
+    },
+    "capabilities": {
+      "com.opencapstack.api_resources": [
+        {
+          "id": "opencapstack_metered_resources",
+          "version": "2026-08-25",
+          "spec": "https://opencapstack.com/developers/agent-payments",
+          "schema": "https://api.opencapstack.com/.well-known/schemas/api-resources.json",
+          "config": {
+            "resources": [
+              {
+                "id": "export_cap_table_csv",
+                "name": "Cap table CSV export",
+                "description": "Full cap table for the authenticated company as a single CSV document: every stakeholder with share class, share count, security type, and ownership percentage of fully diluted shares.",
+                "method": "GET",
+                "path": "/api/v1/exports/cap-table",
+                "url": "https://api.opencapstack.com/api/v1/exports/cap-table",
+                "response_content_type": "text/csv",
+                "mcp_tool": "export_cap_table",
+                "price": {
+                  "amount": "1.00",
+                  "amount_atomic": "1000000",
+                  "currency": "USDC",
+                  "decimals": 6,
+                  "unit": "per_request"
+                },
+                "settlement": {
+                  "scheme": "x402",
+                  "network": "base",
+                  "chain_id": 8453,
+                  "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                  "discovery": "https://api.opencapstack.com/.well-known/x402"
+                },
+                "access": {
+                  "identity_required": true,
+                  "identity_scheme": "bearer",
+                  "allowed_roles": ["super_admin", "admin", "founder", "accountant"],
+                  "notes": "Payment authorizes the metered call only. The caller must still present a bearer token for a company member holding one of the allowed roles; payment never substitutes for authorization and never grants cross-company access."
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "payment_handlers": {
+      "org.x402.exact": [
+        {
+          "id": "opencapstack_x402_base_usdc",
+          "version": "2026-08-25",
+          "spec": "https://x402.org/specification",
+          "schema": "https://api.opencapstack.com/.well-known/schemas/x402-handler.json",
+          "config": {
+            "scheme": "exact",
+            "network": "base",
+            "chain_id": 8453,
+            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "currency": "USDC",
+            "decimals": 6,
+            "discovery": "https://api.opencapstack.com/.well-known/x402"
+          }
+        }
+      ]
+    }
+  }
+}

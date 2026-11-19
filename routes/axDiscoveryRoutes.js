@@ -51,4 +51,9 @@ router.get('/.well-known/agent.json', sendFile('.well-known/agent.json', 'applic
 router.get('/.well-known/mcp-servers.json', sendFile('.well-known/mcp-servers.json', 'application/json'));
 router.get('/.well-known/openapi.json', sendFile('openapi.json', 'application/json'));
 
+// UCP (Universal Commerce Protocol) business profile — https://ucp.dev, spec 2026-08-25.
+// Extensionless by spec: agents build the discovery URL as <domain>/.well-known/ucp,
+// so the path must stay without a .json suffix even though the body is JSON.
+router.get('/.well-known/ucp', sendFile('.well-known/ucp', 'application/json'));
+
 module.exports = router;
