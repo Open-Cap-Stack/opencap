@@ -10,8 +10,17 @@ const router = express.Router();
 const exportController = require('../../controllers/exportController');
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
+const { requirePaymentOrAuth } = require('../../middleware/x402PaymentMiddleware');
 
-router.get('/cap-table', authenticateToken, hasRole(['super_admin', 'admin', 'founder', 'accountant']), exportController.exportCapTable);
+// /cap-table is OpenCap Stack's one metered, agent-purchasable resource
+// (issue #201; terms published in public/.well-known/ucp and
+// public/.well-known/x402). requirePaymentOrAuth sits in FRONT of
+// authenticateToken and fires only for requests carrying no credential at
+// all, turning what would be a bare 401 into a real x402 402 challenge an
+// agent can act on. Any request with a credential falls straight through to
+// the unchanged authenticateToken + hasRole chain — payment never substitutes
+// for authentication or authorization.
+router.get('/cap-table', requirePaymentOrAuth(), authenticateToken, hasRole(['super_admin', 'admin', 'founder', 'accountant']), exportController.exportCapTable);
 router.get('/stakeholders', authenticateToken, hasRole(['super_admin', 'admin', 'founder', 'accountant']), exportController.exportStakeholders);
 router.get('/documents', authenticateToken, hasRole(['super_admin', 'admin', 'founder', 'accountant']), exportController.exportDocuments);
 

@@ -634,8 +634,25 @@ app.delete('/api/v1/connect/mercury/disconnect', require('./middleware/authMiddl
 });
 
 // Authenticate tokens at app level so req.user is set before company-scope checks
+//
+// A prefix listed in skipPaths is NOT public — it only means this global gate
+// defers to that router's own route-level middleware. Two prefixes rely on
+// that, because they need to answer an unauthenticated request with something
+// other than a bare 401:
+//
+//   /agents  — /onboard and /self-provision are intentionally public, while
+//              GET / and DELETE /:agentId enforce requireJwt locally
+//              (routes/v1/agentOnboardingRoutes.js).
+//   /exports — GET /cap-table is the one metered x402 resource and must issue
+//              a 402 Payment Required challenge via requirePaymentOrAuth(),
+//              which sits in front of authenticateToken at the route level.
+//              Reaching that requires this global gate to stand down; without
+//              the skip, the global authenticateToken 401s the request first
+//              and the challenge is never sent. /stakeholders and /documents
+//              keep their own authenticateToken + hasRole and stay protected
+//              (routes/v1/exportRoutes.js).
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
@@ -644,7 +661,7 @@ app.use('/api/v1', (req, res, next) => {
 
 // Apply company-scope authorization to all API routes (after auth above)
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
@@ -652,7 +669,7 @@ app.use('/api/v1', (req, res, next) => {
 });
 
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }

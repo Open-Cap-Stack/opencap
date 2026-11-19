@@ -1,0 +1,22 @@
+{
+  "x402_version": 1,
+  "accepts": [
+    {
+      "scheme": "exact",
+      "network": "base",
+      "asset": "USDC",
+      "pay_to": "0x0000000000000000000000000000000000000402",
+      "resource": "https://api.opencapstack.com/api/v1/exports/cap-table",
+      "max_amount_required": "1000000",
+      "description": "Cap table CSV export — one full cap table document per paid request.",
+      "mime_type": "text/csv",
+      "extra": {
+        "asset_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "chain_id": 8453,
+        "decimals": 6,
+        "amount_decimal": "1.00",
+        "unit": "per_request"
+      }
+    }
+  ]
+}

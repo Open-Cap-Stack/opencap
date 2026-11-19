@@ -4,7 +4,9 @@
  * These routes bypass auth — they are public by design.
  */
 const express = require('express');
+const fs = require('fs');
 const path = require('path');
+const x402Config = require('../config/x402');
 const router = express.Router();
 
 const PUBLIC_DIR = path.join(__dirname, '../public');
@@ -55,5 +57,35 @@ router.get('/.well-known/openapi.json', sendFile('openapi.json', 'application/js
 // Extensionless by spec: agents build the discovery URL as <domain>/.well-known/ucp,
 // so the path must stay without a .json suffix even though the body is JSON.
 router.get('/.well-known/ucp', sendFile('.well-known/ucp', 'application/json'));
+
+// x402 agent-payment discovery — https://x402.org/specification.
+// Extensionless by spec, same as /.well-known/ucp above, so the Content-Type
+// must be set explicitly (res.sendFile would guess application/octet-stream).
+//
+// Unlike the other documents this one is not served verbatim: the static file
+// carries a placeholder `pay_to`, and the live receiving wallet comes from
+// X402_PLATFORM_WALLET_ADDRESS at request time (see config/x402.js). That keeps
+// the wallet address out of the repo and lets it be rotated by configuration
+// alone, while the file on disk stays the readable source of truth for the
+// commerce terms (price, network, asset) it shares with /.well-known/ucp.
+router.get('/.well-known/x402', (req, res) => {
+  let doc;
+  try {
+    doc = JSON.parse(
+      fs.readFileSync(path.join(PUBLIC_DIR, '.well-known/x402'), 'utf8')
+    );
+  } catch (err) {
+    return res.status(404).json({
+      error: { code: 'NOT_FOUND', message: '.well-known/x402 not found', status: 404 }
+    });
+  }
+
+  const payTo = x402Config.getPlatformWallet();
+  doc.accepts = (doc.accepts || []).map((entry) => ({ ...entry, pay_to: payTo }));
+
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  return res.send(JSON.stringify(doc, null, 2));
+});
 
 module.exports = router;
