@@ -49,6 +49,34 @@ app.set('trust proxy', 1);
 
 // Apply security middleware first
 app.use(helmetMiddleware);
+
+// ACP (Agentic Commerce Protocol) endpoints — issue #204.
+//
+// MOUNTED HERE, AHEAD OF corsMiddleware, AND THE ORDER IS LOAD-BEARING.
+// middleware/security/cors.js answers OPTIONS itself and advertises only
+// the authenticated API's six headers, so if this router were mounted
+// after it, the ACP preflight would never reach this router's own cors()
+// and would omit every ACP header (Idempotency-Key, API-Version,
+// Request-Id, Signature, Timestamp, Accept-Language) — which is exactly
+// the AX-audit finding this issue closes. Verified by observation: with
+// this mounted after corsMiddleware the preflight returned only
+// "Content-Type,Authorization,X-Requested-With,Accept,Origin,x-api-version".
+// Do not move this below corsMiddleware.
+//
+// Mounting early is safe precisely because these two endpoints are
+// powerless: public by design (ACP's premise is an agent with no prior
+// relationship starting a checkout), they read no company data, write
+// nothing to ZeroDB and grant no access. The router carries its own
+// permissive CORS and its own per-IP rate limiter rather than inheriting
+// or widening the authenticated API's policy. See
+// routes/v1/agenticCommerceRoutes.js for the full invariants, and for
+// why delegate_payment answers 501 rather than fabricating a settlement.
+//
+// Paths are at the root because the ACP spec fixes them absolutely:
+// POST /checkout_sessions and POST /agentic_commerce/delegate_payment.
+const agenticCommerceRoutes = require('./routes/v1/agenticCommerceRoutes');
+app.use('/', agenticCommerceRoutes);
+
 app.use(corsMiddleware);
 app.use(secureHeadersMiddleware()); // OCAE-304: Apply secure headers middleware
 
@@ -238,6 +266,10 @@ app.use('/', nlwebAskRoutes);
 // Agent self-onboarding (public, no auth required) — mounted before auth-protected routes
 const agentOnboardingRoutes = require('./routes/v1/agentOnboardingRoutes');
 app.use('/api/v1/agents', agentOnboardingRoutes);
+
+// NOTE: the ACP routes (issue #204) are deliberately mounted much
+// earlier — ahead of corsMiddleware — so their preflight advertises the
+// ACP headers. See the comment at that mount; do not re-mount them here.
 
 // Import route modules using absolute paths
 const path = require('path');
