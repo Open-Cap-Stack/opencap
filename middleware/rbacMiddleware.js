@@ -195,7 +195,11 @@ const hasPermission = (requiredPermission) => {
  * capabilities array contains the exact scope required.
  */
 const agentCapabilities = {
-  'read:cap_table':  ['read:equity', 'read:companies', 'read:users'],
+  // Canonical spelling is hyphenated, matching VALID_CAPABILITIES in
+  // routes/v1/agentOnboardingRoutes.js — the capability string agent tokens
+  // are actually issued with. This key was previously 'read:cap_table'
+  // (underscore), so it could never match an issued token.
+  'read:cap-table':  ['read:equity', 'read:companies', 'read:users'],
   'read:documents':  ['read:documents'],
   'read:reports':    ['read:reports'],
   'write:documents': ['read:documents', 'write:documents'],
@@ -203,10 +207,32 @@ const agentCapabilities = {
 };
 
 /**
+ * The only capability a 'pending_review' agent may exercise.
+ *
+ * Agents minted by POST /api/v1/agents/self-provision are unauthenticated
+ * self-registrations held in 'pending_review' until a human approves them.
+ * Capping them here — rather than trusting the token's capabilities array —
+ * means a tampered or over-broad array still cannot buy more than read access
+ * to the cap table.
+ */
+const PENDING_REVIEW_ALLOWED_CAPABILITY = 'read:cap-table';
+
+/**
+ * Whether a request's principal is an agent still awaiting human review.
+ * @param {Object} user - req.user
+ * @returns {Boolean}
+ */
+const isPendingReviewAgent = (user) =>
+  user?.type === 'agent' && user?.status === 'pending_review';
+
+/**
  * Middleware factory: verify that an agent JWT carries a required capability.
  * For non-agent requests the check is skipped and next() is called immediately,
  * so the middleware is safe to stack in front of the normal hasRole/hasPermission
  * guards without affecting existing human-user flows.
+ *
+ * Agents in status 'pending_review' are additionally hard-capped to
+ * read:cap-table regardless of what their capabilities array claims.
  *
  * @param {string} requiredCapability - One of the keys in agentCapabilities
  * @returns {Function} Express middleware
@@ -222,6 +248,19 @@ const hasAgentCapability = (requiredCapability) => {
       return next();
     }
 
+    // Hard cap for self-provisioned agents awaiting review. Checked before the
+    // capabilities array so a tampered array cannot widen access.
+    if (
+      isPendingReviewAgent(req.user) &&
+      requiredCapability !== PENDING_REVIEW_ALLOWED_CAPABILITY
+    ) {
+      return res.status(403).json({
+        message:
+          `Agent is pending_review and is limited to ${PENDING_REVIEW_ALLOWED_CAPABILITY}; ` +
+          `cannot exercise ${requiredCapability}. An admin must approve via POST /api/v1/agents/onboard.`,
+      });
+    }
+
     const capabilities = Array.isArray(req.user.capabilities) ? req.user.capabilities : [];
     if (capabilities.includes(requiredCapability)) {
       return next();
@@ -231,6 +270,29 @@ const hasAgentCapability = (requiredCapability) => {
       message: `Agent token lacks required capability: ${requiredCapability}`,
     });
   };
+};
+
+/**
+ * Middleware: block agent tokens that are still in 'pending_review'.
+ *
+ * Use this on any route that must never be reachable by a self-provisioned,
+ * unreviewed credential but that is not already gated by a
+ * hasAgentCapability() check (which applies the same cap itself).
+ * Human users and active agents pass through untouched.
+ *
+ * @param {Object} req - Express request object
+ * @param {Object} res - Express response object
+ * @param {Function} next - Express next middleware function
+ */
+const rejectPendingReviewAgent = (req, res, next) => {
+  if (isPendingReviewAgent(req.user)) {
+    return res.status(403).json({
+      message:
+        'Agent is pending_review and cannot access this endpoint. ' +
+        'An admin must approve via POST /api/v1/agents/onboard.',
+    });
+  }
+  return next();
 };
 
 /**
@@ -259,4 +321,7 @@ module.exports = {
   agentCapabilities,
   hasAgentCapability,
   requireUserNotAgent,
+  rejectPendingReviewAgent,
+  isPendingReviewAgent,
+  PENDING_REVIEW_ALLOWED_CAPABILITY,
 };

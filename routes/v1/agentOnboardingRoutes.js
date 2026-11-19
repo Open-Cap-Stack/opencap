@@ -170,6 +170,126 @@ router.post(
 );
 
 /**
+ * The single capability a self-provisioned agent may ever receive.
+ * Hard-capped: whatever the request body asks for is ignored.
+ */
+const SELF_PROVISION_CAPABILITY = 'read:cap-table';
+
+/** Self-provisioned token lifetime: 1 hour (vs /onboard's 1 year). */
+const SELF_PROVISION_EXPIRES_IN = 60 * 60;
+
+/** Exact upgrade-path note required by the AR-PROV spec. */
+const SELF_PROVISION_NOTE =
+  'This credential is read-only and pending review. For write access or an extended token, an admin must approve via POST /api/v1/agents/onboard.';
+
+/**
+ * POST /api/v1/agents/self-provision
+ *
+ * Genuinely public, read-only agent self-provisioning (AR-PROV).
+ *
+ * Unlike /onboard — which requires an already-authenticated admin JWT — this
+ * endpoint is callable by an agent with zero prior relationship to the company.
+ * The safety properties that make unauthenticated access acceptable are:
+ *
+ *   - capability hard-capped to read:cap-table, so it can never mint write
+ *     access to cap-table or financial data, whatever the body requests
+ *   - 1 hour token lifetime, so a leaked credential has a small window
+ *   - issued in status 'pending_review', enforced downstream by
+ *     hasAgentCapability() in middleware/rbacMiddleware.js
+ *   - no company scope — company_id is always null
+ *   - ocs_pending_ api key prefix, so a limited credential is visually
+ *     distinguishable from a full-trust one wherever it is logged
+ *   - rate limited to 20 requests/hour/IP, in a bucket independent of
+ *     /onboard's admin-tier limits
+ *
+ * Deliberately NOT guarded by authenticateToken — that is the point.
+ */
+router.post(
+  '/self-provision',
+  createEndpointRateLimiter('/api/v1/agents/self-provision', {
+    maxRequests: 20,
+    windowMs: 60 * 60 * 1000, // 1 hour
+  }),
+  (req, res) => {
+    const { agent_id, agent_name } = req.body || {};
+
+    if (!agent_id || typeof agent_id !== 'string' || agent_id.trim().length === 0) {
+      return res.status(400).json({
+        error: {
+          code: 'MISSING_AGENT_ID',
+          message: 'agent_id is required',
+          status: 400,
+          docs: 'https://opencapstack.com/AGENTS.md',
+        },
+      });
+    }
+
+    if (!process.env.JWT_SECRET) {
+      return res.status(500).json({
+        error: {
+          code: 'CONFIGURATION_ERROR',
+          message: 'Server is not properly configured',
+          status: 500,
+        },
+      });
+    }
+
+    const trimmedAgentId = agent_id.trim();
+
+    // Hard cap. req.body.capabilities is intentionally never read: a
+    // self-provisioned agent gets read:cap-table and nothing else.
+    const grantedCapabilities = [SELF_PROVISION_CAPABILITY];
+
+    const now = Math.floor(Date.now() / 1000);
+
+    const payload = {
+      sub: `agent:${trimmedAgentId}`,
+      name: agent_name || trimmedAgentId,
+      type: 'agent',
+      capabilities: grantedCapabilities,
+      status: 'pending_review',
+      // Never scoped to a company — company_context in the body is ignored.
+      company_id: null,
+      iat: now,
+    };
+
+    const token = jwt.sign(payload, process.env.JWT_SECRET, {
+      expiresIn: SELF_PROVISION_EXPIRES_IN,
+    });
+
+    // Pending-review API key: ocs_pending_ prefix + 32 random hex bytes.
+    const apiKey = `ocs_pending_${crypto.randomBytes(32).toString('hex')}`;
+
+    const provisionedAt = new Date();
+
+    // Persist agent record to ZeroDB (best-effort, do not block the response)
+    persistAgent({
+      agent_id: trimmedAgentId,
+      agent_name: agent_name || trimmedAgentId,
+      capabilities: grantedCapabilities,
+      company_id: null,
+      api_key: apiKey,
+      created_at: provisionedAt.toISOString(),
+      status: 'pending_review',
+    }).catch((err) => {
+      console.error('Background agent persistence failed:', err.message);
+    });
+
+    return res.status(201).json({
+      token,
+      api_key: apiKey,
+      status: 'pending_review',
+      capabilities: grantedCapabilities,
+      company_id: null,
+      provisioned_at: provisionedAt.toISOString(),
+      expires_at: new Date((now + SELF_PROVISION_EXPIRES_IN) * 1000).toISOString(),
+      note: SELF_PROVISION_NOTE,
+      docs: 'https://opencapstack.com/AGENTS.md',
+    });
+  }
+);
+
+/**
  * GET /api/v1/agents/capabilities
  * List available capability scopes — no auth required.
  */

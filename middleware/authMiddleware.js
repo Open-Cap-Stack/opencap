@@ -194,8 +194,16 @@ const authenticateToken = async (req, res, next) => {
         userId: tokenUserId,
         _id: tokenUserId,
         email: null,
+        // type is what rbacMiddleware's agent guards (hasAgentCapability,
+        // requireUserNotAgent, rejectPendingReviewAgent) key off — it must be
+        // carried through, not just role/isAgent.
+        type: 'agent',
         role: 'agent',
         capabilities: decoded.capabilities || [],
+        // Provisioning status from the token. Self-provisioned agents arrive as
+        // 'pending_review' and are hard-capped downstream to read:cap-table;
+        // tokens predating that field default to 'active'.
+        status: decoded.status || 'active',
         companyId: decoded.company_id || null,
         isAgent: true,
       };

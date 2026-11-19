@@ -37,8 +37,8 @@ describe('Agent Token Capability Gates (Gap 5)', () => {
       expect(typeof agentCapabilities).toBe('object');
     });
 
-    it('should define read:cap_table scope with expected allowed scopes', () => {
-      expect(agentCapabilities['read:cap_table']).toEqual(
+    it('should define read:cap-table scope with expected allowed scopes', () => {
+      expect(agentCapabilities['read:cap-table']).toEqual(
         expect.arrayContaining(['read:equity', 'read:companies', 'read:users'])
       );
     });
@@ -71,9 +71,9 @@ describe('Agent Token Capability Gates (Gap 5)', () => {
         req.user = {
           type: 'agent',
           role: 'agent',
-          capabilities: ['read:cap_table'],
+          capabilities: ['read:cap-table'],
         };
-        const middleware = hasAgentCapability('read:cap_table');
+        const middleware = hasAgentCapability('read:cap-table');
         middleware(req, res, next);
 
         expect(next).toHaveBeenCalled();
@@ -115,7 +115,7 @@ describe('Agent Token Capability Gates (Gap 5)', () => {
           role: 'agent',
           // no capabilities property
         };
-        const middleware = hasAgentCapability('read:cap_table');
+        const middleware = hasAgentCapability('read:cap-table');
         middleware(req, res, next);
 
         expect(res.status).toHaveBeenCalledWith(403);
@@ -137,7 +137,7 @@ describe('Agent Token Capability Gates (Gap 5)', () => {
 
       it('should return 401 when req.user is null', () => {
         req.user = null;
-        const middleware = hasAgentCapability('read:cap_table');
+        const middleware = hasAgentCapability('read:cap-table');
         middleware(req, res, next);
 
         expect(res.status).toHaveBeenCalledWith(401);
@@ -153,7 +153,7 @@ describe('Agent Token Capability Gates (Gap 5)', () => {
           permissions: [],
           // no type field — not an agent
         };
-        const middleware = hasAgentCapability('read:cap_table');
+        const middleware = hasAgentCapability('read:cap-table');
         middleware(req, res, next);
 
         expect(next).toHaveBeenCalled();
@@ -190,7 +190,7 @@ describe('Agent Token Capability Gates (Gap 5)', () => {
           role: 'investor',
           permissions: [],
         };
-        const middleware = hasAgentCapability('read:cap_table');
+        const middleware = hasAgentCapability('read:cap-table');
         middleware(req, res, next);
 
         expect(next).toHaveBeenCalled();
