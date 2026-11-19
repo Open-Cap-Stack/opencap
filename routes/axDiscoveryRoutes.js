@@ -56,7 +56,39 @@ router.get('/.well-known/openapi.json', sendFile('openapi.json', 'application/js
 // UCP (Universal Commerce Protocol) business profile — https://ucp.dev, spec 2026-08-25.
 // Extensionless by spec: agents build the discovery URL as <domain>/.well-known/ucp,
 // so the path must stay without a .json suffix even though the body is JSON.
-router.get('/.well-known/ucp', sendFile('.well-known/ucp', 'application/json'));
+//
+// Like /.well-known/x402 below, this document is not served verbatim. The
+// `org.ap2.mandates` capability (AP2 Agent Payments Protocol, issue #202) is
+// generated at request time by config/x402.js::buildAp2MandateCapability()
+// from the same canonical TERMS that produce the live 402 challenge. Keeping
+// the mandate out of the static file is deliberate: an advertised mandate
+// quoting a stale price would delegate an agent to make a payment the live
+// challenge then rejects, so there is no hand-maintained copy of the price
+// here to drift. The static file stays the readable source of truth for
+// everything else — merchant identity, the service registry, the resource
+// catalog and the x402 payment handler.
+router.get('/.well-known/ucp', (req, res) => {
+  let doc;
+  try {
+    doc = JSON.parse(
+      fs.readFileSync(path.join(PUBLIC_DIR, '.well-known/ucp'), 'utf8')
+    );
+  } catch (err) {
+    return res.status(404).json({
+      error: { code: 'NOT_FOUND', message: '.well-known/ucp not found', status: 404 }
+    });
+  }
+
+  doc.ucp = doc.ucp || {};
+  doc.ucp.capabilities = {
+    ...(doc.ucp.capabilities || {}),
+    'org.ap2.mandates': [x402Config.buildAp2MandateCapability()],
+  };
+
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  return res.send(JSON.stringify(doc, null, 2));
+});
 
 // x402 agent-payment discovery — https://x402.org/specification.
 // Extensionless by spec, same as /.well-known/ucp above, so the Content-Type

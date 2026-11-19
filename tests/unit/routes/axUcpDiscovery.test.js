@@ -210,13 +210,50 @@ describe('axDiscoveryRoutes — GET /.well-known/ucp', () => {
   });
 
   describe('static document on disk', () => {
-    it('public/.well-known/ucp parses as JSON and matches what is served', () => {
+    // The served document is the file on disk plus exactly one generated
+    // capability: `org.ap2.mandates` (AP2, issue #202), built at request
+    // time from config/x402.js's canonical TERMS so the advertised mandate
+    // can never quote a price the live 402 challenge would reject.
+    // Everything else must still be served verbatim — hence "differs only
+    // in the AP2 block" rather than a flat byte-for-byte match, the same
+    // narrowing #201 applied for the injected x402 `pay_to`.
+    const GENERATED_CAPABILITIES = ['org.ap2.mandates'];
+
+    const readOnDisk = () =>
       // eslint-disable-next-line global-require
-      const onDisk = require('fs').readFileSync(
-        path.join(__dirname, '../../../public/.well-known/ucp'),
-        'utf8'
+      JSON.parse(
+        require('fs').readFileSync(
+          path.join(__dirname, '../../../public/.well-known/ucp'),
+          'utf8'
+        )
       );
-      expect(JSON.parse(onDisk)).toEqual(JSON.parse(response.text));
+
+    const stripGenerated = (doc) => {
+      const copy = JSON.parse(JSON.stringify(doc));
+      GENERATED_CAPABILITIES.forEach((key) => {
+        delete copy.ucp.capabilities[key];
+      });
+      return copy;
+    };
+
+    it('public/.well-known/ucp parses as JSON', () => {
+      expect(() => readOnDisk()).not.toThrow();
+    });
+
+    it('differs from the served document only in the generated AP2 block', () => {
+      expect(stripGenerated(JSON.parse(response.text))).toEqual(
+        stripGenerated(readOnDisk())
+      );
+    });
+
+    it('serves every capability on disk unchanged', () => {
+      const onDisk = readOnDisk();
+      const served = JSON.parse(response.text);
+      Object.keys(onDisk.ucp.capabilities).forEach((key) => {
+        expect(served.ucp.capabilities[key]).toEqual(
+          onDisk.ucp.capabilities[key]
+        );
+      });
     });
   });
 });
