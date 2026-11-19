@@ -1,0 +1,312 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "OpenCap Stack API",
+    "version": "1.0.0",
+    "description": "Cap table management for startups: stakeholders, share classes, SAFEs, equity grants, 409A valuations, dilution and waterfall modeling.\n\nThis document is the public, agent-facing surface. It carries Machine Payments Protocol (MPP) annotations so an agent can discover priced endpoints before calling them — see the `x-service-info` root extension and `x-payment-info` on each paid operation (https://mpp.dev/extensions/discovery).",
+    "contact": {
+      "name": "OpenCap Stack Support",
+      "email": "support@opencapstack.com",
+      "url": "https://opencapstack.com/developers"
+    },
+    "termsOfService": "https://opencapstack.com/terms"
+  },
+  "x-service-info": {
+    "categories": [
+      "finance",
+      "cap-table",
+      "equity",
+      "fintech"
+    ],
+    "docs": {
+      "homepage": "https://opencapstack.com",
+      "apiReference": "https://opencapstack.com/developers",
+      "llms": "https://opencapstack.com/llms.txt"
+    }
+  },
+  "servers": [
+    {
+      "url": "https://api.opencapstack.com",
+      "description": "Production"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Exports",
+      "description": "Cap table and report exports."
+    },
+    {
+      "name": "System",
+      "description": "Health and service metadata."
+    }
+  ],
+  "paths": {
+    "/api/v1/exports/cap-table": {
+      "get": {
+        "operationId": "exportCapTableCsv",
+        "summary": "Export the full cap table as CSV",
+        "description": "Returns the complete cap table for the authenticated company as a single CSV document: every stakeholder with share class, share count, security type, and ownership percentage of fully diluted shares.\n\nThis is a metered resource. An anonymous request receives 402 Payment Required with a `WWW-Authenticate: Payment ...` challenge describing the price, network and asset (see the `x-payment-info` extension and https://api.opencapstack.com/.well-known/x402).\n\nPayment is not authentication. Payment authorizes the metered call only — the caller must still present a bearer token for a company member holding an allowed role (super_admin, admin, founder or accountant). Paying never grants a role and never widens company scope, so a paid request without a valid credential still receives 401, and one with an insufficient role still receives 403.",
+        "tags": [
+          "Exports"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-payment-info": {
+          "offers": [
+            {
+              "intent": "charge",
+              "method": "x402",
+              "amount": "1000000",
+              "currency": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "description": "1.00 USDC per cap table CSV export, settled on base via the x402 \"exact\" scheme.",
+              "x402": {
+                "scheme": "exact",
+                "network": "base",
+                "asset": "USDC",
+                "asset_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "chain_id": 8453,
+                "decimals": 6,
+                "amount_decimal": "1.00",
+                "unit": "per_request",
+                "discovery": "https://api.opencapstack.com/.well-known/x402"
+              }
+            }
+          ]
+        },
+        "responses": {
+          "200": {
+            "description": "The cap table as a CSV document.",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "stakeholder,share_class,shares,security_type,ownership_pct\nJane Founder,Common,4000000,common_stock,40.00\n"
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized. A credential was presented but is missing, malformed or expired. Never returned as a 402 — payment does not substitute for authentication.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Payment Required. Returned for a request carrying no credential of any kind. The `WWW-Authenticate` response header holds the x402 challenge; the body repeats it as a machine-readable `accepts` array.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The x402 challenge, e.g. `Payment scheme=\"exact\", network=\"base\", asset=\"USDC\", amount=\"1000000\", pay_to=\"0x...\"`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentRequiredError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden. The authenticated user is valid but does not hold an allowed role for this company, or is scoped to another company.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "Not Implemented. The request presented an `X-Payment` proof, but payment verification is not yet wired to settlement, so the resource is deliberately not served rather than served against an unverifiable payment.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Service health check",
+        "description": "Unauthenticated liveness probe.",
+        "tags": [
+          "System"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The service is healthy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "example": "ok"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "A JWT for a company member. Required on every metered call in addition to payment — payment alone never authorizes access."
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "status"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "PaymentRequiredError": {
+        "type": "object",
+        "description": "The x402 402 body. Mirrors the challenge in the `WWW-Authenticate` header and the document at /.well-known/x402.",
+        "properties": {
+          "x402_version": {
+            "type": "integer",
+            "example": 1
+          },
+          "accepts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/X402Accepts"
+            }
+          },
+          "discovery": {
+            "type": "string",
+            "format": "uri",
+            "example": "https://api.opencapstack.com/.well-known/x402"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "example": "PAYMENT_REQUIRED"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer",
+                "example": 402
+              }
+            }
+          }
+        }
+      },
+      "X402Accepts": {
+        "type": "object",
+        "description": "One x402 payment option (https://x402.org/specification).",
+        "properties": {
+          "scheme": {
+            "type": "string",
+            "example": "exact"
+          },
+          "network": {
+            "type": "string",
+            "example": "base"
+          },
+          "asset": {
+            "type": "string",
+            "example": "USDC"
+          },
+          "pay_to": {
+            "type": "string",
+            "description": "The receiving wallet, resolved at request time from configuration. Read it from the live 402 or /.well-known/x402 — never from a cached spec."
+          },
+          "resource": {
+            "type": "string",
+            "format": "uri",
+            "example": "https://api.opencapstack.com/api/v1/exports/cap-table"
+          },
+          "max_amount_required": {
+            "type": "string",
+            "description": "Price in the asset's smallest denomination.",
+            "example": "1000000"
+          },
+          "description": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string",
+            "example": "text/csv"
+          },
+          "extra": {
+            "type": "object",
+            "properties": {
+              "asset_address": {
+                "type": "string",
+                "example": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+              },
+              "chain_id": {
+                "type": "integer",
+                "example": 8453
+              },
+              "decimals": {
+                "type": "integer",
+                "example": 6
+              },
+              "amount_decimal": {
+                "type": "string",
+                "example": "1.00"
+              },
+              "unit": {
+                "type": "string",
+                "example": "per_request"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

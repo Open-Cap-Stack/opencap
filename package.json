@@ -24,6 +24,8 @@
     "lint": "eslint .",
     "lint:frontend": "cd frontend && npm run lint",
     "format": "prettier --write .",
+    "build:openapi": "node scripts/build-openapi-payment-info.js",
+    "check:openapi": "node scripts/build-openapi-payment-info.js --check",
     "init:zerodb": "node scripts/initZeroDB.js",
     "test:zerodb": "node scripts/testZeroDB.js",
     "quick-start": "node scripts/quick-start.js"
