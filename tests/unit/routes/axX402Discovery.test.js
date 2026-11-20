@@ -218,9 +218,14 @@ describe('axDiscoveryRoutes — GET /.well-known/x402', () => {
       const ucp = JSON.parse(
         fs.readFileSync(path.join(WELL_KNOWN_DIR, 'ucp'), 'utf8')
       );
-      [ucpResource] = ucp.ucp.capabilities['com.opencapstack.api_resources'][0]
+      // The UCP document is FLAT: `version` and `capabilities` sit at the
+      // top level for the AX audit scanner, and the metered-resource
+      // catalog moved from `ucp.capabilities` to a top-level `resources`
+      // key so the flat `capabilities` array could own that name. See the
+      // long note at the top of axUcpDiscovery.test.js.
+      [ucpResource] = ucp.resources['com.opencapstack.api_resources'][0]
         .config.resources;
-      [ucpHandler] = ucp.ucp.payment_handlers['org.x402.exact'];
+      [ucpHandler] = ucp.payment_handlers['org.x402.exact'];
     });
 
     it('both documents describe the same resource URL', () => {

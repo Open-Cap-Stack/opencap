@@ -60,21 +60,21 @@
               "intent": "charge",
               "method": "x402",
               "amount": "1000000",
-              "currency": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "currency": "USDC",
+              "network": "base",
+              "pay_to": "0x0000000000000000000000000000000000000402",
               "description": "1.00 USDC per cap table CSV export, settled on base via the x402 \"exact\" scheme.",
-              "x402": {
-                "scheme": "exact",
-                "network": "base",
-                "asset": "USDC",
-                "asset_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-                "chain_id": 8453,
-                "decimals": 6,
-                "amount_decimal": "1.00",
-                "unit": "per_request",
-                "discovery": "https://api.opencapstack.com/.well-known/x402"
-              }
+              "scheme": "exact",
+              "asset_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              "chain_id": 8453,
+              "decimals": 6,
+              "amount_decimal": "1.00",
+              "unit": "per_request",
+              "resource": "https://api.opencapstack.com/api/v1/exports/cap-table",
+              "discovery": "https://api.opencapstack.com/.well-known/x402"
             }
-          ]
+          ],
+          "realm": "api.opencapstack.com"
         },
         "responses": {
           "200": {

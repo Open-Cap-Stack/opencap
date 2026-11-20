@@ -53,20 +53,31 @@ router.get('/.well-known/agent.json', sendFile('.well-known/agent.json', 'applic
 router.get('/.well-known/mcp-servers.json', sendFile('.well-known/mcp-servers.json', 'application/json'));
 router.get('/.well-known/openapi.json', sendFile('openapi.json', 'application/json'));
 
-// UCP (Universal Commerce Protocol) business profile — https://ucp.dev, spec 2026-08-25.
+// UCP discovery profile — spec version 2026-08-25.
 // Extensionless by spec: agents build the discovery URL as <domain>/.well-known/ucp,
 // so the path must stay without a .json suffix even though the body is JSON.
 //
-// Like /.well-known/x402 below, this document is not served verbatim. The
-// `org.ap2.mandates` capability (AP2 Agent Payments Protocol, issue #202) is
-// generated at request time by config/x402.js::buildAp2MandateCapability()
-// from the same canonical TERMS that produce the live 402 challenge. Keeping
-// the mandate out of the static file is deliberate: an advertised mandate
-// quoting a stale price would delegate an agent to make a payment the live
-// challenge then rejects, so there is no hand-maintained copy of the price
-// here to drift. The static file stays the readable source of truth for
-// everything else — merchant identity, the service registry, the resource
-// catalog and the x402 payment handler.
+// SHAPE: FLAT, not nested. Two unrelated specifications are abbreviated
+// "UCP", and the one the AX audit scanner validates is NOT the
+// Google/Shopify retail-commerce "Universal Commerce Protocol" (ucp.dev)
+// whose examples nest everything under a `ucp` key. The scanner requires
+// `version` (YYYY-MM-DD) and `capabilities` (an array whose every entry has
+// a literal `type`) as BARE TOP-LEVEL fields — it names those fields
+// verbatim when they are absent. The flat shape permits extra fields, so the
+// richer merchant / services / resources / payment_handlers content lives
+// beside the required pair rather than being discarded.
+//
+// Like /.well-known/x402 below, this document is not served verbatim: the
+// whole `capabilities` array (the x402 entry and the AP2 mandate entry,
+// issues #201 and #202) is generated at request time by
+// config/x402.js::buildUcpCapabilities() from the same canonical TERMS that
+// produce the live 402 challenge. Keeping it out of the static file is
+// deliberate — a capability quoting a stale price, a rotated-away wallet or
+// a stale mandate digest would advertise terms the live challenge then
+// rejects, so there is no hand-maintained copy here to drift. The static
+// file stays the readable source of truth for everything else: the version,
+// merchant identity, the service registry, the resource catalog and the
+// x402 payment handler.
 router.get('/.well-known/ucp', (req, res) => {
   let doc;
   try {
@@ -79,11 +90,7 @@ router.get('/.well-known/ucp', (req, res) => {
     });
   }
 
-  doc.ucp = doc.ucp || {};
-  doc.ucp.capabilities = {
-    ...(doc.ucp.capabilities || {}),
-    'org.ap2.mandates': [x402Config.buildAp2MandateCapability()],
-  };
+  doc.capabilities = x402Config.buildUcpCapabilities();
 
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Cache-Control', 'public, max-age=3600');

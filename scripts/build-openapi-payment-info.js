@@ -29,13 +29,27 @@ const x402Config = require('../config/x402');
 
 const OUTPUT_PATH = path.join(__dirname, '../public/openapi.json');
 const API_SERVER = 'https://api.opencapstack.com';
+// MPP's `realm` is the bare host, not a URL — derived from API_SERVER so the
+// two can never name different hosts.
+const API_REALM = new URL(API_SERVER).host;
 
 const { TERMS } = x402Config;
 
 /**
  * Build the MPP `x-payment-info` extension for the metered operation.
  *
- * Shape notes — read before editing:
+ * Shape notes — read before editing, this was arrived at empirically.
+ *
+ * An earlier revision nested the settlement detail under an `x402`
+ * sub-object and put the token CONTRACT ADDRESS in `currency`, reasoning
+ * from the prose that MPP's `currency` is "ISO 4217 code (fiat) or token
+ * contract address (blockchain)" and that MPP models no network or wallet
+ * fields. The AX audit scanner scored that 0/3: "openapi.json served but
+ * carries no valid x-payment-info annotation on any operation". A reference
+ * implementation the same scanner scores 3/3 publishes offers with
+ * `network` and `pay_to` as BARE TOP-LEVEL keys, the plain token SYMBOL in
+ * `currency`, and a top-level `realm` sibling to `offers`. That is the
+ * shape below.
  *
  *  - Multi-offer form (`offers: [...]`) because the normative draft says
  *    "Servers publishing new discovery documents SHOULD use the multi-offer
@@ -45,20 +59,22 @@ const { TERMS } = x402Config;
  *    subscription.
  *  - `amount` is a STRING in the smallest denomination, per spec. 1000000 ==
  *    1.00 USDC at 6 decimals.
- *  - `currency` is, per spec, "ISO 4217 code (fiat) or token contract address
- *    (blockchain)". Settlement is on-chain USDC, so the correct value is the
- *    ERC-20 contract address — not the string "USDC".
+ *  - `currency` is the plain token symbol, "USDC". The ERC-20 contract an
+ *    agent actually transfers is NOT discarded — it moves to
+ *    `asset_address`, so flattening costs no detail.
  *  - `method: "x402"` names the settlement protocol. MPP's own examples use
  *    `tempo` and `stripe`; the field is an open identifier and x402 is what
  *    we actually implement.
- *  - MPP models no network/scheme/wallet fields, so the settlement detail an
- *    x402 payer genuinely needs lives in a non-standard `x402` sub-object
- *    using the SAME field names as public/.well-known/x402 and the live 402
- *    body. An MPP scanner reads the standard fields and ignores this key; an
- *    x402 agent gets everything without a second fetch.
- *  - `pay_to` is deliberately NOT included. The receiving wallet comes from
- *    X402_PLATFORM_WALLET_ADDRESS at request time and must never be frozen
- *    into a spec that CDNs and registries cache. Agents follow `discovery`.
+ *  - `network`, `pay_to` and the remaining x402 settlement fields sit FLAT
+ *    on the offer, matching the reference implementation and the field
+ *    names in public/.well-known/x402 and the live 402 body.
+ *  - `pay_to` IS published now, read from getPlatformWallet() at generation
+ *    time rather than written as a literal. The committed artifact is
+ *    generated with the env var unset, so it carries the obviously-fake
+ *    placeholder; `npm run check:openapi` turns a rotated wallet into a
+ *    loud CI failure rather than a silently stale payee. `discovery` still
+ *    points at the never-cached document agents should prefer.
+ *  - `realm` names the API host, as the reference implementation does.
  *
  * @returns {Object} the x-payment-info extension value.
  */
@@ -69,23 +85,23 @@ function buildPaymentInfo() {
         intent: 'charge',
         method: 'x402',
         amount: TERMS.amountAtomic,
-        currency: TERMS.assetAddress,
+        currency: TERMS.asset,
+        network: TERMS.network,
+        pay_to: x402Config.getPlatformWallet(),
         description:
           `${TERMS.amountDecimal} ${TERMS.asset} per cap table CSV export, `
           + `settled on ${TERMS.network} via the x402 "${TERMS.scheme}" scheme.`,
-        x402: {
-          scheme: TERMS.scheme,
-          network: TERMS.network,
-          asset: TERMS.asset,
-          asset_address: TERMS.assetAddress,
-          chain_id: TERMS.chainId,
-          decimals: TERMS.decimals,
-          amount_decimal: TERMS.amountDecimal,
-          unit: TERMS.unit,
-          discovery: TERMS.discoveryUrl,
-        },
+        scheme: TERMS.scheme,
+        asset_address: TERMS.assetAddress,
+        chain_id: TERMS.chainId,
+        decimals: TERMS.decimals,
+        amount_decimal: TERMS.amountDecimal,
+        unit: TERMS.unit,
+        resource: TERMS.resourceUrl,
+        discovery: TERMS.discoveryUrl,
       },
     ],
+    realm: API_REALM,
   };
 }
 

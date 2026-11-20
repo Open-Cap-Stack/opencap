@@ -20,6 +20,19 @@
  * not closed Payment/Cart Mandates (those are per-transaction artifacts
  * an agent mints, and cannot live in a static discovery document).
  *
+ * WHERE IT LIVES: the AP2 capability is a single entry in the UCP
+ * document's FLAT top-level `capabilities` array, identified by
+ * `type: "ap2"` — not a nested `ucp.capabilities['org.ap2.mandates']`
+ * registry. This is what the AX audit scanner actually validates; see the
+ * long note at the top of axUcpDiscovery.test.js for the empirical
+ * evidence. The scanner reads two fields on the entry — the literal
+ * `type` and `mandate_types_supported` — so those are flat, and the full
+ * nested mandate templates (which cannot be flattened without losing the
+ * constraint sets that give them meaning) are carried beside them under
+ * `mandates`. Every mandate-content assertion below therefore still
+ * applies, reached through `capability.mandates` rather than
+ * `capability.config.mandates`.
+ *
  * The resource/price/network values asserted here MUST equal
  * config/x402.js's canonical TERMS — the drift-guard block below reads
  * that module and the sibling /.well-known/x402 document directly, and
@@ -67,17 +80,19 @@ const WELL_KNOWN_DIR = path.join(__dirname, '../../../public/.well-known');
 describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
   let app;
   let response;
-  let ucp;
+  let profile;
   let capability;
+  // The flat entry carries the mandate detail directly, so `config` is an
+  // alias kept so the content assertions below read unchanged.
   let config;
 
   beforeAll(async () => {
     app = express();
     app.use('/', require('../../../routes/axDiscoveryRoutes'));
     response = await request(app).get('/.well-known/ucp');
-    ucp = JSON.parse(response.text).ucp;
-    [capability] = ucp.capabilities['org.ap2.mandates'];
-    config = capability.config;
+    profile = JSON.parse(response.text);
+    capability = profile.capabilities.find((c) => c.type === 'ap2');
+    config = capability;
   });
 
   describe('capability registration', () => {
@@ -85,16 +100,25 @@ describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
       expect(response.status).toBe(200);
     });
 
-    it('registers the AP2 mandates capability under its reverse-domain key', () => {
-      expect(ucp.capabilities['org.ap2.mandates']).toEqual(expect.any(Array));
-      expect(ucp.capabilities['org.ap2.mandates'].length).toBeGreaterThan(0);
+    it('advertises the AP2 capability as a flat entry with type "ap2"', () => {
+      // The scanner's pass text against a reference implementation: 'UCP
+      // discovery profile advertises an AP2 capability (type: "ap2")'. Its
+      // failure text against the previous nested registry: "UCP discovery
+      // profile found but does not advertise an AP2 mandate capability".
+      expect(Array.isArray(profile.capabilities)).toBe(true);
+      expect(capability).toEqual(expect.any(Object));
+      expect(capability.type).toBe('ap2');
     });
 
-    it('carries the UCP-required id, version, spec and schema fields', () => {
-      expect(capability.id).toEqual(expect.any(String));
+    it('is the only ap2 entry, so none shadows another', () => {
+      expect(
+        profile.capabilities.filter((c) => c.type === 'ap2')
+      ).toHaveLength(1);
+    });
+
+    it('carries a version and a spec link', () => {
       expect(capability.version).toMatch(/^\d{4}-\d{2}-\d{2}$/);
       expect(capability.spec).toMatch(/^https:\/\//);
-      expect(capability.schema).toMatch(/^https:\/\//);
     });
 
     it('points its spec at the real AP2 protocol specification', () => {
@@ -107,8 +131,10 @@ describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
       expect(config.credential_format).toBe('sd-jwt-vc');
     });
 
-    it('names the supported AP2 mandate types by vct', () => {
-      expect(config.supported_mandate_types).toEqual(
+    it('names the supported AP2 mandate types by vct, on a flat field', () => {
+      // `mandate_types_supported` is the second field the scanner reads:
+      // "AP2 capability declares N supported mandate type(s)".
+      expect(config.mandate_types_supported).toEqual(
         expect.arrayContaining([VCT_OPEN_PAYMENT, VCT_OPEN_CHECKOUT])
       );
     });
@@ -128,6 +154,14 @@ describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
     it('publishes at least one open mandate template', () => {
       expect(config.mandates).toEqual(expect.any(Array));
       expect(config.mandates.length).toBeGreaterThan(0);
+    });
+
+    it('summarizes flat exactly the mandate templates it carries', () => {
+      // A flat summary that disagreed with the templates would advertise a
+      // mandate type the document cannot actually describe.
+      expect(config.mandate_types_supported.slice().sort()).toEqual(
+        config.mandates.map((m) => m.vct).sort()
+      );
     });
   });
 
@@ -460,15 +494,15 @@ describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
 
   describe('mandate verification is reachable, not merely asserted', () => {
     it('advertises the endpoint that verifies a presented mandate', () => {
-      expect(config.verification.endpoint).toMatch(/^https:\/\//);
-      expect(config.verification.method).toBe('POST');
+      expect(config.verification_url).toMatch(/^https:\/\//);
+      expect(config.verification_method).toBe('POST');
     });
 
     it('declares the verification rules it actually enforces', () => {
       // Shape mirrors AINative core's real AP2 verifier
       // (core/src/backend/app/services/ap2_mandate_service.py): reject
       // expired, invalid-signature and tampered-disclosure mandates.
-      expect(config.verification.rejects).toEqual(
+      expect(config.verification_rejects).toEqual(
         expect.arrayContaining([
           'expired',
           'invalid_signature',
@@ -612,7 +646,7 @@ describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
     let payMandate;
 
     beforeAll(() => {
-      [resource] = ucp.capabilities['com.opencapstack.api_resources'][0]
+      [resource] = profile.resources['com.opencapstack.api_resources'][0]
         .config.resources;
       payMandate = config.mandates.find((m) => m.vct === VCT_OPEN_PAYMENT);
       settlement = payMandate.constraints.find(
@@ -637,11 +671,15 @@ describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
     });
 
     it("the mandate's access rules match the catalog's access rules", () => {
-      expect(config.access.identity_required).toBe(
+      expect(capability.access.identity_required).toBe(
         resource.access.identity_required
       );
-      expect(config.access.identity_scheme).toBe(resource.access.identity_scheme);
-      expect(config.access.allowed_roles).toEqual(resource.access.allowed_roles);
+      expect(capability.access.identity_scheme).toBe(
+        resource.access.identity_scheme
+      );
+      expect(capability.access.allowed_roles).toEqual(
+        resource.access.allowed_roles
+      );
     });
 
     it('the checkout line item is priced as the catalog prices it', () => {
@@ -665,7 +703,7 @@ describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
 
   describe('merchant identity consistency', () => {
     it('the mandate payee is the same merchant the document declares', () => {
-      const merchant = JSON.parse(response.text).merchant;
+      const { merchant } = profile;
       const payMandate = config.mandates.find((m) => m.vct === VCT_OPEN_PAYMENT);
       expect(payMandate.payee.name).toBe(merchant.name);
       expect(payMandate.payee.website).toContain(merchant.domain);
@@ -682,36 +720,50 @@ describe('AP2 mandate capability in /.well-known/ucp (#202)', () => {
   });
 
   describe('the mandate is generated, never hand-copied', () => {
-    it('the static file carries NO ap2 block, so there is no copy to drift', () => {
+    it('the static file carries NO capabilities array, so nothing can drift', () => {
       // This is the structural drift guarantee, not an oversight: if a
-      // hand-written org.ap2.mandates block ever appears on disk it would
-      // be a second copy of the price, free to go stale. The served
-      // document gets its block from config/x402.js at request time.
+      // hand-written ap2 capability ever appears on disk it would be a
+      // second copy of the price and the mandate digest, free to go stale.
+      // The served document gets the whole array from config/x402.js at
+      // request time.
       const onDisk = JSON.parse(
         fs.readFileSync(path.join(WELL_KNOWN_DIR, 'ucp'), 'utf8')
       );
-      expect(onDisk.ucp.capabilities['org.ap2.mandates']).toBeUndefined();
+      expect(onDisk.capabilities).toBeUndefined();
       expect(JSON.stringify(onDisk)).not.toMatch(/mandate\.payment\.open/);
     });
 
-    it('the served block is exactly what the builder produces', () => {
-      const { buildAp2MandateCapability } = require('../../../config/x402');
-      expect(ucp.capabilities['org.ap2.mandates']).toEqual([
-        buildAp2MandateCapability(),
+    it('the served entry is exactly what the builder produces', () => {
+      const { buildUcpAp2Capability } = require('../../../config/x402');
+      expect(capability).toEqual(buildUcpAp2Capability());
+    });
+
+    it('reuses the real mandate builders rather than a flattened copy', () => {
+      // The flat entry summarizes; it must not re-state the mandates in a
+      // lossy hand-written form. Comparing against the builders proves the
+      // templates travel through unchanged.
+      const {
+        buildOpenPaymentMandate,
+        buildOpenCheckoutMandate,
+      } = require('../../../config/x402');
+      expect(capability.mandates).toEqual([
+        buildOpenPaymentMandate(),
+        buildOpenCheckoutMandate(),
       ]);
     });
 
-    it('injecting AP2 leaves every other capability on disk untouched', () => {
+    it('injecting capabilities leaves every field on disk untouched', () => {
       const onDisk = JSON.parse(
         fs.readFileSync(path.join(WELL_KNOWN_DIR, 'ucp'), 'utf8')
       );
-      Object.keys(onDisk.ucp.capabilities).forEach((key) => {
-        expect(ucp.capabilities[key]).toEqual(onDisk.ucp.capabilities[key]);
+      Object.keys(onDisk).forEach((key) => {
+        expect(profile[key]).toEqual(onDisk[key]);
       });
       // ...and the rest of the document is passed through verbatim.
-      expect(ucp.services).toEqual(onDisk.ucp.services);
-      expect(ucp.payment_handlers).toEqual(onDisk.ucp.payment_handlers);
-      expect(JSON.parse(response.text).merchant).toEqual(onDisk.merchant);
+      expect(profile.services).toEqual(onDisk.services);
+      expect(profile.resources).toEqual(onDisk.resources);
+      expect(profile.payment_handlers).toEqual(onDisk.payment_handlers);
+      expect(profile.merchant).toEqual(onDisk.merchant);
     });
 
     it('returns a structured 404 if the document goes missing, not a 500', () => {

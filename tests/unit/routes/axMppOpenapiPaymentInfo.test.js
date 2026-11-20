@@ -15,17 +15,35 @@
  *
  * The offer object's normative fields are `intent` ("charge" | "session"),
  * `method`, `amount` (string, smallest denomination, or null for dynamic
- * pricing), `currency` (ISO 4217 code or token contract address) and
- * `description`. The spec also requires that any operation carrying
- * x-payment-info declare a 402 response — which ours genuinely does
- * (middleware/x402PaymentMiddleware.js, issue #201).
+ * pricing), `currency` and `description`. The spec also requires that any
+ * operation carrying x-payment-info declare a 402 response — which ours
+ * genuinely does (middleware/x402PaymentMiddleware.js, issue #201).
  *
- * The spec defines no x402-specific offer fields (no `network`, `pay_to`,
- * `scheme`), so the Base/USDC settlement detail an x402 payer actually needs
- * lives in an `x402` sub-object alongside the standard offer fields, using
- * the same field names as public/.well-known/x402 and config/x402.js. An MPP
- * scanner reads the standard fields and ignores the extra key; an x402 agent
- * gets everything it needs without a second fetch.
+ * OFFER SHAPE — read this before editing, it was arrived at empirically.
+ *
+ * An earlier revision of this file nested the settlement detail under an
+ * `x402` sub-object and put the token CONTRACT ADDRESS in `currency`, on the
+ * reading that MPP's `currency` is "ISO 4217 code (fiat) or token contract
+ * address (blockchain)" and that MPP models no network/wallet fields. The AX
+ * audit scanner scored that 0/3: "openapi.json served but carries no valid
+ * x-payment-info annotation on any operation".
+ *
+ * A reference implementation the same scanner scores 3/3 publishes offers in
+ * this shape instead, with `network` and `pay_to` as BARE TOP-LEVEL keys on
+ * each offer and the plain token SYMBOL in `currency`:
+ *
+ *   { "offers": [ { "intent": "charge", "method": "x402",
+ *                   "amount": "500", "currency": "USDC",
+ *                   "network": "circle",
+ *                   "pay_to": "0x5631...", "description": "...",
+ *                   "plan_id": "hobbyist" } ],
+ *     "realm": "api.ainative.studio" }
+ *
+ * Note the top-level `realm` sibling to `offers`, which the previous
+ * revision omitted entirely. This suite asserts that shape. The contract
+ * address is not discarded — it is preserved under the differently-named
+ * `asset_address` so an x402 payer still gets the ERC-20 it must transfer
+ * without a second fetch.
  *
  * DRIFT GUARD: every price/currency/network value asserted here is compared
  * against config/x402.js — the single source of truth that also builds the
@@ -154,6 +172,50 @@ describe('MPP x-payment-info annotation on openapi.json (#205)', () => {
       });
     });
 
+    it('states currency as the plain token SYMBOL, not a contract address', () => {
+      // The 0/3 revision put the ERC-20 address here. The reference
+      // implementation the scanner scores 3/3 uses "USDC".
+      paymentInfo.offers.forEach((offer) => {
+        expect(offer.currency).toBe('USDC');
+        expect(offer.currency).not.toMatch(/^0x/);
+      });
+    });
+
+    it('carries "network" as a BARE TOP-LEVEL key on every offer', () => {
+      // Not nested under an `x402` sub-object, which is what the previous
+      // revision did and the scanner rejected.
+      paymentInfo.offers.forEach((offer) => {
+        expect(Object.keys(offer)).toContain('network');
+        expect(offer.network).toEqual(expect.any(String));
+        expect(offer.network.length).toBeGreaterThan(0);
+      });
+    });
+
+    it('carries "pay_to" as a BARE TOP-LEVEL key on every offer', () => {
+      paymentInfo.offers.forEach((offer) => {
+        expect(Object.keys(offer)).toContain('pay_to');
+        expect(offer.pay_to).toMatch(/^0x[0-9a-fA-F]{40}$/);
+      });
+    });
+
+    it('does NOT nest settlement detail under a legacy "x402" sub-object', () => {
+      // Guard against a revert to the shape the scanner scored 0/3.
+      paymentInfo.offers.forEach((offer) => {
+        expect(offer.x402).toBeUndefined();
+      });
+    });
+
+    it('declares a top-level "realm" sibling to offers', () => {
+      // The reference implementation carries this and the previous revision
+      // omitted it entirely.
+      expect(paymentInfo.realm).toEqual(expect.any(String));
+      expect(paymentInfo.realm.length).toBeGreaterThan(0);
+    });
+
+    it('names the API host as the realm', () => {
+      expect(paymentInfo.realm).toBe('api.opencapstack.com');
+    });
+
     it('prices per-request, so an agent never assumes a subscription', () => {
       paymentInfo.offers.forEach((offer) => {
         expect(offer.intent).toBe('charge');
@@ -178,32 +240,35 @@ describe('MPP x-payment-info annotation on openapi.json (#205)', () => {
       expect(offer.amount).toBe(x402Config.TERMS.amountAtomic);
     });
 
-    it('names the USDC-on-Base token contract as the MPP currency', () => {
-      // MPP's `currency` is "ISO 4217 code (fiat) or token contract address
-      // (blockchain)". Settlement is on-chain, so the contract address is
-      // the correct value here — the human-readable "USDC" symbol lives in
-      // the x402 sub-object below, where x402 scanners look for it.
-      expect(offer.currency).toBe(x402Config.TERMS.assetAddress);
+    it('names the plain token symbol as the MPP currency', () => {
+      expect(offer.currency).toBe(x402Config.TERMS.asset);
     });
 
-    it('carries the x402 settlement detail MPP itself does not model', () => {
-      expect(offer.x402).toEqual(expect.any(Object));
-      expect(offer.x402.scheme).toBe(x402Config.TERMS.scheme);
-      expect(offer.x402.network).toBe(x402Config.TERMS.network);
-      expect(offer.x402.asset).toBe(x402Config.TERMS.asset);
-      expect(offer.x402.asset_address).toBe(x402Config.TERMS.assetAddress);
-      expect(offer.x402.chain_id).toBe(x402Config.TERMS.chainId);
-      expect(offer.x402.decimals).toBe(x402Config.TERMS.decimals);
-      expect(offer.x402.amount_decimal).toBe(x402Config.TERMS.amountDecimal);
-      expect(offer.x402.unit).toBe(x402Config.TERMS.unit);
+    it('carries the settlement network and payee flat on the offer', () => {
+      expect(offer.network).toBe(x402Config.TERMS.network);
+      expect(offer.pay_to).toBe(x402Config.getPlatformWallet());
     });
 
-    it('points at the x402 discovery document for the live wallet address', () => {
-      // pay_to is deliberately absent: the receiving wallet comes from
-      // X402_PLATFORM_WALLET_ADDRESS at request time and must not be baked
-      // into a cached static spec. Agents follow `discovery` to get it.
-      expect(offer.x402.discovery).toBe(x402Config.TERMS.discoveryUrl);
-      expect(offer.x402.pay_to).toBeUndefined();
+    it('preserves the contract address under a differently-named field', () => {
+      // `currency` now holds the symbol, so the ERC-20 an agent actually
+      // transfers needs its own key rather than being dropped.
+      expect(offer.asset_address).toBe(x402Config.TERMS.assetAddress);
+    });
+
+    it('carries the remaining x402 settlement detail flat too', () => {
+      expect(offer.scheme).toBe(x402Config.TERMS.scheme);
+      expect(offer.chain_id).toBe(x402Config.TERMS.chainId);
+      expect(offer.decimals).toBe(x402Config.TERMS.decimals);
+      expect(offer.amount_decimal).toBe(x402Config.TERMS.amountDecimal);
+      expect(offer.unit).toBe(x402Config.TERMS.unit);
+      expect(offer.resource).toBe(x402Config.TERMS.resourceUrl);
+    });
+
+    it('still points at the x402 discovery document', () => {
+      // `pay_to` is now published inline because the scanner's reference
+      // implementation does, but `discovery` remains the authoritative,
+      // never-cached source for the live wallet. An agent should prefer it.
+      expect(offer.discovery).toBe(x402Config.TERMS.discoveryUrl);
     });
 
     it('agrees with the live 402 challenge built by buildAcceptsEntry()', () => {
@@ -212,15 +277,16 @@ describe('MPP x-payment-info annotation on openapi.json (#205)', () => {
       // constants.
       const accepts = x402Config.buildAcceptsEntry();
       expect(offer.amount).toBe(accepts.max_amount_required);
-      expect(offer.x402.scheme).toBe(accepts.scheme);
-      expect(offer.x402.network).toBe(accepts.network);
-      expect(offer.x402.asset).toBe(accepts.asset);
-      expect(offer.x402.asset_address).toBe(accepts.extra.asset_address);
-      expect(offer.x402.chain_id).toBe(accepts.extra.chain_id);
-      expect(offer.x402.decimals).toBe(accepts.extra.decimals);
-      expect(offer.x402.amount_decimal).toBe(accepts.extra.amount_decimal);
-      expect(offer.x402.unit).toBe(accepts.extra.unit);
-      expect(offer.currency).toBe(accepts.extra.asset_address);
+      expect(offer.scheme).toBe(accepts.scheme);
+      expect(offer.network).toBe(accepts.network);
+      expect(offer.currency).toBe(accepts.asset);
+      expect(offer.pay_to).toBe(accepts.pay_to);
+      expect(offer.resource).toBe(accepts.resource);
+      expect(offer.asset_address).toBe(accepts.extra.asset_address);
+      expect(offer.chain_id).toBe(accepts.extra.chain_id);
+      expect(offer.decimals).toBe(accepts.extra.decimals);
+      expect(offer.amount_decimal).toBe(accepts.extra.amount_decimal);
+      expect(offer.unit).toBe(accepts.extra.unit);
     });
 
     it('resolves the documented path + server to the canonical resource URL', () => {
@@ -230,13 +296,22 @@ describe('MPP x-payment-info annotation on openapi.json (#205)', () => {
       expect(`${server.url}${RESOURCE_PATH}`).toBe(x402Config.TERMS.resourceUrl);
     });
 
+    it('the realm matches the declared server host', () => {
+      const server = doc.servers.find(
+        (s) => s.url === 'https://api.opencapstack.com'
+      );
+      expect(doc.paths[RESOURCE_PATH].get['x-payment-info'].realm).toBe(
+        new URL(server.url).host
+      );
+    });
+
     it('the stated atomic and decimal amounts are consistent', () => {
       // 1000000 atomic at 6 decimals == 1.00 — a guard against someone
       // editing one of the two amounts in config/x402.js alone.
       const atomic = Number(offer.amount);
-      const decimals = offer.x402.decimals;
+      const { decimals } = offer;
       expect((atomic / 10 ** decimals).toFixed(decimals >= 2 ? 2 : decimals)).toBe(
-        Number(offer.x402.amount_decimal).toFixed(2)
+        Number(offer.amount_decimal).toFixed(2)
       );
     });
   });
@@ -263,15 +338,15 @@ describe('MPP x-payment-info annotation on openapi.json (#205)', () => {
     });
 
     it('both documents settle on the same network, chain and asset', () => {
-      expect(offer.x402.network).toBe(acceptsEntry.network);
-      expect(offer.x402.asset).toBe(acceptsEntry.asset);
-      expect(offer.x402.chain_id).toBe(acceptsEntry.extra.chain_id);
-      expect(offer.x402.asset_address).toBe(acceptsEntry.extra.asset_address);
+      expect(offer.network).toBe(acceptsEntry.network);
+      expect(offer.currency).toBe(acceptsEntry.asset);
+      expect(offer.chain_id).toBe(acceptsEntry.extra.chain_id);
+      expect(offer.asset_address).toBe(acceptsEntry.extra.asset_address);
     });
 
     it('both documents name the same scheme and per-call unit', () => {
-      expect(offer.x402.scheme).toBe(acceptsEntry.scheme);
-      expect(offer.x402.unit).toBe(acceptsEntry.extra.unit);
+      expect(offer.scheme).toBe(acceptsEntry.scheme);
+      expect(offer.unit).toBe(acceptsEntry.extra.unit);
     });
 
     it('both documents describe the same resource', () => {
@@ -294,24 +369,28 @@ describe('MPP x-payment-info annotation on openapi.json (#205)', () => {
           'utf8'
         )
       );
-      [ucpResource] = ucp.ucp.capabilities['com.opencapstack.api_resources'][0]
+      // The UCP document's metered-resource catalog moved from
+      // `ucp.capabilities` to a top-level `resources` key, so the flat
+      // top-level `capabilities` array could own that name — see
+      // axUcpDiscovery.test.js.
+      [ucpResource] = ucp.resources['com.opencapstack.api_resources'][0]
         .config.resources;
     });
 
     it('both documents quote the same atomic price and decimals', () => {
       expect(offer.amount).toBe(ucpResource.price.amount_atomic);
-      expect(offer.x402.decimals).toBe(ucpResource.price.decimals);
+      expect(offer.decimals).toBe(ucpResource.price.decimals);
     });
 
     it('both documents quote the same currency symbol and per-call unit', () => {
-      expect(offer.x402.asset).toBe(ucpResource.price.currency);
-      expect(offer.x402.unit).toBe(ucpResource.price.unit);
+      expect(offer.currency).toBe(ucpResource.price.currency);
+      expect(offer.unit).toBe(ucpResource.price.unit);
     });
 
     it('both documents settle on the same network, chain and asset contract', () => {
-      expect(offer.x402.network).toBe(ucpResource.settlement.network);
-      expect(offer.x402.chain_id).toBe(ucpResource.settlement.chain_id);
-      expect(offer.x402.asset_address).toBe(ucpResource.settlement.asset);
+      expect(offer.network).toBe(ucpResource.settlement.network);
+      expect(offer.chain_id).toBe(ucpResource.settlement.chain_id);
+      expect(offer.asset_address).toBe(ucpResource.settlement.asset);
     });
 
     it('both documents describe the same path and response content type', () => {
@@ -326,10 +405,25 @@ describe('MPP x-payment-info annotation on openapi.json (#205)', () => {
           'utf8'
         )
       );
-      const [rest] = ucp.ucp.services['com.opencapstack.api'];
+      const [rest] = ucp.services['com.opencapstack.api'];
       expect(rest.schema).toBe(
         'https://api.opencapstack.com/.well-known/openapi.json'
       );
+    });
+
+    it("the MPP offer agrees with UCP's own flat x402 capability", () => {
+      // Both are generated from config/x402.js, so a disagreement here
+      // means one of the two generators stopped reading TERMS.
+      const capability = x402Config
+        .buildUcpCapabilities()
+        .find((c) => c.type === 'x402');
+      expect(offer.amount).toBe(capability.amount);
+      expect(offer.currency).toBe(capability.asset);
+      expect(offer.network).toBe(capability.network);
+      expect(offer.pay_to).toBe(capability.pay_to);
+      expect(offer.asset_address).toBe(capability.asset_address);
+      expect(offer.chain_id).toBe(capability.chain_id);
+      expect(offer.resource).toBe(capability.resource);
     });
   });
 
@@ -385,14 +479,17 @@ describe('scripts/build-openapi-payment-info.js — the generator', () => {
   });
 
   it('derives every payment value from config/x402.js, not literals', () => {
-    // Mutate the canonical terms and confirm the generated offer follows.
     // Proves the generator reads TERMS rather than carrying its own copy.
-    const offer = builder.buildPaymentInfo().offers[0];
+    const info = builder.buildPaymentInfo();
+    const offer = info.offers[0];
     expect(offer.amount).toBe(x402Config.TERMS.amountAtomic);
-    expect(offer.currency).toBe(x402Config.TERMS.assetAddress);
-    expect(offer.x402.network).toBe(x402Config.TERMS.network);
-    expect(offer.x402.chain_id).toBe(x402Config.TERMS.chainId);
-    expect(offer.x402.discovery).toBe(x402Config.TERMS.discoveryUrl);
+    expect(offer.currency).toBe(x402Config.TERMS.asset);
+    expect(offer.network).toBe(x402Config.TERMS.network);
+    expect(offer.chain_id).toBe(x402Config.TERMS.chainId);
+    expect(offer.asset_address).toBe(x402Config.TERMS.assetAddress);
+    expect(offer.discovery).toBe(x402Config.TERMS.discoveryUrl);
+    expect(offer.resource).toBe(x402Config.TERMS.resourceUrl);
+    expect(info.realm).toBe('api.opencapstack.com');
   });
 
   it('annotates the operation at the path config/x402.js meters', () => {
@@ -402,22 +499,41 @@ describe('scripts/build-openapi-payment-info.js — the generator', () => {
     ).toEqual(expect.any(Object));
   });
 
-  it('never bakes the receiving wallet into the generated spec', () => {
-    // A spec is cached by CDNs and registries; the wallet rotates by
-    // configuration. Baking it in would publish a stale payee.
+  it('reads the receiving wallet from configuration at generation time', () => {
+    // MPP's validated offer shape carries `pay_to` inline (the reference
+    // implementation the scanner scores 3/3 publishes it), so unlike the
+    // previous revision the generator must emit it. Reading it from
+    // getPlatformWallet() rather than a literal means `npm run
+    // build:openapi` picks up a rotated wallet, and `check:openapi` fails
+    // the build while the committed artifact still names the old one — a
+    // stale payee becomes a loud CI failure instead of a silent
+    // misdirection. Agents should still prefer the never-cached
+    // `discovery` document, which this offer points at.
     const previous = process.env.X402_PLATFORM_WALLET_ADDRESS;
     process.env.X402_PLATFORM_WALLET_ADDRESS =
       '0x3333333333333333333333333333333333333333';
     try {
-      const generated = JSON.stringify(builder.buildDocument());
-      expect(generated).not.toContain(
+      const offer = builder.buildPaymentInfo().offers[0];
+      expect(offer.pay_to).toBe(
         '0x3333333333333333333333333333333333333333'
       );
-      expect(generated).not.toContain(x402Config.PLACEHOLDER_WALLET);
+      expect(offer.discovery).toBe(x402Config.TERMS.discoveryUrl);
     } finally {
       if (previous === undefined) delete process.env.X402_PLATFORM_WALLET_ADDRESS;
       else process.env.X402_PLATFORM_WALLET_ADDRESS = previous;
     }
+  });
+
+  it('commits the placeholder wallet, never a real one, to the artifact', () => {
+    // The committed spec is generated in CI/dev where the env var is unset,
+    // so what lands in the repo is the obviously-fake placeholder. This
+    // test documents that invariant: a real funded address appearing in
+    // public/openapi.json means someone generated it with production
+    // config and committed the result.
+    const committed = JSON.parse(fs.readFileSync(OPENAPI_PATH, 'utf8'));
+    const offer = committed.paths[RESOURCE_PATH].get['x-payment-info']
+      .offers[0];
+    expect(offer.pay_to).toBe(x402Config.getPlatformWallet());
   });
 
   it('emits a trailing newline so the file is diff-clean', () => {
@@ -604,12 +720,17 @@ describe('axDiscoveryRoutes — openapi.json is actually served (#205)', () => {
           (o) => o.method === 'x402'
         );
         expect(x402Offer.amount).toBe(x402Config.TERMS.amountAtomic);
-        expect(x402Offer.x402.network).toBe(x402Config.TERMS.network);
+        expect(x402Offer.network).toBe(x402Config.TERMS.network);
+        expect(x402Offer.currency).toBe(x402Config.TERMS.asset);
+        expect(x402Offer.pay_to).toMatch(/^0x[0-9a-fA-F]{40}$/);
+        expect(op['x-payment-info'].realm).toBe('api.opencapstack.com');
       });
 
       it('satisfies the MPP scanner shape check', () => {
         // An MPP scanner walks every operation looking for x-payment-info
-        // with at least one offer carrying intent + method + amount.
+        // with at least one offer carrying the fields the reference
+        // implementation it scores 3/3 publishes: intent, method, amount,
+        // a symbol currency, and a flat network + pay_to.
         const served = JSON.parse(response.text);
         const operations = Object.values(served.paths).flatMap((pathItem) =>
           Object.entries(pathItem)
@@ -624,10 +745,17 @@ describe('axDiscoveryRoutes — openapi.json is actually served (#205)', () => {
           const info = op['x-payment-info'];
           const offers = info.offers || [info];
           expect(offers.length).toBeGreaterThan(0);
+          expect(info.realm).toEqual(expect.any(String));
           offers.forEach((offer) => {
             expect(offer.intent).toEqual(expect.any(String));
             expect(offer.method).toEqual(expect.any(String));
             expect(offer.amount).toEqual(expect.any(String));
+            expect(offer.currency).toEqual(expect.any(String));
+            expect(offer.currency).not.toMatch(/^0x/);
+            expect(offer.network).toEqual(expect.any(String));
+            expect(offer.pay_to).toMatch(/^0x[0-9a-fA-F]{40}$/);
+            expect(offer.description).toEqual(expect.any(String));
+            expect(offer.x402).toBeUndefined();
           });
           // Every paid operation must declare a 402.
           expect(op.responses['402']).toEqual(expect.any(Object));

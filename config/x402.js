@@ -9,11 +9,17 @@
  * block in tests/unit/routes/axX402Discovery.test.js fails the build if the
  * two documents ever disagree — change a price in both, in one commit.
  *
- * The AP2 mandate capability (issue #202) is NOT hand-written: the
- * buildAp2MandateCapability() builder at the bottom of this file generates
- * the whole `org.ap2.mandates` block from TERMS, and the /.well-known/ucp
- * route injects it at request time. There is deliberately no second copy of
- * the price in that document to forget to update.
+ * The UCP document's whole top-level `capabilities` array is NOT
+ * hand-written: buildUcpCapabilities() at the bottom of this file generates
+ * both the x402 and AP2 entries from TERMS, and the /.well-known/ucp route
+ * injects them at request time. There is deliberately no second copy of the
+ * price, the wallet or the mandate digest in that document to forget to
+ * update.
+ *
+ * The x-payment-info annotation in public/openapi.json (MPP, issue #205) is
+ * generated from these same TERMS by scripts/build-openapi-payment-info.js,
+ * and `npm run check:openapi` fails the build if the committed artifact
+ * drifts from what the generator would produce.
  *
  * Env var naming mirrors AINative core's own x402 service
  * (core/src/backend/app/services/x402_subscription_service.py) so a single
@@ -423,14 +429,21 @@ function buildOpenCheckoutMandate() {
 }
 
 /**
- * Build the whole `org.ap2.mandates` UCP capability block.
+ * Build the full AP2 mandate description: the mandate templates plus the
+ * delegation, access and verification metadata that surround them.
  *
- * This is the function the /.well-known/ucp route injects at request
- * time, exactly as it injects the live wallet into /.well-known/x402.
- * Generating the block from TERMS is what makes drift structurally
- * impossible: there is no second copy of the price to forget to update.
+ * This is the structural core of the AP2 capability. It is not published in
+ * this nested form — buildUcpAp2Capability() below flattens its summary
+ * fields onto a single `type: "ap2"` entry for the UCP document, which is
+ * the shape the AX audit scanner validates, and carries `config.mandates`
+ * through unchanged beside them. Keeping the nested builder intact means
+ * the mandate templates and their constraint sets have exactly one
+ * definition, whatever shape consumes them.
  *
- * @returns {Object} A UCP capability entry array value's single element.
+ * Generating it from TERMS is what makes drift structurally impossible:
+ * there is no second copy of the price to forget to update.
+ *
+ * @returns {Object} An AP2 mandate capability with id/version/spec/config.
  */
 function buildAp2MandateCapability() {
   return {
@@ -478,6 +491,115 @@ function buildAp2MandateCapability() {
   };
 }
 
+/* ------------------------------------------------------------------ *
+ * UCP flat capabilities — the shape the AX audit scanner validates
+ * ------------------------------------------------------------------ */
+
+/**
+ * The `type: "x402"` UCP capability: the real metered resource, its price
+ * and its settlement rails, flattened onto a single entry.
+ *
+ * `asset` holds the human-readable symbol ("USDC"), matching the reference
+ * implementation's own x402 capability and the `asset` field in
+ * /.well-known/x402; the ERC-20 contract an agent actually transfers lives
+ * beside it as `asset_address`, so flattening loses no detail.
+ *
+ * @returns {Object} A UCP capability entry.
+ */
+function buildUcpX402Capability() {
+  return {
+    type: 'x402',
+    description:
+      `HTTP 402-based crypto micropayments: ${TERMS.amountDecimal} `
+      + `${TERMS.asset} per cap table CSV export (GET ${TERMS.resourcePath}), `
+      + `settled on ${TERMS.network} via the x402 "${TERMS.scheme}" scheme. `
+      + 'See /.well-known/x402.',
+    spec: 'https://x402.org/specification',
+    scheme: TERMS.scheme,
+    asset: TERMS.asset,
+    network: TERMS.network,
+    asset_address: TERMS.assetAddress,
+    chain_id: TERMS.chainId,
+    decimals: TERMS.decimals,
+    amount: TERMS.amountAtomic,
+    amount_decimal: TERMS.amountDecimal,
+    unit: TERMS.unit,
+    method: 'GET',
+    resource: TERMS.resourceUrl,
+    pay_to: getPlatformWallet(),
+    discovery: TERMS.discoveryUrl,
+  };
+}
+
+/**
+ * The `type: "ap2"` UCP capability: AP2 mandate delegation, flattened.
+ *
+ * The scanner reads two things here — the literal `type: "ap2"` and
+ * `mandate_types_supported` — so those sit flat on the entry. The full
+ * nested mandate templates cannot be flattened without losing the
+ * constraint sets that give them meaning, so they are kept alongside under
+ * `mandates`, reusing buildOpenPaymentMandate() and
+ * buildOpenCheckoutMandate() unchanged via buildAp2MandateCapability().
+ * An agent that needs the real constraints still gets them in this one
+ * fetch; a scanner reads the flat fields and ignores the rest.
+ *
+ * @returns {Object} A UCP capability entry.
+ */
+function buildUcpAp2Capability() {
+  const { config } = buildAp2MandateCapability();
+  return {
+    type: 'ap2',
+    description:
+      'Agent Payments Protocol (Google) mandate delegation and '
+      + `verification. ${config.description} Mandates are verified at POST `
+      + `${AP2.verificationUrl}.`,
+    spec: AP2.spec,
+    version: AP2.version,
+    // The two fields the AX audit scanner reads on an AP2 capability.
+    mandate_types_supported: [...config.supported_mandate_types],
+    credential_format: config.credential_format,
+    human_present_required: config.human_present_required,
+    user_confirmation_required: config.user_confirmation_required,
+    max_lifetime_seconds: AP2.maxLifetimeSeconds,
+    verification_url: config.verification.endpoint,
+    verification_method: config.verification.method,
+    verification_rejects: [...config.verification.rejects],
+    // Supplementary: the complete mandate templates, which the flat shape
+    // has no way to express but which cost nothing to carry alongside.
+    mandates: config.mandates,
+    access: config.access,
+  };
+}
+
+/**
+ * Build the flat `capabilities` array the UCP discovery document publishes
+ * at its TOP LEVEL.
+ *
+ * WHICH "UCP"? Two unrelated specifications share the abbreviation. The one
+ * the AX audit scanner validates is NOT the Google/Shopify retail-commerce
+ * "Universal Commerce Protocol" (ucp.dev), whose own examples nest
+ * everything under a `ucp` key. The scanner wants a flat document:
+ *
+ *   { "version": "YYYY-MM-DD", "capabilities": [ { "type": "...", ... } ] }
+ *
+ * Confirmed empirically against a reference implementation the scanner
+ * scores 3/3 on UCP and 6/6 on AP2, and against its own failure text on the
+ * previously-published nested document ("Missing required field(s): version,
+ * capabilities; ... entries lack a type"). Every entry MUST carry a literal
+ * `type` string — the scanner names that field directly when it is absent.
+ *
+ * Both entries are generated here rather than written into
+ * public/.well-known/ucp, for the same reason /.well-known/x402's `pay_to`
+ * is injected at request time: a capability quoting a stale price or a
+ * rotated-away wallet would advertise terms the live 402 challenge then
+ * rejects. There is deliberately no second copy on disk.
+ *
+ * @returns {Array<Object>} UCP capability entries, each with a `type`.
+ */
+function buildUcpCapabilities() {
+  return [buildUcpX402Capability(), buildUcpAp2Capability()];
+}
+
 module.exports = {
   PLATFORM_WALLET_ENV_VAR,
   PLACEHOLDER_WALLET,
@@ -494,4 +616,7 @@ module.exports = {
   buildOpenCheckoutMandate,
   buildX402SettlementConstraint,
   buildAp2MandateCapability,
+  buildUcpX402Capability,
+  buildUcpAp2Capability,
+  buildUcpCapabilities,
 };
