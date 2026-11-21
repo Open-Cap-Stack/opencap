@@ -40,6 +40,43 @@ function unwrapZeroDBResponse(result) {
 }
 
 /**
+ * Fields from the claimable-account flow that must never reach a client.
+ * Kept local so this controller does not depend on model load order.
+ */
+const CLAIM_SENSITIVE_FIELDS = [
+  'claimTokenHash',
+  'claimTokenExpires',
+  'claimContactEmail'
+];
+
+/**
+ * Strip claim-flow secrets from a company row before serving it.
+ *
+ * Applied on every read path, including for the caller's own company — a
+ * claimed company keeps its claim residue in the row for audit, but that
+ * residue never leaves the server.
+ */
+function stripClaimFields(company) {
+  if (!company || typeof company !== 'object') return company;
+  const safe = { ...company };
+  for (const field of CLAIM_SENSITIVE_FIELDS) {
+    delete safe[field];
+  }
+  return safe;
+}
+
+/**
+ * Drop companies that have not yet been claimed by a human.
+ *
+ * A pending_claim company was created by an AI agent on someone's behalf and
+ * has no owner yet. It must not appear in any listing or directory: only the
+ * holder of its claim token, via /api/v1/companies/claim, may see it at all.
+ */
+function excludePendingClaim(companies) {
+  return (companies || []).filter(c => !c || c.status !== 'pending_claim');
+}
+
+/**
  * Create a new company
  * @route POST /api/companies
  */
@@ -178,7 +215,11 @@ exports.getAllCompanies = async (req, res) => {
     }
 
     const result = await zerodbService.queryTable(TABLE_NAME, { filter: { companyId: userCompanyId } });
-    const companies = unwrapZeroDBResponse(result);
+    const rows = unwrapZeroDBResponse(result);
+
+    // Defence in depth: drop unclaimed companies and strip claim secrets, even
+    // though the query above is already scoped to the caller's own companyId.
+    const companies = excludePendingClaim(rows).map(stripClaimFields);
 
     if (!companies || companies.length === 0) {
       return res.status(200).json([]);
@@ -205,7 +246,10 @@ exports.getCompanyById = async (req, res) => {
     });
     const rows = unwrapZeroDBResponse(result);
 
-    const company = rows.length > 0 ? rows[0] : null;
+    // An unclaimed company is not visible here at all — it is reachable only
+    // through /api/v1/companies/claim with its single-use token.
+    const visible = excludePendingClaim(rows);
+    const company = visible.length > 0 ? stripClaimFields(visible[0]) : null;
 
     if (!company) {
       return res.status(404).json({ message: 'Company not found' });
@@ -345,7 +389,10 @@ exports.getCompanyByCompanyId = async (req, res) => {
     const result = await zerodbService.queryTable(TABLE_NAME, {});
     const rows = unwrapZeroDBResponse(result);
 
-    const company = rows.find(row => row.companyId === companyId) || null;
+    // This path reads the whole table, so filtering unclaimed companies out
+    // here is load-bearing, not just defence in depth.
+    const found = excludePendingClaim(rows).find(row => row.companyId === companyId) || null;
+    const company = found ? stripClaimFields(found) : null;
 
     if (!company) {
       return res.status(404).json({ message: 'Company not found' });
@@ -377,7 +424,7 @@ exports.getCompaniesByType = async (req, res) => {
     const result = await zerodbService.queryTable(TABLE_NAME, {
       filter: { CompanyType: type }
     });
-    const companies = unwrapZeroDBResponse(result);
+    const companies = excludePendingClaim(unwrapZeroDBResponse(result)).map(stripClaimFields);
 
     if (!companies || companies.length === 0) {
       return res.status(404).json({ message: 'No companies found for this type' });

@@ -17,6 +17,23 @@ const nodemailer = require('nodemailer');
 const FROM = process.env.EMAIL_FROM || 'noreply@opencapstack.com';
 const APP_URL = process.env.FRONTEND_URL || 'https://opencapstack.com';
 
+/**
+ * Escape HTML special characters before interpolating untrusted input into an
+ * email template. Required for any value an unauthenticated caller controls —
+ * see sendCompanyClaimInvite, whose company_name/agent_id come straight from
+ * POST /api/v1/agents/provision-company with no prior auth, unlike the other
+ * templates in this file where the equivalent fields come from an
+ * already-authenticated admin inviting their own employee.
+ */
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // ─── Transport ────────────────────────────────────────────────────────────────
 
 function getTransporter() {
@@ -355,10 +372,48 @@ async function sendOnboardingReminder({ to, firstName, daysAgo }) {
   await send(to, `${name}, finish setting up your OpenCap Stack account`, html);
 }
 
+// ─── 13. Agent-provisioned company claim invite ─────────────────────────────
+
+/**
+ * Sent when an AI assistant provisions a company account on a human's behalf.
+ *
+ * The recipient has no prior relationship with OpenCap Stack, so this email has
+ * to do more work than a normal invite: it must say plainly that an AI agent
+ * created the account, name the agent if one was reported, and make clear that
+ * nothing is active until the recipient claims it. The "ignore this" escape
+ * hatch is prominent for exactly that reason.
+ */
+async function sendCompanyClaimInvite({ to, companyName, claimUrl, expiresInDays, agentName }) {
+  // Both fields come from an unauthenticated caller (provision-company's
+  // request body) — escape before interpolating into HTML, unlike firstName/
+  // companyName elsewhere in this file, which come from an already-
+  // authenticated admin.
+  const company = companyName ? escapeHtml(companyName) : 'your company';
+  const days = expiresInDays || 7;
+  const whoSetItUp = agentName
+    ? `An AI assistant (<strong>${escapeHtml(agentName)}</strong>)`
+    : 'An AI assistant';
+
+  const html = layout(`
+    <p>Hi there,</p>
+    <p>${whoSetItUp} set up an OpenCap Stack cap table account for <strong>${company}</strong> on your behalf, and asked us to send you the link to claim it.</p>
+    <div class="highlight">
+      <div>The account is reserved but <strong>not active yet</strong>. Claiming it lets you set your own password and become its owner.</div>
+      <div style="margin-top:8px;font-size:12px;color:#6b7280;">This link expires in ${days} days and can only be used once.</div>
+    </div>
+    <a class="btn" href="${claimUrl}">Claim This Account &rarr;</a>
+    <p>Once you've claimed it, you'll be the account's administrator — you can add stakeholders, create share classes, upload documents, and run a 409A valuation.</p>
+    <p><strong>Didn't ask for this?</strong> You can safely ignore this email. Nobody has access to the account, no data has been shared with anyone, and the reservation expires on its own in ${days} days.</p>
+  `, `Claim your OpenCap Stack account for ${company}`);
+
+  await send(to, `Claim your OpenCap Stack cap table account for ${company}`, html);
+}
+
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
 module.exports = {
   sendPasswordReset,
+  sendCompanyClaimInvite,
   sendEmailVerification,
   sendWelcome,
   sendEmployeeInvite,

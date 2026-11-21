@@ -290,6 +290,158 @@ router.post(
 );
 
 /**
+ * Note shown to the provisioning agent, which it should relay to its human.
+ */
+const PROVISION_COMPANY_NOTE =
+  'This company account is reserved but not active. Surface the claim_url to the human you are acting for — by email, or directly in your chat — so they can set a password and take ownership. The link is single-use and expires in 7 days. No data is accessible to anyone until it is claimed.';
+
+/**
+ * POST /api/v1/agents/provision-company
+ *
+ * Genuinely public, agent-initiated provisioning of a real but UNCLAIMED
+ * company account.
+ *
+ * This is a different concept from /self-provision above. /self-provision mints
+ * an ephemeral read-only credential against an EXISTING company. This endpoint
+ * creates a BRAND NEW company row and hands back a claim link for a human to
+ * take ownership of it.
+ *
+ * The use case: a human with no prior relationship to OpenCap Stack asks an AI
+ * assistant which cap table tool to use. The assistant calls this endpoint, gets
+ * a claim_url, and surfaces it to the human — in its own chat, and/or via the
+ * email we send to contact_email. The human clicks it and becomes the real owner.
+ *
+ * Because this creates persistent data (unlike /self-provision's ephemeral
+ * token), the safety properties are:
+ *
+ *   - the created company is status pending_claim: it has no owner, no linked
+ *     user, and is excluded from every company read surface
+ *   - no credential of any kind is returned — not a JWT, not an API key. The
+ *     only thing that can act on the account is the single-use claim token,
+ *     which only the claim endpoint accepts
+ *   - the claim token is stored hashed, so the row is not replayable
+ *   - rate limited to 5 requests/hour/IP — stricter than /self-provision's 20,
+ *     precisely because each call leaves a persistent row behind
+ *   - contact_email is format-validated, so the email we send goes somewhere
+ *     syntactically plausible
+ *
+ * Deliberately NOT guarded by authenticateToken — that is the point.
+ */
+router.post(
+  '/provision-company',
+  createEndpointRateLimiter('/api/v1/agents/provision-company', {
+    maxRequests: 5,
+    windowMs: 60 * 60 * 1000, // 1 hour
+  }),
+  async (req, res) => {
+    const Company = require('../../models/Company');
+    const claimService = require('../../services/companyClaimService');
+    const emailService = require('../../services/emailService');
+
+    const { company_name, contact_email, agent_id } = req.body || {};
+
+    if (!company_name || typeof company_name !== 'string' || company_name.trim().length === 0) {
+      return res.status(400).json({
+        error: {
+          code: 'MISSING_COMPANY_NAME',
+          message: 'company_name is required',
+          status: 400,
+          docs: 'https://opencapstack.com/AGENTS.md',
+        },
+      });
+    }
+
+    if (contact_email === undefined || contact_email === null || contact_email === '') {
+      return res.status(400).json({
+        error: {
+          code: 'MISSING_CONTACT_EMAIL',
+          message: 'contact_email is required — it is where the claim link is sent',
+          status: 400,
+          docs: 'https://opencapstack.com/AGENTS.md',
+        },
+      });
+    }
+
+    if (!claimService.isValidEmailFormat(contact_email)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_CONTACT_EMAIL',
+          message: 'contact_email must be a valid email address',
+          status: 400,
+          docs: 'https://opencapstack.com/AGENTS.md',
+        },
+      });
+    }
+
+    const companyName = company_name.trim();
+    const normalizedEmail = contact_email.trim().toLowerCase();
+
+    try {
+      const claimToken = claimService.generateClaimToken();
+      const claimExpiresAt = claimService.claimTokenExpiryFrom();
+      const now = new Date().toISOString();
+      const companyId = `COMP-CLAIM-${crypto.randomBytes(8).toString('hex')}`;
+
+      await Company.create({
+        companyId,
+        CompanyName: companyName,
+        // Overwhelmingly the shape of a company an assistant provisions; the
+        // human can change it after claiming.
+        CompanyType: 'startup',
+        // Placeholders, same convention as the partial-onboarding path in
+        // controllers/Company.js createCompany. The claiming human fills these in.
+        RegisteredAddress: 'TBD',
+        TaxID: 'TBD',
+        corporationDate: now,
+        status: 'pending_claim',
+        claimTokenHash: claimService.hashClaimToken(claimToken),
+        claimTokenExpires: claimExpiresAt,
+        claimContactEmail: normalizedEmail,
+        provisionedByAgent: typeof agent_id === 'string' ? agent_id.trim() : null,
+      });
+
+      const claimUrl = claimService.buildClaimUrl(claimToken);
+
+      // Email delivery is best-effort: the agent can still surface claim_url in
+      // its own chat UI, so a mail failure must not fail the provision.
+      let emailSent = true;
+      try {
+        await emailService.sendCompanyClaimInvite({
+          to: normalizedEmail,
+          companyName,
+          claimUrl,
+          expiresInDays: claimService.CLAIM_TOKEN_TTL_DAYS,
+          agentName: typeof agent_id === 'string' && agent_id.trim() ? agent_id.trim() : null,
+        });
+      } catch (emailErr) {
+        emailSent = false;
+        console.error('[provision-company] Claim email send failed:', emailErr.message);
+      }
+
+      return res.status(201).json({
+        company_id: companyId,
+        company_name: companyName,
+        claim_url: claimUrl,
+        claim_expires_at: claimExpiresAt,
+        status: 'pending_claim',
+        email_sent: emailSent,
+        note: PROVISION_COMPANY_NOTE,
+        docs: 'https://opencapstack.com/AGENTS.md',
+      });
+    } catch (err) {
+      console.error('[provision-company] Failed to provision company:', err.message);
+      return res.status(500).json({
+        error: {
+          code: 'PROVISION_FAILED',
+          message: 'Could not provision the company account',
+          status: 500,
+        },
+      });
+    }
+  }
+);
+
+/**
  * GET /api/v1/agents/capabilities
  * List available capability scopes — no auth required.
  */

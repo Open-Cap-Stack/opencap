@@ -30,6 +30,19 @@ const US_STATES = [
 // Tax status enum values
 const TAX_STATUS_TYPES = ['ACTIVE', 'SUSPENDED', 'DISSOLVED'];
 
+/**
+ * Account lifecycle status (distinct from taxStatus, which is a tax-authority
+ * standing, not an account state).
+ *
+ *   active        — a real, owned company account. The historical default, so
+ *                   every pre-existing company row reads as active.
+ *   pending_claim — provisioned by an AI agent on a human's behalf and not yet
+ *                   claimed. The row is real but has no owner: no user is linked
+ *                   to it, and it is excluded from every company read surface
+ *                   until a human redeems the claim token.
+ */
+const ACCOUNT_STATUS_TYPES = ['active', 'pending_claim'];
+
 // Fiscal year end months
 const FISCAL_YEAR_END_MONTHS = [
     'JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE',
@@ -91,9 +104,35 @@ const companySchema = {
     // Stripe billing integration
     stripeCustomerId: { type: 'string', required: false, default: null },
 
+    // Account lifecycle (Claimable Resources: agent-provisioned accounts)
+    status: {
+        type: 'string',
+        enum: ACCOUNT_STATUS_TYPES,
+        default: 'active'
+    },
+    // SHA-256 of the claim token. The plaintext token is never persisted, so a
+    // read of the companies table cannot be replayed into an account takeover.
+    claimTokenHash: { type: 'string', required: false, default: null },
+    claimTokenExpires: { type: 'date', required: false, default: null },
+    // Where the claim link was emailed. Sensitive: never served by a read API.
+    claimContactEmail: { type: 'string', required: false, default: null },
+    // Identifier the provisioning agent self-reported, for audit only.
+    provisionedByAgent: { type: 'string', required: false, default: null },
+    claimedAt: { type: 'date', required: false, default: null },
+
     createdAt: { type: 'date' },
     updatedAt: { type: 'date' }
 };
+
+/**
+ * Fields that must never reach a client through any company read endpoint.
+ * Exported so every read surface strips the same set.
+ */
+const CLAIM_SENSITIVE_FIELDS = [
+    'claimTokenHash',
+    'claimTokenExpires',
+    'claimContactEmail'
+];
 
 // Create the base model
 const baseModel = createModel('companies', companySchema);
@@ -270,11 +309,50 @@ const Company = {
         return FISCAL_YEAR_END_MONTHS.includes(month);
     },
 
+    /**
+     * Validate account lifecycle status
+     * @param {string} status - Status to validate
+     * @returns {boolean} True if valid
+     */
+    isValidAccountStatus(status) {
+        return ACCOUNT_STATUS_TYPES.includes(status);
+    },
+
+    /**
+     * Strip claim-flow secrets from a company record before it is served.
+     *
+     * Applied to every company read surface. A company that was once
+     * pending_claim keeps its claim residue in the row (useful for audit) but
+     * that residue must never leave the server.
+     *
+     * @param {Object} company - Raw company row
+     * @returns {Object|null} Company safe to serialize to a client
+     */
+    toSafeJSON(company) {
+        if (!company) return null;
+        const safe = { ...company };
+        for (const field of CLAIM_SENSITIVE_FIELDS) {
+            delete safe[field];
+        }
+        return safe;
+    },
+
+    /**
+     * True when a company row has not yet been claimed by a human.
+     * @param {Object} company - Company row
+     * @returns {boolean}
+     */
+    isPendingClaim(company) {
+        return !!company && company.status === 'pending_claim';
+    },
+
     // Enum exports for external use
     ENTITY_TYPES,
     US_STATES,
     TAX_STATUS_TYPES,
     FISCAL_YEAR_END_MONTHS,
+    ACCOUNT_STATUS_TYPES,
+    CLAIM_SENSITIVE_FIELDS,
 
     // Expose base model methods
     find: baseModel.find.bind(baseModel),

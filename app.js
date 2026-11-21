@@ -267,6 +267,13 @@ app.use('/', nlwebAskRoutes);
 const agentOnboardingRoutes = require('./routes/v1/agentOnboardingRoutes');
 app.use('/api/v1/agents', agentOnboardingRoutes);
 
+// Company claim (public, no auth required) — the single-use claim token is the
+// credential, same arrangement as /api/v1/employees/accept-invite. Mounted here,
+// ahead of companyRoutes' blanket authenticateToken, so that an unauthenticated
+// human redeeming a link an AI agent provisioned for them can actually reach it.
+const companyClaimRoutes = require('./routes/v1/companyClaimRoutes');
+app.use('/api/v1/companies', companyClaimRoutes);
+
 // NOTE: the ACP routes (issue #204) are deliberately mounted much
 // earlier — ahead of corsMiddleware — so their preflight advertises the
 // ACP headers. See the comment at that mount; do not re-mount them here.
