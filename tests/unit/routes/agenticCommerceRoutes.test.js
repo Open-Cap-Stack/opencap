@@ -448,10 +448,43 @@ describe('agenticCommerceRoutes — ACP (issue #204)', () => {
       });
     });
 
-    describe('is consistent with the x402 middleware #201 already ships', () => {
-      it('uses the same status code the middleware uses for unverifiable payment', () => {
-        // Lock the two together: if #201's middleware changes its code,
-        // this test fails and forces delegate_payment to change with it.
+    describe('relationship to the x402 settlement path', () => {
+      // These two endpoints settle on DIFFERENT rails and have now
+      // legitimately diverged:
+      //
+      //   - x402 (middleware/x402PaymentMiddleware.js) settles an on-chain
+      //     EIP-3009 USDC authorization. That IS implemented, so an
+      //     unverifiable X-Payment header now gets 402 with a specific
+      //     reason, not a blanket 501.
+      //
+      //   - ACP delegate_payment takes a card-based delegated credential and
+      //     would mint a vault token. That is still NOT implemented, so its
+      //     501 remains the honest answer.
+      //
+      // The two were previously locked to one status code. Keeping that lock
+      // would now force one of them to lie, so what is asserted instead is
+      // the property that actually matters: neither ever fabricates a
+      // successful payment, and the unimplemented rail points agents at the
+      // implemented one.
+
+      it('still answers the unimplemented card rail with 501, never a success', () => {
+        expect(res.status).toBe(501);
+        expect(res.body.code).toBe('PAYMENT_VERIFICATION_NOT_IMPLEMENTED');
+      });
+
+      it('points agents at the x402 terms that DO work today', () => {
+        // The honest alternative: x402 settlement is live, so an agent that
+        // cannot use the card rail has a real path to pay.
+        expect(res.body.x402_version).toBe(1);
+        expect(Array.isArray(res.body.accepts)).toBe(true);
+        expect(res.body.accepts[0].scheme).toBe('exact');
+        expect(res.body.discovery).toBe(
+          'https://api.opencapstack.com/.well-known/x402'
+        );
+      });
+
+      it('the x402 middleware no longer answers a payment attempt with 501', async () => {
+        // The divergence, asserted directly: x402 verification is real now.
         const capturedStatus = [];
         const fakeRes = {
           status(code) { capturedStatus.push(code); return this; },
@@ -459,13 +492,13 @@ describe('agenticCommerceRoutes — ACP (issue #204)', () => {
           setHeader() {},
         };
         const { requirePaymentOrAuth } = require('../../../middleware/x402PaymentMiddleware');
-        requirePaymentOrAuth()(
+        await requirePaymentOrAuth()(
           { headers: { 'x-payment': 'proof' }, query: {}, cookies: {} },
           fakeRes,
           () => {}
         );
-        expect(capturedStatus[0]).toBe(501);
-        expect(res.status).toBe(capturedStatus[0]);
+        expect(capturedStatus[0]).not.toBe(501);
+        expect(capturedStatus[0]).toBe(402);
       });
     });
 

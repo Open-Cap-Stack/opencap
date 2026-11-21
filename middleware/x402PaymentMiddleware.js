@@ -13,28 +13,53 @@
  * wallet. That is the signal agent frameworks look for; without it an agent
  * sees a bare 401 and gives up.
  *
- * WHAT THIS DELIBERATELY DOES NOT DO
+ * WHAT A PRESENTED PAYMENT NOW DOES
  *
- * It does not verify or settle payments. Settlement requires a cross-service
- * integration with AINative core's x402 gateway, which is out of scope for
- * this pass. So a request that DOES present an `X-Payment` header gets an
- * explicit 501 Not Implemented rather than a fabricated 200 — we never serve
- * the resource for a payment we cannot verify, and we never let a caller
- * believe a payment was accepted when it was not.
+ * A request carrying an `X-Payment` header has its payment REALLY verified
+ * (the EIP-3009 signature recovered against our exact required terms) and
+ * REALLY settled (the authorization submitted to USDC on Base, confirmed by
+ * a status-1 receipt). See services/x402SettlementService.js. The previous
+ * unconditional 501 PAYMENT_VERIFICATION_NOT_IMPLEMENTED is gone.
+ *
+ * WHAT A SETTLED PAYMENT DELIBERATELY DOES NOT DO
+ *
+ * It does not grant access to the resource. Settlement removes the dead-end
+ * — "we cannot verify this" becomes "payment confirmed, now proceed to
+ * normal auth" — but the request still needs a bearer token for a company
+ * member holding an allowed role, so an anonymous payer receives 401 even
+ * after a successful on-chain settlement.
+ *
+ * That is not an unfinished edge; it is the published contract. The resource
+ * block in public/.well-known/ucp states `identity_required: true`,
+ * `identity_scheme: "bearer"`, and: "Payment authorizes the metered call
+ * only. The caller must still present a bearer token for a company member
+ * holding one of the allowed roles; payment never substitutes for
+ * authorization and never grants cross-company access."
+ *
+ * It is also the only coherent reading. A cap table export is scoped to ONE
+ * company; an anonymous paying agent carries no company identity, so there
+ * is no non-arbitrary answer to "whose cap table?". Serving one anyway would
+ * let anyone with $1 download any company's cap table. Changing this needs a
+ * product decision about WHOSE data a payment buys — most likely a separate
+ * demo/sample resource, not this endpoint.
  *
  * SECURITY INVARIANTS — do not relax these
  *
  *  1. Payment is NOT authentication. This middleware only ever REPLACES a
- *     would-be 401. A request with any credential present falls straight
- *     through to the existing authenticateToken + hasRole chain, so a valid
- *     human or API-key session behaves exactly as it did before, and a bad
- *     credential still gets 401/403 — never a 402 that might read as "just
- *     pay and you're in".
+ *     would-be 401 with a 402 challenge or a settlement attempt. A request
+ *     with any credential present falls straight through to the existing
+ *     authenticateToken + hasRole chain, so a valid human or API-key session
+ *     behaves exactly as it did before, and a bad credential still gets
+ *     401/403 — never a 402 that might read as "just pay and you're in".
  *
  *  2. It never sets req.user, never grants a role, and never widens company
- *     scope. Even once settlement is wired, a paying agent must still present
- *     a bearer token for a company member holding an allowed role — the terms
- *     published in public/.well-known/ucp say exactly this.
+ *     scope — not even after a confirmed settlement. A paying agent must
+ *     still present a bearer token for a company member holding an allowed
+ *     role.
+ *
+ *  3. It never passes a request through for a payment that was not actually
+ *     collected. Verification failure, settlement failure, an unreachable
+ *     RPC and a timeout all yield 402 — never a pass-through.
  *
  * Header shape reference: core/sdks/python/zerodb_mcp/x402.py
  * ::parse_x402_payment_header. See config/x402.js::buildChallengeHeader.
@@ -77,31 +102,75 @@ function hasAnyCredential(req) {
  * @returns {import('express').RequestHandler}
  */
 function requirePaymentOrAuth() {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     // Credential present (valid or not) → existing auth chain owns this
-    // request. This is the guard that keeps the human flow unchanged.
+    // request. This is the guard that keeps the human flow unchanged, and
+    // the reason a token-bearing request never pays a settlement latency
+    // cost or an RPC dependency.
     if (hasAnyCredential(req)) return next();
 
     const acceptsEntry = x402Config.buildAcceptsEntry();
 
-    // A caller presenting payment proof. We cannot verify it, so say so
-    // plainly rather than serving the resource or claiming settlement.
-    const paymentHeader = req.headers['x-payment'] || req.headers['x-payment-proof'];
-    if (paymentHeader) {
-      return res.status(501).json({
-        error: {
-          code: 'PAYMENT_VERIFICATION_NOT_IMPLEMENTED',
-          message:
-            'Payment verification is not yet wired to settlement. This endpoint '
-            + 'publishes a real x402 challenge, but submitted payment proofs cannot '
-            + 'currently be verified or settled, so the resource will not be served. '
-            + 'Contact support@opencapstack.com for metered agent access.',
-          status: 501
-        },
+    /** 402 with the full terms, so an agent can correct and retry. */
+    const paymentRequired = (code, message, extra = {}) => {
+      res.setHeader('WWW-Authenticate', x402Config.buildChallengeHeader());
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(402).json({
         x402_version: 1,
         accepts: [acceptsEntry],
-        discovery: x402Config.TERMS.discoveryUrl
+        discovery: x402Config.TERMS.discoveryUrl,
+        error: { code, message, status: 402 },
+        ...extra,
       });
+    };
+
+    const paymentHeader = req.headers['x-payment'] || req.headers['x-payment-proof'];
+    if (paymentHeader) {
+      // Required lazily so the challenge path never loads the settlement
+      // stack, and so tests can spy on the module.
+      // eslint-disable-next-line global-require
+      const settlement = require('../services/x402SettlementService');
+
+      // Express 4 does not catch rejections from an async handler, and an
+      // unhandled one would hang the request. Everything below is therefore
+      // wrapped so that EVERY failure mode becomes an explicit 402 — there
+      // is no path on which an uncollected payment reaches the resource.
+      try {
+        // 1. Verify off-chain: signature, terms, validity window, replay.
+        const verified = settlement.verifyPayment(paymentHeader);
+        if (!verified.valid) {
+          return paymentRequired(verified.code, verified.message);
+        }
+
+        // 2. Settle on-chain. Only a confirmed receipt counts.
+        const settled = await settlement.settlePayment(verified);
+        if (!settled.settled) {
+          return paymentRequired(settled.code, settled.message, {
+            transaction: settled.transactionHash,
+          });
+        }
+
+        // 3. Settled. Tell the payer what we collected — they are charged
+        //    whether or not the request goes on to pass authorization.
+        res.setHeader(
+          'X-Payment-Response',
+          settlement.buildPaymentResponseHeader(settled)
+        );
+      } catch (err) {
+        // A throw here means we cannot prove the payment was collected.
+        // Report failure (invariant 3); never fall through to the resource.
+        return paymentRequired(
+          'SETTLEMENT_FAILED',
+          `Payment could not be verified or settled: ${err.message}`
+        );
+      }
+
+      // 4. Proceed to the NORMAL auth chain. Payment does not authenticate:
+      //    no req.user, no role, no company scope (invariant 2). An
+      //    anonymous payer therefore gets 401 from authenticateToken, which
+      //    is the published contract — see the header comment. Do not
+      //    "helpfully" synthesize an identity here.
+      return next();
     }
 
     // The real 402 challenge.

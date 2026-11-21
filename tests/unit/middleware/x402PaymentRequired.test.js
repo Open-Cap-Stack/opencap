@@ -218,13 +218,21 @@ describe('x402 challenge on GET /api/v1/exports/cap-table', () => {
         .set('X-Payment', 'eyJzY2hlbWUiOiJleGFjdCJ9');
     });
 
-    it('returns 501 Not Implemented rather than faking a settled payment', () => {
-      expect(response.status).toBe(501);
+    it('verifies the payment instead of returning the old 501 stub', () => {
+      // Settlement is now implemented (services/x402SettlementService.js),
+      // so PAYMENT_VERIFICATION_NOT_IMPLEMENTED must never be served again.
+      expect(response.status).not.toBe(501);
+      expect(response.body.error.code).not.toBe('PAYMENT_VERIFICATION_NOT_IMPLEMENTED');
     });
 
-    it('explains that settlement verification is not wired yet', () => {
-      expect(response.body.error.code).toBe('PAYMENT_VERIFICATION_NOT_IMPLEMENTED');
-      expect(response.body.error.message).toMatch(/verification/i);
+    it('rejects this unsigned payload with 402 and a specific reason', () => {
+      // The payload is well-formed base64 JSON but carries no EIP-3009
+      // authorization, so real verification rejects it on its merits.
+      expect(response.status).toBe(402);
+      expect(response.body.error.code).toEqual(expect.any(String));
+      expect(response.body.accepts[0].pay_to).toBe(
+        '0x2222222222222222222222222222222222222222'
+      );
     });
 
     it('does not serve the CSV', () => {
