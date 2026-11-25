@@ -71,9 +71,13 @@ exports.createStakeholder = async (req, res) => {
       return res.status(400).json({ error: 'Role is required' });
     }
 
-    // Normalize enum fields to lowercase for backend model validation
+    // Normalize enum fields for backend model validation.
+    // `type` is NOT lowercased: STAKEHOLDER_TYPES mixes case-sensitive values
+    // ('Individual', 'Institution') with legacy lowercase ones ('common',
+    // 'preferred', ...), so forcing lowercase here made every real
+    // 'Individual'/'Institution' submission fail model validation (issue
+    // #822) even after #811 added those values to the enum.
     const data = { ...req.body };
-    if (data.type) data.type = data.type.toLowerCase();
     if (data.role) data.role = data.role.toLowerCase().replace(/[\s-]+/g, '_');
     if (data.status) data.status = data.status.toLowerCase();
 
@@ -239,8 +243,10 @@ exports.getStakeholderById = async (req, res) => {
  */
 exports.updateStakeholderById = async (req, res) => {
   try {
-    // Normalize enum fields to match create path
-    if (req.body.type) req.body.type = req.body.type.toLowerCase();
+    // Normalize enum fields to match create path.
+    // `type` is NOT lowercased — see createStakeholder's matching comment
+    // (issue #822): STAKEHOLDER_TYPES mixes case-sensitive values
+    // ('Individual', 'Institution') with legacy lowercase ones.
     if (req.body.role) req.body.role = req.body.role.toLowerCase().replace(/[\s-]+/g, '_');
     if (req.body.status) req.body.status = req.body.status.toLowerCase();
 

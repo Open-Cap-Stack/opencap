@@ -100,6 +100,52 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         error: 'Database connection error'
       });
     });
+
+    // Regression tests for issue #822: `type` was force-lowercased before
+    // reaching Stakeholder.create, but STAKEHOLDER_TYPES (post-#811) mixes
+    // case-sensitive values ('Individual', 'Institution') with legacy
+    // lowercase ones ('common', 'preferred', ...) — lowercasing 'Individual'
+    // to 'individual' made the model's own enum check reject every real
+    // submission from the production form, which only ever sends the
+    // capitalized values.
+    it('does not lowercase type — preserves Individual/Institution exactly as sent (#822)', async () => {
+      mockReq.body = {
+        name: 'Jane QA',
+        email: 'jane@example.com',
+        role: 'stakeholder',
+        type: 'Individual',
+        companyId: 'COMP-001'
+      };
+
+      const mockCreated = { _id: 'zerodb-id-999', ...mockReq.body };
+      Stakeholder.create.mockResolvedValue(mockCreated);
+
+      await stakeholderController.createStakeholder(mockReq, mockRes);
+
+      expect(Stakeholder.create).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'Individual' })
+      );
+      expect(mockRes.status).toHaveBeenCalledWith(201);
+    });
+
+    it('still lowercases role while leaving type untouched (#822)', async () => {
+      mockReq.body = {
+        name: 'Jane QA',
+        email: 'jane@example.com',
+        role: 'Stakeholder',
+        type: 'Institution',
+        companyId: 'COMP-001'
+      };
+
+      const mockCreated = { _id: 'zerodb-id-1000', ...mockReq.body };
+      Stakeholder.create.mockResolvedValue(mockCreated);
+
+      await stakeholderController.createStakeholder(mockReq, mockRes);
+
+      expect(Stakeholder.create).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'Institution', role: 'stakeholder' })
+      );
+    });
   });
 
   describe('getAllStakeholders', () => {
@@ -473,6 +519,25 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       expect(mockRes.json).toHaveBeenCalledWith({
         stakeholder: expect.objectContaining({ name: 'John Doe Updated' })
       });
+    });
+
+    // Regression test for issue #822 on the update path — same bug as
+    // createStakeholder, fixed the same way: `type` must not be lowercased.
+    it('does not lowercase type on update — preserves Individual/Institution exactly (#822)', async () => {
+      const stakeholderId = 'zerodb-id-456';
+      mockReq.params.id = stakeholderId;
+      mockReq.body = { type: 'Institution', role: 'Investor' };
+
+      Stakeholder.findById.mockResolvedValue({ _id: stakeholderId });
+      Stakeholder.findByIdAndUpdate.mockResolvedValue({ _id: stakeholderId, ...mockReq.body });
+
+      await stakeholderController.updateStakeholderById(mockReq, mockRes);
+
+      expect(Stakeholder.findByIdAndUpdate).toHaveBeenCalledWith(
+        stakeholderId,
+        expect.objectContaining({ type: 'Institution', role: 'investor' }),
+        { new: true }
+      );
     });
 
     it('should fall back to stakeholderId lookup for update', async () => {
