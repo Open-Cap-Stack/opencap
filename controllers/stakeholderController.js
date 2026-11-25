@@ -142,7 +142,7 @@ exports.getAllStakeholders = async (req, res) => {
       // ZeroDB doesn't support $ne, and the table has ~13K investor rows that
       // bury non-investor stakeholders in pagination. Query each non-investor
       // role separately and merge results.
-      const NON_INVESTOR_ROLES = ['founder', 'employee', 'advisor', 'other', 'co_founder', 'board_member'];
+      const NON_INVESTOR_ROLES = ['founder', 'employee', 'advisor', 'other', 'co_founder', 'board_member', 'stakeholder'];
       const results = await Promise.all(
         NON_INVESTOR_ROLES.map(role =>
           Stakeholder.find({ ...filter, role }, { limit, skip: 0 }).catch(() => [])

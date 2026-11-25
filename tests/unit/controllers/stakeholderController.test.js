@@ -253,6 +253,38 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       expect(parsePagination).toHaveBeenCalledWith({ limit: '10', skip: '5' });
       expect(Stakeholder.find).toHaveBeenCalled();
     });
+
+    // Regression test for issue #824: the default (no ?role filter) list
+    // queries a hardcoded set of non-investor roles and merges results,
+    // since ZeroDB has no $ne support. That set omitted 'stakeholder' (the
+    // role PR #811/#822 made a valid, creatable value), so a stakeholder
+    // created with role 'stakeholder' was accepted by the API (201) but
+    // never appeared in the default list — confirmed live in production.
+    it('includes role "stakeholder" in the default multi-role query (#824)', async () => {
+      Stakeholder.find.mockResolvedValue([]);
+
+      await stakeholderController.getAllStakeholders(mockReq, mockRes);
+
+      expect(Stakeholder.find).toHaveBeenCalledWith(
+        expect.objectContaining({ role: 'stakeholder' }),
+        expect.anything()
+      );
+    });
+
+    it('returns a stakeholder-role record in the default list', async () => {
+      const stakeholderRoleRecord = {
+        _id: 's1', stakeholderId: 'STK-900', name: 'Q A Test', role: 'stakeholder', companyId: 'company_123'
+      };
+      Stakeholder.find.mockImplementation((filter) =>
+        Promise.resolve(filter.role === 'stakeholder' ? [stakeholderRoleRecord] : [])
+      );
+
+      await stakeholderController.getAllStakeholders(mockReq, mockRes);
+
+      expect(mockRes.json).toHaveBeenCalledWith(expect.arrayContaining([
+        expect.objectContaining({ stakeholderId: 'STK-900' })
+      ]));
+    });
   });
 
   describe('getAllStakeholders — row-level scoping (Issue #196)', () => {
