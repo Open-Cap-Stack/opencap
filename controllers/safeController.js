@@ -6,6 +6,7 @@ const SAFE = require('../models/SAFE');
 const SignatureRequest = require('../models/SignatureRequest');
 const SAFEConversion = require('../models/SAFEConversion');
 const SAFEConversionService = require('../services/safeConversionService');
+const { assertCompanyOwnership } = require('../middleware/companyScope');
 
 /**
  * Resolve a SAFE lookup ID — tries safeId first, falls back to _id/row_id.
@@ -97,11 +98,27 @@ exports.createSAFE = async (req, res) => {
 // Get all SAFEs for a company
 exports.getCompanySAFEs = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    const { companyId: requestedCompanyId } = req.params;
     const { status, page = 1, limit = 20 } = req.query;
 
-    // 'default' is the admin/demo companyId — return all SAFEs in that case
-    const query = companyId && companyId !== 'default' ? { companyId } : {};
+    const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+    const isAdmin = ADMIN_ROLES.has(req.user?.role);
+
+    // 'default' / missing means "use the caller's own company" — never "all companies".
+    // Only an admin-tier caller may request another company's SAFEs explicitly.
+    let companyId;
+    if (!requestedCompanyId || requestedCompanyId === 'default') {
+      companyId = req.user?.companyId;
+    } else if (requestedCompanyId === req.user?.companyId || isAdmin) {
+      companyId = requestedCompanyId;
+    } else {
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: resource belongs to another company'
+      });
+    }
+
+    const query = companyId ? { companyId } : {};
     if (status) query.status = status;
 
     const pageNum = parseInt(page);
@@ -167,6 +184,7 @@ exports.getSAFE = async (req, res) => {
         error: 'SAFE not found'
       });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     res.json({
       success: true,
@@ -193,6 +211,7 @@ exports.updateSAFE = async (req, res) => {
         error: 'SAFE not found'
       });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     // Only allow updates in draft status
     if (safe.status !== 'draft') {
@@ -249,6 +268,7 @@ exports.updateStatus = async (req, res) => {
         error: 'SAFE not found'
       });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     const currentSafeId = safe.safeId || safeId;
 
@@ -307,6 +327,7 @@ exports.sendSAFE = async (req, res) => {
         error: 'SAFE not found'
       });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     if (!SAFE.canTransitionTo(safe.status, 'sent')) {
       return res.status(400).json({
@@ -375,6 +396,7 @@ exports.recordInvestorSignature = async (req, res) => {
         error: 'SAFE not found'
       });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     const updatedSafe = await SAFE.addInvestorSignature(safeId, {
       signerName,
@@ -410,6 +432,7 @@ exports.recordCompanySignature = async (req, res) => {
         error: 'SAFE not found'
       });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     const updatedSafe = await SAFE.addCompanySignature(safeId, {
       signerId: req.user._id,
@@ -446,6 +469,7 @@ exports.markFunded = async (req, res) => {
         error: 'SAFE not found'
       });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     if (!SAFE.canTransitionTo(safe.status, 'funded')) {
       return res.status(400).json({
@@ -480,6 +504,7 @@ exports.deleteSAFE = async (req, res) => {
     if (!safe) {
       return res.status(404).json({ success: false, error: 'SAFE not found' });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     await SAFE.findOneAndDelete({ safeId });
 
@@ -502,6 +527,7 @@ exports.cancelSAFE = async (req, res) => {
         error: 'SAFE not found'
       });
     }
+    if (!assertCompanyOwnership(req, res, safe)) return;
 
     if (!SAFE.canTransitionTo(safe.status, 'cancelled')) {
       return res.status(400).json({
@@ -602,7 +628,17 @@ exports.executeConversion = async (req, res) => {
 // Get company SAFE summary
 exports.getCompanySummary = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    const { companyId: requestedCompanyId } = req.params;
+    const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+    const isAdmin = ADMIN_ROLES.has(req.user?.role);
+
+    if (requestedCompanyId !== req.user?.companyId && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: resource belongs to another company'
+      });
+    }
+    const companyId = requestedCompanyId;
 
     const [allResults, totalFunded, pendingConversion] = await Promise.all([
       SAFE.find({ companyId }),

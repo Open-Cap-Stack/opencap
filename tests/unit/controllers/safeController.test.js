@@ -9,6 +9,7 @@ jest.mock('../../../models/SAFE', () => ({
   findOne: jest.fn(),
   countDocuments: jest.fn(),
   updateOne: jest.fn(),
+  findOneAndDelete: jest.fn(),
   canTransitionTo: jest.fn(),
   transitionTo: jest.fn(),
   addInvestorSignature: jest.fn(),
@@ -30,7 +31,7 @@ const ctrl = require('../../../controllers/safeController');
 describe('SAFE Controller', () => {
   let req, res;
   beforeEach(() => {
-    req = { body: {}, params: {}, query: {}, user: { _id: 'uid', displayName: 'Test User', firstName: 'Test', lastName: 'User', email: 'test@example.com' }, ip: '127.0.0.1', get: jest.fn().mockReturnValue('Mozilla/5.0') };
+    req = { body: {}, params: {}, query: {}, user: { _id: 'uid', companyId: 'c1', role: 'founder', displayName: 'Test User', firstName: 'Test', lastName: 'User', email: 'test@example.com' }, ip: '127.0.0.1', get: jest.fn().mockReturnValue('Mozilla/5.0') };
     res = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
     jest.clearAllMocks();
   });
@@ -124,7 +125,7 @@ describe('SAFE Controller', () => {
   describe('sendSAFE', () => {
     it('should send for signatures', async () => {
       req.params.safeId = 's1'; req.body = { message: 'Sign' };
-      const safe = { _id: 'oid', safeId: 's1', status: 'draft', investorName: 'Inv', investorEmail: 'i@t.com', companyId: 'cid' };
+      const safe = { _id: 'oid', safeId: 's1', status: 'draft', investorName: 'Inv', investorEmail: 'i@t.com', companyId: 'c1' };
       SAFE.findOne.mockResolvedValue(safe);
       SAFE.canTransitionTo.mockReturnValue(true);
       const updatedSafe = { ...safe, status: 'sent' };
@@ -233,6 +234,71 @@ describe('SAFE Controller', () => {
       expect(data.totalInvestment).toBe(300000);
       expect(data.totalFunded).toBe(250000);
       expect(data.pendingConversionCount).toBe(2);
+    });
+  });
+
+  describe('cross-tenant company scoping (#794)', () => {
+    it('getCompanySAFEs: no companyId param resolves to the caller\'s own company, not all companies', async () => {
+      req.params = {}; // no companyId in the route — root "/" handler case
+      SAFE.find.mockResolvedValue([]);
+      SAFE.countDocuments.mockResolvedValue(0);
+      await ctrl.getCompanySAFEs(req, res);
+      expect(SAFE.find).toHaveBeenCalledWith({ companyId: 'c1' }, expect.objectContaining({ sort: { createdAt: -1 } }));
+    });
+
+    it('getCompanySAFEs: "default" companyId param resolves to the caller\'s own company, not all companies', async () => {
+      req.params.companyId = 'default';
+      SAFE.find.mockResolvedValue([]);
+      SAFE.countDocuments.mockResolvedValue(0);
+      await ctrl.getCompanySAFEs(req, res);
+      expect(SAFE.find).toHaveBeenCalledWith({ companyId: 'c1' }, expect.objectContaining({ sort: { createdAt: -1 } }));
+    });
+
+    it('getCompanySAFEs: non-admin requesting another company\'s id is rejected with 403', async () => {
+      req.params.companyId = 'c2'; // caller's own company is 'c1'
+      await ctrl.getCompanySAFEs(req, res);
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(SAFE.find).not.toHaveBeenCalled();
+    });
+
+    it('getCompanySAFEs: admin requesting another company\'s id is allowed', async () => {
+      req.user.role = 'admin';
+      req.params.companyId = 'c2';
+      SAFE.find.mockResolvedValue([]);
+      SAFE.countDocuments.mockResolvedValue(0);
+      await ctrl.getCompanySAFEs(req, res);
+      expect(SAFE.find).toHaveBeenCalledWith({ companyId: 'c2' }, expect.objectContaining({ sort: { createdAt: -1 } }));
+    });
+
+    it('getSAFE: fetching another company\'s SAFE by id is rejected with 403', async () => {
+      req.params.safeId = 'safe_other';
+      SAFE.findOne.mockResolvedValue({ safeId: 'safe_other', companyId: 'c2' });
+      await ctrl.getSAFE(req, res);
+      expect(res.status).toHaveBeenCalledWith(403);
+    });
+
+    it('getSAFE: admin can fetch another company\'s SAFE by id', async () => {
+      req.user.role = 'admin';
+      req.params.safeId = 'safe_other';
+      const safe = { safeId: 'safe_other', companyId: 'c2' };
+      SAFE.findOne.mockResolvedValue(safe);
+      await ctrl.getSAFE(req, res);
+      expect(res.json).toHaveBeenCalledWith({ success: true, data: safe });
+    });
+
+    it('deleteSAFE: deleting another company\'s SAFE by id is rejected with 403', async () => {
+      req.params.safeId = 'safe_other';
+      SAFE.findOne.mockResolvedValue({ safeId: 'safe_other', companyId: 'c2' });
+      await ctrl.deleteSAFE(req, res);
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(SAFE.findOneAndDelete).not.toHaveBeenCalled();
+    });
+
+    it('getCompanySummary: non-admin requesting another company\'s id is rejected with 403', async () => {
+      req.params.companyId = 'c2';
+      await ctrl.getCompanySummary(req, res);
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(SAFE.find).not.toHaveBeenCalled();
     });
   });
 });
