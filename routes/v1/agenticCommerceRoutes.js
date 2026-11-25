@@ -402,10 +402,22 @@ function serializeSession(session) {
   };
 }
 
-// Preflight + CORS headers for every request on this router, including
-// the OPTIONS the audit checks. Mounted before the routes so the
-// preflight is answered whether or not the POST handler ever runs.
-router.use(acpCors);
+// Preflight + CORS headers for the ACP routes below, including the
+// OPTIONS the audit checks. Mounted before the routes so the preflight
+// is answered whether or not the handler ever runs.
+//
+// SCOPED TO THESE TWO PATHS ONLY — this router is mounted at app.js's
+// root ('/'), ahead of the app's real corsMiddleware (see that mount's
+// comment for why). An earlier, unscoped `router.use(acpCors)` here
+// applied to every request reaching this router regardless of path;
+// since `cors()` answers and ends any OPTIONS request itself
+// (preflightContinue defaults to false — see node_modules/cors/lib/index.js),
+// that meant EVERY preflight on the ENTIRE API was being answered with
+// this router's narrow ['POST', 'GET', 'OPTIONS'] allowlist before
+// Express ever reached the real corsMiddleware or any other route —
+// silently stripping DELETE/PUT/PATCH from preflight responses
+// platform-wide (issue #815). Restricting the path here is the fix.
+router.use(['/checkout_sessions', '/agentic_commerce/delegate_payment'], acpCors);
 
 /**
  * This router parses its own JSON bodies.

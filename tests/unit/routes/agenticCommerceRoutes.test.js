@@ -728,6 +728,28 @@ describe('agenticCommerceRoutes — ACP (issue #204)', () => {
         expect(r.status).toBe(400);
         expect(r.body.type).toBe('invalid_request');
       });
+
+      // Regression test for issue #815: acpCors was previously applied via
+      // an unscoped `router.use(acpCors)`, which — because this router is
+      // mounted at app.js's root ('/') ahead of corsMiddleware, and `cors()`
+      // answers and ends any OPTIONS request itself — meant EVERY preflight
+      // on the ENTIRE API was answered with this router's narrow
+      // ['POST', 'GET', 'OPTIONS'] allowlist, silently stripping
+      // DELETE/PUT/PATCH from preflight responses platform-wide. Confirmed
+      // live via curl against a never-before-requested path. This test
+      // guards against that regression by checking an unrelated,
+      // non-ACP authenticated path still advertises the full method list.
+      it('does not leak its narrow method allowlist onto unrelated API paths (#815)', async () => {
+        const r = await request(realApp)
+          .options('/api/v1/share-classes/some-id')
+          .set('Origin', 'https://opencapstack.com')
+          .set('Access-Control-Request-Method', 'DELETE');
+
+        const allowed = (r.headers['access-control-allow-methods'] || '');
+        expect(allowed).toContain('DELETE');
+        expect(allowed).toContain('PUT');
+        expect(allowed).toContain('PATCH');
+      });
     });
 
     it('advertises the five spec-OPTIONAL headers on both paths', async () => {
