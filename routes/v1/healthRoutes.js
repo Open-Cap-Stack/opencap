@@ -14,6 +14,7 @@ const router = express.Router();
 const zerodbService = require('../../services/zerodbService');
 const os = require('os');
 const { authenticateToken } = require('../../middleware/authMiddleware');
+const { isPlatformWalletConfigured } = require('../../config/x402');
 
 /**
  * GET /api/v1/health
@@ -158,6 +159,25 @@ router.get('/ready', async (req, res) => {
       name: 'memory',
       status: 'warn',
       message: `High heap usage: ${heapPercentage}%`
+    });
+    hasWarnings = true;
+  }
+
+  // Check 5: x402 platform wallet (issue #791 — a placeholder wallet means
+  // the x402 discovery doc and 402 challenge advertise real pricing with
+  // nowhere to actually receive payment. Non-fatal (warn, not fail): the
+  // rest of the API is fully usable without agent payments working.
+  if (isPlatformWalletConfigured()) {
+    checks.push({
+      name: 'x402_wallet',
+      status: 'pass',
+      message: 'Platform wallet configured for x402 payments'
+    });
+  } else {
+    checks.push({
+      name: 'x402_wallet',
+      status: 'warn',
+      message: 'X402_PLATFORM_WALLET_ADDRESS is unset — x402 discovery and the 402 challenge advertise a placeholder pay_to address; agent payments cannot be received'
     });
     hasWarnings = true;
   }

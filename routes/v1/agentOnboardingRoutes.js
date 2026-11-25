@@ -461,17 +461,52 @@ router.get('/capabilities', (req, res) => {
   });
 });
 
+/** Roles treated as admin-tier for agent-registry access (issue #802). */
+const ADMIN_ROLES = ['super_admin', 'admin'];
+
+/**
+ * The bare agent_id an agent-typed JWT identifies, or null for a human/admin
+ * token. Agent tokens are minted with `sub: 'agent:<agent_id>'` (see both
+ * /onboard and /self-provision above) and persisted under the bare id with
+ * no prefix — this undoes that prefix so it can be compared against
+ * persisted records and :agentId route params.
+ */
+function callerAgentId(user) {
+  if (user?.type !== 'agent' || typeof user.sub !== 'string') return null;
+  return user.sub.startsWith('agent:') ? user.sub.slice('agent:'.length) : user.sub;
+}
+
 /**
  * GET /api/v1/agents
- * List all registered agents. Requires JWT authentication.
- * The api_key field is stripped from each record before returning.
+ * Requires JWT authentication — either a human admin-tier token, or a valid
+ * agent token scoped to its own record.
+ *
+ * Previously any valid JWT (including the lowest-privilege, pending_review
+ * self-provisioned agent token) could list every registered agent in the
+ * system, including other agents' agent_id, capabilities, and status
+ * (issue #802). api_key is still stripped from every record either way.
  */
 router.get('/', requireJwt, async (req, res) => {
   try {
     const result = await zerodbService.queryTable('agents', {});
-    const agents = unwrap(result).map(
+    let agents = unwrap(result).map(
       ({ api_key, ...rest }) => rest // strip api_key from response
     );
+
+    if (!ADMIN_ROLES.includes(req.user?.role)) {
+      const ownAgentId = callerAgentId(req.user);
+      if (!ownAgentId) {
+        return res.status(403).json({
+          error: {
+            code: 'FORBIDDEN',
+            message: 'Only admin users or an agent listing its own record may call this endpoint',
+            status: 403,
+          },
+        });
+      }
+      agents = agents.filter((a) => a.agent_id === ownAgentId);
+    }
+
     return res.json({ agents });
   } catch (err) {
     // Table may not exist yet — return empty list
@@ -481,10 +516,27 @@ router.get('/', requireJwt, async (req, res) => {
 
 /**
  * DELETE /api/v1/agents/:agentId
- * Revoke an agent by setting its status to 'revoked'. Requires JWT authentication.
+ * Revoke an agent by setting its status to 'revoked'. Requires JWT
+ * authentication — either a human admin-tier token, or an agent token
+ * revoking itself.
+ *
+ * Previously any valid JWT could revoke ANY agent by id, regardless of
+ * whether the caller owned it (issue #802) — a pending_review, read-only
+ * agent token could deregister every other agent in the system.
  */
 router.delete('/:agentId', requireJwt, async (req, res) => {
   const { agentId } = req.params;
+
+  if (!ADMIN_ROLES.includes(req.user?.role) && callerAgentId(req.user) !== agentId) {
+    return res.status(403).json({
+      error: {
+        code: 'FORBIDDEN',
+        message: 'Only admin users or the agent itself may revoke this agent',
+        status: 403,
+      },
+    });
+  }
+
   try {
     // Look up the agent first to confirm it exists
     const result = await zerodbService.queryTable('agents', {
