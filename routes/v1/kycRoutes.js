@@ -14,6 +14,22 @@ const { hasRole } = require('../../middleware/rbacMiddleware');
 // All KYC routes require authentication
 router.use(authenticateToken);
 
+// Company-side roles (super_admin/admin/founder/manager) legitimately review
+// any investor's KYC status within their remit — only the `investor` role
+// itself must be confined to its own record. Without this, an investor could
+// read another investor's accreditation status and verification history by
+// substituting a different id in the URL.
+const requireOwnInvestorId = (req, res, next) => {
+  if (req.user?.role !== 'investor') {
+    return next();
+  }
+  const ownInvestorId = req.user?.userId || req.user?.id;
+  if (req.params.investorId !== ownInvestorId) {
+    return res.status(403).json({ success: false, error: 'Access denied: you may only access your own KYC records' });
+  }
+  return next();
+};
+
 // ── Investor-facing endpoints ──────────────────────────────────────────────
 
 // Submit self-certification questionnaire
@@ -42,6 +58,7 @@ router.get(
 router.get(
   '/status/:investorId',
   hasRole(['super_admin', 'admin', 'founder', 'manager', 'investor']),
+  requireOwnInvestorId,
   kycController.getVerificationStatus
 );
 
@@ -57,6 +74,7 @@ router.get(
 router.get(
   '/history/:investorId',
   hasRole(['super_admin', 'admin', 'founder', 'manager', 'investor']),
+  requireOwnInvestorId,
   kycController.getVerificationHistory
 );
 
