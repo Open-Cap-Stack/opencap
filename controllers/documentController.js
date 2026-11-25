@@ -201,9 +201,12 @@ exports.getDocuments = async (req, res) => {
         // Build simple filter object (ZeroDB only supports basic equality)
         let filter = {};
 
-        // Scope by companyId — prefer explicit query param, fall back to user's companyId.
-        // If neither is present, return empty to prevent cross-company data leakage.
-        const resolvedCompanyId = companyId || req.user?.companyId;
+        // Scope by companyId. resolveTargetCompanyId honours a `companyId`
+        // override only for admin/super_admin; every other caller is pinned to
+        // their JWT companyId so the query param can't be used to read another
+        // tenant's documents.
+        // If no scope resolves, return empty to prevent cross-company data leakage.
+        const resolvedCompanyId = resolveTargetCompanyId(req);
         if (!resolvedCompanyId) {
             return res.status(200).json({ data: { documents: [], pagination: { total: 0, page: 1, limit: 10, totalPages: 0 } } });
         }
@@ -243,7 +246,10 @@ exports.getDocuments = async (req, res) => {
 
         // Apply user-level access control filtering for non-admin users.
         // Documents without an accessLevel are treated as accessible (no-restriction default).
-        if (req.user?.role !== 'admin') {
+        // Role list matches checkDocumentAccess() below — 'admin' alone would wrongly
+        // subject super_admin and founder to per-document filtering.
+        const ADMIN_DOC_ROLES = ['admin', 'super_admin', 'founder'];
+        if (!ADMIN_DOC_ROLES.includes(req.user?.role)) {
             documents = documents.filter(doc => {
                 // No accessLevel set — treat as accessible
                 if (!doc.accessLevel) return true;

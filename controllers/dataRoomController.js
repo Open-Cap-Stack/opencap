@@ -4,6 +4,7 @@
  */
 
 const DataRoom = require('../models/DataRoom');
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 
 exports.createDataRoom = async (req, res) => {
   try {
@@ -53,10 +54,12 @@ exports.createDataRoom = async (req, res) => {
 
 exports.getDataRooms = async (req, res) => {
   try {
-    const { page = 1, limit = 100, status, search, companyId } = req.query;
+    const { page = 1, limit = 100, status, search } = req.query;
     const skip = (parseInt(page) - 1) * parseInt(limit);
-    // Use companyId from query or fall back to user's companyId
-    const targetCompanyId = companyId || req.user?.companyId;
+    // Honour a `companyId` query override only for admin/super_admin; all other
+    // callers are pinned to their JWT companyId so the param can't be used to
+    // list another tenant's data rooms.
+    const targetCompanyId = resolveTargetCompanyId(req);
     let dataRooms = await DataRoom.findByCompany(targetCompanyId, { skip, limit: parseInt(limit), sort: { createdAt: -1 } });
     // Filter by status if provided, otherwise exclude soft-deleted data rooms
     if (status) dataRooms = dataRooms.filter(dr => dr.status === status);
@@ -124,8 +127,10 @@ function transformDataRoom(room) {
 
 exports.getDataRoomStats = async (req, res) => {
   try {
-    const { companyId } = req.query;
-    const targetCompanyId = companyId || req.user?.companyId;
+    // Honour a `companyId` query override only for admin/super_admin; all other
+    // callers are pinned to their JWT companyId so the param can't be used to
+    // read another tenant's data room stats.
+    const targetCompanyId = resolveTargetCompanyId(req);
 
     // Get all data rooms for this company
     const allRooms = await DataRoom.findByCompany(targetCompanyId, { limit: 1000 });
