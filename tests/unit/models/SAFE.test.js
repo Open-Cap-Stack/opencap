@@ -15,6 +15,7 @@ jest.mock('../../../services/zerodbService', () => ({
   deleteRowById: jest.fn(),
   createTable: jest.fn(),
   client: { put: jest.fn() },
+  _withRetry: jest.fn((fn) => fn()),
   projectId: 'test-project'
 }));
 

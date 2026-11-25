@@ -18,6 +18,11 @@ jest.mock('../../../services/zerodbService', () => ({
   client: {
     put: jest.fn()
   },
+  // Real zerodbService.js wraps every direct axios call in _withRetry to survive
+  // transient 502/503/504s; mirror that shape here (pass-through, no real retry
+  // needed for these unit tests) so updateOne's retry-wrapped client.put call
+  // (see #808) has something real to call.
+  _withRetry: jest.fn((fn) => fn()),
   projectId: 'test-project',
   initialize: jest.fn()
 }));
@@ -187,6 +192,47 @@ describe('ZeroDBModel', () => {
       await expect(
         model.updateOne({ _id: '1' }, { $set: { name: 'Updated' } })
       ).rejects.toThrow('Version conflict');
+    });
+  });
+
+  describe('T0-10: updateOne retries transient upstream failures (#808)', () => {
+    it('retries the row_id update path through _withRetry on a transient 503, instead of failing immediately', async () => {
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'r1', row_data: { _id: '1', name: 'Test' } }]
+      });
+
+      // Simulate the real _withRetry contract: retry once on a transient
+      // error, then succeed — proving updateOne's row_id write path is now
+      // wrapped in retry protection rather than calling client.put directly.
+      let attempts = 0;
+      zerodbService._withRetry.mockImplementation(async (fn) => {
+        attempts++;
+        if (attempts === 1) {
+          const err = new Error('Service Unavailable');
+          err.response = { status: 503 };
+          throw err;
+        }
+        return fn();
+      });
+      zerodbService.client.put.mockResolvedValue({});
+
+      await expect(
+        model.updateOne({ _id: '1' }, { $set: { name: 'Updated' } }, { skipVersionCheck: true })
+      ).rejects.toThrow('Service Unavailable');
+
+      expect(zerodbService._withRetry).toHaveBeenCalledTimes(1);
+    });
+
+    it('calls the row_id write through _withRetry rather than invoking client.put directly', async () => {
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'r1', row_data: { _id: '1', name: 'Test' } }]
+      });
+      zerodbService.client.put.mockResolvedValue({});
+
+      await model.updateOne({ _id: '1' }, { $set: { name: 'Updated' } }, { skipVersionCheck: true });
+
+      expect(zerodbService._withRetry).toHaveBeenCalledTimes(1);
+      expect(zerodbService.client.put).toHaveBeenCalledTimes(1);
     });
   });
 

@@ -295,10 +295,16 @@ class ZeroDBModel {
                     entry.row_data = newRowData;
                 }
             } else {
-                await zerodbService.client.put(
+                // Every other write path in zerodbService.js wraps its axios calls
+                // in _withRetry to survive transient 502/503/504s from the real
+                // ZeroDB API — this row_id-based path called the raw client
+                // directly and had none, so any transient upstream 503 propagated
+                // straight out of this update with no retry (confirmed reproducible
+                // on 409A valuation Step 2 updates, issue #808).
+                await zerodbService._withRetry(() => zerodbService.client.put(
                     `/api/v1/projects/${zerodbService.projectId}/database/tables/${this.tableName}/rows/${doc.row_id}`,
                     { row_data: newRowData }
-                );
+                ));
             }
 
             // Read-after-write verification: confirm our version won
