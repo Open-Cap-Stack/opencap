@@ -43,7 +43,9 @@ const EXTENDED_FIELDS = [
   // Metrics
   'totalRaised', 'lpCount',
   // Wizard state
-  'wizardStep', 'wizardCompletedSteps'
+  'wizardStep', 'wizardCompletedSteps',
+  // Founder-led SPV support (issue #787, additive-only)
+  'spvType', 'dealLeadUserId'
 ];
 
 /**
@@ -56,7 +58,8 @@ const ENUM_VALIDATORS = {
   transactionType: { values: SPV.VALID_TRANSACTION_TYPES, label: 'transaction type' },
   instrument: { values: SPV.VALID_INSTRUMENTS, label: 'instrument' },
   valuation: { values: SPV.VALID_VALUATIONS, label: 'valuation' },
-  adviserType: { values: SPV.VALID_ADVISER_TYPES, label: 'adviser type' }
+  adviserType: { values: SPV.VALID_ADVISER_TYPES, label: 'adviser type' },
+  spvType: { values: SPV.VALID_SPV_TYPES, label: 'SPV type' }
 };
 
 /**

@@ -44,6 +44,17 @@ const VALID_INSTRUMENTS = ['safe', 'convertible-note', 'preferred-equity', 'comm
 const VALID_VALUATIONS = ['capped', 'uncapped'];
 const VALID_ADVISER_TYPES = ['platform-advisor', 'self-advised'];
 
+// Issue #787: distinguishes who this SPV is actually for.
+// 'fund_lead' (default) is today's only real shape: a sponsor company
+// (ParentCompanyID) raising capital from LPs to invest in OTHER companies.
+// 'founder_self_raise': a founder running an SPV to raise into their OWN
+// company — ParentCompanyID may be absent/irrelevant.
+// 'syndicate_lead': an individual (not necessarily tied to a sponsor
+// company) leading a one-off deal into a specific target company.
+// Every existing SPV row predates this field and has no value for it —
+// callers must treat a missing spvType as 'fund_lead', never as invalid.
+const VALID_SPV_TYPES = ['fund_lead', 'founder_self_raise', 'syndicate_lead'];
+
 // Validation functions
 const validators = {
     isValidStatus: (status) => VALID_STATUSES.includes(status),
@@ -55,7 +66,8 @@ const validators = {
     isValidTransactionType: (type) => VALID_TRANSACTION_TYPES.includes(type),
     isValidInstrument: (inst) => VALID_INSTRUMENTS.includes(inst),
     isValidValuation: (val) => VALID_VALUATIONS.includes(val),
-    isValidAdviserType: (type) => VALID_ADVISER_TYPES.includes(type)
+    isValidAdviserType: (type) => VALID_ADVISER_TYPES.includes(type),
+    isValidSpvType: (type) => VALID_SPV_TYPES.includes(type)
 };
 
 // Schema definition for documentation and validation
@@ -88,6 +100,16 @@ const spvSchema = {
     proRataRights: { type: 'boolean' },
     targetClosingDate: { type: 'date' },
     lpMinimumInvestment: { type: 'number' },
+
+    // --- Founder-led SPV support (issue #787, additive-only) ---
+    // Optional. A missing value means the same thing it always has:
+    // a fund-lead-sponsored SPV. Never validated as required, since every
+    // SPV row created before this field existed has no value for it.
+    spvType: { type: 'string', enum: VALID_SPV_TYPES },
+    // The individual actually running this specific deal, as distinct from
+    // fundLead (a free-text name/label field below) or any company-level
+    // admin/founder role. Optional; not back-filled for existing rows.
+    dealLeadUserId: { type: 'string' },
 
     // --- Terms ---
     transactionType: { type: 'string', enum: VALID_TRANSACTION_TYPES },
@@ -168,6 +190,7 @@ const SPV = {
     VALID_INSTRUMENTS,
     VALID_VALUATIONS,
     VALID_ADVISER_TYPES,
+    VALID_SPV_TYPES,
 
     /**
      * Normalize a legacy status value to the new lifecycle status.
@@ -181,6 +204,20 @@ const SPV = {
         if (VALID_STATUSES.includes(lower)) return lower;
         if (LEGACY_STATUS_MAP[lower]) return LEGACY_STATUS_MAP[lower];
         return lower;
+    },
+
+    /**
+     * Normalize spvType for a read SPV row. Issue #787: every row created
+     * before this field existed has no value for it, and that absence has
+     * always meant the same thing — a fund-lead-sponsored SPV — so callers
+     * must never treat a missing spvType as invalid or unknown.
+     * @param {string} [spvType] - Possibly-absent spvType value
+     * @returns {string} A valid member of VALID_SPV_TYPES
+     */
+    normalizeSpvType(spvType) {
+        if (!spvType) return 'fund_lead';
+        const lower = String(spvType).toLowerCase();
+        return VALID_SPV_TYPES.includes(lower) ? lower : 'fund_lead';
     },
 
     /**
