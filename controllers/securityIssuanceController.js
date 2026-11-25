@@ -9,6 +9,7 @@
  * - Deadline tracking
  */
 
+const { v4: uuidv4 } = require('uuid');
 const zerodbService = require('../services/zerodbService');
 const ComplianceTrackingService = require('../services/complianceTrackingService');
 const {
@@ -18,6 +19,27 @@ const {
 } = require('../models/SecurityIssuance');
 
 const TABLE_NAME = 'security_issuances';
+
+// Maps the short security-type labels the real frontend form sends
+// (app/(dashboard)/securities/page.jsx's TYPE_STYLES keys: common, preferred,
+// option, warrant, convertible, safe) to the backend's canonical enum values.
+// Canonical values pass through unchanged for API callers that already use them.
+const SECURITY_TYPE_ALIASES = {
+  common: 'common_stock',
+  preferred: 'preferred_stock',
+  convertible: 'convertible_note',
+  warrant: 'warrant',
+  option: 'option',
+  safe: 'safe',
+  restricted_stock: 'restricted_stock',
+  rsu: 'rsu'
+};
+
+const normalizeSecurityType = (securityType) => {
+  if (!securityType) return securityType;
+  if (SECURITY_TYPES.includes(securityType)) return securityType;
+  return SECURITY_TYPE_ALIASES[securityType] || securityType;
+};
 
 /**
  * Unwrap ZeroDB query results into flat objects.
@@ -32,24 +54,27 @@ const unwrapRows = (rawResult) => {
   );
 };
 
-// Required fields for creating a security issuance
+// Fields the client is actually expected to supply. issuanceId and companyId
+// are derived server-side (see createSecurityIssuance) rather than required
+// from the caller, and pricePerShare defaults to 0 since the real production
+// issuance form has no input for it (issue #814).
 const REQUIRED_FIELDS = [
-  'issuanceId',
-  'companyId',
   'securityType',
   'stakeholderId',
   'numberOfShares',
-  'pricePerShare',
   'issuanceDate'
 ];
 
 /**
- * Validate required fields
+ * Validate required fields. Returns the actually-missing fields, not a
+ * static full list, so the error message reflects real validation state
+ * (issue #814 found the old message always listed every field regardless
+ * of which ones were truly absent).
  */
 const validateRequiredFields = (data) => {
   const missingFields = REQUIRED_FIELDS.filter(field => !data[field] && data[field] !== 0);
   if (missingFields.length > 0) {
-    return `Missing required fields: ${REQUIRED_FIELDS.join(', ')}`;
+    return `Missing required fields: ${missingFields.join(', ')}`;
   }
   return null;
 };
@@ -79,7 +104,23 @@ const validateExemptionType = (exemptionType) => {
  */
 const createSecurityIssuance = async (req, res) => {
   try {
-    const data = req.body;
+    const body = req.body;
+
+    // Normalize the real production form's field shape (confirmed live,
+    // issue #814): it sends shares/issuedDate instead of numberOfShares/
+    // issuanceDate, short securityType labels instead of the canonical
+    // enum, and has no pricePerShare input at all. companyId/issuanceId
+    // are derived server-side rather than required from the client,
+    // matching the pattern used elsewhere (e.g. equityGrantController.js).
+    const data = {
+      ...body,
+      companyId: req.user?.companyId || body.companyId,
+      issuanceId: body.issuanceId || `ISS-${uuidv4().split('-')[0].toUpperCase()}`,
+      securityType: normalizeSecurityType(body.securityType),
+      numberOfShares: body.numberOfShares ?? body.shares,
+      issuanceDate: body.issuanceDate || body.issuedDate,
+      pricePerShare: body.pricePerShare ?? 0
+    };
 
     // Validate required fields
     const requiredError = validateRequiredFields(data);

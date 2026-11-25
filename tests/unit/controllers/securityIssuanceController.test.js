@@ -86,8 +86,39 @@ describe('SecurityIssuance Controller', () => {
       });
     });
 
-    it('should return 400 when issuanceId is missing', async () => {
+    it('derives a real issuanceId when the caller omits it (#814 — the real frontend form never sends one)', async () => {
       const { issuanceId, ...incompleteData } = validIssuanceData;
+      mockReq.body = incompleteData;
+
+      zerodbService.insertRow.mockResolvedValue({ rows: [{ ...incompleteData }] });
+
+      await securityIssuanceController.createSecurityIssuance(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(201);
+      expect(zerodbService.insertRow).toHaveBeenCalledWith(
+        'security_issuances',
+        expect.objectContaining({ issuanceId: expect.stringMatching(/^ISS-/) })
+      );
+    });
+
+    it('derives companyId from req.user when the caller omits it (#814 — the real frontend form never sends one)', async () => {
+      const { companyId, ...incompleteData } = validIssuanceData;
+      mockReq.body = incompleteData;
+      mockReq.user = { companyId: 'COMP-FROM-SESSION' };
+
+      zerodbService.insertRow.mockResolvedValue({ rows: [{ ...incompleteData }] });
+
+      await securityIssuanceController.createSecurityIssuance(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(201);
+      expect(zerodbService.insertRow).toHaveBeenCalledWith(
+        'security_issuances',
+        expect.objectContaining({ companyId: 'COMP-FROM-SESSION' })
+      );
+    });
+
+    it('still 400s when a genuinely required field (stakeholderId) is missing, listing only the real gap', async () => {
+      const { stakeholderId, ...incompleteData } = validIssuanceData;
       mockReq.body = incompleteData;
 
       await securityIssuanceController.createSecurityIssuance(mockReq, mockRes);
@@ -95,18 +126,53 @@ describe('SecurityIssuance Controller', () => {
       expect(mockRes.status).toHaveBeenCalledWith(400);
       expect(mockRes.json).toHaveBeenCalledWith({
         success: false,
-        error: 'Missing required fields: issuanceId, companyId, securityType, stakeholderId, numberOfShares, pricePerShare, issuanceDate'
+        error: 'Missing required fields: stakeholderId'
       });
       expect(zerodbService.insertRow).not.toHaveBeenCalled();
     });
 
-    it('should return 400 when companyId is missing', async () => {
-      const { companyId, ...incompleteData } = validIssuanceData;
-      mockReq.body = incompleteData;
+    it('accepts the real production form payload shape (shares/issuedDate/short type labels, no pricePerShare) — issue #814', async () => {
+      mockReq.body = {
+        name: 'QA TEST security',
+        securityType: 'option',
+        shares: 1000,
+        status: 'active',
+        issuedDate: '2026-11-25',
+        stakeholderId: 'STK-001',
+        notes: ''
+      };
+      mockReq.user = { companyId: 'COMP-001' };
+
+      zerodbService.insertRow.mockResolvedValue({ rows: [{ id: 'x' }] });
 
       await securityIssuanceController.createSecurityIssuance(mockReq, mockRes);
 
-      expect(mockRes.status).toHaveBeenCalledWith(400);
+      expect(mockRes.status).toHaveBeenCalledWith(201);
+      expect(zerodbService.insertRow).toHaveBeenCalledWith(
+        'security_issuances',
+        expect.objectContaining({
+          securityType: 'option',
+          numberOfShares: 1000,
+          issuanceDate: '2026-11-25',
+          pricePerShare: 0,
+          companyId: 'COMP-001'
+        })
+      );
+    });
+
+    it('normalizes short securityType labels (common/preferred/convertible) to the canonical enum — issue #814', async () => {
+      mockReq.body = { ...validIssuanceData, securityType: 'common' };
+      delete mockReq.body.issuanceId;
+
+      zerodbService.insertRow.mockResolvedValue({ rows: [{ id: 'x' }] });
+
+      await securityIssuanceController.createSecurityIssuance(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(201);
+      expect(zerodbService.insertRow).toHaveBeenCalledWith(
+        'security_issuances',
+        expect.objectContaining({ securityType: 'common_stock' })
+      );
     });
 
     it('should return 400 when securityType is invalid', async () => {
