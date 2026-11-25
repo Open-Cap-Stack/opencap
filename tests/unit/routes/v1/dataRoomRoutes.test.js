@@ -24,8 +24,11 @@ jest.mock('../../../../controllers/dataRoomController', () => ({
   getDataRoomById: jest.fn((req, res) => res.status(200).json({ dataRoomId: req.params.id })),
   updateDataRoom: jest.fn((req, res) => res.status(200).json({ dataRoomId: req.params.id })),
   deleteDataRoom: jest.fn((req, res) => res.status(200).json({ message: 'Deleted' })),
+  getDataRoomDocuments: jest.fn((req, res) => res.status(200).json([])),
   addDocument: jest.fn((req, res) => res.status(201).json({ message: 'Added' })),
   removeDocument: jest.fn((req, res) => res.status(200).json({ message: 'Removed' })),
+  getDataRoomInvestors: jest.fn((req, res) => res.status(200).json([])),
+  inviteInvestor: jest.fn((req, res) => res.status(201).json({ email: req.body.email })),
   managePermissions: jest.fn((req, res) => res.status(200).json({ message: 'Updated' })),
   getActivityLog: jest.fn((req, res) => res.status(200).json({ activities: [] })),
   exportAsZip: jest.fn((req, res) => res.status(200).json({ message: 'Exporting' })),
@@ -152,6 +155,33 @@ describe('DataRoom Routes', () => {
         .get('/api/v1/data-rooms/dr-123/external')
         .query({ token: 'valid-token' });
       expect(response.status).toBe(200);
+    });
+  });
+
+  // Issue #828: these three routes were never defined, so the data rooms UI's
+  // own calls 404'd in production and rooms rendered empty.
+  describe('GET /api/v1/data-rooms/:id/documents', () => {
+    it('should route to getDataRoomDocuments controller, not 404', async () => {
+      const response = await request(app).get('/api/v1/data-rooms/dr-123/documents');
+      expect(response.status).toBe(200);
+      expect(Array.isArray(response.body)).toBe(true);
+    });
+  });
+
+  describe('GET /api/v1/data-rooms/:id/investors', () => {
+    it('should route to getDataRoomInvestors controller, not 404', async () => {
+      const response = await request(app).get('/api/v1/data-rooms/dr-123/investors');
+      expect(response.status).toBe(200);
+      expect(Array.isArray(response.body)).toBe(true);
+    });
+  });
+
+  describe('POST /api/v1/data-rooms/:id/invite', () => {
+    it('should route to inviteInvestor controller, not 404', async () => {
+      const response = await request(app)
+        .post('/api/v1/data-rooms/dr-123/invite')
+        .send({ email: 'lp@fund.com', accessLevel: 'view' });
+      expect(response.status).toBe(201);
     });
   });
 });

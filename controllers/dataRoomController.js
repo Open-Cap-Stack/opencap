@@ -4,6 +4,7 @@
  */
 
 const DataRoom = require('../models/DataRoom');
+const zerodbService = require('../services/zerodbService');
 const { resolveTargetCompanyId } = require('../middleware/companyScope');
 
 exports.createDataRoom = async (req, res) => {
@@ -175,14 +176,132 @@ exports.getDataRoomStats = async (req, res) => {
   }
 };
 
+// Shared view-access rule for a single data room: an explicit 'view'
+// permission, membership of the owning company, or an admin role.
+const canViewDataRoom = (dataRoom, user) => {
+  if (DataRoom.hasPermission(dataRoom, user?.userId, 'view')) return true;
+  if (dataRoom.ownerCompany === user?.companyId) return true;
+  return user?.role === 'admin' || user?.role === 'super_admin';
+};
+
 exports.getDataRoomById = async (req, res) => {
   try {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    const hasAccess = DataRoom.hasPermission(dataRoom, req.user?.userId, 'view');
-    const isCompanyMember = dataRoom.ownerCompany === req.user?.companyId;
-    if (!hasAccess && !isCompanyMember && req.user?.role !== 'admin') return res.status(403).json({ message: 'Access denied' });
+    if (!canViewDataRoom(dataRoom, req.user)) return res.status(403).json({ message: 'Access denied' });
     res.status(200).json(transformDataRoom(dataRoom));
+  } catch (error) { res.status(500).json({ message: error.message }); }
+};
+
+/**
+ * GET /data-rooms/:id/documents
+ * Returns the room's documents as a bare array (the shape the data rooms UI
+ * consumes). The room record stores only documentId references, so each one is
+ * hydrated from the documents table to get the name/type the UI displays.
+ * A reference whose document no longer exists is returned in its stored form
+ * rather than dropped, so the room still accounts for it.
+ */
+exports.getDataRoomDocuments = async (req, res) => {
+  try {
+    const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
+    if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
+    if (!canViewDataRoom(dataRoom, req.user)) return res.status(403).json({ message: 'Access denied' });
+
+    const refs = dataRoom.documents || [];
+    if (refs.length === 0) return res.status(200).json([]);
+
+    // One query for the whole documents table, then match in JS. ZeroDB has no
+    // $in operator, and this avoids N round trips per room expansion.
+    const byId = new Map();
+    try {
+      const result = await zerodbService.queryTable('documents', { limit: 1000 });
+      for (const row of (result?.data || result?.rows || [])) {
+        const data = row.row_data || row;
+        const rowId = row.row_id;
+        // A document is addressable by its stored id or by its ZeroDB row_id.
+        if (data.id) byId.set(data.id, { ...data, id: data.id, _id: data.id, row_id: rowId });
+        if (rowId) byId.set(rowId, { ...data, id: rowId, _id: rowId, row_id: rowId });
+      }
+    } catch (e) {
+      // Hydration is best-effort — fall back to the stored references below.
+      console.error('Failed to hydrate data room documents:', e.message);
+    }
+
+    const documents = refs.map((ref) => {
+      const base = {
+        id: ref.documentId,
+        _id: ref.documentId,
+        documentId: ref.documentId,
+        addedBy: ref.addedBy,
+        addedAt: ref.addedAt
+      };
+      const doc = byId.get(ref.documentId);
+      // A reference whose document no longer resolves is still returned, so the
+      // room accounts for it instead of silently dropping it.
+      if (!doc) return { ...base, name: ref.documentName || ref.documentId };
+      return {
+        ...doc,
+        ...base,
+        name: doc.name || doc.documentName || doc.originalFilename || ref.documentId
+      };
+    });
+
+    res.status(200).json(documents);
+  } catch (error) { res.status(500).json({ message: error.message }); }
+};
+
+/**
+ * GET /data-rooms/:id/investors
+ * Returns the room's invited investors as a bare array. These are stored as the
+ * room's permission entries; the UI reads `email` and `accessLevel`.
+ */
+exports.getDataRoomInvestors = async (req, res) => {
+  try {
+    const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
+    if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
+    if (!canViewDataRoom(dataRoom, req.user)) return res.status(403).json({ message: 'Access denied' });
+
+    const investors = (dataRoom.permissions || []).map((perm) => ({
+      id: perm.userId || perm.email,
+      userId: perm.userId,
+      email: perm.email || '',
+      accessLevel: perm.level || 'view',
+      invitedAt: perm.grantedAt,
+      invitedBy: perm.grantedBy,
+      expiresAt: perm.expiresAt
+    }));
+
+    res.status(200).json(investors);
+  } catch (error) { res.status(500).json({ message: error.message }); }
+};
+
+/**
+ * POST /data-rooms/:id/invite
+ * Invites an investor to the room by granting them a permission entry.
+ * Returns the created investor in the same shape getDataRoomInvestors uses, so
+ * the UI can append the response directly to its list.
+ */
+exports.inviteInvestor = async (req, res) => {
+  try {
+    const { email, accessLevel = 'view' } = req.body;
+    if (!email) return res.status(400).json({ message: 'email is required' });
+    if (!DataRoom.permissionLevels.includes(accessLevel)) {
+      return res.status(400).json({ message: `Invalid access level. Use: ${DataRoom.permissionLevels.join(', ')}` });
+    }
+
+    const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
+    if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
+    const isAdminRole = req.user?.role === 'admin' || req.user?.role === 'super_admin';
+    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && !isAdminRole) {
+      return res.status(403).json({ message: 'Admin permission required' });
+    }
+
+    await DataRoom.addPermission(req.params.id, { email, level: accessLevel }, req.user?.userId);
+    try {
+      await DataRoom.logActivity(req.params.id, { action: 'investor_invited', userId: req.user?.userId, details: { email, accessLevel } });
+    } catch (e) { /* activity logging is best-effort */ }
+
+    res.status(201).json({ id: email, email, accessLevel, invitedBy: req.user?.userId });
   } catch (error) { res.status(500).json({ message: error.message }); }
 };
 

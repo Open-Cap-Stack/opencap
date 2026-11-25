@@ -23,8 +23,11 @@ router.get('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_
 router.get('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.getDataRoomById);
 router.put('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.updateDataRoom);
 router.delete('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.deleteDataRoom);
+router.get('/:id/documents', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.getDataRoomDocuments);
 router.post('/:id/documents', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.addDocument);
 router.delete('/:id/documents/:docId', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.removeDocument);
+router.get('/:id/investors', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.getDataRoomInvestors);
+router.post('/:id/invite', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.inviteInvestor);
 router.post('/:id/permissions', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.managePermissions);
 router.get('/:id/activity', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.getActivityLog);
 router.post('/:id/export', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), dataRoomController.exportAsZip);
