@@ -310,4 +310,83 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
       }));
     });
   });
+
+  describe('cross-tenant scoping (Issue #797)', () => {
+    it('getShareClassById: blocks reading another company\'s share class', async () => {
+      req.params.id = 'shareclass123';
+      req.user = { userId: 'user_123', companyId: 'company_A', role: 'founder' };
+      const mockShareClass = { _id: 'uuid-1', shareClassId: 'shareclass123', companyId: 'company_B' };
+      databaseAdapter.find.mockResolvedValue([mockShareClass]);
+
+      await getShareClassById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: expect.stringContaining('another company') })
+      );
+    });
+
+    it('updateShareClassById: blocks writing to another company\'s share class', async () => {
+      req.params.id = 'shareclass123';
+      req.body = { name: 'Hostile Update' };
+      req.user = { userId: 'user_123', companyId: 'company_A', role: 'founder' };
+      const existing = { _id: 'uuid-2', shareClassId: 'shareclass123', companyId: 'company_B' };
+      databaseAdapter.find.mockResolvedValue([existing]);
+
+      await updateShareClassById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('deleteShareClassById: blocks deleting another company\'s share class — most severe case, zero prior coverage', async () => {
+      req.params.id = 'shareclass123';
+      req.user = { userId: 'user_123', companyId: 'company_A', role: 'founder' };
+      const existing = { _id: 'uuid-3', shareClassId: 'shareclass123', companyId: 'company_B' };
+      databaseAdapter.find.mockResolvedValue([existing]);
+
+      await deleteShareClassById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
+    });
+
+    it('deleteShareClassById: blocks deleting another company\'s share class via the raw-id fallback path', async () => {
+      req.params.id = 'raw-internal-id';
+      req.user = { userId: 'user_123', companyId: 'company_A', role: 'founder' };
+      databaseAdapter.find.mockResolvedValue([]); // no shareClassId match, falls back
+      databaseAdapter.findById.mockResolvedValue({ _id: 'raw-internal-id', companyId: 'company_B' });
+
+      await deleteShareClassById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
+    });
+
+    it('allows an admin to read/update/delete another company\'s share class (platform-wide access preserved)', async () => {
+      req.params.id = 'shareclass123';
+      req.user = { userId: 'admin_1', companyId: 'company_A', role: 'admin' };
+      const existing = { _id: 'uuid-4', shareClassId: 'shareclass123', companyId: 'company_B' };
+      databaseAdapter.find.mockResolvedValue([existing]);
+      databaseAdapter.findByIdAndDelete.mockResolvedValue(existing);
+
+      await deleteShareClassById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'uuid-4');
+    });
+
+    it('allows same-company read/update/delete to proceed unaffected', async () => {
+      req.params.id = 'shareclass123';
+      req.user = { userId: 'user_123', companyId: 'company_A', role: 'founder' };
+      const existing = { _id: 'uuid-5', shareClassId: 'shareclass123', companyId: 'company_A' };
+      databaseAdapter.find.mockResolvedValue([existing]);
+      databaseAdapter.findByIdAndDelete.mockResolvedValue(existing);
+
+      await deleteShareClassById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'uuid-5');
+    });
+  });
 });

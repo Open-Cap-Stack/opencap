@@ -357,6 +357,86 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       expect(mockRes.status).toHaveBeenCalledWith(500);
       expect(mockRes.json).toHaveBeenCalledWith({ error: 'Error fetching stakeholder' });
     });
+
+    it('should block cross-company access even for a founder (Issue #797)', async () => {
+      mockReq.params.id = 'zerodb-id-999';
+      mockReq.user = { userId: 'user_123', companyId: 'company_A', role: 'founder' };
+
+      const mockStakeholder = {
+        _id: 'zerodb-id-999',
+        stakeholderId: 'STK-999',
+        companyId: 'company_B',
+        email: 'other@example.com'
+      };
+      Stakeholder.findById.mockResolvedValue(mockStakeholder);
+
+      await stakeholderController.getStakeholderById(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(mockRes.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: expect.stringContaining('another company') })
+      );
+    });
+
+    it('should block an employee reading another employee\'s record by ID (Issue #797 / #196 sibling)', async () => {
+      mockReq.params.id = 'zerodb-id-456';
+      mockReq.user = { userId: 'user_456', companyId: 'company_123', email: 'me@example.com', role: 'employee' };
+
+      const mockStakeholder = {
+        _id: 'zerodb-id-456',
+        stakeholderId: 'STK-456',
+        companyId: 'company_123',
+        email: 'someone-else@example.com'
+      };
+      Stakeholder.findById.mockResolvedValue(mockStakeholder);
+
+      await stakeholderController.getStakeholderById(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(mockRes.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: expect.stringContaining('another user') })
+      );
+    });
+
+    it('should allow an employee to read their own record by ID', async () => {
+      mockReq.params.id = 'zerodb-id-456';
+      mockReq.user = { userId: 'user_456', companyId: 'company_123', email: 'me@example.com', role: 'employee' };
+
+      const mockStakeholder = {
+        _id: 'zerodb-id-456',
+        stakeholderId: 'STK-456',
+        companyId: 'company_123',
+        email: 'me@example.com'
+      };
+      Stakeholder.findById.mockResolvedValue(mockStakeholder);
+
+      await stakeholderController.getStakeholderById(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        stakeholder: expect.objectContaining({ stakeholderId: 'STK-456' })
+      });
+    });
+
+    it('should allow a founder (not row-limited) to read any record in their own company', async () => {
+      mockReq.params.id = 'zerodb-id-789';
+      mockReq.user = { userId: 'user_123', companyId: 'company_123', role: 'founder' };
+
+      const mockStakeholder = {
+        _id: 'zerodb-id-789',
+        stakeholderId: 'STK-789',
+        companyId: 'company_123',
+        email: 'someone-else@example.com'
+      };
+      Stakeholder.findById.mockResolvedValue(mockStakeholder);
+
+      await stakeholderController.getStakeholderById(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        stakeholder: expect.objectContaining({ stakeholderId: 'STK-789' })
+      });
+    });
   });
 
   describe('updateStakeholderById', () => {

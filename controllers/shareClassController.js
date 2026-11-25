@@ -6,6 +6,7 @@
 
 const databaseAdapter = require('../services/databaseAdapter');
 const { errorResponse } = require('../middleware/errorResponse');
+const { assertCompanyOwnership } = require('../middleware/companyScope');
 
 const MODEL_NAME = 'ShareClass';
 
@@ -62,6 +63,7 @@ const getShareClassById = async (req, res) => {
     if (!shareClass) {
       return errorResponse(res, 404, 'Share class not found');
     }
+    if (!assertCompanyOwnership(req, res, shareClass)) return;
     res.status(200).json({ shareClass });
   } catch (error) {
     errorResponse(res, 500, 'Error fetching share class', error);
@@ -77,7 +79,13 @@ const updateShareClassById = async (req, res) => {
 
     // Find by shareClassId first to get the internal _id
     const results = await databaseAdapter.find(MODEL_NAME, { shareClassId: req.params.id });
-    const existing = results && results.length > 0 ? results[0] : null;
+    let existing = results && results.length > 0 ? results[0] : null;
+    // Fallback: resolve the raw id to a real record before updating, so
+    // ownership can be verified ahead of the write rather than after.
+    if (!existing) {
+      existing = await databaseAdapter.findById(MODEL_NAME, req.params.id);
+    }
+    if (existing && !assertCompanyOwnership(req, res, existing)) return;
     const lookupId = existing ? existing._id : req.params.id;
     const updatedShareClass = await databaseAdapter.findByIdAndUpdate(MODEL_NAME, lookupId, updateBody, { new: true });
     if (!updatedShareClass) {
@@ -93,7 +101,14 @@ const deleteShareClassById = async (req, res) => {
   try {
     // Find by shareClassId first to get the internal _id
     const results = await databaseAdapter.find(MODEL_NAME, { shareClassId: req.params.id });
-    const existing = results && results.length > 0 ? results[0] : null;
+    let existing = results && results.length > 0 ? results[0] : null;
+    // Fallback: resolve the raw id to a real record before deleting, so
+    // ownership can be verified ahead of an irreversible delete rather than
+    // after the fact.
+    if (!existing) {
+      existing = await databaseAdapter.findById(MODEL_NAME, req.params.id);
+    }
+    if (existing && !assertCompanyOwnership(req, res, existing)) return;
     const lookupId = existing ? existing._id : req.params.id;
     const deletedShareClass = await databaseAdapter.findByIdAndDelete(MODEL_NAME, lookupId);
     if (!deletedShareClass) {

@@ -213,6 +213,18 @@ exports.getStakeholderById = async (req, res) => {
 
     if (!assertCompanyOwnership(req, res, stakeholder)) return;
 
+    // Row-level scoping: roles whose permissions are limited to their own data
+    // (e.g. role: employee) must not be able to fetch another stakeholder's
+    // record by ID — the list endpoint already restricts these roles to their
+    // own record by email; apply the same check here for the single-record read.
+    if (OWN_RECORD_ONLY_ROLES.has(req.user?.role)) {
+      const callerEmail = (req.user?.email || '').toLowerCase();
+      const recordEmail = (stakeholder.email || '').toLowerCase();
+      if (!callerEmail || recordEmail !== callerEmail) {
+        return res.status(403).json({ error: 'Access denied: resource belongs to another user' });
+      }
+    }
+
     res.status(200).json({ stakeholder: normalizeForDisplay(stakeholder) });
   } catch (error) {
     logger.error('Error fetching stakeholder', { error: error.message });
