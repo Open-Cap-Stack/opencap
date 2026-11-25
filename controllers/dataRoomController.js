@@ -239,10 +239,14 @@ exports.getDataRoomDocuments = async (req, res) => {
       // A reference whose document no longer resolves is still returned, so the
       // room accounts for it instead of silently dropping it.
       if (!doc) return { ...base, name: ref.documentName || ref.documentId };
+      // Document rows are not uniform: generated documents carry `title` +
+      // `fileName` and no `name` at all, while uploads carry `name`. Fall
+      // through every real label before giving up and showing the raw id.
       return {
         ...doc,
         ...base,
-        name: doc.name || doc.documentName || doc.originalFilename || ref.documentId
+        name: doc.name || doc.title || doc.documentName || doc.fileName
+          || doc.originalFilename || ref.documentName || ref.documentId
       };
     });
 

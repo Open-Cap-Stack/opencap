@@ -83,6 +83,42 @@ describe('issue #828 — data room sub-resource endpoints', () => {
       expect(payload[0].id).toBe('doc-1');
     });
 
+    // Real production shape: generated documents carry `title` + `fileName`
+    // and no `name`, so a name-only fallback chain showed the raw UUID.
+    it.each([
+      ['title', { title: 'Restated Certificate of Incorporation' }, 'Restated Certificate of Incorporation'],
+      ['fileName', { fileName: 'cert.pdf' }, 'cert.pdf'],
+      ['documentName', { documentName: 'Board Consent' }, 'Board Consent'],
+      ['originalFilename', { originalFilename: 'upload.docx' }, 'upload.docx'],
+      ['name over title', { name: 'Preferred', title: 'Ignored' }, 'Preferred'],
+    ])('labels a document by its %s', async (_label, fields, expected) => {
+      DataRoom.findByDataRoomId.mockResolvedValue(room({
+        documents: [{ documentId: 'doc-1' }],
+      }));
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'doc-1', row_data: { id: 'doc-1', ...fields } }],
+      });
+
+      const res = makeRes();
+      await dataRoomController.getDataRoomDocuments(makeReq(), res);
+
+      expect(res.json.mock.calls[0][0][0].name).toBe(expected);
+    });
+
+    it('falls back to the document id only when the row carries no label at all', async () => {
+      DataRoom.findByDataRoomId.mockResolvedValue(room({
+        documents: [{ documentId: 'doc-1' }],
+      }));
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'doc-1', row_data: { id: 'doc-1', status: 'active' } }],
+      });
+
+      const res = makeRes();
+      await dataRoomController.getDataRoomDocuments(makeReq(), res);
+
+      expect(res.json.mock.calls[0][0][0].name).toBe('doc-1');
+    });
+
     it('matches a document addressable only by its ZeroDB row_id', async () => {
       DataRoom.findByDataRoomId.mockResolvedValue(room({
         documents: [{ documentId: 'row-abc' }],
