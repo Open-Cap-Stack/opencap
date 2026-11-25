@@ -154,7 +154,7 @@ describe('Stakeholder Model - 409A Enhancements', () => {
     describe('Schema and Enums', () => {
         it('should export STAKEHOLDER_TYPES enum', () => {
             expect(Stakeholder.STAKEHOLDER_TYPES).toEqual([
-                'common', 'preferred', 'option', 'warrant', 'convertible', 'rsu', 'phantom'
+                'Individual', 'Institution', 'common', 'preferred', 'option', 'warrant', 'convertible', 'rsu', 'phantom'
             ]);
         });
 
@@ -166,7 +166,7 @@ describe('Stakeholder Model - 409A Enhancements', () => {
 
         it('should export STAKEHOLDER_ROLES enum', () => {
             expect(Stakeholder.STAKEHOLDER_ROLES).toEqual([
-                'founder', 'co_founder', 'employee', 'advisor', 'consultant', 'investor', 'board_member', 'service_provider', 'engineer', 'manager', 'venture_capitalist'
+                'stakeholder', 'founder', 'co_founder', 'employee', 'advisor', 'consultant', 'investor', 'board_member', 'service_provider', 'engineer', 'manager', 'venture_capitalist'
             ]);
         });
 
@@ -336,6 +336,24 @@ describe('Stakeholder Model - 409A Enhancements', () => {
                 const stakeholder = await Stakeholder.create(data);
                 expect(stakeholder.role).toBe(role);
             }
+        });
+
+        // Regression test for #803: the real stakeholder-creation UI
+        // (app/(dashboard)/stakeholders/page.jsx) sends type: 'Individual'/'Institution'
+        // and defaults role to 'stakeholder' — every submission 400'd because neither
+        // value was in the accepted enum (which had been copy-pasted from ShareClass's
+        // security-instrument types). This is the exact payload shape the UI sends.
+        it('accepts the real payload shape sent by the stakeholder-creation UI (#803)', async () => {
+            const data = getUniqueData({ type: 'Individual', role: 'stakeholder' });
+            const stakeholder = await Stakeholder.create(data);
+            expect(stakeholder.type).toBe('Individual');
+            expect(stakeholder.role).toBe('stakeholder');
+        });
+
+        it('accepts Institution as a stakeholder type (#803)', async () => {
+            const data = getUniqueData({ type: 'Institution', role: 'investor' });
+            const stakeholder = await Stakeholder.create(data);
+            expect(stakeholder.type).toBe('Institution');
         });
     });
 

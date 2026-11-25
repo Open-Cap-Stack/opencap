@@ -13,9 +13,14 @@ const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
 
 // Enum definitions for validation
-const STAKEHOLDER_TYPES = ['common', 'preferred', 'option', 'warrant', 'convertible', 'rsu', 'phantom'];
+// 'Individual'/'Institution' are the real-world stakeholder classification used by the
+// stakeholder-creation UI (components/stakeholders/page.jsx). The security-instrument
+// values below ('common', 'preferred', etc.) were copy-pasted from ShareClass.CLASS_TYPES
+// and never matched any stakeholder concept — kept for backward compatibility with any
+// existing rows, but 'Individual'/'Institution' are the values the UI actually sends.
+const STAKEHOLDER_TYPES = ['Individual', 'Institution', 'common', 'preferred', 'option', 'warrant', 'convertible', 'rsu', 'phantom'];
 const STAKEHOLDER_STATUS = ['active', 'inactive', 'pending', 'terminated', 'deceased'];
-const STAKEHOLDER_ROLES = ['founder', 'co_founder', 'employee', 'advisor', 'consultant', 'investor', 'board_member', 'service_provider', 'engineer', 'manager', 'venture_capitalist'];
+const STAKEHOLDER_ROLES = ['stakeholder', 'founder', 'co_founder', 'employee', 'advisor', 'consultant', 'investor', 'board_member', 'service_provider', 'engineer', 'manager', 'venture_capitalist'];
 
 // Schema definition for documentation and validation
 const stakeholderSchema = {

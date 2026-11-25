@@ -13,8 +13,8 @@ jest.mock('../models/Stakeholder', () => ({
   findOne: jest.fn(),
   findByIdAndUpdate: jest.fn(),
   findOneAndUpdate: jest.fn(),
-  STAKEHOLDER_ROLES: ['founder', 'co_founder', 'employee', 'advisor', 'consultant', 'investor', 'board_member', 'service_provider', 'engineer', 'manager', 'venture_capitalist'],
-  STAKEHOLDER_TYPES: ['common', 'preferred', 'option', 'warrant', 'convertible', 'rsu', 'phantom'],
+  STAKEHOLDER_ROLES: ['stakeholder', 'founder', 'co_founder', 'employee', 'advisor', 'consultant', 'investor', 'board_member', 'service_provider', 'engineer', 'manager', 'venture_capitalist'],
+  STAKEHOLDER_TYPES: ['Individual', 'Institution', 'common', 'preferred', 'option', 'warrant', 'convertible', 'rsu', 'phantom'],
   STAKEHOLDER_STATUS: ['active', 'inactive', 'pending', 'terminated', 'deceased'],
 }));
 
