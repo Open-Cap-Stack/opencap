@@ -211,14 +211,16 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
       req.params.id = 'shareclass123';
       req.body = updateData;
 
-      const existingShareClass = { _id: 'internal-uuid-456', shareClassId: 'shareclass123' };
+      // Real ZeroDB rows never carry an `_id` field (only `row_id` —
+      // see databaseAdapter.js's _findInZeroDB unwrap). Issue #818.
+      const existingShareClass = { row_id: 'internal-row-456', shareClassId: 'shareclass123' };
       const mockUpdatedShareClass = {
-        _id: 'internal-uuid-456',
+        row_id: 'internal-row-456',
         name: 'Updated Common Stock',
         description: 'Common stock class',
       };
 
-      // find returns the existing record so controller gets internal _id
+      // find returns the existing record so controller gets the real row_id
       databaseAdapter.find.mockResolvedValue([existingShareClass]);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedShareClass);
 
@@ -227,7 +229,7 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
       expect(databaseAdapter.find).toHaveBeenCalledWith('ShareClass', { shareClassId: 'shareclass123' });
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'ShareClass',
-        'internal-uuid-456',
+        'internal-row-456',
         updateData,
         { new: true }
       );
@@ -269,8 +271,9 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
   describe('deleteShareClassById', () => {
     it('should delete a share class successfully', async () => {
       req.params.id = 'shareclass123';
-      const existingShareClass = { _id: 'internal-uuid-789', shareClassId: 'shareclass123' };
-      const mockDeletedShareClass = { _id: 'internal-uuid-789', name: 'Common' };
+      // Real ZeroDB rows never carry an `_id` field (only `row_id`). #818.
+      const existingShareClass = { row_id: 'internal-row-789', shareClassId: 'shareclass123' };
+      const mockDeletedShareClass = { row_id: 'internal-row-789', name: 'Common' };
 
       databaseAdapter.find.mockResolvedValue([existingShareClass]);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockDeletedShareClass);
@@ -278,7 +281,7 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
       await deleteShareClassById(req, res);
 
       expect(databaseAdapter.find).toHaveBeenCalledWith('ShareClass', { shareClassId: 'shareclass123' });
-      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'internal-uuid-789');
+      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'internal-row-789');
       expect(res.status).toHaveBeenCalledWith(200);
       expect(res.json).toHaveBeenCalledWith({ message: 'Share class deleted' });
     });
@@ -366,27 +369,53 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
     it('allows an admin to read/update/delete another company\'s share class (platform-wide access preserved)', async () => {
       req.params.id = 'shareclass123';
       req.user = { userId: 'admin_1', companyId: 'company_A', role: 'admin' };
-      const existing = { _id: 'uuid-4', shareClassId: 'shareclass123', companyId: 'company_B' };
+      // Real ZeroDB rows never carry an `_id` field (only `row_id`). #818.
+      const existing = { row_id: 'row-4', shareClassId: 'shareclass123', companyId: 'company_B' };
       databaseAdapter.find.mockResolvedValue([existing]);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(existing);
 
       await deleteShareClassById(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
-      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'uuid-4');
+      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'row-4');
     });
 
     it('allows same-company read/update/delete to proceed unaffected', async () => {
       req.params.id = 'shareclass123';
       req.user = { userId: 'user_123', companyId: 'company_A', role: 'founder' };
-      const existing = { _id: 'uuid-5', shareClassId: 'shareclass123', companyId: 'company_A' };
+      // Real ZeroDB rows never carry an `_id` field (only `row_id`). #818.
+      const existing = { row_id: 'row-5', shareClassId: 'shareclass123', companyId: 'company_A' };
       databaseAdapter.find.mockResolvedValue([existing]);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(existing);
 
       await deleteShareClassById(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
-      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'uuid-5');
+      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'row-5');
+    });
+
+    // Regression test for the real incident: resolving a record that has
+    // ONLY row_id (no shareClassId, _id, or raw-id match at all) must still
+    // delete that specific record — never fall through to an unconstrained
+    // delete. This is the exact production data shape that caused #818.
+    it('deleteShareClassById: resolves and deletes by row_id when it is the only identifier present (issue #818)', async () => {
+      req.params.id = 'row-818-real';
+      req.user = { userId: 'user_123', companyId: 'company_A', role: 'founder' };
+      // find-by-shareClassId misses (no shareClassId field at all);
+      // findById resolves it via the row_id fallback path in the real adapter.
+      databaseAdapter.find.mockResolvedValue([]);
+      databaseAdapter.findById.mockResolvedValue({
+        row_id: 'row-818-real',
+        name: 'Class A Common',
+        companyId: 'company_A',
+      });
+      databaseAdapter.findByIdAndDelete.mockResolvedValue({ row_id: 'row-818-real' });
+
+      await deleteShareClassById(req, res);
+
+      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'row-818-real');
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalledWith('ShareClass', undefined);
+      expect(res.status).toHaveBeenCalledWith(200);
     });
   });
 });

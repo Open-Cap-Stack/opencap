@@ -530,8 +530,23 @@ describe('ZeroDB Service — Extended Coverage', () => {
     it('throws on API error', async () => {
       mockAxiosInstance.post.mockRejectedValue(new Error('Update failed'));
       await expect(
-        zerodbService.updateRows('users', { filter: {}, update: {} })
+        zerodbService.updateRows('users', { filter: { status: 'pending' }, update: {} })
       ).rejects.toThrow('Update failed');
+    });
+
+    // Regression tests for issue #818's underlying pattern (same unsafe
+    // "skip null/undefined filter values" logic exists in updateRows too).
+    it('refuses to update with an empty filter object', async () => {
+      await expect(
+        zerodbService.updateRows('users', { filter: {}, update: { $set: { x: 1 } } })
+      ).rejects.toThrow(/refused.*no non-null\/undefined constraints/);
+      expect(mockAxiosInstance.post).not.toHaveBeenCalled();
+    });
+
+    it('refuses to update when every filter value is undefined', async () => {
+      await expect(
+        zerodbService.updateRows('users', { filter: { _id: undefined }, update: { $set: { x: 1 } } })
+      ).rejects.toThrow(/refused.*no non-null\/undefined constraints/);
     });
   });
 
@@ -582,8 +597,44 @@ describe('ZeroDB Service — Extended Coverage', () => {
     it('throws on API error', async () => {
       mockAxiosInstance.post.mockRejectedValue(new Error('Delete failed'));
       await expect(
-        zerodbService.deleteRows('records', { filter: {} })
+        zerodbService.deleteRows('records', { filter: { status: 'old' } })
       ).rejects.toThrow('Delete failed');
+    });
+
+    // Regression tests for issue #818: a single bad delete call wiped every
+    // ShareClass row in production because an unconstrained filter (every
+    // value null/undefined, including an empty {}) was treated as "match
+    // everything" by the post-filter's "skip this field" logic.
+    it('refuses to delete with an empty filter object', async () => {
+      await expect(
+        zerodbService.deleteRows('records', { filter: {} })
+      ).rejects.toThrow(/refused.*no non-null\/undefined constraints/);
+      expect(mockAxiosInstance.post).not.toHaveBeenCalled();
+    });
+
+    it('refuses to delete when every filter value is undefined', async () => {
+      await expect(
+        zerodbService.deleteRows('records', { filter: { _id: undefined } })
+      ).rejects.toThrow(/refused.*no non-null\/undefined constraints/);
+      expect(mockAxiosInstance.post).not.toHaveBeenCalled();
+    });
+
+    it('refuses to delete when every filter value is null', async () => {
+      await expect(
+        zerodbService.deleteRows('records', { filter: { _id: null } })
+      ).rejects.toThrow(/refused.*no non-null\/undefined constraints/);
+    });
+
+    it('still allows deletion when at least one filter value is a real constraint', async () => {
+      mockAxiosInstance.post.mockResolvedValue({
+        data: [{ row_id: 'r1', row_data: { shareClassId: 'sc-1' } }]
+      });
+      mockAxiosInstance.delete.mockResolvedValue({ data: { deleted: true } });
+
+      const result = await zerodbService.deleteRows('records', {
+        filter: { _id: undefined, shareClassId: 'sc-1' }
+      });
+      expect(result.deleted_count).toBe(1);
     });
   });
 

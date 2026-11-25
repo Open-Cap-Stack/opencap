@@ -350,6 +350,18 @@ class ZeroDBService {
     try {
       const { filter, update } = options;
 
+      // Refuse an unconstrained update outright — same reasoning as
+      // deleteRows below: a filter whose every value is null/undefined
+      // would otherwise fall through to the post-filter's "skip this field"
+      // logic and match (and overwrite) every row in the table (issue #818).
+      const hasAnyConstraint = filter && typeof filter === 'object' &&
+        Object.values(filter).some(v => v !== null && v !== undefined);
+      if (!hasAnyConstraint) {
+        throw new Error(
+          `updateRows refused: filter for table '${tableName}' has no non-null/undefined constraints — would match every row`
+        );
+      }
+
       // First, find matching rows to get their row_ids
       const queryResult = await this.queryTable(tableName, { filter });
       let rows = queryResult.data || queryResult || [];
@@ -414,6 +426,21 @@ class ZeroDBService {
     }
     try {
       const { filter } = options;
+
+      // Refuse an unconstrained delete outright. A filter whose every value
+      // is null/undefined (e.g. { _id: undefined } from a caller that failed
+      // to resolve a real id) would otherwise fall through to the post-filter
+      // below, which treats a null/undefined value as "skip this field" —
+      // with nothing left to constrain the match, every row in the table
+      // would pass and get deleted. This exact bug deleted every row of a
+      // ShareClass table in production (issue #818). Fail loudly instead.
+      const hasAnyConstraint = filter && typeof filter === 'object' &&
+        Object.values(filter).some(v => v !== null && v !== undefined);
+      if (!hasAnyConstraint) {
+        throw new Error(
+          `deleteRows refused: filter for table '${tableName}' has no non-null/undefined constraints — would match every row`
+        );
+      }
 
       // Fast path: if filtering by row_id directly, skip query and delete immediately
       // row_id is a top-level ZeroDB column, not inside row_data, so queryTable won't find it

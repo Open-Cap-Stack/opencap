@@ -202,6 +202,13 @@ class DatabaseAdapter {
    */
   async findByIdAndUpdate(modelName, id, update, options = {}) {
     await this._ensureInitialized();
+    // A falsy id (undefined/null/'') must never reach a ZeroDB filter: the
+    // post-filter in zerodbService treats an undefined/null filter value as
+    // "match everything", which previously let a single bad caller update
+    // every row in a table (issue #818).
+    if (!id) {
+      throw new Error(`findByIdAndUpdate called with no id for model ${modelName}`);
+    }
 
     try {
       const startTime = Date.now();
@@ -250,6 +257,14 @@ class DatabaseAdapter {
    */
   async findByIdAndDelete(modelName, id) {
     await this._ensureInitialized();
+    // A falsy id (undefined/null/'') must never reach a ZeroDB filter: the
+    // post-filter in zerodbService treats an undefined/null filter value as
+    // "match everything", which previously let a single bad caller delete
+    // every row in a table (issue #818, a real production data-loss
+    // incident). Fail loudly instead of silently deleting everything.
+    if (!id) {
+      throw new Error(`findByIdAndDelete called with no id for model ${modelName}`);
+    }
 
     try {
       const startTime = Date.now();

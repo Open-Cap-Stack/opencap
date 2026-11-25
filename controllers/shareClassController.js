@@ -86,7 +86,15 @@ const updateShareClassById = async (req, res) => {
       existing = await databaseAdapter.findById(MODEL_NAME, req.params.id);
     }
     if (existing && !assertCompanyOwnership(req, res, existing)) return;
-    const lookupId = existing ? existing._id : req.params.id;
+    // ZeroDB rows never carry a real `_id` field (only `row_id` — see
+    // _findInZeroDB's unwrap in databaseAdapter.js), so `existing._id` is
+    // always undefined. Using it as a lookup key previously caused
+    // findByIdAndUpdate to receive `undefined`, which zerodbService's
+    // post-filter treats as "match every row" (issue #818).
+    const lookupId = existing ? (existing.row_id || existing._id) : req.params.id;
+    if (!lookupId) {
+      return errorResponse(res, 404, 'Share class not found');
+    }
     const updatedShareClass = await databaseAdapter.findByIdAndUpdate(MODEL_NAME, lookupId, updateBody, { new: true });
     if (!updatedShareClass) {
       return errorResponse(res, 404, 'Share class not found');
@@ -109,7 +117,17 @@ const deleteShareClassById = async (req, res) => {
       existing = await databaseAdapter.findById(MODEL_NAME, req.params.id);
     }
     if (existing && !assertCompanyOwnership(req, res, existing)) return;
-    const lookupId = existing ? existing._id : req.params.id;
+    // ZeroDB rows never carry a real `_id` field (only `row_id` — see
+    // _findInZeroDB's unwrap in databaseAdapter.js), so `existing._id` is
+    // always undefined. Using it as a lookup key previously caused
+    // findByIdAndDelete to receive `undefined`, which zerodbService's
+    // post-filter treats as "match every row" — a single delete then wiped
+    // every ShareClass row for every company (issue #818, a real data-loss
+    // incident). Never pass an unresolved/undefined id to a delete.
+    const lookupId = existing ? (existing.row_id || existing._id) : req.params.id;
+    if (!lookupId) {
+      return errorResponse(res, 404, 'Share class not found');
+    }
     const deletedShareClass = await databaseAdapter.findByIdAndDelete(MODEL_NAME, lookupId);
     if (!deletedShareClass) {
       return errorResponse(res, 404, 'Share class not found');
