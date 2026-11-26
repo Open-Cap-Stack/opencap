@@ -530,12 +530,28 @@ exports.getSPVs = async (req, res) => {
         return res.status(200).json({ message: 'No SPVs found', spvs: [] });
       }
 
-      const normalized = spvs.map(s => withFounderLedShape({
-        ...s,
-        name: s.name || s.Name,
-        status: s.status || s.Status,
-        spvId: s.spvId || s.SPVID,
-      }));
+      // Issue #1388 follow-up: #1406 applied withComputedTotals to getSPVById
+      // ONLY, leaving both list branches serving the stale stored totals. That
+      // left the original defect live on the page most likely to show it — the
+      // SPV list renders a "$ Raised" cell per row as
+      // `formatRaisedVsAllocation(spv.totalRaised, spv.allocation)`, so the
+      // list and the detail page disagreed about the same raise. #1388's
+      // complaint was two numbers for one quantity; fixing one read relocated
+      // the inconsistency rather than removing it.
+      //
+      // One LP lookup per SPV, accepted rather than optimised: correctness on
+      // a page whose whole purpose is comparing raises across SPVs is worth
+      // the round trips, and withComputedTotals already fails soft per row
+      // (totalsComputed: false) so a failing lookup degrades one row rather
+      // than the response.
+      const normalized = await Promise.all(spvs.map(s => withComputedTotals(
+        withFounderLedShape({
+          ...s,
+          name: s.name || s.Name,
+          status: s.status || s.Status,
+          spvId: s.spvId || s.SPVID,
+        })
+      )));
       return res.status(200).json({ spvs: normalized });
     }
 
@@ -588,12 +604,17 @@ exports.getSPVs = async (req, res) => {
       return res.status(200).json({ message: 'No SPVs found', spvs: [] });
     }
 
-    const normalized = spvs.map(s => withFounderLedShape({
-      ...s,
-      name: s.name || s.Name,
-      status: s.status || s.Status,
-      spvId: s.spvId || s.SPVID,
-    }));
+    // Issue #1388 follow-up: see the investor branch above. Both list paths
+    // compute totals through the same helper as getSPVById, so no two reads
+    // of one SPV can report different raises.
+    const normalized = await Promise.all(spvs.map(s => withComputedTotals(
+      withFounderLedShape({
+        ...s,
+        name: s.name || s.Name,
+        status: s.status || s.Status,
+        spvId: s.spvId || s.SPVID,
+      })
+    )));
 
     res.status(200).json({ spvs: normalized });
   } catch (error) {
