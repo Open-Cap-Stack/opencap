@@ -143,7 +143,12 @@ async function guardedTransition({
       { $set: payload },
       // The compare-and-set. If a concurrent transition has already
       // incremented __v, this refuses to write rather than clobbering it.
-      { expectedVersion: current.__v }
+      // Issue #1550: `requireVersionGuard` states the INTENT independently of the
+      // row's state. `expectedVersion: current.__v` is `undefined` on a row with
+      // no version yet, which made updateOne skip the guard entirely and report
+      // success while losing a concurrent write — so keying the fix off
+      // expectedVersion alone would have left it inert on exactly its own target.
+      { expectedVersion: current.__v, requireVersionGuard: true }
     );
 
     if (!result || result.modifiedCount === 0) {
@@ -251,7 +256,12 @@ async function guardedMerge({
       const result = await model.updateOne(
         filter,
         { $set: merge(current) },
-        { expectedVersion: current.__v }
+        // Issue #1550: `requireVersionGuard` states the INTENT independently of the
+        // row's state. `expectedVersion: current.__v` is `undefined` on a row with
+        // no version yet, which made updateOne skip the guard entirely and report
+        // success while losing a concurrent write — so keying the fix off
+        // expectedVersion alone would have left it inert on exactly its own target.
+        { expectedVersion: current.__v, requireVersionGuard: true }
       );
 
       if (!result || result.modifiedCount === 0) {

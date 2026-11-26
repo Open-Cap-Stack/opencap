@@ -589,13 +589,72 @@ class ZeroDBModel {
 
         updateData.updatedAt = new Date().toISOString();
 
+        // Issue #1550: a row with NO `__v` must not silently opt out of a guard
+        // the caller explicitly asked for.
+        //
+        // THE BUG THIS FIXES. The whole block below — including the
+        // `options.expectedVersion` comparison — used to sit inside
+        // `doc.__v !== undefined`. `guardedMerge` passes
+        // `expectedVersion: current.__v`, so on a versionless row that is
+        // `undefined`, the check was skipped, the write proceeded unguarded,
+        // `modifiedCount` came back 1, and guardedMerge REPORTED SUCCESS while
+        // a concurrent write was lost. Measured:
+        //
+        //     with __v    -> 5 (both concurrent writes survive)
+        //     without __v -> 4 (one write LOST, no error raised)
+        //
+        // That is worse than no locking: an honest race is visible in review,
+        // this one reads as protected. And it was not hypothetical —
+        // `ZeroDBModel.create` sets `__v: 0`, but `databaseAdapter` never does
+        // (zero occurrences), and every row predating a model's locking has no
+        // version either. Those are precisely the permanent-ledger tables the
+        // #1261/#1263/#1264/#1289/#1304/#1361 family exists to protect.
+        //
+        // A missing version is now treated as version 0 WHEN the caller opted
+        // into locking, so the row is backfilled and every subsequent write on
+        // it is genuinely guarded. Self-healing, no migration.
+        //
+        // HONEST LIMIT, stated rather than papered over: the FIRST guarded
+        // write on a versionless row still cannot be protected. There is no
+        // prior version to compare against and ZeroDB has no compare-and-swap,
+        // so two concurrent first-writes can still collide. This narrows the
+        // window from permanent to once-per-row; it does not close it. A
+        // backfill migration would, and is the only thing that would.
+        //
+        // Scoped to callers that passed `expectedVersion`. Every other path —
+        // including `skipVersionCheck` — keeps its previous behaviour exactly,
+        // so this cannot turn latent races elsewhere into new runtime errors.
+        // Same containment principle #1264 used for its write-identity token.
+        // `requireVersionGuard` is the reliable opt-in signal (#1550).
+        // `expectedVersion !== undefined` alone is NOT: guardedMerge passes
+        // `expectedVersion: current.__v`, which is undefined on exactly the
+        // versionless rows this fix exists for — so keying off it would have
+        // made this fix inert on its own target, which is the failure mode it
+        // is fixing. Both are accepted so direct callers that pass only
+        // expectedVersion keep working.
+        const callerWantsGuard = !options.skipVersionCheck
+            && (options.requireVersionGuard === true
+                || options.expectedVersion !== undefined);
+        const rowHasVersion = doc.__v !== undefined;
+        const versionlessButGuarded = callerWantsGuard && !rowHasVersion;
+
         // T0-6: Optimistic locking - check version and increment
-        if (!options.skipVersionCheck && doc.__v !== undefined) {
-            const expectedVersion = doc.__v;
+        if (!options.skipVersionCheck && (rowHasVersion || versionlessButGuarded)) {
+            // A versionless row is treated as version 0 and backfilled.
+            const expectedVersion = rowHasVersion ? doc.__v : 0;
             updateData.__v = expectedVersion + 1;
 
-            // If caller provided an expected version, verify it matches
-            if (options.expectedVersion !== undefined && options.expectedVersion !== expectedVersion) {
+            // If caller provided an expected version, verify it matches.
+            //
+            // On a versionless row the caller's `expectedVersion` is itself
+            // `undefined` (guardedMerge read it off the row), so comparing it
+            // to the synthesised 0 would raise a spurious conflict on the very
+            // write that backfills the version. That first write is permitted;
+            // the comparison applies from the second write onward, once the
+            // row actually carries a version to disagree about.
+            if (rowHasVersion
+                && options.expectedVersion !== undefined
+                && options.expectedVersion !== expectedVersion) {
                 const error = new Error('Version conflict: document was modified by another request');
                 error.code = 'VERSION_CONFLICT';
                 error.expectedVersion = options.expectedVersion;
@@ -604,8 +663,16 @@ class ZeroDBModel {
             }
         }
 
-        // Track if we need post-write verification
-        const needsVersionVerify = !options.skipVersionCheck && doc.__v !== undefined;
+        // Track if we need post-write verification.
+        //
+        // Issue #1550: a guarded write on a versionless row is included, so it
+        // gets #1264's write-identity token and the strict read-after-write
+        // check. That token is what actually discriminates concurrent writers
+        // (the version counter alone cannot — both compute the same N+1), so
+        // extending it here is what makes the backfilling write detectable
+        // rather than merely numbered.
+        const needsVersionVerify = !options.skipVersionCheck
+            && (rowHasVersion || versionlessButGuarded);
         const expectedNewVersion = needsVersionVerify ? updateData.__v : null;
 
         // Issue #1264: the read-after-write check below compared the stored
@@ -632,7 +699,14 @@ class ZeroDBModel {
         // caller keeps the previous behaviour exactly, so this does not turn
         // latent races elsewhere in the codebase into new runtime errors — it
         // makes the guarantee real for the callers that asked for it.
-        const wantsStrictCheck = needsVersionVerify && options.expectedVersion !== undefined;
+        // Issue #1550: `options.expectedVersion !== undefined` is the opt-in
+        // signal, and on a versionless row it is undefined even though the
+        // caller DID opt in (guardedMerge read it off the row). So the
+        // versionless-but-guarded case is admitted explicitly, or the write
+        // that backfills the version would skip the token and the strict check
+        // — leaving the first guarded write on every legacy row unverified.
+        const wantsStrictCheck = needsVersionVerify
+            && (options.expectedVersion !== undefined || versionlessButGuarded);
         const writeToken = wantsStrictCheck
             ? `${Date.now().toString(36)}-${uuidv4()}`
             : null;
