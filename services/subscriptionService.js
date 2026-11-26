@@ -12,6 +12,41 @@
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #921: fetch a subscription and enforce tenancy, in ONE place.
+ *
+ * THE GUARD LIVES HERE, NOT ONLY IN THE CONTROLLER. #973 was correctly
+ * reopened after a controller-only guard, and #1060 reports the same gap in
+ * three more files: a controller check is not a boundary, because any other
+ * caller reaches the service directly. That matters especially here —
+ * routes/v1/subscriptionRoutes.js is currently UNMOUNTED, so the controller is
+ * not the only plausible future caller; a billing job or webhook handler is at
+ * least as likely, and would walk straight past a controller-only check.
+ *
+ * Takes `companyId` rather than a `req`, so the service keeps no opinion about
+ * HTTP. `null`/`undefined` means a deliberate platform-wide access, which only
+ * resolveTargetCompanyId grants (platform roles). An absent companyId is
+ * therefore NOT the same as "no scope": the controller refuses a scopeless
+ * company-scoped caller before reaching here, so this is not the #1033
+ * everything-matches hole.
+ *
+ * @param {string} id - subscriptionId. databaseAdapter's businessIdField map
+ *   resolves `Subscription` -> `subscriptionId`, so a `SUB-*` business id
+ *   works and there is no row_id mismatch to handle here (verified, rather
+ *   than assumed — that mismatch is #964/#1200's recurring bug).
+ * @param {string|null} companyId - caller's company, or null for platform
+ * @returns {Object|null} the subscription, or null when absent OR not theirs —
+ *   deliberately indistinguishable, so a cross-company id cannot be told apart
+ *   from a nonexistent one (#1037's anti-enumeration reasoning; `SUB-` + 8 hex
+ *   is guessable).
+ */
+const findOwnedSubscription = async (id, companyId) => {
+  const subscription = await databaseAdapter.findById('Subscription', id);
+  if (!subscription) return null;
+  if (!companyId) return subscription;
+  return subscription.companyId === companyId ? subscription : null;
+};
+
 class SubscriptionService {
   /**
    * Create a new subscription
@@ -72,8 +107,10 @@ class SubscriptionService {
    * @param {Object} updateData - Update data
    * @returns {Object} Updated subscription
    */
-  static async updateSubscription(id, updateData) {
-    const subscription = await databaseAdapter.findById('Subscription', id);
+  static async updateSubscription(id, updateData, options = {}) {
+    // Issue #921: was findById by :id alone — any admin could modify any
+    // tenant's subscription (quantity, i.e. seat count, hence billing).
+    const subscription = await findOwnedSubscription(id, options.companyId);
     if (!subscription) {
       throw new Error('Subscription not found');
     }
@@ -140,7 +177,9 @@ class SubscriptionService {
   static async cancelSubscription(id, options = {}) {
     const { immediate = false, reason } = options;
 
-    const subscription = await databaseAdapter.findById('Subscription', id);
+    // Issue #921: cancelling another tenant's subscription is the headline
+    // case — it terminates a paying customer's access.
+    const subscription = await findOwnedSubscription(id, options.companyId);
     if (!subscription) {
       throw new Error('Subscription not found');
     }
@@ -189,7 +228,8 @@ class SubscriptionService {
   static async pauseSubscription(id, options = {}) {
     const { resumeDate } = options;
 
-    const subscription = await databaseAdapter.findById('Subscription', id);
+    // Issue #921.
+    const subscription = await findOwnedSubscription(id, options.companyId);
     if (!subscription) {
       throw new Error('Subscription not found');
     }
@@ -227,8 +267,9 @@ class SubscriptionService {
    * @param {string} id - Subscription ID
    * @returns {Object} Resumed subscription
    */
-  static async resumeSubscription(id) {
-    const subscription = await databaseAdapter.findById('Subscription', id);
+  static async resumeSubscription(id, options = {}) {
+    // Issue #921.
+    const subscription = await findOwnedSubscription(id, options.companyId);
     if (!subscription) {
       throw new Error('Subscription not found');
     }
@@ -266,8 +307,10 @@ class SubscriptionService {
    * @param {string} id - Subscription ID
    * @returns {Object} Reactivated subscription
    */
-  static async reactivateSubscription(id) {
-    const subscription = await databaseAdapter.findById('Subscription', id);
+  static async reactivateSubscription(id, options = {}) {
+    // Issue #921: reactivation RESUMES BILLING on a cancelled subscription,
+    // so unscoped it could re-bill a customer who had deliberately left.
+    const subscription = await findOwnedSubscription(id, options.companyId);
     if (!subscription) {
       throw new Error('Subscription not found');
     }
@@ -416,8 +459,9 @@ class SubscriptionService {
    * @param {string} id - Subscription ID
    * @returns {Object} Renewed subscription
    */
-  static async processRenewal(id) {
-    const subscription = await databaseAdapter.findById('Subscription', id);
+  static async processRenewal(id, options = {}) {
+    // Issue #921: renewal charges the subscription's company.
+    const subscription = await findOwnedSubscription(id, options.companyId);
     if (!subscription) {
       throw new Error('Subscription not found');
     }
@@ -536,8 +580,10 @@ class SubscriptionService {
    * @param {string} id - Subscription ID
    * @returns {Object} Subscription
    */
-  static async getSubscriptionById(id) {
-    return await databaseAdapter.findById('Subscription', id);
+  static async getSubscriptionById(id, options = {}) {
+    // Issue #921: returns null for a cross-company id, indistinguishable from
+    // a nonexistent one, so the controller's 404 conceals existence.
+    return await findOwnedSubscription(id, options.companyId);
   }
 
   /**

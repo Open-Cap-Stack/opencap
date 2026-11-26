@@ -30,10 +30,30 @@ jest.mock('../../../services/subscriptionService', () => ({
 }));
 
 // Mock request and response objects
-const mockRequest = (body = {}, params = {}, query = {}) => ({
+//
+// Issue #921: this had NO `req.user` at all — a shape that cannot occur behind
+// authenticateToken, and whose absence is precisely why these handlers reaching
+// SubscriptionService by `:id` alone went unnoticed. Every assertion below
+// passed because nothing consulted the caller's identity, which was the bug.
+//
+// The caller is now a `super_admin`, so the fixtures keep their existing
+// meaning: they pass a companyId in the body/query and expect it honoured,
+// which is correct for a platform role and wrong for a company-scoped one. The
+// company-scoped half of that distinction is asserted in
+// tests/security/subscriptionCompanyScope.test.js rather than retrofitted onto
+// these, which were written to test the controller's plumbing rather than its
+// authorization.
+const mockRequest = (body = {}, params = {}, query = {}, user = undefined) => ({
   body,
   params,
-  query
+  query,
+  user: user || {
+    _id: 'u1',
+    userId: 'u1',
+    id: 'u1',
+    role: 'super_admin',
+    companyId: 'COMPANY-001'
+  }
 });
 
 const mockResponse = () => {
