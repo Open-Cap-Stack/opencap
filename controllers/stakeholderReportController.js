@@ -11,7 +11,7 @@
  */
 
 const stakeholderReportService = require('../services/stakeholderReportService');
-const { resolveTargetCompanyId, assertCompanyOwnership, isCompanyScopeSatisfied } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, assertCompanyOwnership, isPlatformRole } = require('../middleware/companyScope');
 
 /**
  * Resolve the company these report endpoints may act for (issue #930).
@@ -76,7 +76,15 @@ exports.getStakeholderReports = async (req, res) => {
 
     // Asks the shared helper rather than keeping a local role list, so the
     // #1007/#1008 admin decision propagates here with no second edit (#984).
-    const isAdminTier = isCompanyScopeSatisfied({ companyId: ' __scope_probe__' }, req.user);
+    // It did: d29647d narrowed the platform tier centrally and this line needed
+    // no change.
+    //
+    // Was a probe resource stamped with an impossible companyId, which worked
+    // but was a workaround for the absence of a direct predicate. isPlatformRole
+    // (added by #1007) asks the question directly and normalises case — roles
+    // come from a DB record, not a validated enum, so a stored 'SUPER_ADMIN'
+    // must not be denied platform scope.
+    const isAdminTier = isPlatformRole(req.user?.role);
     if (!callerCompanyId && !isAdminTier) {
       return res.status(200).json({ success: true, data: [] });
     }

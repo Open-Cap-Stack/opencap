@@ -392,13 +392,18 @@ describe('kycController.reviewVerification passes and refuses scope (#1047)', ()
 
   beforeEach(() => jest.clearAllMocks());
 
-  // `admin` is included deliberately. #1007/#1008 decided it is company-scoped,
-  // and resolveReviewerCompanyId asks isCompanyScopeSatisfied rather than
-  // re-testing the role here — so when that decision lands in the shared
-  // middleware it propagates to this controller with no second edit, and this
-  // test is what will catch it if the expectation needs updating. Today the
-  // shared helper still exempts admin, so admin is asserted as platform-tier.
-  it.each(['founder', 'manager', 'accountant', 'service_provider'])(
+  // `admin` is included deliberately, and the comment here previously CLAIMED
+  // it was while the array omitted it — the exact prose/code mismatch #984
+  // warns about, in my own test. Corrected, and worth stating rather than
+  // quietly fixing: an assertion that a comment says exists and does not is
+  // worse than no assertion, because it reads as covered.
+  //
+  // #1007/#1008 has now landed (d29647d), confining `admin` to its own
+  // company; only super_admin crosses. `resolveReviewerCompanyId` asks
+  // `isCompanyScopeSatisfied` rather than re-testing the role, so that
+  // narrowing reached this controller with NO edit to the production code —
+  // these expectations are the only thing that moved.
+  it.each(['admin', 'founder', 'manager', 'accountant', 'service_provider'])(
     'pins a %s to their own company',
     async (role) => {
       await controller.reviewVerification(req(role, OWN), makeRes());
@@ -407,8 +412,32 @@ describe('kycController.reviewVerification passes and refuses scope (#1047)', ()
     }
   );
 
+  it("refuses an admin with no company of their own, post-#1007", async () => {
+    // The taxDocumentController/SPV.js trap the other agent hit: narrowing a
+    // role out of the platform tier removes the path it was relying on. An
+    // admin that previously passed null (platform-wide) must now be REFUSED
+    // when it has no company, not fall through to a comparison against
+    // undefined, which the service would read as "platform reviewer".
+    const res = makeRes();
+    await controller.reviewVerification(req('admin', null), res);
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(svc.approveVerification).not.toHaveBeenCalled();
+  });
+
   it.each(['super_admin', 'superadmin'])('passes null for a platform reviewer %s', async (role) => {
     await controller.reviewVerification(req(role, null), makeRes());
+
+    expect(svc.approveVerification).toHaveBeenCalledWith('VER-1', 'u', undefined, null);
+  });
+
+  it('treats an upper-case SUPER_ADMIN as platform tier', async () => {
+    // Roles come from a DB record, not a validated enum. The shared helper's
+    // membership test was case-SENSITIVE until #1007 added isPlatformRole, so
+    // a stored 'SUPER_ADMIN' would have been denied platform scope — a
+    // privilege REMOVAL rather than an escalation, which is why it would have
+    // shown up as a confusing support ticket rather than a breach.
+    await controller.reviewVerification(req('SUPER_ADMIN', null), makeRes());
 
     expect(svc.approveVerification).toHaveBeenCalledWith('VER-1', 'u', undefined, null);
   });
@@ -429,9 +458,17 @@ describe('kycController.reviewVerification passes and refuses scope (#1047)', ()
     expect(fnStart).toBeGreaterThan(-1);
     const fnBody = src.slice(fnStart, src.indexOf('\n}', fnStart));
 
-    expect(fnBody).toContain('isCompanyScopeSatisfied');
-    // No local role literals inside the resolver.
-    expect(fnBody).not.toMatch(/'admin'|"admin"|super_admin/);
+    // Either shared predicate satisfies the delegation requirement. The point
+    // is that the decision is NOT made here, not which helper is used —
+    // pinning one name made this test fail when I switched from the
+    // isCompanyScopeSatisfied probe to isPlatformRole, which was a strict
+    // improvement. A structural test should constrain the property it cares
+    // about and nothing more, or it taxes exactly the refactors it should allow.
+    expect(fnBody).toMatch(/isPlatformRole|isCompanyScopeSatisfied/);
+
+    // The property that actually matters: no local role literals in here, so a
+    // central narrowing cannot be silently bypassed.
+    expect(fnBody).not.toMatch(/'admin'|"admin"|super_admin|superadmin/);
   });
 
   it('refuses a company-side caller with no company rather than passing undefined', async () => {
