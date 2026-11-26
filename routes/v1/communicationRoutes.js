@@ -1,12 +1,89 @@
+/**
+ * Communication Routes - v1
+ *
+ * Issue #1043: every route in this file was gated by hasRole alone, with NO
+ * company-ownership check of any kind — and the Communication model carried no
+ * tenancy field at all, so there was nothing to check against. Any
+ * founder/manager/service_provider could list every communication on the
+ * platform (`Communication.find({})`, no filter whatsoever), read any thread or
+ * any user's messages by id, and update or DELETE any message.
+ *
+ * WHY THE FIX IS HERE AND NOT IN controllers/Communication.js
+ *
+ * This issue was closed twice against a fix applied to
+ * controllers/Communication.js. That file is dead code: nothing live requires
+ * it — verified again, `grep -rn "controllers/Communication"` across app.js,
+ * routes, services, controllers, middleware and models returns nothing, and
+ * only its own unit test references it. The handlers that actually serve
+ * /api/v1/communications are defined INLINE below, so the fix belongs here.
+ * That file-identity mismatch is what the issue was reopened for, twice.
+ */
+
 const express = require('express');
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const Communication = require('../../models/Communication');
+const {
+  resolveTargetCompanyId,
+  isCompanyScopeSatisfied,
+  isPlatformRole
+} = require('../../middleware/companyScope');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 
 // Apply authentication middleware to all routes
 router.use(authenticateToken);
+
+/**
+ * Issue #1043: resolve a communication by its business id and authorize it
+ * against the caller's company.
+ *
+ * Answers 404 rather than 403 on a foreign record, so communicationIds cannot
+ * be enumerated — existence is itself a disclosure here, since these records
+ * hold message bodies and the ids are a short predictable shape (`COM-` plus 8
+ * hex characters).
+ *
+ * Delegates the decision to isCompanyScopeSatisfied rather than comparing a
+ * field name, so it inherits the #970 alias list, the #970
+ * deny-on-undeterminable-tenancy rule — which is what covers rows written
+ * before companyId existed on this model — and #1007's case-normalised
+ * platform-role check.
+ *
+ * @returns {Promise<Object|null>} the record, or null once a response was sent
+ */
+const resolveOwnedCommunication = async (req, res, id) => {
+  const communication = await Communication.findOne({ communicationId: id });
+
+  if (!communication) {
+    res.status(404).json({ message: 'Communication not found' });
+    return null;
+  }
+
+  if (!isCompanyScopeSatisfied(communication, req.user)) {
+    res.status(404).json({ message: 'Communication not found' });
+    return null;
+  }
+
+  return communication;
+};
+
+/**
+ * Issue #1043: keep only the rows belonging to the caller's company.
+ *
+ * Used by the three collection reads (list / by-thread / by-user). A platform
+ * role sees everything; everyone else sees exact matches only, and never an
+ * untenanted legacy row.
+ *
+ * Compared in JS rather than pushed into the query because #979 found ZeroDB
+ * read filters substring-match instead of matching exactly, so a company id
+ * that is a substring of another tenant's could survive a store-side filter.
+ * Here the comparison is exact and verifiable.
+ */
+const scopeToCompany = (rows, req) => {
+  const list = Array.isArray(rows) ? rows : [];
+  if (isPlatformRole(req.user?.role)) return list;
+  return list.filter((row) => isCompanyScopeSatisfied(row, req.user));
+};
 
 // POST /api/communications - Create a new communication
 router.post('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), async (req, res) => {
@@ -18,9 +95,22 @@ router.post('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service
       return res.status(400).json({ message: 'Invalid communication data: missing required fields' });
     }
 
+    // Issue #1043: stamp the tenancy at creation time, resolved SERVER-side
+    // from the JWT. Without this the record had no company at all, which is
+    // why no read path could be scoped. resolveTargetCompanyId honours a
+    // client-supplied override only for a platform role, so a founder cannot
+    // file a message into another tenant.
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+    if (!resolvedCompanyId) {
+      // Validation above runs first, so a malformed body still answers 400
+      // rather than being reported as an authorization failure.
+      return res.status(403).json({ message: 'Access denied: no company scope' });
+    }
+
     // Use ZeroDB create method instead of Mongoose constructor
     const savedCommunication = await Communication.create({
       communicationId,
+      companyId: resolvedCompanyId,
       MessageType,
       Sender,
       Recipient,
@@ -49,15 +139,37 @@ router.post('/thread', hasRole(['super_admin', 'admin', 'founder', 'manager', 's
       return res.status(400).json({ message: 'Invalid communication data: missing required fields' });
     }
 
+    // Issue #1043: tenancy resolved server-side, as in POST / above.
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+    if (!resolvedCompanyId) {
+      return res.status(403).json({ message: 'Access denied: no company scope' });
+    }
+
     // Generate a unique communication ID
     const communicationId = `COM-${uuidv4().substring(0, 8)}`;
 
     // Create a new thread ID if not provided
     const threadId = ThreadId || `THREAD-${uuidv4().substring(0, 8)}`;
 
+    // Issue #1043: a caller-supplied ThreadId names an EXISTING conversation,
+    // so appending to it is a write into that conversation. Without this check
+    // a founder could post a message into another company's thread, where it
+    // would then be read back by that thread's legitimate participants — an
+    // injection, not merely a mis-filed row. A thread the caller's company has
+    // no messages in is refused; a brand-new threadId (nothing stored under it
+    // yet) is allowed, since that starts a conversation rather than joining one.
+    if (ThreadId) {
+      const existing = await Communication.findByThread(ThreadId);
+      const existingRows = Array.isArray(existing) ? existing : [];
+      if (existingRows.length > 0 && scopeToCompany(existingRows, req).length === 0) {
+        return res.status(404).json({ message: 'Thread not found' });
+      }
+    }
+
     // Use ZeroDB create method instead of Mongoose constructor
     const savedCommunication = await Communication.create({
       communicationId,
+      companyId: resolvedCompanyId,
       MessageType,
       Sender,
       Recipient,
@@ -79,9 +191,11 @@ router.post('/thread', hasRole(['super_admin', 'admin', 'founder', 'manager', 's
 // GET /api/communications - Get all communications
 router.get('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), async (req, res) => {
   try {
-    const communications = await Communication.find({});
+    // Issue #1043: this was `Communication.find({})` — no filter of ANY kind,
+    // returning every communication on the platform to any allowed role.
+    const communications = scopeToCompany(await Communication.find({}), req);
     // Return 200 with empty array for consistent REST API behavior
-    res.status(200).json({ communications: communications || [] });
+    res.status(200).json({ communications });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }
@@ -91,10 +205,12 @@ router.get('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_
 router.get('/thread/:threadId', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), async (req, res) => {
   try {
     const threadId = req.params.threadId;
-    const messages = await Communication.findByThread(threadId);
+    // Issue #1043: any role could read any conversation by naming its
+    // threadId. Scoped to the caller's own company.
+    const messages = scopeToCompany(await Communication.findByThread(threadId), req);
 
     // Return 200 with empty array for consistent REST API behavior
-    res.status(200).json({ messages: messages || [] });
+    res.status(200).json({ messages });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }
@@ -118,10 +234,13 @@ router.get('/user/:userId', hasRole(['super_admin', 'admin', 'founder', 'manager
       }
     });
 
-    const messages = Array.from(messageMap.values());
+    // Issue #1043: `:userId` names SOMEONE ELSE, so there was no implicit
+    // scope here — any role could read any user's sent and received messages
+    // at any company by naming their id. Scoped to the caller's company.
+    const messages = scopeToCompany(Array.from(messageMap.values()), req);
 
     // Return 200 with empty array for consistent REST API behavior
-    res.status(200).json({ messages: messages || [] });
+    res.status(200).json({ messages });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }
@@ -130,10 +249,10 @@ router.get('/user/:userId', hasRole(['super_admin', 'admin', 'founder', 'manager
 // GET /api/communications/:id - Get communication by ID
 router.get('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), async (req, res) => {
   try {
-    const communication = await Communication.findOne({ communicationId: req.params.id });
-    if (!communication) {
-      return res.status(404).json({ message: 'Communication not found' });
-    }
+    // Issue #1043: resolve and authorize before returning the message body.
+    const communication = await resolveOwnedCommunication(req, res, req.params.id);
+    if (!communication) return undefined;
+
     res.status(200).json(communication);
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
@@ -149,7 +268,16 @@ router.put('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'servi
       return res.status(400).json({ message: 'At least one field (MessageType, Content, Recipient) is required for update' });
     }
 
-    // Build safe update payload with only allowed fields
+    // Issue #1043: authorize BEFORE writing. This handler updated any
+    // company's message by id.
+    if (!(await resolveOwnedCommunication(req, res, req.params.id))) return undefined;
+
+    // Build safe update payload with only allowed fields.
+    //
+    // Issue #1043: this allowlist is also what prevents the record-reassignment
+    // shape (#1199/#1207/#1208) — `companyId` is deliberately absent, so no
+    // caller can move a message into another company and thereby make a later
+    // ownership check pass. Keep it out if this list is ever extended.
     const allowedFields = ['MessageType', 'Content', 'Recipient', 'Timestamp', 'ThreadId'];
     const updateData = {};
     for (const field of allowedFields) {
@@ -181,6 +309,11 @@ router.put('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'servi
 // DELETE /api/communications/:id - Delete communication by ID
 router.delete('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), async (req, res) => {
   try {
+    // Issue #1043: authorize BEFORE destroying. This handler deleted any
+    // company's message by id — the most damaging of the seven gaps, since a
+    // deleted communication record is not recoverable through this API.
+    if (!(await resolveOwnedCommunication(req, res, req.params.id))) return undefined;
+
     const communication = await Communication.findOneAndDelete({ communicationId: req.params.id });
 
     if (!communication) {

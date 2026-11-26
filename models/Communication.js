@@ -13,6 +13,14 @@ const MESSAGE_TYPES = ['email', 'SMS', 'notification'];
 
 const communicationSchema = {
     communicationId: { type: 'string', required: true, unique: true },
+    // Issue #1043: this model had NO tenancy field at all, so there was
+    // literally nothing a company check could compare against — which is why
+    // every route in routes/v1/communicationRoutes.js read, updated and
+    // deleted every tenant's messages. Declared optional rather than required
+    // because rows written before this change carry no companyId and must not
+    // begin failing validation on update; the routes instead refuse an
+    // untenanted row to non-platform callers (#970).
+    companyId: { type: 'string', required: false },
     MessageType: {
         type: 'string',
         required: true,
