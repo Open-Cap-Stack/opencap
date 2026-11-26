@@ -55,8 +55,17 @@ const convertibleNoteSchema = {
 
     // Conversion terms
     valuationCap: { type: 'number', min: 0 }, // Maximum valuation for conversion
-    discount: { type: 'number', default: 0, min: 0, max: 100 }, // Discount percentage
-    discountRate: { type: 'number', min: 0, max: 1 }, // Decimal form (e.g., 0.20 for 20%)
+    // Issue #1401: `discount` (PERCENT) is the canonical discount field.
+    // Chosen over the decimal twin because `interestRate` in this same model is
+    // already percent (`max: 100`, and `/ 100` in calculateAccruedInterest), and
+    // an inconsistency inside one model is how this defect started.
+    discount: { type: 'number', default: 0, min: 0, max: 100 }, // Discount percentage — CANONICAL
+    // DEPRECATED (#1401). Still read, and still accepted on create so callers
+    // written against it keep working, but `create` normalises it onto
+    // `discount` and refuses a value that disagrees. Do not add new writers.
+    // Kept rather than deleted: removing a field a caller may still send would
+    // fail silently, whereas normalising it converges the data.
+    discountRate: { type: 'number', min: 0, max: 1 }, // Decimal form (e.g., 0.20 for 20%) — DEPRECATED
     conversionFloor: { type: 'number', min: 0 }, // Minimum price per share
     qualifiedFinancingThreshold: { type: 'number', min: 0 }, // Min raise to trigger conversion
 
@@ -134,6 +143,108 @@ const ConvertibleNote = {
     MAX_DISCOUNT_PERCENT: 99.99,
 
     /**
+     * Issue #1401: validate the discount terms on a write.
+     *
+     * The model declares two fields for one economic term in DIFFERENT units —
+     * `discount` (percent) and the deprecated `discountRate` (decimal). The
+     * delivery mechanism for #1375's negative conversion price was not random
+     * corruption: `20` is exactly how the percent field expresses 20%, so
+     * writing it into the decimal field is the obvious mistake, and it becomes
+     * a 2000% discount.
+     *
+     * Three refusals, all at the write boundary:
+     *
+     *  1. `discountRate` outside [0, 1]. Almost always a percent written to the
+     *     decimal field, so the message says so and names the two correct
+     *     spellings rather than just reporting a range.
+     *  2. `discount` outside [0, 100].
+     *  3. The two fields DISAGREEING. Either may legitimately be set — a caller
+     *     mid-migration may send both — but they cannot assert different
+     *     discounts. Equivalent values are accepted (0.20 and 20).
+     *
+     * Deliberately NOT a clamp. #1375 clamps at READ time and that stays, for
+     * rows already stored: refusing to price an existing note would turn a bad
+     * write into an unreadable record. But at write time the caller is present
+     * and the value is still correctable, so silently accepting a reinterpreted
+     * figure is the worse option — an unauditable note that looks right.
+     *
+     * Tolerance on the agreement check is 1e-9, not exact equality:
+     * `0.07 * 100` is 7.000000000000001 in IEEE-754, and refusing a 7% discount
+     * expressed both ways would be a bug introduced by the validator itself.
+     *
+     * @param {Object} data - the incoming note payload
+     * @throws {Error} when the discount terms are unusable or contradictory
+     */
+    _assertDiscountTerms(data) {
+        const hasPercent = data?.discount !== undefined && data.discount !== null;
+        const hasRate = data?.discountRate !== undefined && data.discountRate !== null;
+
+        if (hasRate) {
+            const rate = Number(data.discountRate);
+            if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
+                throw new Error(
+                    `Invalid discountRate ${JSON.stringify(data.discountRate)}: it is the DECIMAL `
+                    + `form and must be between 0 and 1 (0.20 means 20%). A percentage belongs in `
+                    + `the canonical \`discount\` field instead — for 20%, send either `
+                    + `discount: 20 or discountRate: 0.2. Prefer \`discount\`; discountRate is deprecated.`
+                );
+            }
+        }
+
+        if (hasPercent) {
+            const pct = Number(data.discount);
+            if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+                throw new Error(
+                    `Invalid discount ${JSON.stringify(data.discount)}: it is a PERCENTAGE and must `
+                    + `be between 0 and 100 (20 means 20%).`
+                );
+            }
+        }
+
+        // Both present and non-equivalent: refuse rather than pick a winner.
+        if (hasPercent && hasRate) {
+            const pct = Number(data.discount);
+            const fromRate = Number(data.discountRate) * 100;
+            // An explicit 0 percent alongside a non-zero rate is a real
+            // disagreement, not a "field unset" — the schema's default makes
+            // "was discount set?" otherwise unanswerable (#1375 case 4).
+            if (Math.abs(pct - fromRate) > 1e-9) {
+                throw new Error(
+                    `discount and discountRate disagree: discount ${pct}% vs discountRate `
+                    + `${data.discountRate} (= ${fromRate}%). They describe the same term in `
+                    + `different units, so both cannot be set to different values. Send only `
+                    + `\`discount\` (percent) — discountRate is deprecated.`
+                );
+            }
+        }
+    },
+
+    /**
+     * Issue #1401: converge a validated payload onto the canonical field.
+     *
+     * A row created through this model always carries a usable `discount`, so
+     * every reader can use one field and the deprecated twin retires by
+     * attrition rather than by a migration nobody can safely run. Called only
+     * after _assertDiscountTerms, so the value is known in range and, if both
+     * fields are present, known equivalent.
+     *
+     * `discountRate` is left on the row as written rather than deleted: a
+     * caller that sent it may read it back, and dropping a field a caller
+     * supplied is a silent surprise.
+     *
+     * @param {Object} data - the validated note payload (mutated in place)
+     */
+    _normaliseDiscountTerms(data) {
+        const hasPercent = data?.discount !== undefined && data.discount !== null
+            && Number(data.discount) !== 0;
+        const hasRate = data?.discountRate !== undefined && data.discountRate !== null;
+
+        if (!hasPercent && hasRate) {
+            data.discount = Number(data.discountRate) * 100;
+        }
+    },
+
+    /**
      * Create a new convertible note with defaults and validation
      * @param {Object} data - Note data
      * @returns {Object} Created note
@@ -152,6 +263,22 @@ const ConvertibleNote = {
         if (!data.purchaseDate) {
             throw new Error('Purchase date is required');
         }
+
+        // Issue #1401: reject a unit-confused or self-contradicting discount at
+        // the WRITE boundary, where it is attributable to a caller and fixable.
+        //
+        // #1375 made a bad stored value harmless at READ time by clamping it,
+        // which was right for rows that already exist but means a note written
+        // with `discountRate: 20` (meaning 20%, the natural mistake, since 20
+        // is exactly how the sibling `discount` field expresses it) converts at
+        // ~99.99% off instead of 20% off. Visibly wrong rather than negative,
+        // but still wrong, and by then nobody knows who wrote it.
+        //
+        // Checked here rather than in the schema because schema min/max in this
+        // codebase are documentation only — #1189: enforcement is opt-in and
+        // this model has not opted in. Asserting the range in a comment is what
+        // let the out-of-range value through in the first place.
+        ConvertibleNote._assertDiscountTerms(data);
 
         // Validate enums
         if (data.noteType && !NOTE_TYPES.includes(data.noteType)) {
@@ -203,6 +330,13 @@ const ConvertibleNote = {
             tags: [],
             ...data
         };
+
+        // Issue #1401: converge onto the canonical percent field AFTER the
+        // defaults merge. Before it, the hard-coded `discount: 0` above has not
+        // yet been applied, so "percent unset" and "percent explicitly zero"
+        // are still distinguishable — the distinction #1375 case 4 needed and
+        // that this block destroys for every subsequent reader.
+        ConvertibleNote._normaliseDiscountTerms(dataWithDefaults);
 
         // For SAFEs, ensure no interest
         if (dataWithDefaults.noteType === 'safe') {

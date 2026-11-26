@@ -365,31 +365,39 @@ describe('Issue #1263 — ConvertibleNote.convert concurrency', () => {
    * unauditable. The unit-confusion question stays open; only the nonsense
    * output is closed.
    */
-  it('an out-of-range discountRate is clamped, not turned into a negative price (#1375)', async () => {
-    const note = await ConvertibleNote.create(baseNote({
+  it('an out-of-range discountRate is now REFUSED at write time (#1401)', async () => {
+    // UPDATED for #1401, following this block's own standing instruction to
+    // assert better behaviour rather than delete the case.
+    //
+    // #1375 clamped the OUTPUT so the value could no longer produce a negative
+    // price. #1401 settled the cause: `discount` (percent) is canonical, and a
+    // `discountRate` outside [0, 1] is refused by `create` — at the boundary,
+    // where it is attributable to a caller and still correctable, instead of
+    // being clamped to ~99.99% off and stored as a plausible-looking note.
+    await expect(ConvertibleNote.create(baseNote({
       valuationCap: null,
       discountRate: 20 // percentage form, which this field does NOT take
-    }));
+    }))).rejects.toThrow(/discountRate/i);
+  });
 
-    await ConvertibleNote.convert(note.noteId, {
-      pricePerShare: 10.0,
-      preMoneyValuation: 50000000,
-      roundId: 'round_badunit',
-      shareClassId: 'class_badunit'
-    });
+  it('still CLAMPS rather than throws for a row already stored (#1375)', async () => {
+    // The read-time backstop is unchanged and still matters: #1401 guards the
+    // write boundary, but a row that predates it must stay priceable. Refusing
+    // to price an existing note would turn a bad write into an unreadable
+    // record, which is worse than a visibly-steep price.
+    //
+    // Driven through calculateConversionPrice directly, bypassing create, which
+    // is exactly the "row already in the table" case.
+    const { conversionPrice } = ConvertibleNote.calculateConversionPrice(
+      { discountRate: 20, principalAmount: 500000 },
+      10.0,
+      null
+    );
 
-    const stored = store.raw((r) => r.noteId === note.noteId);
-
-    // The invariant that matters: a share price is finite and positive, and a
-    // conversion ADDS shares to the cap table rather than removing them.
-    expect(stored.conversionPricePerShare).toBeGreaterThan(0);
-    expect(Number.isFinite(stored.conversionPricePerShare)).toBe(true);
-    expect(stored.sharesConverted).toBeGreaterThan(0);
-    expect(Number.isFinite(stored.sharesConverted)).toBe(true);
-
-    // Clamped to the ceiling rather than reinterpreted as 20%: at a correctly
-    // inferred 20% the price would be 8.0, so asserting it is far below that
-    // proves the magnitude was NOT silently inferred.
-    expect(stored.conversionPricePerShare).toBeLessThan(1.0);
+    expect(conversionPrice).toBeGreaterThan(0);
+    expect(Number.isFinite(conversionPrice)).toBe(true);
+    // Clamped, NOT reinterpreted as 20% — at an inferred 20% the price would be
+    // 8.0, so a price far below that proves the magnitude was not guessed.
+    expect(conversionPrice).toBeLessThan(1.0);
   });
 });
