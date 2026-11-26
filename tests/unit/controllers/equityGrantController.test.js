@@ -24,9 +24,21 @@ jest.mock('../../../services/documentTemplateService', () => ({
   generateDocument: jest.fn().mockResolvedValue({ content: 'Generated content', htmlContent: '<p>Generated content</p>' })
 }));
 
+// Issue #1261: exerciseGrant no longer writes the ledger itself — it delegates
+// to EquityGrant.recordExercise, which owns the ceiling check, the price (always
+// the grant's own strikePrice, never the caller's), the append-merge of
+// exerciseHistory and the retry/verify loop. The model is therefore the right
+// boundary to stub in a controller unit test; the real concurrency behaviour is
+// covered against the actual read-then-PUT store in
+// tests/security/exerciseLedgerLostUpdate.test.js.
+jest.mock('../../../models/EquityGrant', () => ({
+  recordExercise: jest.fn()
+}));
+
 const httpMocks = require('node-mocks-http');
 const equityGrantController = require('../../../controllers/equityGrantController');
 const databaseAdapter = require('../../../services/databaseAdapter');
+const EquityGrant = require('../../../models/EquityGrant');
 const documentTemplateService = require('../../../services/documentTemplateService');
 
 describe('EquityGrant Controller', () => {
@@ -511,6 +523,7 @@ describe('EquityGrant Controller', () => {
         companyId: 'COMP-001',
         grantId: 'GRANT-001',
         numberOfShares: 10000,
+        strikePrice: 1.25,
         exercisedShares: 0,
         status: 'active'
       };
@@ -520,13 +533,131 @@ describe('EquityGrant Controller', () => {
         exercisedShares: 2500
       };
 
-      databaseAdapter.findById.mockResolvedValue(mockGrant);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedGrant);
+      // First read authorizes the grant; the read after the ledger write
+      // answers the client with the grant as it now stands.
+      databaseAdapter.findById
+        .mockResolvedValueOnce(mockGrant)
+        .mockResolvedValueOnce(mockUpdatedGrant);
+      EquityGrant.recordExercise.mockResolvedValue({ acknowledged: true, modifiedCount: 1, matchedCount: 1 });
 
       await equityGrantController.exerciseGrant(req, res);
 
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData()).exercisedShares).toBe(2500);
+    });
+
+    it('writes the ledger through the shared model helper, not locally (#1261)', async () => {
+      req.params = { id: 'grant123' };
+      req.body = { sharesToExercise: 2500, paymentMethod: 'wire', notes: 'partial' };
+
+      const mockGrant = {
+        _id: 'grant123',
+        companyId: 'COMP-001',
+        grantId: 'GRANT-001',
+        numberOfShares: 10000,
+        strikePrice: 1.25,
+        exercisedShares: 0,
+        exerciseHistory: [{ sharesExercised: 100 }],
+        status: 'active'
+      };
+
+      databaseAdapter.findById.mockResolvedValue(mockGrant);
+      EquityGrant.recordExercise.mockResolvedValue({ acknowledged: true, modifiedCount: 1, matchedCount: 1 });
+
+      await equityGrantController.exerciseGrant(req, res);
+
+      // The handler must delegate rather than carry a second read-validate-write
+      // against exercisedShares/exerciseHistory — that duplication was both the
+      // race and the reason #1234's price fix missed this path.
+      expect(EquityGrant.recordExercise).toHaveBeenCalledWith('GRANT-001', expect.objectContaining({
+        sharesExercised: 2500,
+        paymentMethod: 'wire',
+        notes: 'partial'
+      }));
+
+      // And it must not write those fields itself any more.
+      const ledgerWrites = databaseAdapter.findByIdAndUpdate.mock.calls.filter(([, , update]) =>
+        update && ('exercisedShares' in update || 'exerciseHistory' in update)
+      );
+      expect(ledgerWrites).toHaveLength(0);
+    });
+
+    it('never forwards a caller-supplied exercisePrice to the ledger (#1234/#1261)', async () => {
+      // This path used to do `exercisePrice || grant.strikePrice`, PREFERRING
+      // the caller's figure — #1234 fixed only the model helper. The body value
+      // must now be ignored entirely, not merely deprioritised.
+      req.params = { id: 'grant123' };
+      req.body = { sharesToExercise: 1000, exercisePrice: 0.01 };
+
+      const mockGrant = {
+        _id: 'grant123',
+        companyId: 'COMP-001',
+        grantId: 'GRANT-001',
+        numberOfShares: 10000,
+        strikePrice: 10.00,
+        exercisedShares: 0,
+        status: 'active'
+      };
+
+      databaseAdapter.findById.mockResolvedValue(mockGrant);
+      EquityGrant.recordExercise.mockResolvedValue({ acknowledged: true, modifiedCount: 1, matchedCount: 1 });
+
+      await equityGrantController.exerciseGrant(req, res);
+
+      const [, passed] = EquityGrant.recordExercise.mock.calls[0];
+      expect(passed).not.toHaveProperty('exercisePrice');
+      expect(passed).not.toHaveProperty('totalCost');
+      expect(JSON.stringify(passed)).not.toContain('0.01');
+    });
+
+    it('returns 409 when a contended exercise loses its retries (#1261)', async () => {
+      req.params = { id: 'grant123' };
+      req.body = { sharesToExercise: 1000 };
+
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'grant123',
+        companyId: 'COMP-001',
+        grantId: 'GRANT-001',
+        numberOfShares: 10000,
+        strikePrice: 1.25,
+        exercisedShares: 0,
+        status: 'active'
+      });
+
+      const conflict = new Error('grant was modified concurrently');
+      conflict.code = 'VERSION_CONFLICT';
+      EquityGrant.recordExercise.mockRejectedValue(conflict);
+
+      await equityGrantController.exerciseGrant(req, res);
+
+      expect(res.statusCode).toBe(409);
+      expect(JSON.parse(res._getData()).code).toBe('VERSION_CONFLICT');
+    });
+
+    it('surfaces the model ceiling check as a 400, not a 500 (#1261)', async () => {
+      // The authoritative overshoot refusal now comes from recordExercise,
+      // evaluated against the state as re-read at write time.
+      req.params = { id: 'grant123' };
+      req.body = { sharesToExercise: 500 };
+
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'grant123',
+        companyId: 'COMP-001',
+        grantId: 'GRANT-001',
+        numberOfShares: 10000,
+        strikePrice: 1.25,
+        exercisedShares: 0,
+        status: 'active'
+      });
+
+      EquityGrant.recordExercise.mockRejectedValue(
+        new Error('Cannot exercise more shares than available')
+      );
+
+      await equityGrantController.exerciseGrant(req, res);
+
+      expect(res.statusCode).toBe(400);
+      expect(JSON.parse(res._getData()).error).toMatch(/more shares than available/);
     });
 
     it('should return 400 when exercising more shares than available', async () => {

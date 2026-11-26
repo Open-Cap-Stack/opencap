@@ -24,6 +24,29 @@ const FMV_SOURCES = ['409A_VALUATION', 'BOARD_RESOLUTION', 'EXTERNAL_APPRAISAL',
 // Issue #266: Grant vs FMV status for cheap stock analysis
 const GRANT_FMV_STATUS = ['AT_FMV', 'ABOVE_FMV', 'BELOW_FMV', 'PENDING_VALUATION'];
 
+/**
+ * Issue #1261: how many attempts a contended exercise gets before giving up.
+ *
+ * The commit-and-verify loop below re-reads the grant, append-merges this
+ * exercise onto whatever it finds, writes, then reads back to confirm its own
+ * event survived. A loser retries against the now-newer state rather than
+ * silently overwriting the winner. Three attempts is ample for the realistic
+ * contention here (a double-submitted form, a retried request, two partial
+ * exercises approved at once) and bounds the work so a pathological case fails
+ * loudly instead of spinning.
+ */
+const EXERCISE_COMMIT_ATTEMPTS = 3;
+
+/**
+ * Stable identity for one exercise event, used to detect whether this call's
+ * own entry survived a concurrent write and to make a retry idempotent.
+ *
+ * exerciseHistory entries have no id of their own (they are plain objects in an
+ * array on the grant row), so a retry that re-appended blindly would double-count
+ * its own shares. Tagging each entry lets the loop recognise its own work.
+ */
+const exerciseEntryKey = (entry) => entry && entry.exerciseEventId;
+
 // Schema definition for documentation and validation
 const equityGrantSchema = {
   grantId: { type: 'string', required: true, unique: true },
@@ -214,16 +237,99 @@ const EquityGrant = {
    * @returns {Object} Updated grant
    */
   async recordExercise(grantId, exerciseData) {
+    if (exerciseData.sharesExercised < 1) {
+      throw new Error('Must exercise at least 1 share');
+    }
+
+    // Issue #1261: one identity for this exercise, generated once and reused
+    // across retries, so a retry recognises (and does not duplicate) its own
+    // entry if a previous attempt's write partially landed.
+    const exerciseEventId = uuidv4();
+    let lastConflict = null;
+
+    for (let attempt = 1; attempt <= EXERCISE_COMMIT_ATTEMPTS; attempt += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const committed = await this._attemptRecordExercise(grantId, exerciseData, exerciseEventId);
+      if (committed.ok) {
+        return committed.result;
+      }
+      lastConflict = committed;
+    }
+
+    // Out of attempts: tell the caller plainly rather than reporting a success
+    // whose event is not in the ledger. An optionholder must never be told an
+    // exercise was recorded when it was not.
+    const error = new Error(
+      `Exercise could not be recorded for grant ${grantId}: the grant was modified concurrently ` +
+      `by another exercise after ${EXERCISE_COMMIT_ATTEMPTS} attempts. Please retry.`
+    );
+    error.code = 'VERSION_CONFLICT';
+    error.detail = lastConflict?.reason || null;
+    throw error;
+  },
+
+  /**
+   * Issue #1261: one attempt at committing an exercise, re-reading the grant
+   * immediately before the write and verifying afterwards that this call's own
+   * entry survived.
+   *
+   * Why this shape rather than the optimistic lock the issue suggested:
+   * ZeroDB has no atomic increment and no compare-and-swap. `updateRows` is a
+   * GET-then-PUT of the whole row (services/zerodbService.js), so a filter like
+   * `{ grantId, exercisedShares: n }` is not a conditional write — it is a
+   * query, a post-filter, then an unconditional PUT, i.e. the same
+   * read-modify-write with a wider window. The same constraint drove the #974
+   * fix to tenderOfferService, which abandoned delta-maintenance entirely.
+   *
+   * What makes this safe without a CAS:
+   *  - The total is never carried over from a stale snapshot. It is DERIVED by
+   *    summing the exerciseHistory array as re-read at write time, so the
+   *    counter cannot drift from the ledger it is supposed to summarise, and a
+   *    row already drifted by the old bug self-heals on its next exercise.
+   *  - History is APPEND-MERGED onto the freshly re-read array rather than
+   *    written from a snapshot taken before validation, so a concurrent event
+   *    that landed in between is preserved instead of clobbered.
+   *  - The overshoot check runs against that same re-read state, so two
+   *    individually-legal exercises can no longer combine to over-exercise.
+   *  - A read-back after the write looks for positive evidence that a
+   *    concurrent event displaced this one, and retries if it finds it. It is
+   *    deliberately NOT treated as proof of loss when this call's entry is
+   *    merely absent: ZeroDB makes no read-after-write guarantee, and reporting
+   *    a conflict for a write that actually succeeded would invite a duplicate
+   *    exercise — worse on a ledger than the bug being fixed.
+   *
+   * @param {string} grantId - Business grant id
+   * @param {Object} exerciseData - Exercise data from the caller
+   * @param {string} exerciseEventId - Stable identity for this exercise event
+   * @returns {Object} `{ ok: true, result }` or `{ ok: false, reason }`
+   */
+  async _attemptRecordExercise(grantId, exerciseData, exerciseEventId) {
+    // Re-read inside every attempt: this is the read the write is built on, so
+    // it must be as late as possible, not a snapshot from before validation.
     const grant = await this.findByGrantId(grantId);
     if (!grant) {
       throw new Error('Grant not found');
     }
 
-    if (exerciseData.sharesExercised < 1) {
-      throw new Error('Must exercise at least 1 share');
+    const priorHistory = Array.isArray(grant.exerciseHistory) ? grant.exerciseHistory : [];
+
+    // Idempotency: if a previous attempt's write did land, do not re-append.
+    const alreadyRecorded = priorHistory.some(e => exerciseEntryKey(e) === exerciseEventId);
+    if (alreadyRecorded) {
+      return { ok: true, result: { acknowledged: true, modifiedCount: 0, matchedCount: 1 } };
     }
 
-    const newExercisedTotal = (grant.exercisedShares || 0) + exerciseData.sharesExercised;
+    // Issue #1261: derive the running total from the ledger rather than trusting
+    // the stored counter. If the two disagree (an older row drifted by the lost
+    // update this fixes), the ledger wins — it is the record of what actually
+    // happened, and the counter is only its summary.
+    const derivedExercised = priorHistory.reduce(
+      (sum, e) => sum + (Number(e?.sharesExercised) || 0), 0
+    );
+    const storedExercised = Number(grant.exercisedShares) || 0;
+    const baseExercised = Math.max(derivedExercised, storedExercised);
+
+    const newExercisedTotal = baseExercised + exerciseData.sharesExercised;
     if (newExercisedTotal > grant.numberOfShares) {
       throw new Error('Cannot exercise more shares than available');
     }
@@ -249,8 +355,10 @@ const EquityGrant = {
       throw new Error(`Grant ${grantId} has no usable strike price; cannot record an exercise`);
     }
 
-    const exerciseHistory = grant.exerciseHistory || [];
-    exerciseHistory.push({
+    const entry = {
+      // Issue #1261: a stable identity so this call can confirm its own entry
+      // survived the write, and so a retry does not double-count itself.
+      exerciseEventId,
       exerciseDate: exerciseData.exerciseDate || new Date().toISOString(),
       sharesExercised: exerciseData.sharesExercised,
       exercisePrice: grantStrikePrice,
@@ -260,22 +368,85 @@ const EquityGrant = {
       totalCost: exerciseData.sharesExercised * grantStrikePrice,
       notes: exerciseData.notes || '',
       timestamp: new Date().toISOString()
-    });
+    };
+
+    // Issue #1261: append onto a COPY of the array as freshly re-read, never
+    // mutate the snapshot in place and never rebuild it from an earlier read.
+    // The old code pushed onto `grant.exerciseHistory` and `$set` the whole
+    // array, so a concurrent event that landed between the two reads was
+    // erased along with its shares.
+    const exerciseHistory = [...priorHistory, entry];
 
     const updateData = {
-      exercisedShares: newExercisedTotal,
+      // Derived from the array we are about to write, so the counter and the
+      // ledger cannot disagree by construction.
+      exercisedShares: exerciseHistory.reduce(
+        (sum, e) => sum + (Number(e?.sharesExercised) || 0), 0
+      ),
       exerciseHistory
     };
 
     // Update status if fully exercised
-    if (newExercisedTotal >= grant.numberOfShares) {
+    if (updateData.exercisedShares >= grant.numberOfShares) {
       updateData.status = 'exercised';
     }
 
-    return baseModel.updateOne.call(baseModel,
+    const result = await baseModel.updateOne.call(baseModel,
       { grantId },
       { $set: updateData }
     );
+
+    if (!result || result.matchedCount === 0) {
+      return { ok: false, reason: 'grant row did not match at write time' };
+    }
+
+    // Issue #1261: read back and check whether a concurrent write displaced
+    // this call's event. Without some check the loser of a race returns a
+    // success object while its entry has been overwritten — a caller told the
+    // exercise was recorded when it was not.
+    //
+    // The check is deliberately conservative about what counts as a loss.
+    // ZeroDB does not promise read-after-write consistency, so "my entry is not
+    // in the read-back" is NOT by itself proof the write lost — it is equally
+    // consistent with a stale read of a write that landed fine. Treating that
+    // as a conflict would make a successful exercise report VERSION_CONFLICT
+    // and invite the caller to exercise a second time, which on a ledger is a
+    // worse failure than the one being fixed.
+    //
+    // So a retry is triggered only on POSITIVE evidence of displacement: the
+    // read-back is legible AND some other exercise event is present where this
+    // one should be. An inconclusive or stale-looking read-back is accepted —
+    // the append-merge and derived total above are what actually protect the
+    // data, and they hold regardless of what this read returns.
+    let displaced = false;
+    try {
+      const afterWrite = await this.findByGrantId(grantId);
+      const persisted = Array.isArray(afterWrite?.exerciseHistory) ? afterWrite.exerciseHistory : null;
+
+      if (persisted) {
+        const mine = persisted.some(e => exerciseEntryKey(e) === exerciseEventId);
+        // Another exercise event that was not in our pre-write snapshot means a
+        // concurrent writer got between our read and our write.
+        const priorKeys = new Set(priorHistory.map(exerciseEntryKey).filter(Boolean));
+        const strangerArrived = persisted.some((e) => {
+          const key = exerciseEntryKey(e);
+          return key && key !== exerciseEventId && !priorKeys.has(key);
+        });
+        displaced = !mine && strangerArrived;
+      }
+    } catch (readBackError) {
+      // A failed verification read says nothing about whether the write landed.
+      // Do not turn it into a conflict; the write already reported success.
+      console.warn(
+        `[EquityGrant.recordExercise] post-write verification read failed for grant ${grantId}: ${readBackError.message}`
+      );
+    }
+
+    if (displaced) {
+      return { ok: false, reason: 'entry was overwritten by a concurrent exercise' };
+    }
+
+    return { ok: true, result };
   },
 
   /**

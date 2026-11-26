@@ -6,6 +6,9 @@
  */
 
 const databaseAdapter = require('../services/databaseAdapter');
+// Issue #1261: exerciseGrant delegates the ledger write to the model's
+// recordExercise rather than carrying a second copy of the same rules.
+const EquityGrant = require('../models/EquityGrant');
 const equityGrantService = require('../services/equityGrantService');
 const documentTemplateService = require('../services/documentTemplateService');
 const { assertCompanyOwnership, assertUserOwnership, resolveTargetCompanyId, stripTenancyFields } = require('../middleware/companyScope');
@@ -363,11 +366,40 @@ exports.updateGrantStatus = async (req, res) => {
 
 /**
  * Exercise shares from a grant
- * T1-3: Added version-based optimistic locking and exercisedShares <= grantedShares invariant
+ *
+ * Issue #1261: this handler's header used to claim "Added version-based
+ * optimistic locking and exercisedShares <= grantedShares invariant". The
+ * invariant was real; the locking was not — no version field was read, compared
+ * or written anywhere in the function, and the write filter was a bare id with
+ * no conditional clause. A reviewer trusting that comment would not go looking
+ * for the race it claimed was already closed, which is precisely the
+ * "comment asserts a protection the code doesn't implement" trap #1002/#984
+ * warn about. The claim is deleted rather than reworded.
+ *
+ * The body used to be a SECOND, independent read-validate-write against the
+ * same exercisedShares/exerciseHistory fields as EquityGrant.recordExercise:
+ * its own overshoot check against a stale read, its own rebuild of the whole
+ * history array, its own price derivation. Two consequences:
+ *
+ *  - The same lost-update race as the model helper: two concurrent exercises
+ *    both passed the ceiling check, and the second `$set` of the whole history
+ *    array erased the first event from the permanent ledger.
+ *  - #1234's exercisePrice fix landed in the model helper only, so THIS path
+ *    still did `exercisePrice || grant.strikePrice` — preferring the CALLER's
+ *    price over the grant's own, writing a client-chosen figure into the ledger
+ *    that Form 3921 and cost basis are built from. A second entry point to a
+ *    rule is how the fix for that rule gets missed.
+ *
+ * Both are fixed the same way: delegate to the one shared helper instead of
+ * re-deriving the rules here. recordExercise owns the ceiling check, the price
+ * (always the grant's strikePrice, never the caller's), the append-merge of
+ * history, the derived total, and the retry/verify loop. `exercisePrice` is no
+ * longer read from the body at all, so a caller cannot influence it even by
+ * sending it.
  */
 exports.exerciseGrant = async (req, res) => {
   try {
-    const { sharesToExercise, exercisePrice, paymentMethod, notes } = req.body;
+    const { sharesToExercise, paymentMethod, notes } = req.body;
 
     if (!sharesToExercise || sharesToExercise <= 0) {
       return res.status(400).json({ error: 'sharesToExercise must be a positive number' });
@@ -377,22 +409,10 @@ exports.exerciseGrant = async (req, res) => {
     // this is a cap-table mutation on whoever's grant the id resolves to.
     const owned = await resolveOwnedGrant(req, res);
     if (!owned) return undefined;
-    const { grant, resolvedId } = owned;
+    const { grant } = owned;
 
-    // T1-3: Enforce exercisedShares <= grantedShares invariant
-    const currentExercised = grant.exercisedShares || 0;
-    const grantedShares = grant.numberOfShares || 0;
-    const newExercisedShares = currentExercised + sharesToExercise;
-
-    if (newExercisedShares > grantedShares) {
-      return res.status(400).json({
-        error: `Cannot exercise ${sharesToExercise} shares. Only ${grantedShares - currentExercised} shares available for exercise.`,
-        available: grantedShares - currentExercised,
-        requested: sharesToExercise
-      });
-    }
-
-    // Validate exercise
+    // Vesting/window/status rules stay here: they are about whether THIS
+    // caller may exercise now, not about how the ledger is written.
     const validation = equityGrantService.validateExercise(
       grant,
       sharesToExercise,
@@ -406,61 +426,38 @@ exports.exerciseGrant = async (req, res) => {
       });
     }
 
-    // Create exercise record
-    const exerciseRecord = {
-      exerciseDate: new Date(),
+    // Issue #1261: the single write path. recordExercise re-reads the grant
+    // immediately before writing, append-merges onto the freshly-read history,
+    // derives exercisedShares from that array, verifies its own entry survived,
+    // and retries a lost race rather than reporting a success that is not in
+    // the ledger. It keys on the grant's business id, which is what the row
+    // carries — resolveOwnedGrant above has already authorized this grant.
+    await EquityGrant.recordExercise(grant.grantId, {
       sharesExercised: sharesToExercise,
-      exercisePrice: exercisePrice || grant.strikePrice,
-      paymentMethod: paymentMethod || 'cash',
-      totalCost: sharesToExercise * (exercisePrice || grant.strikePrice),
-      notes
-    };
+      paymentMethod,
+      notes,
+      exerciseDate: new Date().toISOString()
+    });
 
-    // Determine new status
-    let newStatus = grant.status;
-    if (newExercisedShares >= grantedShares) {
-      newStatus = 'exercised';
-    }
-
-    // ZeroDB: Use read-modify-write pattern with version check
-    const currentHistory = grant.exerciseHistory || [];
-    const updatedHistory = [...currentHistory, exerciseRecord];
-
-    // Issue #913 follow-up (correctness, not security): the read above goes
-    // through `resolveOwnedGrant`, which resolves a `GRANT-` prefixed id into a
-    // row key. This write still passed the RAW `req.params.id`, so for a
-    // grantId the two disagree — the read authorized and loaded the correct
-    // grant, then the write targeted an id that is not a row key.
-    //
-    // The failure is silent in the worst way: findByIdAndUpdate returns null,
-    // nothing in this handler checks it, and the response is 200 with a `null`
-    // body while `exercisedShares` and `exerciseHistory` never move. An
-    // optionholder is told their exercise succeeded and the ledger disagrees.
-    //
-    // #1307 added the resolved id to the helper's return and used it for the
-    // read; this is the matching write.
-    const updatedGrant = await databaseAdapter.findByIdAndUpdate(
-      'EquityGrant',
-      resolvedId,
-      {
-        exercisedShares: newExercisedShares,
-        exerciseHistory: updatedHistory,
-        status: newStatus
-      },
-      { new: true }
-    );
-
-    // Issue #913 follow-up: the write result was never inspected, which is what
-    // let the id mismatch above pass as a success. Even with the id fixed, a
-    // write that returns nothing must not be reported as a completed exercise —
-    // the caller would record an exercise that did not happen.
+    // Answer with the grant as it now stands. recordExercise returns ZeroDB's
+    // modified-count object rather than the row (the #961/#969 shape), so a
+    // re-read is required to avoid handing the client a count object as a grant.
+    const updatedGrant = await databaseAdapter.findById('EquityGrant', owned.resolvedId);
     if (!updatedGrant) {
       return res.status(500).json({ error: 'Exercise could not be recorded' });
     }
 
     res.status(200).json(updatedGrant);
   } catch (error) {
-    // T1-3: Handle version conflict from optimistic locking
+    // Issue #1261: recordExercise's own ceiling check, evaluated against the
+    // state as re-read at write time. This is the authoritative refusal — the
+    // handler no longer pre-checks against a stale snapshot — so it must reach
+    // the caller as a 400, not a 500.
+    if (/more shares than available/.test(error.message || '')) {
+      return res.status(400).json({ error: error.message });
+    }
+
+    // A contended exercise that lost its retries. 409 so the client can retry.
     if (error.code === 'VERSION_CONFLICT') {
       return res.status(409).json({
         error: 'Concurrent modification detected. Please retry the exercise.',
