@@ -82,6 +82,40 @@ function addTable(doc, headers, rows) {
 
 function fmt$(n) { return n != null ? `$${Number(n).toLocaleString()}` : '—'; }
 function fmtPct(n) { return n != null ? `${Number(n).toFixed(1)}%` : '—'; }
+
+/**
+ * Issue #1518: render a liquidation preference as the MULTIPLE it is.
+ *
+ * The cap-table row previously passed this field through fmt$, so a standard
+ * 1x preference printed as "$1" under a column headed "Liq. Preference" — in a
+ * document that goes to an auditor.
+ *
+ * The field is a multiple, not a dollar amount. models/ShareClass.js:271 is
+ * the authoritative computation and only type-checks one way:
+ *     preferenceAmount = pricePerShare * liquidationPreference * totalShares
+ * Multiplying by invested capital means the value is a multiplier.
+ * Corroborated by `default: 1` in FundraisingModel, by
+ * PreferredTerms.liquidationPreferenceMultiple, and by the OCF export naming
+ * it `liquidation_preference_multiple`.
+ *
+ * 0 is rendered as "0x", NOT as an em dash: zero is how common stock appears
+ * in this column and must stay distinguishable from "not recorded". An absent
+ * value gets the dash, and an unparseable one does too rather than printing
+ * "NaNx", which is worse than an honest blank in an auditor-facing table.
+ *
+ * Accepts strings, because every numeric field read back from this platform's
+ * share_classes table arrives as one (live rows carry issuedShares: "500000").
+ *
+ * Trailing zeros are dropped so 1 renders "1x" rather than "1.0x", while 1.5
+ * keeps its precision — fractional preferences are real terms and truncating
+ * them would misstate a deal.
+ */
+function fmtMultiple(n) {
+  if (n === null || n === undefined || n === '') return '—';
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '—';
+  return `${v}x`;
+}
 function fmtDate(d) { return d ? new Date(d).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) : '—'; }
 
 // ─── Cover Letter Page ────────────────────────────────────────────────────────
@@ -349,7 +383,8 @@ async function generatePDF(valuationId, capTableData = {}) {
         sc.name || sc.className || '—',
         sc.authorizedShares != null ? Number(sc.authorizedShares).toLocaleString() : '—',
         sc.issuedShares != null ? Number(sc.issuedShares).toLocaleString() : '—',
-        sc.liquidationPreference != null ? fmt$(sc.liquidationPreference) : '—',
+        // Issue #1518: a multiple, not a dollar amount — see fmtMultiple.
+        fmtMultiple(sc.liquidationPreference),
         sc.participationRights || '—'
       ]);
       if (totalGrantedOptions > 0) {
@@ -588,4 +623,6 @@ async function generatePDF(valuationId, capTableData = {}) {
   });
 }
 
-module.exports = { generatePDF };
+// fmtMultiple is exported for test: a suite that reimplements the formatter
+// proves nothing about the shipped one (the #1480 mock trap).
+module.exports = { generatePDF, fmtMultiple };
