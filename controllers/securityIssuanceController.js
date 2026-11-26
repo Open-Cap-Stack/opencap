@@ -54,6 +54,43 @@ const unwrapRows = (rawResult) => {
   );
 };
 
+/**
+ * Resolve a URL id to the real ZeroDB row_id of a security issuance.
+ *
+ * ZeroDB rows carry only `row_id` — these records have no top-level `id`
+ * field at all (they also carry `issuanceId`, a separate human-readable
+ * business id). Passing `{ id }` straight to updateRows/deleteRows therefore
+ * matched nothing and errored (issue #829), even though queryTable happens to
+ * resolve `{ id }` for reads, which is what made the read path look healthy.
+ *
+ * Looks the record up by each id-shaped field in turn and returns its
+ * `row_id`. Returns null when nothing matches, so callers 404 rather than
+ * proceeding with an undefined key — an undefined filter value is treated as
+ * "match every row" downstream (issue #818).
+ *
+ * @param {string} id - the id from the request URL
+ * @returns {Promise<{row_id: string, record: object}|null>}
+ */
+const resolveIssuanceRowId = async (id) => {
+  if (!id) return null;
+
+  for (const field of ['row_id', 'id', 'issuanceId']) {
+    let rows;
+    try {
+      rows = unwrapRows(await zerodbService.queryTable(TABLE_NAME, { filter: { [field]: id } }));
+    } catch (e) {
+      // A field this table doesn't support is not fatal — try the next one.
+      continue;
+    }
+    const record = rows && rows[0];
+    if (record && record.row_id) {
+      return { row_id: record.row_id, record };
+    }
+  }
+
+  return null;
+};
+
 // Fields the client is actually expected to supply. issuanceId and companyId
 // are derived server-side (see createSecurityIssuance) rather than required
 // from the caller, and pricePerShare defaults to 0 since the real production
@@ -310,14 +347,27 @@ const updateSecurityIssuanceById = async (req, res) => {
     // Update timestamp
     updateData.updatedAt = new Date().toISOString();
 
+    // Resolve the URL id to a real row_id before writing. Filtering on `{ id }`
+    // matched nothing here, because these rows have no top-level `id` (#829).
+    const resolved = await resolveIssuanceRowId(id);
+    if (!resolved) {
+      return res.status(404).json({
+        success: false,
+        error: 'Security issuance not found'
+      });
+    }
+
     // ZeroDB: Use direct update without MongoDB $set operator
     const result = await zerodbService.updateRows(
       TABLE_NAME,
-      { id },
+      { row_id: resolved.row_id },
       updateData
     );
 
-    if (!result || result.modifiedCount === 0) {
+    // zerodbService returns snake_case counts (modified_count); the camelCase
+    // check alone was always undefined, so a successful write still 404'd.
+    const modified = result?.modified_count ?? result?.modifiedCount;
+    if (!result || modified === 0) {
       return res.status(404).json({
         success: false,
         error: 'Security issuance not found'
@@ -346,9 +396,23 @@ const deleteSecurityIssuanceById = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const result = await zerodbService.deleteRows(TABLE_NAME, { id });
+    // Resolve the URL id to a real row_id before deleting. Filtering on
+    // `{ id }` matched nothing here, because these rows have no top-level
+    // `id` (#829), and deleteRows' fast path keys specifically on row_id.
+    const resolved = await resolveIssuanceRowId(id);
+    if (!resolved) {
+      return res.status(404).json({
+        success: false,
+        error: 'Security issuance not found'
+      });
+    }
 
-    if (!result || result.deletedCount === 0) {
+    const result = await zerodbService.deleteRows(TABLE_NAME, { row_id: resolved.row_id });
+
+    // zerodbService returns snake_case counts (deleted_count); the camelCase
+    // check alone was always undefined, so a successful delete still 404'd.
+    const deleted = result?.deleted_count ?? result?.deletedCount;
+    if (!result || deleted === 0) {
       return res.status(404).json({
         success: false,
         error: 'Security issuance not found'

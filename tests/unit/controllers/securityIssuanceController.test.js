@@ -389,8 +389,13 @@ describe('SecurityIssuance Controller', () => {
         complianceNotes: 'Transfer completed'
       };
 
+      // The URL id must first be resolved to a real row_id — these rows have
+      // no top-level `id` field at all (#829).
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: issuanceId, row_data: { issuanceId: 'ISS-001' } }]
+      });
       zerodbService.updateRows.mockResolvedValue({
-        modifiedCount: 1,
+        modified_count: 1,
         rows: [mockUpdatedIssuance]
       });
 
@@ -398,7 +403,7 @@ describe('SecurityIssuance Controller', () => {
 
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'security_issuances',
-        { id: issuanceId },
+        { row_id: issuanceId },
         expect.objectContaining({
           status: 'transferred',
           complianceNotes: 'Transfer completed'
@@ -446,6 +451,9 @@ describe('SecurityIssuance Controller', () => {
       mockReq.params.id = 'zerodb-id-123';
       mockReq.body = { status: 'transferred' };
 
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'zerodb-id-123', row_data: { issuanceId: 'ISS-001' } }]
+      });
       zerodbService.updateRows.mockRejectedValue(new Error('ZeroDB update error'));
 
       await securityIssuanceController.updateSecurityIssuanceById(mockReq, mockRes);
@@ -463,15 +471,18 @@ describe('SecurityIssuance Controller', () => {
       const issuanceId = 'zerodb-id-123';
       mockReq.params.id = issuanceId;
 
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: issuanceId, row_data: { issuanceId: 'ISS-001' } }]
+      });
       zerodbService.deleteRows.mockResolvedValue({
-        deletedCount: 1
+        deleted_count: 1
       });
 
       await securityIssuanceController.deleteSecurityIssuanceById(mockReq, mockRes);
 
       expect(zerodbService.deleteRows).toHaveBeenCalledWith(
         'security_issuances',
-        { id: issuanceId }
+        { row_id: issuanceId }
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -499,6 +510,9 @@ describe('SecurityIssuance Controller', () => {
     it('should return 500 when ZeroDB delete fails', async () => {
       mockReq.params.id = 'zerodb-id-123';
 
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'zerodb-id-123', row_data: { issuanceId: 'ISS-001' } }]
+      });
       zerodbService.deleteRows.mockRejectedValue(new Error('ZeroDB delete error'));
 
       await securityIssuanceController.deleteSecurityIssuanceById(mockReq, mockRes);
@@ -867,6 +881,128 @@ describe('SecurityIssuance Controller', () => {
         success: false,
         error: 'id parameter is required'
       });
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #829 — update and delete both 500'd on a real, valid security
+// ---------------------------------------------------------------------------
+
+/**
+ * Two independent defects made PUT and DELETE /api/v1/securities/:id fail on a
+ * record that GET returned correctly:
+ *
+ * 1. Both handlers filtered on `{ id }`, but these ZeroDB rows have no
+ *    top-level `id` field — only `row_id` (and `issuanceId`, a separate
+ *    business id). queryTable happens to resolve `{ id }` for reads, which is
+ *    why the read path looked healthy while writes matched nothing.
+ * 2. zerodbService returns snake_case counts (`modified_count`,
+ *    `deleted_count`), but the handlers checked camelCase. Even with the right
+ *    row_id, a successful write read as `undefined` and returned 404.
+ */
+describe('SecurityIssuance id resolution and result counts (#829)', () => {
+  let req, res;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    req = { params: {}, body: {}, query: {} };
+    res = {
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn().mockReturnThis(),
+    };
+  });
+
+  const rowFor = (rowId, data = {}) => ({
+    data: [{ row_id: rowId, row_data: { issuanceId: 'ISS-0D50FD31', ...data } }],
+  });
+
+  describe('update', () => {
+    it('resolves a row_id-shaped URL id and writes by row_id, never by id', async () => {
+      req.params.id = '9ea7bf42-56ed-42eb-846c-b64f3a1903f5';
+      req.body = { notes: 'qa edit test' };
+      zerodbService.queryTable.mockResolvedValue(rowFor(req.params.id));
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
+
+      await securityIssuanceController.updateSecurityIssuanceById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      const filter = zerodbService.updateRows.mock.calls[0][1];
+      expect(filter).toEqual({ row_id: req.params.id });
+      expect(filter).not.toHaveProperty('id');
+    });
+
+    it('accepts a snake_case modified_count as success', async () => {
+      req.params.id = 'row-1';
+      req.body = { notes: 'x' };
+      zerodbService.queryTable.mockResolvedValue(rowFor('row-1'));
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
+
+      await securityIssuanceController.updateSecurityIssuanceById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('resolves a record addressable only by its issuanceId', async () => {
+      req.params.id = 'ISS-0D50FD31';
+      req.body = { notes: 'x' };
+      zerodbService.queryTable
+        .mockResolvedValueOnce({ data: [] })   // row_id: no match
+        .mockResolvedValueOnce({ data: [] })   // id: no match
+        .mockResolvedValueOnce(rowFor('real-row-99')); // issuanceId: match
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
+
+      await securityIssuanceController.updateSecurityIssuanceById(req, res);
+
+      expect(zerodbService.updateRows.mock.calls[0][1]).toEqual({ row_id: 'real-row-99' });
+    });
+
+    it('404s and never writes when the id resolves to nothing', async () => {
+      req.params.id = 'does-not-exist';
+      req.body = { notes: 'x' };
+      zerodbService.queryTable.mockResolvedValue({ data: [] });
+
+      await securityIssuanceController.updateSecurityIssuanceById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(404);
+      // Must never reach the write with an unresolved key — an undefined
+      // filter value is treated as "match every row" downstream (#818).
+      expect(zerodbService.updateRows).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('delete', () => {
+    it('resolves the URL id and deletes by row_id, never by id', async () => {
+      req.params.id = '9ea7bf42-56ed-42eb-846c-b64f3a1903f5';
+      zerodbService.queryTable.mockResolvedValue(rowFor(req.params.id));
+      zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
+
+      await securityIssuanceController.deleteSecurityIssuanceById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      const filter = zerodbService.deleteRows.mock.calls[0][1];
+      expect(filter).toEqual({ row_id: req.params.id });
+      expect(filter).not.toHaveProperty('id');
+    });
+
+    it('accepts a snake_case deleted_count as success', async () => {
+      req.params.id = 'row-1';
+      zerodbService.queryTable.mockResolvedValue(rowFor('row-1'));
+      zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
+
+      await securityIssuanceController.deleteSecurityIssuanceById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('404s and never deletes when the id resolves to nothing', async () => {
+      req.params.id = 'does-not-exist';
+      zerodbService.queryTable.mockResolvedValue({ data: [] });
+
+      await securityIssuanceController.deleteSecurityIssuanceById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(zerodbService.deleteRows).not.toHaveBeenCalled();
     });
   });
 });
