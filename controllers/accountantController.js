@@ -52,29 +52,81 @@ const FMV_REQUIRED_ERROR =
 
 // ─── Queue ────────────────────────────────────────────────────────────────────
 
+/**
+ * Issue #1217: roles this endpoint serves, kept in ONE place.
+ *
+ * The route gate (routes/v1/accountantRoutes.js:14) admits
+ * ['super_admin','admin','founder','accountant'], but this handler branched on
+ * only `accountant` and `admin` and 403'd everything else — so `super_admin`
+ * (the exact role in #1217's repro) and `founder` cleared the route and were
+ * then refused from inside. Two role lists for one endpoint, disagreeing, is
+ * the #1007/#1008 shape, and the symptom is a page that can never load for the
+ * role looking at it.
+ */
+const QUEUE_READ_ROLES = new Set(['super_admin', 'superadmin', 'admin', 'founder', 'accountant']);
+
 exports.getQueue = async (req, res) => {
   try {
     const { role, userId } = req.user;
     const { status } = req.query;
 
-    let filter = {};
-    if (role === 'accountant') {
-      // Accountants see their own items + unassigned
-      filter = status
-        ? { status }
-        : {};
-    } else if (role === 'admin') {
-      if (status) filter.status = status;
-    } else {
-      return res.status(403).json({ success: false, error: 'Accountant or admin role required' });
+    const normalizedRole = String(role || '').toLowerCase();
+    if (!QUEUE_READ_ROLES.has(normalizedRole)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Accountant, admin, founder or super_admin role required'
+      });
+    }
+
+    const filter = {};
+    if (status) filter.status = status;
+
+    // Issue #1217: COMPANY SCOPE. Both surviving branches built `{}` or
+    // `{ status }` with no company term, and AccountantQueue rows carry
+    // `companyId` — so an `admin` saw EVERY company's 409A review queue. Since
+    // #1007/#1008 `admin` is company-scoped, not platform-wide, that was a
+    // cross-tenant read, and the enrichment below attaches each valuation's
+    // `fairMarketValue` and `businessContext` to it. A 409A FMV is among the
+    // most commercially-sensitive numbers a startup has.
+    //
+    // THE ACCOUNTANT EXCEPTION IS DELIBERATE. An external accountant is
+    // engaged ACROSS companies, so their scope is ASSIGNMENT, not company —
+    // applied below via `assignedAccountantId`, as it already was. Scoping
+    // them by company would break the workflow this endpoint exists for, and
+    // they typically have no companyId of their own to scope by.
+    //
+    // Only `super_admin` crosses companies (#1007/#1008). Narrowing it would
+    // remove a legitimate platform capability, which is the mistake #1007
+    // itself warns about.
+    if (normalizedRole !== 'accountant' && !isPlatformRole(role)) {
+      const companyId = resolveTargetCompanyId(req);
+      // #970: a scope that cannot be established is DENIED, not treated as a
+      // wildcard. An unscoped admin returning the whole platform is the bug.
+      if (!companyId) {
+        // Same response SHAPE as the success path below ({ success, data,
+        // total }), so a client cannot tell "no scope" apart from "no items"
+        // by the keys it gets back — and so a frontend reading `data` does not
+        // silently see `undefined` and render a broken list.
+        return res.json({ success: true, data: [], total: 0 });
+      }
+      filter.companyId = companyId;
     }
 
     const queueItems = await AccountantQueue.find(filter, { sort: { queuedAt: -1 } });
 
+    // Issue #1217: the company term in the filter above is NOT the boundary.
+    // ZeroDB substring-matches JSON string fields on reads (#979), so a filter
+    // for 'ainative-studio' also returns 'ainative-studio-team' rows — both
+    // are live tenants here. The exact in-memory comparison is what enforces
+    // it.
+    const companyScoped = filter.companyId
+      ? (queueItems || []).filter(q => String(q?.companyId ?? '') === String(filter.companyId))
+      : (queueItems || []);
+
     // For accountants, filter to their items + unassigned
-    const filtered = role === 'accountant'
-      ? queueItems.filter(q => !q.assignedAccountantId || q.assignedAccountantId === userId)
-      : queueItems;
+    const filtered = normalizedRole === 'accountant'
+      ? companyScoped.filter(q => !q.assignedAccountantId || q.assignedAccountantId === userId)
+      : companyScoped;
 
     // Enrich with basic valuation info
     const enriched = await Promise.all(filtered.map(async (item) => {
