@@ -30,6 +30,58 @@ const crypto = require('crypto');
 const TABLE_NAME = 'documents';
 
 /**
+ * Issue #896: the query params `getDocuments` actually implements.
+ *
+ * THE BUG THIS GUARDS. The `/portfolio` page's "LP Documents" section — copy:
+ * "Subscription agreements, K-1s, and quarterly reports shared with you" —
+ * called `GET /api/v1/documents?type=investor`. `getDocuments` never read
+ * `req.query.type`, and there is no `type` field on the Document model to
+ * filter by (models/Document.js carries `category`), so the parameter was not a
+ * filter that broke — it was a filter that never existed. The handler returned
+ * the company's ENTIRE document library and the caller rendered it under that
+ * narrower, more sensitive-sounding header: #896's live capture shows founder
+ * vesting agreements, bylaws, board consents and a full cap-table summary
+ * presented as "documents shared with you".
+ *
+ * A SILENTLY-IGNORED FILTER IS THE DANGEROUS SHAPE, which is why this is an
+ * allowlist and not a special case for the string `type`. The caller believes
+ * it narrowed the result set, so it labels and displays the response as if it
+ * had. Dropping an unrecognised narrowing param converts "I asked for a
+ * subset" into "here is everything" with no error anywhere — and hard-coding a
+ * rejection of `type` alone would leave the next invented or misspelled filter
+ * (`documentType`, `kind`, `docType`) failing in precisely the same way.
+ *
+ * Deliberately NOT a fix for #896's other half. That issue also suggests adding
+ * `investor` to the `/documents` routes; that would not work and is not done
+ * here. This handler is company-scoped through `resolveTargetCompanyId`, and an
+ * LP is by definition at a different company from the SPV's sponsor — or, since
+ * #851, at no company at all — so an investor reaching it would get an empty
+ * list rather than their documents. The LP document path already exists and is
+ * the correct one: `GET /spv/:id/documents`, authorised by LP membership and
+ * narrowed to `LP_READABLE_CATEGORIES` (controllers/SPVDocument.js).
+ */
+const SUPPORTED_DOCUMENT_QUERY_PARAMS = new Set([
+    'search',
+    'category',
+    'tags',
+    'accessLevel',
+    'companyId',
+    'folderId',
+    'page',
+    'limit',
+    'sortBy',
+    'sortOrder',
+]);
+
+/**
+ * Params that are not filters and so cannot silently narrow anything: cache
+ * busters and similar client-appended noise. Tolerated rather than rejected —
+ * 400ing a real client over `?_=1730000000` would be a self-inflicted outage
+ * for no benefit, since ignoring them cannot mislead anyone about the result.
+ */
+const IGNORED_DOCUMENT_QUERY_PARAMS = new Set(['_', 't', '__cb', 'cb', 'ts', '_t']);
+
+/**
  * Helper to unwrap ZeroDB response data
  * ZeroDB returns { data: [{ row_data: {...}, row_id: ... }] }
  * This function extracts row_data and adds row_id as id/_id
@@ -245,6 +297,28 @@ exports.getDocuments = async (req, res) => {
             sortBy = 'uploadedAt',
             sortOrder = 'desc'
         } = req.query;
+
+        // Issue #896: refuse an unrecognised filter param BEFORE the read,
+        // rather than dropping it and answering with the unnarrowed library.
+        // See SUPPORTED_DOCUMENT_QUERY_PARAMS for why this is an allowlist.
+        const unsupported = Object.keys(req.query || {}).filter(
+            (key) => !SUPPORTED_DOCUMENT_QUERY_PARAMS.has(key)
+                && !IGNORED_DOCUMENT_QUERY_PARAMS.has(key)
+        );
+        if (unsupported.length > 0) {
+            return res.status(400).json({
+                success: false,
+                // Names the offending params AND the field that actually
+                // classifies a document — a 400 that does not say what to use
+                // instead just relocates the confusion. `?type=investor` was a
+                // reach for `category`.
+                message: `Unsupported query parameter(s): ${unsupported.join(', ')}. `
+                    + 'Documents are classified by `category`, not `type`. '
+                    + `Supported: ${[...SUPPORTED_DOCUMENT_QUERY_PARAMS].join(', ')}.`,
+                unsupportedParams: unsupported,
+                supportedParams: [...SUPPORTED_DOCUMENT_QUERY_PARAMS],
+            });
+        }
 
         // Build simple filter object (ZeroDB only supports basic equality)
         let filter = {};
