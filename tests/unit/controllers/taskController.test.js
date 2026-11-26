@@ -31,6 +31,11 @@ describe('TaskController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
+    // Issue #916/#950: these routes are authenticated and company-scoped, so
+    // a caller always arrives with a role and companyId in production. The
+    // shared fixture carried neither, which stopped reflecting reality once
+    // getAnalytics was scoped — it previously read every tenant's tasks.
+    req.user = { userId: 'test-user', role: 'admin', companyId: 'test-company' };
     res = httpMocks.createResponse();
   });
 

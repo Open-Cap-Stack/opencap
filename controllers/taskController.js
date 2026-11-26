@@ -169,8 +169,20 @@ exports.getAnalytics = async (req, res) => {
     // Build filter from query parameters
     const filter = {};
 
-    if (req.query.companyId) {
-      filter.companyId = req.query.companyId;
+    // Issue #916/#950: this applied companyId ONLY when the caller supplied it,
+    // with no user fallback at all — so omitting the param produced an
+    // unconstrained read of every tenant's tasks, and supplying another
+    // company's id read theirs. Worse than the `||` form swept in #950, and
+    // invisible to that pass because of the if/else spelling. Found by widening
+    // the override guard's pattern in this commit.
+    const companyId = resolveTargetCompanyId(req);
+    const isAdmin = ['admin', 'superadmin', 'super_admin']
+      .includes(String(req.user?.role || '').toLowerCase());
+    if (!companyId && !isAdmin) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+    if (companyId) {
+      filter.companyId = companyId;
     }
 
     if (req.query.assigneeId) {

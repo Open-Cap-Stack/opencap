@@ -259,7 +259,13 @@ describe('CustomReportController Tests', () => {
       reportAggregationService.executeReport = jest.fn().mockResolvedValue([]);
 
       await customReportController.previewReport(req, res, next);
-      expect(reportAggregationService.executeReport).toHaveBeenCalledWith(expect.objectContaining({ limit: 50 }), expect.any(Object));
+      // Issue #916: executeReport now takes the resolved companyId as a third
+      // argument, so the report is confined to the caller's tenant.
+      expect(reportAggregationService.executeReport).toHaveBeenCalledWith(
+        expect.objectContaining({ limit: 50 }),
+        expect.any(Object),
+        'company-001'
+      );
     });
 
     it('should return 400 for invalid configuration', async () => {

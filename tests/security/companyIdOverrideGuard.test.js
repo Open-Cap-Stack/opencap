@@ -62,9 +62,24 @@ const SCAN_DIRS = ['controllers', 'routes', 'services'];
  * The pattern: a companyId taken from the request, falling back to the user's
  * own. The fallback is what makes it look safe — it is not, because the
  * client-supplied value takes precedence.
+ *
+ * Two spellings, both real. The `||` form was the one swept in #950; the
+ * if/else form escaped that pass entirely and was found by hand in
+ * customReportController (#916), so both are matched now:
+ *
+ *     const companyId = req.query.companyId || req.user?.companyId;   // A
+ *
+ *     if (req.query.companyId) {                                      // B
+ *       query.companyId = req.query.companyId;
+ *     } else if (user.companyId) { ... }
+ *
+ * Form B is matched on its `if (req.query.companyId)` guard line, which is
+ * specific enough in this codebase to avoid false positives while catching the
+ * shape. A legitimate use pairs the param with a role check instead, which does
+ * not match either form.
  */
 const OVERRIDE_PATTERN =
-  /req\s*\.\s*(?:query|body|params)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|(?:^|[^.\w])(?:query|body)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user/;
+  /req\s*\.\s*(?:query|body|params)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|(?:^|[^.\w])(?:query|body)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|^\s*(?:\}\s*else\s+)?if\s*\(\s*req\s*\.\s*(?:query|body)\s*\.\s*companyId\s*\)\s*\{?\s*$/;
 
 /**
  * Occurrences that are legitimate, each with a reason that names WHY.

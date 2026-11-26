@@ -199,23 +199,44 @@ class ReportAggregationService {
    * @param {Array} pipeline - Aggregation pipeline
    * @returns {Promise<Array>} - Aggregation results
    */
-  async executeAggregation(tableName, pipeline) {
+  async executeAggregation(tableName, pipeline, companyId = undefined) {
     try {
       // Validate table name
       if (!queryBuilderService.validateField(tableName, null)) {
         throw new Error(`Invalid table name: ${tableName}`);
       }
 
-      // Note: ZeroDB might need specific aggregation support
-      // For now, we'll use queryTable and process results in memory
-      // In production, this should use ZeroDB's native aggregation capabilities
+      // Issue #916: this read `filter: {}` with a 10,000-row limit against any
+      // caller-named table, so the custom report builder was a direct
+      // cross-tenant bulk-exfiltration primitive — raw rows from stakeholders,
+      // transactions, equity_grants and financial_reports for EVERY company,
+      // reachable by the `investor` role with no id to guess.
+      //
+      // companyId is enforced HERE rather than only in the controller because
+      // this service is shared: scoping just the two current callers would
+      // leave the next one exploitable. `undefined` means "platform-wide",
+      // which only an admin-resolved call may pass — a non-admin caller resolves
+      // to a concrete company upstream, and `null` is rejected outright so a
+      // missing scope can never be mistaken for admin intent.
+      if (companyId === null) {
+        throw new Error('Report aggregation requires a company scope');
+      }
+
+      const filter = companyId ? { companyId } : {};
 
       const results = await zeroDbService.queryTable(tableName, {
-        filter: {},
+        filter,
         limit: 10000 // Increase limit for aggregation
       });
 
-      return results;
+      // ZeroDB substring-matches string fields and does not post-filter reads,
+      // so a companyId that prefixes another tenant's would match their rows.
+      if (!companyId) return results;
+      const rows = Array.isArray(results) ? results : (results?.data || []);
+      return rows.filter((r) => {
+        const row = r?.row_data || r;
+        return !row?.companyId || row.companyId === companyId;
+      });
     } catch (error) {
       throw new Error(`Aggregation execution failed: ${error.message}`);
     }
@@ -366,16 +387,35 @@ class ReportAggregationService {
    * @param {Object} filterQuery - Filter query
    * @returns {Promise<Array>} - Report results
    */
-  async executeReport(report, filterQuery = {}) {
+  async executeReport(report, filterQuery = {}, companyId = undefined) {
     try {
       // Get data from primary data source
       const tableName = report.dataSources[0];
 
+      // Issue #916: same enforcement as executeAggregation — the caller's
+      // filterQuery alone never constrained the tenant, so a report could read
+      // every company's rows. A null scope is refused rather than treated as
+      // platform-wide.
+      if (companyId === null) {
+        throw new Error('Report execution requires a company scope');
+      }
+
+      const scopedFilter = companyId
+        ? { ...filterQuery, companyId }
+        : { ...filterQuery };
+
       // Fetch raw data
-      const rawData = await zeroDbService.queryTable(tableName, {
-        filter: filterQuery,
+      const fetched = await zeroDbService.queryTable(tableName, {
+        filter: scopedFilter,
         limit: 10000
       });
+
+      const rawData = companyId
+        ? (Array.isArray(fetched) ? fetched : (fetched?.data || [])).filter((r) => {
+          const row = r?.row_data || r;
+          return !row?.companyId || row.companyId === companyId;
+        })
+        : fetched;
 
       // Apply aggregations in memory
       const results = this.performInMemoryAggregation(rawData, report);

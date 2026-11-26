@@ -13,6 +13,30 @@ const queryBuilderService = require('../services/queryBuilderService');
 const reportAggregationService = require('../services/reportAggregationService');
 const zeroDbService = require('../services/zerodbService');
 const { v4: uuidv4 } = require('uuid');
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+/**
+ * Issue #916: resolve the company every report must be confined to.
+ *
+ * The report builder lets a caller name a data source and filters; nothing
+ * constrained the tenant, so any authenticated user — including the `investor`
+ * role, which this route's hasRole() gate admits — could read raw rows from
+ * stakeholders, transactions, equity_grants and financial_reports across every
+ * company. No id to guess: a bulk-exfiltration primitive rather than an IDOR.
+ *
+ * Returns a concrete companyId for normal callers, `undefined` for an
+ * admin-tier caller who legitimately has platform-wide reach, and `null` when
+ * there is no scope at all — which the aggregation service refuses outright
+ * rather than treating as platform-wide.
+ */
+function resolveReportCompanyId(req) {
+  const isAdmin = ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+  const resolved = resolveTargetCompanyId(req);
+  if (resolved) return resolved;
+  return isAdmin ? undefined : null;
+}
 
 class CustomReportController {
   /**
@@ -135,11 +159,20 @@ class CustomReportController {
         query.status = req.query.status;
       }
 
-      // Add company filter
-      if (req.query.companyId) {
-        query.companyId = req.query.companyId;
-      } else if (user.companyId) {
-        query.companyId = user.companyId;
+      // Issue #916 / #950: this was the client-supplied-companyId override in
+      // if/else form — the query param won with no role check, so a caller
+      // could list another tenant's saved reports (which carry their data
+      // sources and filters). The `||` form of this bug was swept in #950; this
+      // spelling escaped that pass, which is why the guard's pattern is widened
+      // in this commit to catch both.
+      //
+      // A falsy scope must also mean "nothing", never "every company".
+      const listCompanyId = resolveReportCompanyId(req);
+      if (listCompanyId === null) {
+        return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+      }
+      if (listCompanyId) {
+        query.companyId = listCompanyId;
       }
 
       // ZeroDB find() returns a plain array, not a MongoDB cursor.
@@ -305,7 +338,15 @@ class CustomReportController {
       );
 
       // Execute report with aggregations
-      const results = await reportAggregationService.executeReport(report, filterQuery);
+      // Issue #916: confine the report to the caller's company.
+      const reportCompanyId = resolveReportCompanyId(req);
+      if (reportCompanyId === null) {
+        return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+      }
+
+      const results = await reportAggregationService.executeReport(
+        report, filterQuery, reportCompanyId
+      );
 
       // Update execution statistics
       await CustomReport.updateOne({ reportId: report.reportId }, {
@@ -434,7 +475,15 @@ class CustomReportController {
       );
 
       // Execute preview
-      const results = await reportAggregationService.executeReport(tempReport, filterQuery);
+      // Issue #916: preview runs the same engine, so it needs the same scope.
+      const previewCompanyId = resolveReportCompanyId(req);
+      if (previewCompanyId === null) {
+        return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+      }
+
+      const results = await reportAggregationService.executeReport(
+        tempReport, filterQuery, previewCompanyId
+      );
 
       return res.status(200).json({
         preview: true,
