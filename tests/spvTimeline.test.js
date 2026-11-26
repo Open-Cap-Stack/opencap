@@ -8,6 +8,14 @@
 
 // Mock the SPV model (for ownership checks)
 jest.mock('../models/SPV', () => ({
+  // Issue #915: the shared verifySPVOwnership (now in
+  // middleware/spvAccessMiddleware) calls the model's own named accessor
+  // `findBySPVID`, which is exactly `findOne({ SPVID })` — models/SPV.js:289.
+  // This file previously mocked `findOne` because its local copy of the helper
+  // reached past the named method to the raw filter. The sibling
+  // spvInvestor.test.js mocked `findBySPVID`, so the two test files were
+  // mocking different halves of an equivalent pair; they now agree.
+  findBySPVID: jest.fn(),
   findOne: jest.fn(),
   findById: jest.fn(),
   VALID_STATUSES: ['draft', 'in_review', 'raising', 'closing', 'wired', 'canceled'],
@@ -50,7 +58,7 @@ function mockReqRes(overrides = {}) {
 beforeEach(() => {
   jest.clearAllMocks();
   // Default: SPV exists and belongs to the user's company
-  SPV.findOne.mockResolvedValue({ SPVID: 'spv_1', ParentCompanyID: 'comp_1' });
+  SPV.findBySPVID.mockResolvedValue({ SPVID: 'spv_1', ParentCompanyID: 'comp_1' });
 });
 
 // ---------------------------------------------------------------------------
@@ -145,7 +153,7 @@ describe('listEvents', () => {
   });
 
   it('returns 404 when SPV does not exist', async () => {
-    SPV.findOne.mockResolvedValue(null);
+    SPV.findBySPVID.mockResolvedValue(null);
     SPV.findById.mockResolvedValue(null);
 
     const { req, res } = mockReqRes({ params: { id: 'spv_nonexistent' } });
@@ -155,7 +163,7 @@ describe('listEvents', () => {
   });
 
   it('returns 403 when SPV belongs to another company', async () => {
-    SPV.findOne.mockResolvedValue({ SPVID: 'spv_1', ParentCompanyID: 'other_comp' });
+    SPV.findBySPVID.mockResolvedValue({ SPVID: 'spv_1', ParentCompanyID: 'other_comp' });
 
     const { req, res } = mockReqRes({
       params: { id: 'spv_1' },

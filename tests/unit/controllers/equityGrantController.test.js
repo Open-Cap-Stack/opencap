@@ -261,6 +261,7 @@ describe('EquityGrant Controller', () => {
     it('should return equity grant by ID', async () => {
       const mockGrant = {
         _id: 'grant123',
+        companyId: 'COMP-001',
         grantId: 'GRANT-001',
         // userId matches req.user.userId so employee self-service check passes
         userId: 'user_123',
@@ -387,6 +388,18 @@ describe('EquityGrant Controller', () => {
   });
 
   describe('updateGrantStatus', () => {
+    // Issue #913: these five handlers now resolve-then-authorize, so the
+    // resolution read has to be stubbed with a grant in the caller's own
+    // company. Previously updateGrantStatus wrote with no read at all, which is
+    // exactly why its tests needed no findById stub — the absence of the stub
+    // was a faithful record of the missing check.
+    beforeEach(() => {
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'grant123', grantId: 'GRANT-001', companyId: 'COMP-001',
+        status: 'active', numberOfShares: 10000, exercisedShares: 0,
+      });
+    });
+
     it('should update grant status to approved', async () => {
       req.params = { id: 'grant123' };
       req.body = { status: 'approved' };
@@ -459,12 +472,19 @@ describe('EquityGrant Controller', () => {
   });
 
   describe('exerciseGrant', () => {
+    // Issue #913: each case below stubs its own grant state, so each needed a
+    // companyId added — these fixtures carried none, a shape production never
+    // produces since createEquityGrant writes one. Without the company the new
+    // ownership check correctly denies them (#970: tenancy that cannot be
+    // established is denied, not assumed).
+
     it('should exercise shares from a grant', async () => {
       req.params = { id: 'grant123' };
       req.body = { sharesToExercise: 2500, exercisePrice: 5.00 };
 
       const mockGrant = {
         _id: 'grant123',
+        companyId: 'COMP-001',
         grantId: 'GRANT-001',
         numberOfShares: 10000,
         exercisedShares: 0,
@@ -491,6 +511,7 @@ describe('EquityGrant Controller', () => {
 
       const mockGrant = {
         _id: 'grant123',
+        companyId: 'COMP-001',
         numberOfShares: 10000,
         exercisedShares: 0,
         status: 'active'
@@ -510,6 +531,7 @@ describe('EquityGrant Controller', () => {
 
       const mockGrant = {
         _id: 'grant123',
+        companyId: 'COMP-001',
         numberOfShares: 10000,
         exercisedShares: 0,
         status: 'pending'
@@ -546,7 +568,13 @@ describe('EquityGrant Controller', () => {
 
       await equityGrantController.getGrantsByEmployee(req, res);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith('EquityGrant', { employeeId: 'EMP-001' });
+      // Issue #913: the query previously carried employeeId ALONE, so any
+      // caller the route admits could list another company's grants for an
+      // employee id they guessed. The company is now part of the query.
+      expect(databaseAdapter.find).toHaveBeenCalledWith('EquityGrant', {
+        employeeId: 'EMP-001',
+        companyId: 'COMP-001'
+      });
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveLength(2);
     });

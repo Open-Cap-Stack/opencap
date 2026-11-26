@@ -88,6 +88,42 @@ async function resolveGrantId(id) {
 }
 
 /**
+ * Issue #913: resolve a grant by id and confirm it belongs to the caller's
+ * company, before reading, writing or exercising it.
+ *
+ * Five handlers in this file fetched the grant (or, in updateGrantStatus's
+ * case, did not even fetch it) and then acted with no tenancy check:
+ * updateGrantStatus, exerciseGrant, getVestingSchedule, calculateEquityValue
+ * and getGrantsByEmployee. Their siblings getEquityGrantById/updateEquityGrant/
+ * deleteEquityGrant all called assertCompanyOwnership, so the rule was present
+ * in this very file and these five simply did not use it.
+ *
+ * updateGrantStatus is the worst of them: it went straight to
+ * findByIdAndUpdate with no read at all, so it could approve, activate or
+ * CANCEL another company's equity grant — and `cancelled` writes a
+ * cancellationDate and reason onto a live equity instrument.
+ *
+ * exerciseGrant is the second worst: exercising writes exercisedShares and an
+ * exercise record against someone else's grant, which is a cap-table mutation
+ * rather than a status flag.
+ *
+ * Returns the grant when access is allowed; otherwise the response has already
+ * been sent (404 absent, 403 cross-company) and the caller must return.
+ */
+const resolveOwnedGrant = async (req, res) => {
+  const resolvedId = await resolveGrantId(req.params.id);
+  const grant = await databaseAdapter.findById('EquityGrant', resolvedId);
+  if (!grant) {
+    res.status(404).json({ message: 'Equity grant not found' });
+    return null;
+  }
+  if (!assertCompanyOwnership(req, res, grant)) return null;
+  // The resolved id is attached so callers writing by id do not resolve twice
+  // and risk resolving to a different row than the one just authorized.
+  return { grant, resolvedId };
+};
+
+/**
  * Create a new equity grant
  */
 exports.createEquityGrant = async (req, res) => {
@@ -252,11 +288,15 @@ exports.updateGrantStatus = async (req, res) => {
       updateData.cancellationReason = cancellationReason;
     }
 
-    const lookupId = await resolveGrantId(req.params.id);
+    // Issue #913: this wrote with NO read and NO ownership check, so it could
+    // approve, activate or cancel another company's grant. Authorize first,
+    // and write by the id that authorization resolved.
+    const owned = await resolveOwnedGrant(req, res);
+    if (!owned) return undefined;
 
     const grant = await databaseAdapter.findByIdAndUpdate(
       'EquityGrant',
-      lookupId,
+      owned.resolvedId,
       updateData,
       { new: true }
     );
@@ -283,12 +323,11 @@ exports.exerciseGrant = async (req, res) => {
       return res.status(400).json({ error: 'sharesToExercise must be a positive number' });
     }
 
-    // Get the grant
-    const resolvedId = await resolveGrantId(req.params.id);
-    const grant = await databaseAdapter.findById('EquityGrant', resolvedId);
-    if (!grant) {
-      return res.status(404).json({ message: 'Equity grant not found' });
-    }
+    // Issue #913: exercising writes exercisedShares and an exercise record, so
+    // this is a cap-table mutation on whoever's grant the id resolves to.
+    const owned = await resolveOwnedGrant(req, res);
+    if (!owned) return undefined;
+    const { grant, resolvedId } = owned;
 
     // T1-3: Enforce exercisedShares <= grantedShares invariant
     const currentExercised = grant.exercisedShares || 0;
@@ -366,10 +405,21 @@ exports.exerciseGrant = async (req, res) => {
  */
 exports.getGrantsByEmployee = async (req, res) => {
   try {
+    // Issue #913: this queried by employeeId alone, with no company term — so
+    // any caller the route admits could list another company's grants for an
+    // employee id they guessed or read elsewhere. A list, not a record, so the
+    // company goes in the query (and is re-asserted after, since ZeroDB
+    // substring-matches string fields — #979).
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) return res.status(200).json([]);
+
     const grants = await databaseAdapter.find('EquityGrant', {
-      employeeId: req.params.employeeId
+      employeeId: req.params.employeeId,
+      companyId
     });
-    res.status(200).json(grants);
+    res.status(200).json(
+      (grants || []).filter(g => String(g.companyId || '') === String(companyId))
+    );
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -421,11 +471,10 @@ exports.createGrantFromTemplate = async (req, res) => {
  */
 exports.getVestingSchedule = async (req, res) => {
   try {
-    const lookupId = await resolveGrantId(req.params.id);
-    const grant = await databaseAdapter.findById('EquityGrant', lookupId);
-    if (!grant) {
-      return res.status(404).json({ message: 'Equity grant not found' });
-    }
+    // Issue #913.
+    const owned = await resolveOwnedGrant(req, res);
+    if (!owned) return undefined;
+    const { grant } = owned;
 
     const asOfDate = req.query.asOfDate ? new Date(req.query.asOfDate) : new Date();
     const vestingInfo = equityGrantService.calculateVestedShares(grant, asOfDate);
@@ -466,11 +515,10 @@ exports.calculateEquityValue = async (req, res) => {
       return res.status(400).json({ error: 'Current price is required' });
     }
 
-    const resolvedId = await resolveGrantId(req.params.id);
-    const grant = await databaseAdapter.findById('EquityGrant', resolvedId);
-    if (!grant) {
-      return res.status(404).json({ message: 'Equity grant not found' });
-    }
+    // Issue #913.
+    const owned = await resolveOwnedGrant(req, res);
+    if (!owned) return undefined;
+    const { grant } = owned;
 
     const valueInfo = equityGrantService.calculateTotalEquityValue(
       grant,

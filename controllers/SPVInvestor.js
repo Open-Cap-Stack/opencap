@@ -62,50 +62,14 @@ async function resolveSPV(spvId) {
   return SPV.findById(spvId).catch(() => null);
 }
 
-/**
- * Verify that the SPV exists and belongs to the requesting user's company.
- * Returns { spv, error } — if error is truthy the handler should return early.
- */
-async function verifySPVOwnership(req, res, spvId) {
-  const spv = await SPV.findBySPVID(spvId);
-  if (!spv) {
-    // Also try by row_id
-    const spvById = await SPV.findById(spvId).catch(() => null);
-    if (!spvById) {
-      res.status(404).json({ message: 'SPV not found' });
-      return { spv: null, error: true };
-    }
-    // Check ownership
-    if (req.user && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
-      const userCompany = req.user.companyId;
-      const spvCompany = spvById.ParentCompanyID || spvById.companyId;
-      if (!userCompany || (spvCompany !== userCompany)) {
-        // Also allow if user created this SPV (fallback)
-        const userId = req.user.id || req.user.userId;
-        const isCreator = spvById.createdBy && userId && spvById.createdBy === userId;
-        if (!isCreator) {
-          res.status(403).json({ message: 'Access denied' });
-          return { spv: null, error: true };
-        }
-      }
-    }
-    return { spv: spvById, error: false };
-  }
-  if (req.user && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
-    const userCompany = req.user.companyId;
-    const spvCompany = spv.ParentCompanyID || spv.companyId;
-    if (!userCompany || (spvCompany !== userCompany)) {
-      // Also allow if user created this SPV (fallback)
-      const userId = req.user.id || req.user.userId;
-      const isCreator = spv.createdBy && userId && spv.createdBy === userId;
-      if (!isCreator) {
-        res.status(403).json({ message: 'Access denied' });
-        return { spv: null, error: true };
-      }
-    }
-  }
-  return { spv, error: false };
-}
+// Issue #915: verifySPVOwnership is imported from middleware/spvAccessMiddleware
+// rather than defined here. This file carried its own copy whose company
+// comparison was skipped entirely for `role === 'admin'` — and `admin` is
+// company-scoped since #1007/#1008, so any company's own admin reached every
+// other company's SPVs. Three controllers each had a copy (two byte-identical),
+// which is the #984 shape: one definition now, so the next correction reaches
+// all three.
+const { verifySPVOwnership } = require('../middleware/spvAccessMiddleware');
 
 /**
  * GET /api/v1/spv/:id/investors

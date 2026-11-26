@@ -85,32 +85,14 @@ async function authenticateDownloadToken(req, res) {
   }
 }
 
-/**
- * Verify that the SPV exists and belongs to the requesting user's company.
- * Returns { spv, error } -- if error is truthy the handler should return early.
- */
-async function verifySPVOwnership(req, res, spvId) {
-  let spv = await SPV.findOne({ SPVID: spvId });
-  if (!spv) {
-    spv = await SPV.findById(spvId).catch(() => null);
-  }
-  if (!spv) {
-    res.status(404).json({ message: 'SPV not found' });
-    return { spv: null, error: true };
-  }
-
-  // Enforce company-level tenancy for non-admin roles
-  if (req.user && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
-    const userCompany = req.user.companyId;
-    const spvCompany = spv.ParentCompanyID || spv.companyId;
-    if (!userCompany || spvCompany !== userCompany) {
-      res.status(403).json({ message: 'Access denied' });
-      return { spv: null, error: true };
-    }
-  }
-
-  return { spv, error: false };
-}
+// Issue #915: verifySPVOwnership is imported from middleware/spvAccessMiddleware
+// rather than defined here. This file carried its own copy whose company
+// comparison was skipped entirely for `role === 'admin'` — and `admin` is
+// company-scoped since #1007/#1008, so any company's own admin reached every
+// other company's SPVs. Three controllers each had a copy (two byte-identical),
+// which is the #984 shape: one definition now, so the next correction reaches
+// all three.
+const { verifySPVOwnership } = require('../middleware/spvAccessMiddleware');
 
 /**
  * GET /api/v1/spv/:id/documents

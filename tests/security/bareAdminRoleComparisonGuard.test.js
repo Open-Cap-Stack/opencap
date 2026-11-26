@@ -62,9 +62,6 @@ const { execSync } = require('child_process');
  * occurrences. If it reappears here, that fix regressed.
  */
 const KNOWN_BARE_ADMIN_COMPARISONS = {
-  'controllers/SPVDocument.js': 1,
-  'controllers/SPVInvestor.js': 2,
-  'controllers/SPVTimeline.js': 1,
   'controllers/accountantController.js': 9,
   'controllers/apiMetricsController.js': 1,
   'controllers/cacheController.js': 3,
@@ -98,6 +95,26 @@ const KNOWN_BARE_ADMIN_COMPARISONS = {
   // both treating a company-scoped `admin` as an unconditional pass in a file
   // whose `validateApiKey` sibling was a no-op auth stub — exactly the debt
   // this ledger exists to make visible, in code that could never run.
+  //
+  // Issues #915/#1257: SPVDocument.js (1), SPVTimeline.js (1) and
+  // SPVInvestor.js (2) removed — all four entries are now 0, so the lines are
+  // deleted rather than lowered.
+  //
+  // Those four were not merely "an admin check" — they were the ONLY tenancy
+  // gate in each file's local `verifySPVOwnership`, written as
+  //
+  //     if (req.user && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
+  //       // ...the only company comparison in the function
+  //     }
+  //
+  // so the company comparison was SKIPPED ENTIRELY for a company-scoped
+  // `admin`. This is the shape the ledger's preamble calls out as the dangerous
+  // one ("`!hasAccess && room.ownerCompany !== caller && role !== 'admin'` makes
+  // a plain admin at any company satisfy the falsy branch regardless of the
+  // ownership clause") — three more instances of it, in three files, two
+  // byte-identical. The three local copies are replaced by one shared
+  // `verifySPVOwnership` in middleware/spvAccessMiddleware.js built on
+  // isPlatformRole + resourceCompanyId.
 };
 
 const countLiveComparisons = () => {
