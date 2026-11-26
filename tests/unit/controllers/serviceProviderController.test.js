@@ -9,12 +9,17 @@
  */
 
 const httpMocks = require('node-mocks-http');
+const jwt = require('jsonwebtoken');
 
 // Mock User model before requiring controller
 jest.mock('../../../models/User');
 const User = require('../../../models/User');
 
 const controller = require('../../../controllers/serviceProviderController');
+
+// Issue #1180: accept-invite no longer signs with a 'default_secret' fallback,
+// so a real JWT_SECRET must be configured for a token to be minted at all.
+const TEST_JWT_SECRET = 'service-provider-test-secret-at-least-32-chars';
 
 function mockUser(overrides = {}) {
   return {
@@ -181,8 +186,19 @@ describe('serviceProviderController.inviteServiceProvider', () => {
 });
 
 describe('serviceProviderController.acceptServiceProviderInvite', () => {
+  const originalJwtSecret = process.env.JWT_SECRET;
+
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.JWT_SECRET = TEST_JWT_SECRET;
+  });
+
+  afterAll(() => {
+    if (originalJwtSecret === undefined) {
+      delete process.env.JWT_SECRET;
+    } else {
+      process.env.JWT_SECRET = originalJwtSecret;
+    }
   });
 
   it('accepts invite, activates account, returns token and user', async () => {
@@ -204,6 +220,33 @@ describe('serviceProviderController.acceptServiceProviderInvite', () => {
     expect(body.token).toBeDefined();
     expect(body.user).toBeDefined();
     expect(body.user.password).toBeUndefined();
+
+    // Issue #1180: a real, verifiable token under the configured secret — and
+    // explicitly not verifiable under the removed public literal.
+    const decoded = jwt.verify(body.token, TEST_JWT_SECRET);
+    expect(decoded.userId).toBe('user_sp_1');
+    expect(decoded.companyId).toBe('company_abc');
+    expect(() => jwt.verify(body.token, 'default_secret')).toThrow();
+  });
+
+  it('Issue #1180: refuses to mint a token when JWT_SECRET is unset, instead of signing with a public literal', async () => {
+    delete process.env.JWT_SECRET;
+    const req = httpMocks.createRequest({
+      method: 'POST',
+      body: { inviteToken: 'tok_abc', password: 'SecurePass1!' },
+    });
+    const res = mockRes();
+
+    const sp = mockUser({ status: 'pending', inviteToken: 'tok_abc' });
+    User.findOne = jest.fn().mockResolvedValue(sp);
+    User.hashPassword = jest.fn().mockResolvedValue('hashed_pw');
+    User.findOneAndUpdate = jest.fn().mockResolvedValue({ ...sp, status: 'active', inviteToken: null });
+
+    await controller.acceptServiceProviderInvite(req, res);
+
+    expect(res.status).not.toHaveBeenCalledWith(200);
+    const body = res.json.mock.calls[0][0];
+    expect(body.token).toBeUndefined();
   });
 
   it('returns 400 when inviteToken is missing', async () => {

@@ -11,8 +11,12 @@ const httpMocks = require('node-mocks-http');
 // Mock all external dependencies before requiring the controller
 jest.mock('../../../models/User');
 jest.mock('../../../services/databaseAdapter');
-jest.mock('jsonwebtoken');
-jest.mock('crypto');
+// Issue #1180: `jest.mock('crypto')` used to be harmless here because
+// jsonwebtoken was auto-mocked too. Now that accept-invite signs a real token,
+// an auto-mocked crypto breaks jsonwebtoken's internals ("Cannot read
+// properties of undefined (reading 'type')"). Only crypto.randomBytes is
+// actually stubbed, and the two tests that need it reassign it themselves, so
+// the blanket module mock is dropped in favour of those targeted stubs.
 
 const User = require('../../../models/User');
 const databaseAdapter = require('../../../services/databaseAdapter');
@@ -21,11 +25,24 @@ const crypto = require('crypto');
 
 const employeeInviteController = require('../../../controllers/employeeInviteController');
 
+// Issue #1180: the controller no longer signs with a 'default_secret' fallback,
+// so a real JWT_SECRET must be present for the accept-invite path to mint a
+// token at all. jsonwebtoken is deliberately NOT mocked here any more — the
+// assertions below verify a genuinely signed, verifiable token.
+const TEST_JWT_SECRET = 'employee-invite-test-secret-at-least-32-chars';
+
+// crypto.randomBytes is now stubbed on the real module, so it must be restored
+// or the stub leaks into every later suite in this worker.
+const realRandomBytes = crypto.randomBytes;
+
 describe('EmployeeInviteController', () => {
   let req, res;
+  const originalJwtSecret = process.env.JWT_SECRET;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    crypto.randomBytes = realRandomBytes;
+    process.env.JWT_SECRET = TEST_JWT_SECRET;
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
 
@@ -35,6 +52,15 @@ describe('EmployeeInviteController', () => {
       role: 'admin',
       companyId: 'company_abc'
     };
+  });
+
+  afterAll(() => {
+    crypto.randomBytes = realRandomBytes;
+    if (originalJwtSecret === undefined) {
+      delete process.env.JWT_SECRET;
+    } else {
+      process.env.JWT_SECRET = originalJwtSecret;
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -164,14 +190,44 @@ describe('EmployeeInviteController', () => {
         status: 'active',
         inviteToken: null
       });
-      jwt.sign = jest.fn().mockReturnValue('signed.jwt.token');
-
       await employeeInviteController.acceptInvite(req, res);
 
       expect(res.statusCode).toBe(200);
       const data = res._getJSONData();
-      expect(data.token).toBe('signed.jwt.token');
+      expect(data.token).toBeDefined();
       expect(data.user).toBeDefined();
+
+      // Issue #1180: the returned token must verify under the configured
+      // JWT_SECRET and NOT under the removed 'default_secret' literal.
+      const decoded = jwt.verify(data.token, TEST_JWT_SECRET);
+      expect(decoded.userId).toBe('user_pending_789');
+      expect(decoded.companyId).toBe('company_abc');
+      expect(decoded.role).toBe('employee');
+      expect(() => jwt.verify(data.token, 'default_secret')).toThrow();
+    });
+
+    it('Issue #1180: refuses to mint a token when JWT_SECRET is unset, instead of signing with a public literal', async () => {
+      delete process.env.JWT_SECRET;
+      req.body = { inviteToken: 'validtoken123', password: 'SecurePass123!' };
+
+      const pendingUser = {
+        userId: 'user_pending_789',
+        email: 'jane@acme.com',
+        role: 'employee',
+        status: 'pending',
+        companyId: 'company_abc',
+        inviteToken: 'validtoken123',
+        inviteTokenExpires: new Date(Date.now() + 86400000).toISOString()
+      };
+      User.findOne = jest.fn().mockResolvedValue(pendingUser);
+      User.findOneAndUpdate = jest.fn().mockResolvedValue({ ...pendingUser, status: 'active' });
+
+      await employeeInviteController.acceptInvite(req, res);
+
+      expect(res.statusCode).not.toBe(200);
+      const body = res._getJSONData();
+      expect(JSON.stringify(body)).not.toContain('default_secret');
+      expect(body.token).toBeUndefined();
     });
 
     it('should return 400 when inviteToken is missing', async () => {

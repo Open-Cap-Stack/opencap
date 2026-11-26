@@ -13,7 +13,7 @@
  * token is for POST /api/v1/employees/accept-invite.
  */
 
-const jwt = require('jsonwebtoken');
+const { signUserToken } = require('../utils/jwtSigner');
 const Company = require('../models/Company');
 const User = require('../models/User');
 const claimService = require('../services/companyClaimService');
@@ -164,9 +164,9 @@ exports.claimCompany = async (req, res) => {
       companyId: company.companyId,
     };
 
-    const token = jwt.sign(tokenPayload, process.env.JWT_SECRET || 'default_secret', {
-      expiresIn: '24h',
-    });
+    // Issue #1180: signed through the shared helper, which throws when
+    // JWT_SECRET is unset rather than falling back to a public literal.
+    const token = signUserToken(tokenPayload);
 
     emailService
       .sendOnboardingComplete({

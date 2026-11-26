@@ -15,7 +15,7 @@
  */
 
 const crypto = require('crypto');
-const jwt = require('jsonwebtoken');
+const { signUserToken } = require('../utils/jwtSigner');
 const User = require('../models/User');
 const { sendServiceProviderInvite } = require('../services/inviteEmailService');
 
@@ -172,9 +172,9 @@ exports.acceptServiceProviderInvite = async (req, res) => {
       companyId: updatedUser.companyId,
     };
 
-    const token = jwt.sign(tokenPayload, process.env.JWT_SECRET || 'default_secret', {
-      expiresIn: '24h',
-    });
+    // Issue #1180: signed through the shared helper, which throws when
+    // JWT_SECRET is unset rather than falling back to a public literal.
+    const token = signUserToken(tokenPayload);
 
     return res.status(200).json({
       token,
