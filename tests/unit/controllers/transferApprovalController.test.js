@@ -36,6 +36,34 @@ const transferApprovalController = require('../../../controllers/transferApprova
 const TransferApprovalService = require('../../../services/transferApprovalService');
 const databaseAdapter = require('../../../services/databaseAdapter');
 
+// Issue #949: this suite drove every handler with NO `req.user` at all, which
+// is why it passed against a controller that had no ownership checks — it was
+// implicitly asserting that an identity-less caller may read, approve, execute,
+// cancel and delete any company's securities transfers. A scoped caller is now
+// injected, and the by-id handlers' new ownership pre-check lookup is stubbed to
+// return a request that caller owns, so each case still exercises the behaviour
+// it was written for. The authorisation rules themselves get their own coverage
+// in tests/security/transferApprovalOwnership.test.js.
+const TEST_COMPANY = 'company123';
+const testUser = {
+  userId: 'caller-1',
+  _id: 'caller-1',
+  role: 'admin',
+  companyId: TEST_COMPANY,
+};
+
+/** The row the ownership pre-check sees: owned by the test caller. */
+const ownedRequestRow = (requestId = 'TR-001', overrides = {}) => ({
+  _id: 'row-001',
+  row_id: 'row-001',
+  requestId,
+  companyId: TEST_COMPANY,
+  status: 'pending',
+  numberOfShares: 1000,
+  pricePerShare: 10,
+  ...overrides,
+});
+
 describe('TransferApproval Controller', () => {
   let req, res;
 
@@ -43,6 +71,18 @@ describe('TransferApproval Controller', () => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
     jest.clearAllMocks();
+    req.user = testUser;
+
+    // Default: the named request exists and belongs to the caller. Cases
+    // testing the not-found path ask for 'nonexistent', which resolves to null.
+    databaseAdapter.findOne.mockImplementation(async (_model, filter) => {
+      const id = filter?.requestId;
+      return id && id !== 'nonexistent' ? ownedRequestRow(id) : null;
+    });
+    databaseAdapter.find.mockImplementation(async (_model, filter) => {
+      const id = filter?.requestId;
+      return id && id !== 'nonexistent' ? [ownedRequestRow(id)] : [];
+    });
   });
 
   describe('createTransferRequest', () => {
@@ -68,7 +108,13 @@ describe('TransferApproval Controller', () => {
 
       await transferApprovalController.createTransferRequest(req, res);
 
-      expect(TransferApprovalService.createTransferRequest).toHaveBeenCalledWith(validRequestData);
+      // #949: createdBy is now stamped from the token rather than taken from
+      // the body, and companyId is pinned to the caller's own company.
+      expect(TransferApprovalService.createTransferRequest).toHaveBeenCalledWith({
+        ...validRequestData,
+        companyId: TEST_COMPANY,
+        createdBy: testUser.userId,
+      });
       expect(res.statusCode).toBe(201);
       expect(JSON.parse(res._getData())).toHaveProperty('requestId', 'TR-001');
     });
@@ -87,17 +133,19 @@ describe('TransferApproval Controller', () => {
   describe('getTransferRequest', () => {
     it('should return transfer request by ID', async () => {
       req.params = { requestId: 'TR-001' };
-      const mockRequest = {
-        requestId: 'TR-001',
-        status: 'pending'
-      };
-      TransferApprovalService.getTransferRequest.mockResolvedValue(mockRequest);
 
       await transferApprovalController.getTransferRequest(req, res);
 
-      expect(TransferApprovalService.getTransferRequest).toHaveBeenCalledWith('TR-001');
+      // #949: the handler now returns the row the ownership check already
+      // fetched, rather than issuing a second unscoped service read. Going back
+      // to the service for the payload would mean the row that was AUTHORISED
+      // and the row that is RETURNED are two separate lookups, which under
+      // ZeroDB's substring matching need not be the same row.
       expect(res.statusCode).toBe(200);
-      expect(JSON.parse(res._getData())).toEqual(mockRequest);
+      expect(JSON.parse(res._getData())).toMatchObject({
+        requestId: 'TR-001',
+        companyId: TEST_COMPANY,
+      });
     });
 
     it('should return 404 when request not found', async () => {
@@ -202,9 +250,13 @@ describe('TransferApproval Controller', () => {
 
       await transferApprovalController.approveTransfer(req, res);
 
+      // #949: approverId/approverRole come from the token now, NOT the body.
+      // approvalData's 'approver123'/'cfo' were self-asserted by the caller.
       expect(TransferApprovalService.approveTransfer).toHaveBeenCalledWith({
         requestId: 'TR-001',
-        ...approvalData
+        approverId: testUser.userId,
+        approverRole: testUser.role,
+        comments: approvalData.comments
       });
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData()).request).toHaveProperty('status', 'approved');
@@ -242,9 +294,13 @@ describe('TransferApproval Controller', () => {
 
       await transferApprovalController.rejectTransfer(req, res);
 
+      // #949: approver identity from the token, not the body.
       expect(TransferApprovalService.rejectTransfer).toHaveBeenCalledWith({
         requestId: 'TR-001',
-        ...rejectionData
+        approverId: testUser.userId,
+        approverRole: testUser.role,
+        comments: rejectionData.comments,
+        rejectionReason: rejectionData.rejectionReason
       });
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData()).request).toHaveProperty('status', 'rejected');
@@ -283,9 +339,14 @@ describe('TransferApproval Controller', () => {
 
       await transferApprovalController.requestChanges(req, res);
 
+      // #949: approver identity from the token, not the body. Note the old
+      // fixture claimed 'legal_counsel' — a role the caller need not hold.
       expect(TransferApprovalService.requestChanges).toHaveBeenCalledWith({
         requestId: 'TR-001',
-        ...changeRequestData
+        approverId: testUser.userId,
+        approverRole: testUser.role,
+        comments: changeRequestData.comments,
+        conditions: changeRequestData.conditions
       });
       expect(res.statusCode).toBe(200);
     });
@@ -400,7 +461,13 @@ describe('TransferApproval Controller', () => {
 
       await transferApprovalController.cancelTransferRequest(req, res);
 
-      expect(TransferApprovalService.cancelTransferRequest).toHaveBeenCalledWith('TR-001', 'seller123');
+      // #949: the canceller is the authenticated caller, not req.body.userId.
+      // The old assertion let the body name who performed the cancellation,
+      // which is what the service writes into `updatedBy`.
+      expect(TransferApprovalService.cancelTransferRequest).toHaveBeenCalledWith(
+        'TR-001',
+        testUser.userId
+      );
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('status', 'canceled');
     });
@@ -458,7 +525,9 @@ describe('TransferApproval Controller', () => {
         pricePerShare: 15.00,
         totalAmount: 7500
       };
-      databaseAdapter.findOne.mockResolvedValue({ _id: 'request123', status: 'pending' });
+      // #949: the row must carry requestId (exact-match re-check) and companyId
+      // (ownership check). Fixture shape only — the assertion is unchanged.
+      databaseAdapter.findOne.mockResolvedValue(ownedRequestRow('TR-001', { _id: 'request123', row_id: 'request123' }));
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdated);
 
       await transferApprovalController.updateTransferRequest(req, res);
@@ -469,7 +538,7 @@ describe('TransferApproval Controller', () => {
     it('should return 400 if request not in pending status', async () => {
       req.params = { requestId: 'TR-001' };
       req.body = { numberOfShares: 500 };
-      databaseAdapter.findOne.mockResolvedValue({ _id: 'request123', status: 'approved' });
+      databaseAdapter.findOne.mockResolvedValue(ownedRequestRow('TR-001', { _id: 'request123', status: 'approved' }));
 
       await transferApprovalController.updateTransferRequest(req, res);
 
@@ -480,6 +549,7 @@ describe('TransferApproval Controller', () => {
       req.params = { requestId: 'TR-001' };
       req.body = { numberOfShares: 500 };
       databaseAdapter.findOne.mockResolvedValue(null);
+      databaseAdapter.find.mockResolvedValue([]);
 
       await transferApprovalController.updateTransferRequest(req, res);
 
@@ -490,7 +560,7 @@ describe('TransferApproval Controller', () => {
   describe('deleteTransferRequest', () => {
     it('should delete transfer request successfully', async () => {
       req.params = { requestId: 'TR-001' };
-      databaseAdapter.findOne.mockResolvedValue({ _id: 'request123', status: 'pending' });
+      databaseAdapter.findOne.mockResolvedValue(ownedRequestRow('TR-001', { _id: 'request123', row_id: 'request123' }));
       databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'request123' });
 
       await transferApprovalController.deleteTransferRequest(req, res);
@@ -502,7 +572,7 @@ describe('TransferApproval Controller', () => {
 
     it('should return 400 if request cannot be deleted', async () => {
       req.params = { requestId: 'TR-001' };
-      databaseAdapter.findOne.mockResolvedValue({ _id: 'request123', status: 'completed' });
+      databaseAdapter.findOne.mockResolvedValue(ownedRequestRow('TR-001', { _id: 'request123', status: 'completed' }));
 
       await transferApprovalController.deleteTransferRequest(req, res);
 
@@ -513,6 +583,7 @@ describe('TransferApproval Controller', () => {
     it('should return 404 if request not found', async () => {
       req.params = { requestId: 'TR-001' };
       databaseAdapter.findOne.mockResolvedValue(null);
+      databaseAdapter.find.mockResolvedValue([]);
 
       await transferApprovalController.deleteTransferRequest(req, res);
 
