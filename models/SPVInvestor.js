@@ -37,6 +37,12 @@ const spvInvestorSchema = {
   accreditation: { type: 'string' },
   notes: { type: 'string' },
   inviteToken: { type: 'string', unique: true },
+  // When the invite token stops being accepted. Set for shareable invite
+  // links, which are handed out without a known recipient and so must not
+  // stay valid forever (#755). Absent on older rows and on email invites,
+  // which are addressed to a specific person; a missing value means no
+  // expiry rather than already-expired.
+  inviteTokenExpiry: { type: 'date' },
   createdAt: { type: 'date' },
   updatedAt: { type: 'date' }
 };

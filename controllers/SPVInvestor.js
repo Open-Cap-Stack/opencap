@@ -34,6 +34,32 @@ function sanitizeInvestor(inv) {
 }
 
 /**
+ * How long a shareable invite link stays valid. Email invites are addressed
+ * to a known person and do not expire; a link can be forwarded anywhere, so
+ * it gets a bounded lifetime (#755).
+ */
+const INVITE_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+/**
+ * Domain used for the placeholder address on an unclaimed invite-link row.
+ * These rows exist only to anchor a token until someone joins with it, so
+ * they are identifiable by this domain rather than looking like real LPs.
+ */
+const PLACEHOLDER_EMAIL_DOMAIN = 'invite.invalid';
+
+/**
+ * Resolve an SPV by either its business SPVID or its ZeroDB row id.
+ * Callers reach SPVs by whichever id they happen to hold, and the two lookups
+ * are distinct; returns null when neither matches.
+ */
+async function resolveSPV(spvId) {
+  if (!spvId) return null;
+  const bySPVID = await SPV.findBySPVID(spvId).catch(() => null);
+  if (bySPVID) return bySPVID;
+  return SPV.findById(spvId).catch(() => null);
+}
+
+/**
  * Verify that the SPV exists and belongs to the requesting user's company.
  * Returns { spv, error } — if error is truthy the handler should return early.
  */
@@ -212,13 +238,101 @@ exports.getInviteLink = async (req, res) => {
     const { error } = await verifySPVOwnership(req, res, spvId);
     if (error) return;
 
+    // The token has to be persisted, or the link it goes into is dead on
+    // arrival: nothing can later look it up to say which SPV it belongs to
+    // (#755). inviteInvestors() already stores a token per invited email;
+    // this path previously minted one attached to nothing and returned it.
+    //
+    // A shareable link has no known recipient yet, so the row is created with
+    // a placeholder email to satisfy the model's email validation. It is
+    // claimed by a real investor when they join. PLACEHOLDER_EMAIL_DOMAIN
+    // makes those rows identifiable so they can be filtered out of LP lists
+    // and counts rather than being mistaken for real investors.
     const token = SPVInvestor.generateInviteToken();
+    const expiresAt = new Date(Date.now() + INVITE_LINK_TTL_MS).toISOString();
+
+    await SPVInvestor.create({
+      spvId,
+      email: `invite-link-${token.slice(0, 8)}@${PLACEHOLDER_EMAIL_DOMAIN}`,
+      name: 'Invite link (unclaimed)',
+      status: 'invited',
+      inviteToken: token,
+      inviteTokenExpiry: expiresAt,
+    });
+
     const baseUrl = process.env.FRONTEND_URL || 'https://opencapstack.com';
     const url = `${baseUrl}/spv/join/${token}`;
 
-    res.status(200).json({ url, token, spvId });
+    res.status(200).json({ url, token, spvId, expiresAt });
   } catch (error) {
     res.status(500).json({ message: 'Failed to generate invite link', error: error.message });
+  }
+};
+
+/**
+ * GET /api/v1/spv/join/:token
+ *
+ * Validate a shareable invite token and return just enough SPV detail for the
+ * join page to render. Deliberately unauthenticated: the recipient of an
+ * invite link has no account yet, so requiring a session would make the link
+ * unusable for exactly the people it is sent to. The token itself is the
+ * credential — 32 random bytes, single-purpose, and expiring.
+ *
+ * Returns only fields a prospective LP needs to decide whether to join. No
+ * investor list, no financials beyond the headline terms, and never the token
+ * of any other record.
+ */
+exports.validateInviteToken = async (req, res) => {
+  try {
+    const { token } = req.params;
+
+    if (!token || token.trim() === '') {
+      return res.status(400).json({ message: 'Invite token is required' });
+    }
+
+    const investor = await SPVInvestor.findByInviteToken(token);
+
+    // A bad token and a revoked one are intentionally indistinguishable, so
+    // this endpoint cannot be used to probe which tokens exist.
+    if (!investor) {
+      return res.status(404).json({ message: 'Invalid or expired invite token' });
+    }
+
+    // A missing expiry means no expiry — email invites and rows predating
+    // this field stay valid rather than reading as already-expired.
+    if (investor.inviteTokenExpiry && new Date(investor.inviteTokenExpiry) < new Date()) {
+      return res.status(410).json({ message: 'This invite link has expired' });
+    }
+
+    const spv = await resolveSPV(investor.spvId);
+    if (!spv) {
+      return res.status(404).json({ message: 'The SPV for this invite no longer exists' });
+    }
+
+    return res.status(200).json({
+      valid: true,
+      spv: {
+        spvId: spv.SPVID || spv.spvId,
+        name: spv.Name || spv.name,
+        purpose: spv.Purpose,
+        status: spv.Status || spv.status,
+        targetSize: spv.targetSize ?? spv.allocation,
+        minimumCommitment: spv.lpMinimumInvestment,
+      },
+      // Echo the invite's own state so the join page can tell a fresh invite
+      // from one already acted on. The placeholder email is withheld — it is
+      // an implementation detail, not the recipient's address.
+      invite: {
+        status: investor.status,
+        invitedAt: investor.invitedAt,
+        expiresAt: investor.inviteTokenExpiry,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      message: 'Failed to validate invite token',
+      error: error.message,
+    });
   }
 };
 

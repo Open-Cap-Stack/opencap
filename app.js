@@ -699,8 +699,16 @@ app.delete('/api/v1/connect/mercury/disconnect', require('./middleware/authMiddl
 //              and the challenge is never sent. /stakeholders and /documents
 //              keep their own authenticateToken + hasRole and stay protected
 //              (routes/v1/exportRoutes.js).
+//   /spv/join — GET /spv/join/:token validates a shareable SPV invite link for
+//              a recipient who does not have an account yet, so it has to
+//              answer an unauthenticated request (#755). Note the prefix is
+//              '/spv/join' and NOT '/spv': every other SPV route must stay
+//              behind this gate. The token itself is the credential, and the
+//              handler is declared above spvRoutes' own router.use(
+//              authenticateToken) so the router does not re-gate it
+//              (routes/v1/spvRoutes.js).
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support', '/spv/join'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
@@ -709,7 +717,7 @@ app.use('/api/v1', (req, res, next) => {
 
 // Apply company-scope authorization to all API routes (after auth above)
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
@@ -717,7 +725,7 @@ app.use('/api/v1', (req, res, next) => {
 });
 
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }

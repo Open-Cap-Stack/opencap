@@ -39,7 +39,27 @@ const spvDocStorage = multer.diskStorage({
 const spvDocUpload = multer({ storage: spvDocStorage, limits: { fileSize: 50 * 1024 * 1024 } });
 const { requireLPMembership } = require('../../middleware/spvAccessMiddleware');
 
-// Apply authentication middleware to all routes
+/**
+ * @route GET /api/v1/spv/join/:token
+ * @desc  Validate a shareable invite token and return join-page SPV detail
+ * @access Public — intentionally unauthenticated
+ *
+ * Declared BEFORE router.use(authenticateToken) on purpose, and that ordering
+ * is load-bearing twice over:
+ *
+ *   1. The recipient of an invite link has no account yet. Behind the auth
+ *      gate the link would 401 for exactly the people it is sent to.
+ *   2. It must also precede the catch-all `GET /:id`, which would otherwise
+ *      match the literal string "join" as an SPV id.
+ *
+ * The 32-byte token is the credential. The handler returns only the headline
+ * SPV fields a prospective LP needs, never the investor list, and answers
+ * 404 identically for an unknown and a revoked token so the endpoint cannot
+ * be used to probe which tokens exist.
+ */
+router.get('/join/:token', SPVInvestorController.validateInviteToken);
+
+// Apply authentication middleware to all routes below this point
 router.use(authenticateToken);
 
 /**
