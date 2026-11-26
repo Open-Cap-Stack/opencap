@@ -5,7 +5,16 @@
  */
 const SPVAsset = require('../models/SPVasset');
 const SPV = require('../models/SPV');
-const { assertCompanyOwnership, resolveTargetCompanyId, stripTenancyFields } = require('../middleware/companyScope');
+const {
+  assertCompanyOwnership,
+  resolveTargetCompanyId,
+  stripTenancyFields,
+  // Issue #912: getAssetTypeValuation aggregates across many rows owned by many
+  // tenants, so there is no single resource to hand assertCompanyOwnership. It
+  // scopes its query instead, and needs the platform-tier predicate directly to
+  // decide who still gets the cross-company view.
+  isPlatformRole
+} = require('../middleware/companyScope');
 
 /**
  * Helper function to validate ID format (UUID or row_id)
@@ -32,6 +41,23 @@ exports.createSPVAsset = async (req, res) => {
       return res.status(400).json({ message: 'Missing required fields' });
     }
 
+    // Issue #912's secondary finding: this read
+    // `req.user?.companyId || req.body.companyId` — a client-supplied fallback
+    // on a create path, the #834/#950/#988/#989 shape. Here it is worse than a
+    // plain override: the three protected endpoints in this file check this
+    // very field via assertCompanyOwnership, so an asset written with an
+    // attacker-named companyId then SATISFIES that check. The row legitimises
+    // itself and no later refusal ever fires.
+    //
+    // resolveTargetCompanyId is the shared answer: platform roles may name a
+    // target company (how an operator legitimately creates on a tenant's
+    // behalf), every other role is pinned to their JWT. Matches getSPVAssets
+    // directly above, which already used it after #858.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
     const assetData = {
       AssetID, // Will be auto-generated if not provided
       SPVID,
@@ -39,7 +65,7 @@ exports.createSPVAsset = async (req, res) => {
       Value,
       Description,
       AcquisitionDate,
-      companyId: req.user?.companyId || req.body.companyId,
+      companyId,
     };
 
     const savedAsset = await SPVAsset.create(assetData);
@@ -113,11 +139,19 @@ exports.getAssetsBySPVId = async (req, res) => {
       return res.status(400).json({ message: 'SPV ID is required' });
     }
 
-    // Check if the SPV exists
+    // Issue #912: the SPV was fetched only to confirm it EXISTS; nothing asked
+    // whether it belongs to the caller's company, so every asset of any SPVID
+    // named was returned. The lookup was already here — only the check was
+    // missing, which is why this reads as a one-line fix.
+    //
+    // Checked against the SPV rather than the assets: the SPV is the thing the
+    // caller named, and refusing before SPVAsset.findBySPVID means the assets
+    // are never read at all. Filtering them afterwards would have fetched
+    // another tenant's rows first. assertCompanyOwnership reads the SPV's
+    // ParentCompanyID via COMPANY_ID_ALIASES, denies indeterminable tenancy
+    // (#970), and lets the platform tier through.
     const spv = await SPV.findOne({ SPVID: spvId });
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    if (!assertCompanyOwnership(req, res, spv)) return;
 
     // Get all assets for this SPV
     const assets = await SPVAsset.findBySPVID(spvId);
@@ -147,11 +181,13 @@ exports.getSPVValuation = async (req, res) => {
       return res.status(400).json({ message: 'SPV ID is required' });
     }
 
-    // Check if the SPV exists
+    // Issue #912: same gap as getAssetsBySPVId above — existence was confirmed,
+    // ownership never was, so the total valuation of any SPVID could be read.
+    // The refusal lands before getTotalValueBySPVID because the response here
+    // is a DERIVED number: computing the aggregate and then withholding it has
+    // still read every one of the victim's asset rows.
     const spv = await SPV.findOne({ SPVID: spvId });
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    if (!assertCompanyOwnership(req, res, spv)) return;
 
     // Get total value using model method
     const totalValuation = await SPVAsset.getTotalValueBySPVID(spvId);
@@ -185,8 +221,37 @@ exports.getAssetTypeValuation = async (req, res) => {
       return res.status(400).json({ message: 'Asset type is required' });
     }
 
-    // Get all assets of the specified type
-    const assets = await SPVAsset.findByType(type);
+    // Issue #912, the headline finding. This endpoint is not keyed by an SPV at
+    // all, so unlike its two siblings it required no targeting, enumeration or
+    // guessing: any authenticated caller got a financial aggregate spanning
+    // EVERY company's assets of a type, broken down per spvId. A cross-tenant
+    // leak by default rather than by mistake.
+    //
+    // There is no resource to hand assertCompanyOwnership here — the result is
+    // an aggregate over many rows owned by many tenants — so the fix is to
+    // scope the QUERY. SPVAsset.findByType takes no company filter, so this
+    // goes through the base find with an explicit companyId, mirroring
+    // getSPVAssets's post-#858 shape in this same file.
+    //
+    // Scoped at the query and not by filtering the result: a cross-tenant read
+    // that is narrowed afterwards has still read every company's rows, and for
+    // an aggregate the response is a derived number, so a filtered result and a
+    // scoped query are indistinguishable from the response alone.
+    //
+    // A scopeless caller is refused rather than passed through: an undefined
+    // filter value serialises away and matches every tenant (#1033), which
+    // would reinstate exactly the leak being closed.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
+    // A platform role keeps the cross-company aggregate — inspecting the whole
+    // platform is a legitimate operator action, and narrowing it would remove a
+    // path that tier relies on. Every other role gets the scoped query.
+    const assets = isPlatformRole(req.user?.role)
+      ? await SPVAsset.findByType(type)
+      : await SPVAsset.find({ Type: type, companyId });
 
     if (!assets || assets.length === 0) {
       return res.status(404).json({ message: `No assets found for type: ${type}` });

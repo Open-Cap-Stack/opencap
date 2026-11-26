@@ -238,16 +238,32 @@ describe('SPVAsset Controller', () => {
   });
 
   describe('getAssetTypeValuation', () => {
+    /**
+     * Issue #912: this endpoint is not keyed by an SPV, so it used to aggregate
+     * across EVERY company's assets of a type for any authenticated caller. It
+     * now scopes the query by companyId for non-platform roles, which means a
+     * non-platform caller goes through SPVAsset.find({ Type, companyId })
+     * rather than the unscoped SPVAsset.findByType.
+     *
+     * These cases stub the path their caller actually takes. req.user in the
+     * beforeEach above is a `founder` at COMP-SPV, so that is the scoped path;
+     * findByType is stubbed alongside it only to keep the pre-existing
+     * expectation visible, and the cross-tenant behaviour itself is covered in
+     * tests/security/spvAssetValuationScope.test.js.
+     */
     it('should return valuation by asset type', async () => {
       req.params = { type: 'Equity' };
       req.query = {};
       const mockAssets = [{ _id: 'a1', SPVID: 'SPV001', Value: 100000, Type: 'Equity' }, { _id: 'a2', SPVID: 'SPV002', Value: 200000, Type: 'Equity' }];
+      SPVAsset.find.mockResolvedValue(mockAssets);
       SPVAsset.findByType.mockResolvedValue(mockAssets);
       await spvAssetController.getAssetTypeValuation(req, res);
       expect(res.statusCode).toBe(200);
       const data = JSON.parse(res._getData());
       expect(data).toHaveProperty('assetType', 'Equity');
       expect(data).toHaveProperty('totalValuation', 300000);
+      // #912: the aggregate is asked for this caller's company, not globally.
+      expect(SPVAsset.find).toHaveBeenCalledWith({ Type: 'Equity', companyId: 'COMP-SPV' });
     });
 
     it('should return 400 when type is missing', async () => {
@@ -260,6 +276,7 @@ describe('SPVAsset Controller', () => {
     it('should return 404 when no assets found for type', async () => {
       req.params = { type: 'UnknownType' };
       req.query = {};
+      SPVAsset.find.mockResolvedValue([]);
       SPVAsset.findByType.mockResolvedValue([]);
       await spvAssetController.getAssetTypeValuation(req, res);
       expect(res.statusCode).toBe(404);
