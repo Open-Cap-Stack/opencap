@@ -1127,3 +1127,42 @@ describe('ZeroDB Service', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #844 — wrong call signature should fail with a clear message
+// ---------------------------------------------------------------------------
+
+/**
+ * deleteRows/updateRows take (tableName, { filter, update }). Several callers
+ * passed the filter directly as the second argument, leaving options.filter
+ * undefined. That surfaced as the generic no-constraint refusal, which was
+ * repeatedly misdiagnosed as an id-field problem (#829, #835, #844).
+ *
+ * The guard names the actual mistake so the next occurrence is obvious.
+ */
+describe('deleteRows/updateRows call signature guard (#844)', () => {
+  const service = require('../../../services/zerodbService');
+
+  it.each([
+    ['deleteRows', (t, o) => service.deleteRows(t, o)],
+    ['updateRows', (t, o) => service.updateRows(t, o)],
+  ])('%s rejects a bare filter with a message naming the fix', async (name, call) => {
+    await expect(call('some_table', { tierId: 'abc' })).rejects.toThrow(
+      /no 'filter' key/
+    );
+    await expect(call('some_table', { tierId: 'abc' })).rejects.toThrow(
+      /did you mean/
+    );
+  });
+
+  it.each([
+    ['deleteRows', (t, o) => service.deleteRows(t, o)],
+    ['updateRows', (t, o) => service.updateRows(t, o)],
+  ])('%s still rejects an all-undefined filter as unconstrained', async (name, call) => {
+    // The #818 guard must remain — a filter present but empty of real
+    // constraints would otherwise match every row.
+    await expect(call('some_table', { filter: { id: undefined } })).rejects.toThrow(
+      /would match every row/
+    );
+  });
+});

@@ -344,6 +344,17 @@ class ZeroDBService {
    * @returns {Object} Update result
    */
   async updateRows(tableName, options) {
+    // Catch the wrong call shape early with a message that names the fix.
+    // Several callers passed the filter directly as the second argument
+    // (updateRows(table, { id })), leaving options.filter undefined — which then
+    // surfaced as the generic no-constraint refusal below and was repeatedly
+    // misdiagnosed as an id-field problem (#829, #835, #844).
+    if (options && typeof options === 'object' && !('filter' in options)) {
+        throw new Error(
+            `updateRows: options has no 'filter' key — did you mean ` +
+            `updateRows('${tableName}', { filter: {...} })?`
+        );
+    }
     if (this.useLocalFallback) {
       return this._localUpdate(tableName, options);
     }
@@ -439,6 +450,17 @@ class ZeroDBService {
    * @returns {Object} Delete result
    */
   async deleteRows(tableName, options) {
+    // Catch the wrong call shape early with a message that names the fix.
+    // Several callers passed the filter directly as the second argument
+    // (deleteRows(table, { id })), leaving options.filter undefined — which then
+    // surfaced as the generic no-constraint refusal below and was repeatedly
+    // misdiagnosed as an id-field problem (#829, #835, #844).
+    if (options && typeof options === 'object' && !('filter' in options)) {
+        throw new Error(
+            `deleteRows: options has no 'filter' key — did you mean ` +
+            `deleteRows('${tableName}', { filter: {...} })?`
+        );
+    }
     if (this.useLocalFallback) {
       return this._localDelete(tableName, options);
     }

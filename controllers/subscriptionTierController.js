@@ -397,9 +397,15 @@ exports.deleteTier = async (req, res) => {
       });
     }
 
-    const result = await zerodbService.deleteRows(TABLE_NAME, { tierId });
+    // deleteRows takes (tableName, { filter }). Passing the filter directly
+    // as the second argument left options.filter undefined, so the
+    // no-constraint guard threw and delete always 500'd (#844).
+    const result = await zerodbService.deleteRows(TABLE_NAME, { filter: { tierId } });
 
-    if (!result || result.deletedCount === 0) {
+    // zerodbService returns snake_case counts; the camelCase check alone was
+    // always undefined, so even a successful delete would have 404'd.
+    const deleted = result?.deleted_count ?? result?.deletedCount;
+    if (!result || deleted === 0) {
       return res.status(404).json({
         success: false,
         error: 'Subscription tier not found'

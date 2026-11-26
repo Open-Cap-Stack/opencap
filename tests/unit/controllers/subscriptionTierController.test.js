@@ -587,7 +587,7 @@ describe('Subscription Tier Controller', () => {
 
       await subscriptionTierController.deleteTier(mockReq, mockRes);
 
-      expect(zerodbService.deleteRows).toHaveBeenCalledWith('subscription_tiers', { tierId: 'tier-custom' });
+      expect(zerodbService.deleteRows).toHaveBeenCalledWith('subscription_tiers', { filter: { tierId: 'tier-custom' } });
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
         success: true,

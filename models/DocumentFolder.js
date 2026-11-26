@@ -402,7 +402,10 @@ const DocumentFolder = {
      */
     async delete(folderId) {
         await this.validateDelete(folderId);
-        return zerodbService.deleteRows(this.tableName, { folderId });
+        // deleteRows takes (tableName, { filter }) — passing the filter
+        // directly left options.filter undefined, so the no-constraint guard
+        // threw and folder deletion always failed (#844).
+        return zerodbService.deleteRows(this.tableName, { filter: { folderId } });
     },
 
     /**
