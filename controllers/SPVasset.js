@@ -5,7 +5,7 @@
  */
 const SPVAsset = require('../models/SPVasset');
 const SPV = require('../models/SPV');
-const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
+const { assertCompanyOwnership, resolveTargetCompanyId, stripTenancyFields } = require('../middleware/companyScope');
 
 /**
  * Helper function to validate ID format (UUID or row_id)
@@ -239,12 +239,28 @@ exports.updateSPVAsset = async (req, res) => {
     if (!precheck) precheck = await SPVAsset.findById(assetId);
     if (precheck && !assertCompanyOwnership(req, res, precheck)) return;
 
-    // Create a copy of the request body and remove immutable fields
-    const updates = { ...req.body };
+    // Issue #1209: `companyId` was not in the immutable list below, so the
+    // ownership check above correctly refused a FOREIGN asset and then let the
+    // caller reassign one they legitimately own to another company. The guard
+    // answers "may you edit this record", never "may you change which tenant
+    // it belongs to". Starker here than elsewhere, because an immutable-field
+    // list already existed and companyId simply was not on it.
+    //
+    // Uses the shared stripTenancyFields rather than `delete updates.companyId`
+    // — my first version of this fix did the latter, which is the exact drift
+    // the helper exists to prevent (#1148/#984). The helper strips the whole
+    // COMPANY_ID_ALIASES list, because resourceCompanyId READS any of those
+    // spellings, so writing any one of them is enough to retenant a row; an
+    // inline `companyId` delete would have left ownerCompany and
+    // ParentCompanyID writable. It also preserves the platform-role ability to
+    // move a record deliberately, which an inline delete would have removed.
+    const updates = stripTenancyFields(req.body, req.user);
 
     // Prevent updates to immutable fields
     delete updates.AssetID;
     delete updates.SPVID;
+    delete updates._id;
+    delete updates.row_id;
 
     // Validate data types
     if (updates.Value !== undefined && isNaN(Number(updates.Value))) {

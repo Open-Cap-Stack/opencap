@@ -10,6 +10,7 @@ const Valuation409A = require('../models/Valuation409A');
 const User = require('../models/User');
 const emailService = require('../services/emailService');
 const stripeService = require('../services/stripeService');
+const { VALUATION_409A_REVIEW_CENTS, PLATFORM_CURRENCY } = require('../config/pricing');
 const {
   assertCompanyOwnership,
   isPlatformRole,
@@ -595,12 +596,63 @@ exports.adminAssignQueueItem = async (req, res) => {
 
 exports.createReviewPaymentIntent = async (req, res) => {
   try {
-    const { valuationId, amount } = req.body;
+    const { valuationId } = req.body;
     if (!valuationId) {
       return res.status(400).json({ success: false, error: 'valuationId is required' });
     }
 
-    const reviewAmount = amount || 99900; // Default $999.00
+    // Issue #1223: this read `const reviewAmount = amount || 99900` from
+    // req.body, so a caller paid whatever they sent — `{ amount: 1 }` bought a
+    // $999 409A review for one cent.
+    //
+    // VALUE TAMPERING, not cross-tenant access, and self-legitimising in the
+    // same way as #1197's forged principal: the PaymentIntent produced is
+    // genuine, succeeds, carries correct metadata, and the accountant's Connect
+    // split below is computed from the tampered figure. No ownership check
+    // would catch it, because ownership is not what is wrong.
+    //
+    // The client value is IGNORED rather than validated against a range. A
+    // range check invites "which ranges?" and leaves the field looking
+    // meaningful; for a price the platform sets there is nothing to negotiate.
+    // Ignored rather than rejected so an existing client sending the correct
+    // figure does not start failing — the same call as #1197's profile fields.
+    //
+    // The price comes from config/pricing.js rather than a literal here,
+    // because 99900 was already duplicated in valuation409AController. Two
+    // copies of a price can drift, and a caller charged one figure while the
+    // invoice says another is worse than either number being wrong.
+    const reviewAmount = VALUATION_409A_REVIEW_CENTS;
+
+    // Issue #1223 (second gap, not in the report — found by asking what else
+    // in this handler trusts the request). Nothing verified that `valuationId`
+    // belongs to the caller's company, yet the metadata below stamps
+    // `req.user.companyId` onto the resulting PaymentIntent. So a caller could
+    // create a payment against ANOTHER company's valuation and have it
+    // recorded as their own — which both attaches a real charge to a valuation
+    // they have no claim on and mis-attributes it in Stripe's records, where
+    // reconciliation then disagrees with the cap table.
+    //
+    // `valuationId` is unique and UUID-generated (`val_${uuidv4()}`, and
+    // declared unique on Valuation409A), so this is not guessable at scale —
+    // it needs a leaked or shared id. Worth fixing anyway: ids appear in URLs,
+    // exports and support threads, and "hard to guess" is not an access
+    // control.
+    const valuation = await Valuation409A.findOne({ valuationId })
+      || await Valuation409A.findOne({ row_id: valuationId });
+    if (!valuation) {
+      return res.status(404).json({ success: false, error: 'Valuation not found' });
+    }
+    if (!isPlatformRole(req.user?.role)) {
+      const callerCompanyId = req.user?.companyId;
+      // Tenancy that cannot be established is denied, not assumed (#970), and
+      // equality is asserted rather than trusted from a filter (#875).
+      if (!callerCompanyId || !valuation.companyId ||
+          String(valuation.companyId) !== String(callerCompanyId)) {
+        // 404, matching the genuinely-missing case, so valuation ids cannot be
+        // probed for existence across tenants.
+        return res.status(404).json({ success: false, error: 'Valuation not found' });
+      }
+    }
 
     // Find the assigned accountant's Stripe Connect account for split payments
     let connectedAccountId = null;
@@ -617,7 +669,7 @@ exports.createReviewPaymentIntent = async (req, res) => {
 
     const paymentIntent = await stripeService.createPaymentIntent({
       amount: reviewAmount,
-      currency: 'usd',
+      currency: PLATFORM_CURRENCY,
       description: `409A Valuation Review — ${valuationId}`,
       metadata: {
         valuationId,

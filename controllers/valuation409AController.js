@@ -5,6 +5,7 @@
  * Handles API endpoints for 409A valuation requests.
  */
 const Valuation409A = require('../models/Valuation409A');
+const { VALUATION_409A_REVIEW_CENTS, PLATFORM_CURRENCY } = require('../config/pricing');
 const {
   resolveTargetCompanyId,
   isCompanyScopeSatisfied,
@@ -783,12 +784,17 @@ exports.createPaymentSession = async (req, res) => {
       payment_method_types: ['card', 'link'],
       line_items: [{
         price_data: {
-          currency: 'usd',
+          currency: PLATFORM_CURRENCY,
           product_data: {
             name: '409A Valuation Report',
             description: 'AI-powered 409A fair market value analysis with accountant review and sign-off'
           },
-          unit_amount: 99900 // $999.00
+          // Issue #1223: was a second literal 99900, duplicating
+          // accountantController's. Both now read config/pricing.js so the
+          // checkout price and the PaymentIntent price cannot drift apart — a
+          // caller charged one figure while the invoice says another is worse
+          // than either number being wrong.
+          unit_amount: VALUATION_409A_REVIEW_CENTS
         },
         quantity: 1
       }],

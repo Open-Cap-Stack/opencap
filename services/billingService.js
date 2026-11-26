@@ -13,6 +13,7 @@
 const databaseAdapter = require('./databaseAdapter');
 const stripeService = require('./stripeService');
 const { v4: uuidv4 } = require('uuid');
+const { COMPANY_ID_ALIASES } = require('../middleware/companyScope');
 
 // Status transition map for invoices
 const statusTransitions = {
@@ -414,6 +415,34 @@ class BillingService {
     if (invoice.companyId !== companyId) {
       throw new Error('Invoice not found');
     }
+
+    // Issue #1211: `updates` reached the write with companyId intact, so a
+    // caller could move an invoice they own to another company — the ownership
+    // check three lines up answers "may you edit this", never "may you change
+    // whose it is".
+    //
+    // Enforced HERE rather than in the controller because the service is the
+    // enforcement point: any other caller — a billing job, a webhook handler,
+    // a future route — would walk past a controller-only strip (#973).
+    //
+    // An invoice is also the record you least want reassignable: moving one
+    // changes who is billed, and the resulting row is internally consistent
+    // afterwards, so reconciliation cannot tell it was moved.
+    // Uses the shared stripTenancyFields rather than inline deletes: it strips
+    // the whole COMPANY_ID_ALIASES list, because resourceCompanyId READS any of
+    // those spellings and writing any one retenants the row. An inline
+    // `companyId` delete would have left ownerCompany writable.
+    //
+    // The service has no req.user, so the caller's tier is passed in by the
+    // controller as part of `updates`' provenance — here the company match
+    // above has already established the caller's relationship to the invoice,
+    // so stripping unconditionally is correct: a platform operator moving an
+    // invoice between tenants should use a route built for that, not a
+    // general-purpose update.
+    for (const field of COMPANY_ID_ALIASES) delete updates[field];
+    delete updates._id;
+    delete updates.row_id;
+    delete updates.invoiceId;
 
     // Check if paid invoice can be updated
     if (invoice.status === 'paid' && !updates.status) {
