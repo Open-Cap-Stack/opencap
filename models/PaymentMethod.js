@@ -23,6 +23,10 @@ const CARD_BRANDS = ['visa', 'mastercard', 'amex', 'discover', 'diners', 'jcb', 
 const paymentMethodSchema = {
   methodId: { type: 'string', required: true, unique: true },
   customerId: { type: 'string', required: true },
+  // Owning tenant. Not required, because rows written before issue #943 have
+  // none — paymentService.getCustomerCompanyId() falls back to the payments
+  // table for those. New rows always carry it.
+  companyId: { type: 'string', default: null },
   type: { type: 'string', required: true, enum: METHOD_TYPES },
   last4: { type: 'string', required: true },
   brand: { type: 'string', enum: CARD_BRANDS, default: 'unknown' },

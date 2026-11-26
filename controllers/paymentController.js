@@ -6,6 +6,52 @@
  */
 
 const paymentService = require('../services/paymentService');
+const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
+
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+/**
+ * Authorize an operation on a customer's payment methods (issue #943).
+ *
+ * The route only proves the caller holds a privileged role somewhere; it says
+ * nothing about which tenant the `:customerId` in the URL belongs to. Resolve
+ * the customer's owning company and compare it to the caller's own before any
+ * read or mutation.
+ *
+ * Admin roles keep platform-wide access, matching assertCompanyOwnership().
+ * An indeterminate owner (no payment or payment method on record for that
+ * customer) is refused rather than allowed, so an unknown id can't be used to
+ * slip past the check.
+ *
+ * @param {Object} req - Express request
+ * @param {Object} res - Express response
+ * @param {string} customerId - Customer ID from the URL
+ * @returns {Promise<boolean>} true if allowed; false once a 403/404 was sent
+ */
+const assertCustomerOwnership = async (req, res, customerId) => {
+  if (ADMIN_ROLES.has(req.user?.role)) {
+    return true;
+  }
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+
+  const ownerCompanyId = await paymentService.getCustomerCompanyId(customerId);
+  if (!ownerCompanyId) {
+    res.status(404).json({ error: 'Customer not found' });
+    return false;
+  }
+
+  if (ownerCompanyId !== callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+    return false;
+  }
+
+  return true;
+};
 
 /**
  * Determine HTTP status code based on error message
@@ -41,7 +87,11 @@ const getErrorStatusCode = (error) => {
 const createPaymentIntent = async (req, res, next) => {
   try {
     const { customerId, amount, currency, paymentMethod, description, metadata, invoiceId } = req.body;
-    const companyId = req.user?.companyId || req.body.companyId;
+    // The JWT already won over req.body.companyId here, but a caller with no
+    // company scope of their own could still inject one and create a payment
+    // under another tenant. resolveTargetCompanyId honours a body override only
+    // for admin/super_admin (issue #943).
+    const companyId = resolveTargetCompanyId(req);
 
     const payment = await paymentService.createPaymentIntent({
       companyId,
@@ -74,6 +124,12 @@ const confirmPayment = async (req, res, next) => {
       return res.status(400).json({ error: 'Payment ID is required' });
     }
 
+    // Resolve the payment and check it belongs to the caller's company BEFORE
+    // confirming it — confirmPayment mutates status, so the check has to come
+    // first or it would be validating an already-changed row (issue #943).
+    const existing = await paymentService.getPaymentById(id);
+    if (!assertCompanyOwnership(req, res, existing)) return res;
+
     const payment = await paymentService.confirmPayment(id);
     return res.status(200).json(payment);
   } catch (error) {
@@ -94,6 +150,10 @@ const processPayment = async (req, res, next) => {
     if (!id) {
       return res.status(400).json({ error: 'Payment ID is required' });
     }
+
+    // Ownership check before the capture mutates anything (issue #943).
+    const existing = await paymentService.getPaymentById(id);
+    if (!assertCompanyOwnership(req, res, existing)) return res;
 
     const payment = await paymentService.processPayment(id);
     return res.status(200).json(payment);
@@ -116,6 +176,11 @@ const refundPayment = async (req, res, next) => {
     if (!id) {
       return res.status(400).json({ error: 'Payment ID is required' });
     }
+
+    // Ownership check before any money moves. A refund is irreversible from the
+    // victim company's side, so this must gate the call, not follow it (#943).
+    const existing = await paymentService.getPaymentById(id);
+    if (!assertCompanyOwnership(req, res, existing)) return res;
 
     const options = {};
     if (amount !== undefined) options.amount = amount;
@@ -143,6 +208,10 @@ const getPayment = async (req, res, next) => {
     }
 
     const payment = await paymentService.getPaymentById(id);
+    // The route only proves the caller is privileged somewhere; confirm the
+    // payment is actually theirs before returning it (issue #943).
+    if (!assertCompanyOwnership(req, res, payment)) return res;
+
     return res.status(200).json(payment);
   } catch (error) {
     console.error('Error getting payment:', error);
@@ -157,15 +226,22 @@ const getPayment = async (req, res, next) => {
  */
 const getPaymentHistory = async (req, res, next) => {
   try {
-    const { customerId, companyId, status, startDate, endDate, page, limit } = req.query;
+    const { customerId, status, startDate, endDate, page, limit } = req.query;
 
     if (!customerId) {
       return res.status(400).json({ error: 'customerId is required' });
     }
 
+    // `companyId` was resolved as `req.query.companyId || req.user.companyId`,
+    // so any caller could read another tenant's payment history by supplying
+    // that tenant's id. resolveTargetCompanyId honours the override only for
+    // admin/super_admin and otherwise pins the filter to the JWT (issue #943,
+    // same shape as #795).
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+
     const result = await paymentService.getPaymentHistory({
       customerId,
-      companyId: companyId || req.user?.companyId,
+      companyId: resolvedCompanyId,
       status,
       startDate,
       endDate,
@@ -194,8 +270,18 @@ const addPaymentMethod = async (req, res, next) => {
       return res.status(400).json({ error: 'Customer ID is required' });
     }
 
+    // A customer that has no payment or payment method on record yet has no
+    // determinable owner, so assertCustomerOwnership would 404 and the first
+    // method could never be added. Allow that first write, but stamp it with
+    // the caller's own company so every later operation is scoped (issue #943).
+    const existingOwner = await paymentService.getCustomerCompanyId(customerId);
+    if (existingOwner && !(await assertCustomerOwnership(req, res, customerId))) {
+      return res;
+    }
+
     const method = await paymentService.addPaymentMethod({
       customerId,
+      companyId: existingOwner || resolveTargetCompanyId(req),
       type,
       last4,
       brand,
@@ -229,6 +315,10 @@ const removePaymentMethod = async (req, res, next) => {
       return res.status(400).json({ error: 'Method ID is required' });
     }
 
+    // Issue #943: this keyed purely off the URL params, so any privileged
+    // caller could delete another tenant's stored payment method.
+    if (!(await assertCustomerOwnership(req, res, customerId))) return res;
+
     const result = await paymentService.removePaymentMethod(methodId, customerId);
     return res.status(200).json(result);
   } catch (error) {
@@ -250,6 +340,10 @@ const getPaymentMethods = async (req, res, next) => {
     if (!customerId) {
       return res.status(400).json({ error: 'Customer ID is required' });
     }
+
+    // Issue #943: confirm the customer is this company's before listing their
+    // stored cards / bank accounts.
+    if (!(await assertCustomerOwnership(req, res, customerId))) return res;
 
     const options = {};
     if (type) options.type = type;
@@ -278,6 +372,10 @@ const setDefaultPaymentMethod = async (req, res, next) => {
     if (!methodId) {
       return res.status(400).json({ error: 'Method ID is required' });
     }
+
+    // Issue #943: changing which method is default redirects where another
+    // tenant's charges land, so it needs the same ownership check.
+    if (!(await assertCustomerOwnership(req, res, customerId))) return res;
 
     const result = await paymentService.setDefaultPaymentMethod(methodId, customerId);
     return res.status(200).json(result);

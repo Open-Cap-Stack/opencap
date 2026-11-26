@@ -37,6 +37,19 @@ describe('Payment Controller', () => {
     };
 
     mockNext = jest.fn();
+
+    // Issue #943: confirm/process/refund/get now resolve the payment and check
+    // it belongs to the caller's company before acting on it. Default the
+    // lookup to a payment owned by the caller's own company so the existing
+    // behavioural assertions below exercise the post-authorization path. Tests
+    // that care about the authorization decision itself override this.
+    paymentService.getPaymentById.mockResolvedValue({
+      paymentId: 'pay-123',
+      companyId: 'company-123',
+      amount: 10000,
+      status: 'succeeded'
+    });
+    paymentService.getCustomerCompanyId.mockResolvedValue('company-123');
   });
 
   describe('createPaymentIntent', () => {
@@ -162,6 +175,9 @@ describe('Payment Controller', () => {
     it('should return 404 for non-existent payment', async () => {
       mockReq.params.id = 'non-existent';
 
+      // The ownership pre-check resolves the payment first (#943), so a
+      // non-existent id now fails at the lookup rather than at confirmPayment.
+      paymentService.getPaymentById.mockRejectedValue(new Error('Payment not found'));
       paymentService.confirmPayment.mockRejectedValue(new Error('Payment not found'));
 
       await paymentController.confirmPayment(mockReq, mockRes, mockNext);
@@ -210,6 +226,8 @@ describe('Payment Controller', () => {
     it('should return 404 for non-existent payment', async () => {
       mockReq.params.id = 'non-existent';
 
+      // Lookup happens first now (#943).
+      paymentService.getPaymentById.mockRejectedValue(new Error('Payment not found'));
       paymentService.processPayment.mockRejectedValue(new Error('Payment not found'));
 
       await paymentController.processPayment(mockReq, mockRes, mockNext);

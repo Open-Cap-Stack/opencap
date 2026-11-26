@@ -323,6 +323,9 @@ class PaymentService {
    * @param {number} [data.expiryMonth] - Expiry month
    * @param {number} [data.expiryYear] - Expiry year
    * @param {Object} [data.billingDetails] - Billing details
+   * @param {string} [data.companyId] - Owning company; recorded on the row so
+   *   getCustomerCompanyId() can authorize later operations without having to
+   *   fall back to the payments table (issue #943)
    * @returns {Object} Created payment method
    */
   async addPaymentMethod(data) {
@@ -359,6 +362,9 @@ class PaymentService {
     const methodData = {
       methodId,
       customerId: data.customerId,
+      // Recorded so the row carries its own tenant, instead of the owning
+      // company having to be inferred from the payments table (issue #943).
+      companyId: data.companyId || null,
       type: data.type,
       last4: data.last4,
       brand: data.brand || 'unknown',
@@ -571,6 +577,41 @@ class PaymentService {
     }
 
     return payments[0];
+  }
+
+  /**
+   * Resolve which company a customer belongs to, for authorization checks.
+   *
+   * `payment_methods` rows historically carried only `customerId`, with no
+   * company of their own, so the owning company has to be derived. Two sources
+   * are consulted:
+   *   1. any `payment_methods` row for the customer that already records a
+   *      `companyId` (written by addPaymentMethod since issue #943), and
+   *   2. the `payments` table, where every row has carried `companyId` since
+   *      createPaymentIntent first wrote it.
+   *
+   * Returns null when the customer is unknown to this deployment. Callers must
+   * treat null as "cannot prove ownership" and refuse, not as "allowed".
+   *
+   * @param {string} customerId - Customer ID
+   * @returns {Promise<string|null>} Owning companyId, or null if indeterminate
+   */
+  async getCustomerCompanyId(customerId) {
+    if (!customerId) return null;
+
+    const methods = await zerodbService.queryTable('payment_methods', {
+      filter: { customerId }
+    });
+    const scopedMethod = (methods || []).find((m) => m && m.companyId);
+    if (scopedMethod) return scopedMethod.companyId;
+
+    const payments = await zerodbService.queryTable('payments', {
+      filter: { customerId }
+    });
+    const scopedPayment = (payments || []).find((p) => p && p.companyId);
+    if (scopedPayment) return scopedPayment.companyId;
+
+    return null;
   }
 
   /**
