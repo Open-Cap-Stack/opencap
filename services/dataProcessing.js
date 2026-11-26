@@ -12,6 +12,159 @@
  */
 
 const { DataFrame } = require('data-forge');
+
+/**
+ * Issue #1228: a non-executing evaluator, replacing four raw `eval()` calls.
+ *
+ * The four sites (filter/map transformations at ~453 and ~455, compliance rules
+ * at ~579, validation rules at ~882) all did the same thing: `eval()` a string
+ * from a caller-shaped object against a `row` in scope. That is a complete
+ * arbitrary-code-execution primitive in the Node process — environment
+ * variables, other requests' data, the filesystem, outbound network — and it is
+ * the only finding in this entire sweep that is not about data access at all.
+ *
+ * REACHABILITY, traced rather than assumed, because it is what sets the
+ * severity. Two independent links are broken:
+ *   1. routes/v1/dataProcessingRoutes.js exists and declares real routes, but
+ *      is NOT mounted in app.js.
+ *   2. dataProcessingController requires etlService, dataQualityService,
+ *      batchProcessingService and streamProcessingService — NOT this file. All
+ *      four load, and none requires this module or contains an eval of its own.
+ * So mounting the route would still not reach these evals; a second edit would
+ * be needed. That is a better margin than "one line away", and the fix is
+ * applied anyway because the siblings are live and routed, so this module
+ * plausibly has a future.
+ *
+ * WHY AN EVALUATOR RATHER THAN DELETION. Unlike #1147's Cypher passthrough —
+ * where I recommended deleting the stack because it cannot even load and its
+ * database was removed in Phase 6 — these functions have real callers' shapes
+ * and live siblings. Replacing the mechanism preserves the feature; deleting
+ * the file on my own judgement would be a product decision.
+ *
+ * WHAT THIS SUPPORTS, deliberately narrow: `field op value` comparisons and
+ * their conjunctions, which is what every rule in the test fixtures and the
+ * surrounding code actually uses. Dotted paths are read safely. Anything else —
+ * a function call, a property assignment, `require`, a template literal, a
+ * constructor — is REFUSED rather than best-effort parsed, because a partial
+ * parser that falls back to eval is worse than no parser.
+ *
+ * Refusing throws rather than returning false: a rule that cannot be evaluated
+ * is a configuration error, and silently treating it as "did not match" would
+ * hide a broken compliance rule as a passing one.
+ */
+const SAFE_EXPR = /^\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(===|!==|==|!=|>=|<=|>|<)\s*(.+?)\s*$/;
+
+/** Read a dotted path without executing anything. */
+function readPath(root, path) {
+  return path.split('.').reduce((acc, key) => {
+    if (acc === null || acc === undefined) return undefined;
+    // Never traverse the prototype chain: __proto__/constructor/prototype are
+    // the standard escape from a "safe" property reader into real code.
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new Error(`Unsafe property access in expression: ${key}`);
+    }
+    return acc[key];
+  }, root);
+}
+
+/** Parse a literal: quoted string, number, boolean, null. Nothing else. */
+function parseLiteral(raw) {
+  const t = raw.trim();
+  if (/^'[^']*'$/.test(t) || /^"[^"]*"$/.test(t)) return t.slice(1, -1);
+  if (/^-?\d+(\.\d+)?$/.test(t)) return Number(t);
+  if (t === 'true') return true;
+  if (t === 'false') return false;
+  if (t === 'null') return null;
+  if (t === 'undefined') return undefined;
+  throw new Error(`Unsupported literal in expression: ${t}`);
+}
+
+/**
+ * Evaluate a single `field op value` comparison against a row.
+ * @param {string} expression
+ * @param {Object} row
+ * @returns {boolean}
+ */
+function evaluateComparison(expression, row) {
+  const m = SAFE_EXPR.exec(expression);
+  if (!m) {
+    throw new Error(`Unsupported expression: ${expression}`);
+  }
+  const [, path, op, rawValue] = m;
+
+  // A bare `row` prefix is how the original eval'd strings referred to the
+  // record; accept both `row.field` and `field`.
+  const lhs = path.startsWith('row.')
+    ? readPath(row, path.slice(4))
+    : readPath(row, path);
+  const rhs = parseLiteral(rawValue);
+
+  switch (op) {
+    case '===': return lhs === rhs;
+    case '!==': return lhs !== rhs;
+    // eslint-disable-next-line eqeqeq
+    case '==': return lhs == rhs;
+    // eslint-disable-next-line eqeqeq
+    case '!=': return lhs != rhs;
+    case '>': return lhs > rhs;
+    case '<': return lhs < rhs;
+    case '>=': return lhs >= rhs;
+    case '<=': return lhs <= rhs;
+    default: throw new Error(`Unsupported operator: ${op}`);
+  }
+}
+
+/**
+ * Evaluate a condition against a row WITHOUT executing it.
+ *
+ * Supports `&&` and `||` conjunctions of comparisons, which covers every rule
+ * shape in this file's callers and fixtures. Precedence is left-to-right with
+ * no parentheses — asserted in tests, so a caller relying on grouping gets a
+ * refusal rather than a silently different answer.
+ *
+ * @param {string} condition
+ * @param {Object} row
+ * @returns {boolean}
+ */
+function evaluateCondition(condition, row) {
+  if (typeof condition !== 'string' || condition.trim() === '') {
+    throw new Error('Condition must be a non-empty string');
+  }
+  if (/[()`;{}[\]]|=>|\brequire\b|\bprocess\b|\bFunction\b|\bimport\b/.test(condition)) {
+    // Refused up front rather than left to the comparison parser: these are the
+    // tokens an injection needs, and naming them makes the refusal legible in
+    // a log rather than appearing as a generic parse failure.
+    throw new Error(`Unsafe token in condition: ${condition}`);
+  }
+
+  const orParts = condition.split('||');
+  return orParts.some((orPart) =>
+    orPart.split('&&').every((andPart) => evaluateComparison(andPart, row))
+  );
+}
+
+/**
+ * Evaluate a mapper against a row WITHOUT executing it.
+ *
+ * Supports only a field reference (`row.total`, `total`) — the shape a `map`
+ * transformation actually needs. Arithmetic and function calls are refused, so
+ * a caller needing them gets an explicit error rather than silent RCE.
+ *
+ * @param {string} mapper
+ * @param {Object} row
+ * @returns {*}
+ */
+function evaluateMapper(mapper, row) {
+  if (typeof mapper !== 'string' || mapper.trim() === '') {
+    throw new Error('Mapper must be a non-empty string');
+  }
+  const t = mapper.trim();
+  if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(t)) {
+    throw new Error(`Unsupported mapper expression: ${mapper}`);
+  }
+  return t.startsWith('row.') ? readPath(row, t.slice(4)) : readPath(row, t);
+}
+
 const fs = require('fs').promises;
 const path = require('path');
 const csv = require('csv-parser');
@@ -450,9 +603,9 @@ class DataProcessingService {
     
     switch (type) {
       case 'filter':
-        return data.where(row => eval(parameters.condition));
+        return data.where(row => evaluateCondition(parameters.condition, row));
       case 'map':
-        return data.select(row => eval(parameters.mapper));
+        return data.select(row => evaluateMapper(parameters.mapper, row));
       case 'aggregate':
         return data.groupBy(row => row[parameters.groupBy])
           .select(group => ({
@@ -576,7 +729,7 @@ class DataProcessingService {
     const violations = [];
     
     data.forEach((row, index) => {
-      const ruleResult = eval(rule.condition);
+      const ruleResult = evaluateCondition(rule.condition, row);
       if (!ruleResult) {
         violations.push({
           recordIndex: index,
@@ -879,7 +1032,7 @@ class DataProcessingService {
     
     data.forEach((row, index) => {
       try {
-        const isValid = eval(rule.condition);
+        const isValid = evaluateCondition(rule.condition, row);
         if (!isValid) {
           const issue = {
             recordIndex: index,
