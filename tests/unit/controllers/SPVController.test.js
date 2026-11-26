@@ -66,6 +66,20 @@ describe('SPV Controller', () => {
     jest.clearAllMocks();
   });
 
+  /**
+   * Issues #911/#919: the by-ID handlers (getSPVById, updateSPV, deleteSPV,
+   * transitionStatus) now fetch the SPV and refuse it when it belongs to
+   * another company — or carries no resolvable tenancy at all, which #970
+   * denies rather than allows.
+   *
+   * Fixtures below therefore carry ParentCompanyID: 'COMPANY001', matching the
+   * req.user set above. Where a case is about a MISSING SPV, findOne is mocked
+   * to null explicitly so the 404 is the gate's not-found answer rather than a
+   * leftover undefined — the two were indistinguishable before and that is
+   * exactly what let the untenanted case pass unnoticed.
+   */
+  const OWNED = (extra = {}) => ({ _id: 'spv123', SPVID: 'SPV001', ParentCompanyID: 'COMPANY001', ...extra });
+
   describe('createSPV', () => {
     const validSPVData = { SPVID: 'SPV001', Name: 'Test SPV', Purpose: 'Investment vehicle', CreationDate: '2024-01-15', Status: 'draft', ParentCompanyID: 'COMPANY001', ComplianceStatus: 'Compliant' };
 
@@ -157,7 +171,7 @@ describe('SPV Controller', () => {
 
   describe('getSPVById', () => {
     it('should return SPV by SPVID', async () => {
-      const mockSPV = { _id: 'spv123', SPVID: 'SPV001', Name: 'Test SPV' };
+      const mockSPV = OWNED({ Name: 'Test SPV' });
       req.params = { id: 'SPV001' };
       SPV.findOne.mockResolvedValue(mockSPV);
       await spvController.getSPVById(req, res);
@@ -194,7 +208,7 @@ describe('SPV Controller', () => {
       // status (TRANSITION_RULES) and recorded in statusHistory before being
       // written, so the handler reads the record first. draft -> in_review is a
       // legal transition.
-      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001', Status: 'draft' });
+      SPV.findOne.mockResolvedValue(OWNED({ Status: 'draft' }));
       const mockUpdated = { _id: 'spv123', SPVID: 'SPV001', Name: 'Updated SPV Name', Status: 'in_review' };
       SPV.findOneAndUpdate.mockResolvedValue(mockUpdated);
       await spvController.updateSPV(req, res);
@@ -212,6 +226,10 @@ describe('SPV Controller', () => {
     it('should return 400 for invalid status', async () => {
       req.params = { id: 'SPV001' };
       req.body = { Status: 'InvalidStatus' };
+      // #911/#919: the enum 400 is asserted to come BEFORE the tenancy gate
+      // matters, so an owned row is supplied — otherwise this case would pass
+      // for the wrong reason (refused, not rejected as malformed).
+      SPV.findOne.mockResolvedValue(OWNED({ Status: 'draft' }));
       await spvController.updateSPV(req, res);
       expect(res.statusCode).toBe(400);
     });
@@ -219,6 +237,12 @@ describe('SPV Controller', () => {
     it('should return 404 when SPV not found', async () => {
       req.params = { id: 'SPV001' };
       req.body = { Name: 'Updated Name' };
+      // #911/#919: the handler now looks the SPV up before writing, so "not
+      // found" is decided by the lookup rather than by a null write result.
+      // Mocked explicitly to null so the 404 is the gate's answer about a
+      // missing row, not an unstubbed mock returning undefined.
+      SPV.findOne.mockResolvedValue(null);
+      SPV.findById.mockResolvedValue(null);
       SPV.findOneAndUpdate.mockResolvedValue(null);
       SPV.findByIdAndUpdate.mockResolvedValue(null);
       await spvController.updateSPV(req, res);
@@ -229,6 +253,7 @@ describe('SPV Controller', () => {
   describe('deleteSPV', () => {
     it('should delete SPV by SPVID', async () => {
       req.params = { id: 'SPV001' };
+      SPV.findOne.mockResolvedValue(OWNED());
       SPV.findOneAndDelete.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001' });
       await spvController.deleteSPV(req, res);
       expect(res.statusCode).toBe(200);
@@ -237,6 +262,10 @@ describe('SPV Controller', () => {
 
     it('should return 404 when SPV not found', async () => {
       req.params = { id: 'nonexistent' };
+      // #911/#919: the ownership gate looks the row up first, so a missing SPV
+      // is refused there rather than by a null delete result.
+      SPV.findOne.mockResolvedValue(null);
+      SPV.findById.mockResolvedValue(null);
       SPV.findOneAndDelete.mockResolvedValue(null);
       await spvController.deleteSPV(req, res);
       expect(res.statusCode).toBe(404);
@@ -305,10 +334,23 @@ describe('SPV Controller', () => {
     });
 
     it('should return 404 when no SPVs found', async () => {
-      req.params = { id: 'COMPANY999' };
+      // Issue #919: this named COMPANY999 while req.user is in COMPANY001, so
+      // it now correctly answers 403 — the endpoint took its tenant straight
+      // off the URL with no check that it matched the caller. The case is about
+      // an EMPTY result, so it asks about the caller's own company; a caller
+      // naming someone else's is covered in tests/security/spvByIdOwnership.
+      req.params = { id: 'COMPANY001' };
       SPV.find.mockResolvedValue([]);
       await spvController.getSPVsByParentCompany(req, res);
       expect(res.statusCode).toBe(404);
+    });
+
+    it('refuses a caller naming another company (#919)', async () => {
+      req.params = { id: 'COMPANY999' };
+      SPV.find.mockResolvedValue([{ _id: 'spv1', SPVID: 'SPV001', ParentCompanyID: 'COMPANY999' }]);
+      await spvController.getSPVsByParentCompany(req, res);
+      expect(res.statusCode).toBe(403);
+      expect(SPV.find).not.toHaveBeenCalled();
     });
   });
 });

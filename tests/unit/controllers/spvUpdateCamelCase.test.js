@@ -81,11 +81,26 @@ const SPV = require('../../../models/SPV');
 
 const SPVID = 'spv_9a097271-4df9-4cf1-8efa-889fa7411a60';
 
-const call = async (body, { current = { SPVID, Status: 'in_review' }, user = { userId: 'admin-1', role: 'admin' } } = {}) => {
-  SPV.findOne.mockResolvedValue(current);
+/**
+ * Issues #911/#919: updateSPV now verifies the SPV belongs to the caller's
+ * company before writing. Neither the `current` row nor the `user` here carried
+ * a company, so every case described a scopeless caller updating an untenanted
+ * row — which #970 denies by design.
+ *
+ * Tenancy is added to the two defaults and then merged into each override, so
+ * the per-test `current`/`user` objects (which exist to vary STATUS and ROLE,
+ * never tenancy) keep saying only what they mean. Fixtures corrected rather
+ * than the gate loosened.
+ */
+const TEST_COMPANY = 'COMPANY001';
+
+const call = async (body, { current, user } = {}) => {
+  const row = { SPVID, Status: 'in_review', ParentCompanyID: TEST_COMPANY, ...(current || {}) };
+  const caller = { userId: 'admin-1', role: 'admin', companyId: TEST_COMPANY, ...(user || {}) };
+  SPV.findOne.mockResolvedValue(row);
   SPV.findOneAndUpdate.mockImplementation(async (_f, u) => ({ SPVID, ...(u.$set || {}) }));
   const req = httpMocks.createRequest({ params: { id: SPVID }, body });
-  req.user = user;
+  req.user = caller;
   const res = httpMocks.createResponse();
   await spvController.updateSPV(req, res);
   const written = SPV.findOneAndUpdate.mock.calls[0]?.[1]?.$set;

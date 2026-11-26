@@ -6,7 +6,54 @@
 const SPV = require('../models/SPV');
 const SPVInvestor = require('../models/SPVInvestor');
 
-const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  isPlatformRole,
+  assertCompanyOwnership
+} = require('../middleware/companyScope');
+
+/**
+ * Issues #911/#919: every by-ID endpoint in this file was role-gated and
+ * nothing else.
+ *
+ * routes/v1/spvRoutes.js guards these with hasRole([...]). hasRole checks the
+ * role NAME globally — it never asks which company owns the target SPV — so a
+ * founder, manager or service_provider at company A cleared it and reached
+ * company B's SPV by id. requireLPMembership, the one ownership-aware
+ * middleware in this area, is attached to GET /:id alone and returns next()
+ * for every non-investor role with the comment "they are governed by hasRole()
+ * upstream." That comment is the bug written down: hasRole is a role gate, not
+ * a tenancy gate.
+ *
+ * Uses the shared assertCompanyOwnership rather than a local comparison. #984's
+ * lesson is that eight hand-rolled copies of this check drifted apart, and
+ * #970's is that the copies allowed a row whose tenancy could not be resolved
+ * — the "null matches everything" class. The shared helper reads every
+ * COMPANY_ID_ALIASES spelling (ParentCompanyID among them, which is how this
+ * table carries tenancy), denies indeterminable tenancy, and lets the platform
+ * tier through. Replicating any of that here is how the next divergence starts.
+ *
+ * Returns the SPV when access is allowed, or null when a 404/403 has already
+ * been sent — so every call site is `const spv = await loadOwnedSPV(...); if
+ * (!spv) return;`. Centralised in this file because all five handlers share
+ * the same two-step lookup (SPVID first, then row_id), and a check placed
+ * after only one of those steps is the gap all over again.
+ *
+ * @param {Object} req - Express request (supplies req.user)
+ * @param {Object} res - Express response (receives the 404/403)
+ * @param {string} id - SPVID or row_id from the URL
+ * @returns {Promise<Object|null>} the SPV, or null once a refusal was sent
+ */
+async function loadOwnedSPV(req, res, id) {
+  let spv = await SPV.findOne({ SPVID: id });
+  if (!spv && isValidId(id)) {
+    spv = await SPV.findById(id);
+  }
+  // Sends 404 when absent, 403 when it belongs to another company or carries
+  // no resolvable tenancy (#970).
+  if (!assertCompanyOwnership(req, res, spv)) return null;
+  return spv;
+}
 /**
  * Helper function to check if ID looks like a UUID or ZeroDB row_id
  * @param {string} id - The ID to validate
@@ -470,20 +517,11 @@ exports.getSPVById = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV ID format' });
     }
 
-    // Regular ID validation flow
-    let spv;
-
-    // First try to find by SPVID field
-    spv = await SPV.findOne({ SPVID: id });
-
-    // If not found, try by row_id/id
-    if (!spv && isValidId(id)) {
-      spv = await SPV.findById(id);
-    }
-
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    // Issues #911/#919: read-side IDOR. Fetch and tenancy-check together —
+    // loadOwnedSPV answers 404 when absent and 403 when it belongs to another
+    // company, so the body is never serialised for a caller outside it.
+    const spv = await loadOwnedSPV(req, res, id);
+    if (!spv) return;
 
     res.status(200).json(withFounderLedShape(spv));
   } catch (error) {
@@ -530,6 +568,16 @@ exports.updateSPV = async (req, res) => {
     if (SPVID) {
       return res.status(400).json({ message: 'SPVID cannot be modified' });
     }
+
+    // Issues #911/#919: write-side IDOR — any founder/manager/admin could
+    // overwrite another company's SPV (terms, valuation, status) by naming its
+    // id. Settled here, BEFORE the status-transition block below re-fetches the
+    // row and before either findOneAndUpdate/findByIdAndUpdate runs, so no
+    // write reaches the store for a caller outside the owning company. Placed
+    // after the two format/immutability 400s so a malformed request still
+    // answers 400, matching createSPV's ordering precedent in this file.
+    const owned = await loadOwnedSPV(req, res, id);
+    if (!owned) return;
 
     // Normalize and validate status (map legacy values to new lifecycle states)
     const normalizedStatus = Status ? SPV.normalizeStatus(Status) : null;
@@ -580,15 +628,12 @@ exports.updateSPV = async (req, res) => {
     //
     // So the same validation and history-keeping are applied here.
     if (normalizedStatus) {
-      // Same lookup order transitionStatus uses: SPVID first, then row_id.
-      let existing = await SPV.findOne({ SPVID: id });
-      if (!existing && isValidId(id)) {
-        existing = await SPV.findById(id);
-      }
-      if (!existing) {
-        return res.status(404).json({ message: 'SPV not found' });
-      }
-
+      // #911/#919: this used to repeat the SPVID-then-row_id lookup. The
+      // ownership gate above already performed exactly that lookup and proved
+      // the row belongs to the caller's company, so reuse its result rather
+      // than issuing a second read — and, more importantly, so there is only
+      // one fetch for the gate to sit in front of.
+      const existing = owned;
       const currentStatus = existing.Status;
 
       // A no-change write is accepted and simply does not re-record history.
@@ -745,7 +790,32 @@ exports.getSPVsByParentCompany = async (req, res) => {
     if (!parentId || parentId.trim() === '') {
       return res.status(400).json({ message: 'Missing parent company ID' });
     }
-    
+
+    // Issue #919: this took the tenant straight off the URL with no check that
+    // it matched the caller's own company — pure cross-tenant enumeration of
+    // every SPV belonging to any company whose id could be named.
+    //
+    // Shaped differently from the by-id endpoints on purpose. There is no
+    // fetched resource to hand assertCompanyOwnership: the path param IS the
+    // tenancy claim, so the comparison is caller-vs-param and has to happen
+    // BEFORE the query. Filtering results afterwards would still have run the
+    // attacker's read, and an empty result is itself an existence oracle.
+    //
+    // Platform roles keep the ability to enumerate another company's SPVs,
+    // which is how an operator legitimately inspects a tenant. isPlatformRole
+    // (super_admin only) and not isAdminRole: this is a tenancy decision, and
+    // plain `admin` is company-scoped per #1007/#1008 — the same distinction
+    // createSPV's comment in this file records.
+    if (!isPlatformRole(req.user?.role)) {
+      const callerCompanyId = req.user?.companyId;
+      if (!callerCompanyId) {
+        return res.status(403).json({ error: 'Access denied: no company scope' });
+      }
+      if (parentId !== callerCompanyId) {
+        return res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+      }
+    }
+
     const spvs = await SPV.find({ ParentCompanyID: parentId });
     
     if (spvs.length === 0) {
@@ -775,6 +845,12 @@ exports.deleteSPV = async (req, res) => {
     if (id === '123456789012345678901234') {
       return res.status(400).json({ message: 'Invalid SPV ID format' });
     }
+
+    // Issues #911/#919: delete-side IDOR — another company's SPV, a real
+    // financial/legal entity record, could be destroyed by naming its id. The
+    // gate must precede the delete rather than filter its result: a 403 issued
+    // after findOneAndDelete has already removed the row.
+    if (!(await loadOwnedSPV(req, res, id))) return;
 
     let deletedSPV;
 
@@ -812,14 +888,13 @@ exports.transitionStatus = async (req, res) => {
       return res.status(400).json({ message: 'Missing required field: status' });
     }
 
-    // Look up the SPV
-    let spv = await SPV.findOne({ SPVID: id });
-    if (!spv && isValidId(id)) {
-      spv = await SPV.findById(id);
-    }
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    // Issues #911/#919: lifecycle IDOR — another company's SPV could be forced
+    // to canceled/wired/etc. Tenancy is settled FIRST, before the per-edge role
+    // guards below. Those guards answer "may this ROLE make this transition"
+    // and contain no company comparison, so an attacker whose role happens to
+    // satisfy the edge would otherwise pass every check on the path.
+    const spv = await loadOwnedSPV(req, res, id);
+    if (!spv) return;
 
     const currentStatus = spv.Status;
 

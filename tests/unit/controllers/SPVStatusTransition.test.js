@@ -73,13 +73,29 @@ const httpMocks = require('node-mocks-http');
 const spvController = require('../../../controllers/SPV');
 const SPV = require('../../../models/SPV');
 
+/**
+ * Issues #911/#919: transitionStatus now verifies the SPV belongs to the
+ * caller's company before consulting the per-edge role guards.
+ *
+ * These fixtures gave the caller a role but no companyId, and mockSPV carried
+ * no ParentCompanyID — so every case below described a scopeless caller acting
+ * on an untenanted row, which #970 denies by design. Each `req.user` override
+ * in this file is about a ROLE (admin vs founder vs the fund lead), so it is
+ * given the owning company too; the lifecycle rules are what these cases are
+ * testing, and the tenancy gate sits in front of all of them.
+ *
+ * Fixtures are corrected rather than the gate loosened: a test fixture missing
+ * a tenancy field is not evidence that production rows lack one.
+ */
+const TEST_COMPANY = 'COMPANY001';
+
 describe('SPV Status Transition (Issue #580)', () => {
   let req, res;
 
   beforeEach(() => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
-    req.user = { id: 'user-123', role: 'admin' };
+    req.user = { id: 'user-123', role: 'admin', companyId: TEST_COMPANY };
     jest.clearAllMocks();
   });
 
@@ -89,6 +105,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       SPVID: 'spv_test-001',
       Name: 'Test SPV',
       Status: 'draft',
+      ParentCompanyID: TEST_COMPANY,
       statusHistory: [],
       wizardCompletedSteps: [],
       ...overrides
@@ -117,7 +134,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'draft' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'canceled' };
-      req.user = { id: 'admin-1', role: 'admin' };
+      req.user = { id: 'admin-1', role: 'admin', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
       SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'canceled' });
@@ -130,7 +147,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'in_review' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'raising' };
-      req.user = { id: 'admin-1', role: 'admin' };
+      req.user = { id: 'admin-1', role: 'admin', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
       SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'raising' });
@@ -155,7 +172,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'in_review' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'raising' };
-      req.user = { id: 'founder-1', role: 'founder' };
+      req.user = { id: 'founder-1', role: 'founder', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
       SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'raising' });
@@ -168,7 +185,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'raising' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'closing' };
-      req.user = { id: 'admin-1', role: 'admin' };
+      req.user = { id: 'admin-1', role: 'admin', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
       SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'closing' });
@@ -181,7 +198,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'raising', fundLead: 'lead-user-1' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'closing' };
-      req.user = { id: 'lead-user-1', role: 'employee' };
+      req.user = { id: 'lead-user-1', role: 'employee', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
       SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'closing' });
@@ -194,7 +211,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'closing' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'wired' };
-      req.user = { id: 'admin-1', role: 'admin' };
+      req.user = { id: 'admin-1', role: 'admin', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
       SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'wired' });
@@ -208,7 +225,7 @@ describe('SPV Status Transition (Issue #580)', () => {
         const spv = mockSPV({ Status: fromStatus });
         req.params = { id: spv.SPVID };
         req.body = { status: 'canceled' };
-        req.user = { id: 'admin-1', role: 'admin' };
+        req.user = { id: 'admin-1', role: 'admin', companyId: TEST_COMPANY };
 
         SPV.findOne.mockResolvedValue(spv);
         SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'canceled' });
@@ -224,7 +241,7 @@ describe('SPV Status Transition (Issue #580)', () => {
         const spv = mockSPV({ Status: fromStatus, fundLead: 'lead-user-1' });
         req.params = { id: spv.SPVID };
         req.body = { status: 'canceled' };
-        req.user = { id: 'lead-user-1', role: 'employee' };
+        req.user = { id: 'lead-user-1', role: 'employee', companyId: TEST_COMPANY };
 
         SPV.findOne.mockResolvedValue(spv);
         SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'canceled' });
@@ -418,7 +435,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'in_review' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'raising' };
-      req.user = { id: 'user-456', role: 'employee' };
+      req.user = { id: 'user-456', role: 'employee', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
 
@@ -459,7 +476,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'raising', fundLead: 'lead-user-1' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'closing' };
-      req.user = { id: 'other-user', role: 'employee' };
+      req.user = { id: 'other-user', role: 'employee', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
 
@@ -487,7 +504,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'closing' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'wired' };
-      req.user = { id: 'user-456', role: 'founder' };
+      req.user = { id: 'user-456', role: 'founder', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
 
@@ -501,7 +518,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'closing', fundLead: 'lead-user-1' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'wired' };
-      req.user = { id: 'lead-user-1', role: 'employee' };
+      req.user = { id: 'lead-user-1', role: 'employee', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
 
@@ -515,7 +532,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'raising', fundLead: 'lead-user-1' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'canceled' };
-      req.user = { id: 'other-user', role: 'employee' };
+      req.user = { id: 'other-user', role: 'employee', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
 
@@ -541,7 +558,7 @@ describe('SPV Status Transition (Issue #580)', () => {
       const spv = mockSPV({ Status: 'raising' });
       req.params = { id: spv.SPVID };
       req.body = { status: 'canceled' };
-      req.user = { id: 'founder-1', role: 'founder' };
+      req.user = { id: 'founder-1', role: 'founder', companyId: TEST_COMPANY };
 
       SPV.findOne.mockResolvedValue(spv);
       SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'canceled' });

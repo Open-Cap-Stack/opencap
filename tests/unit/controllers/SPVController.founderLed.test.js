@@ -76,6 +76,15 @@ describe('SPV Controller - Founder-Led Fields (Issue #787)', () => {
     req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'COMPANY001' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
+    // Issues #911/#919: updateSPV now fetches the SPV and checks it belongs to
+    // the caller's company before writing. The update cases below never mocked
+    // the lookup at all, so it resolved undefined and the ownership gate
+    // correctly answered 404. A default row owned by COMPANY001 — the same
+    // company req.user is in — lets each case keep testing what it is about
+    // (which fields the update writes) rather than restating tenancy.
+    // createSPV's own cases override findOne to null for the duplicate check,
+    // so this default does not disturb them.
+    SPV.findOne.mockResolvedValue({ ...baseData });
   });
 
   describe('createSPV with founder-led fields', () => {

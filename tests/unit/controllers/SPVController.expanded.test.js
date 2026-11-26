@@ -77,6 +77,13 @@ describe('SPV Controller - Expanded Fields (Issue #579)', () => {
     req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'COMPANY001' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
+    // Issues #911/#919: updateSPV now fetches the SPV and checks it belongs to
+    // the caller's company before writing. The update cases below never mocked
+    // the lookup, so it resolved undefined and the ownership gate correctly
+    // answered 404. A default row owned by COMPANY001 — req.user's own company
+    // — lets each case keep testing which extended fields the update writes.
+    // The createSPV cases override findOne to null for the duplicate check.
+    SPV.findOne.mockResolvedValue({ ...baseData });
   });
 
   // -------------------------------------------------------------------------
@@ -391,7 +398,9 @@ describe('SPV Controller - Expanded Fields (Issue #579)', () => {
       // Issue #881: a status change is now validated against the SPV's CURRENT
       // status (TRANSITION_RULES) before being written, so the handler reads the
       // record first. raising -> closing is a legal transition.
-      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001', Status: 'raising' });
+      // #911/#919: carries ParentCompanyID because the ownership gate reads it;
+      // this override exists to set the CURRENT status, not to drop tenancy.
+      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001', Status: 'raising', ParentCompanyID: 'COMPANY001' });
       const mockUpdated = { _id: 'spv123', SPVID: 'SPV001', Name: 'Renamed SPV', Status: 'closing', totalRaised: 500000, lpCount: 12 };
       SPV.findOneAndUpdate.mockResolvedValue(mockUpdated);
 
