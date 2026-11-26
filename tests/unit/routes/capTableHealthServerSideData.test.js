@@ -48,6 +48,34 @@ const databaseAdapter = require('../../../services/databaseAdapter');
 
 const OWN = 'COMP-OWN';
 
+/**
+ * Issue #1411: assert a read is scoped to the caller's own company, on the
+ * VALUE rather than on one key name.
+ *
+ * This guard previously asserted `query.companyId === OWN` on every read. The
+ * documents table carries tenancy under BOTH `companyId` and `ownerCompany`
+ * (documentController.createDocument writes the first,
+ * clerkyIntegrationController the second, and models/Document.js declares only
+ * the second), and ZeroDB supports no OR — so a correctly-scoped read of that
+ * table is now a PAIR of queries, one per spelling.
+ *
+ * The literal assertion failed the `ownerCompany` half of a read that is
+ * properly scoped, which would have pushed the next person toward deleting the
+ * second query and silently reintroducing the undercount this guard exists to
+ * prevent. What it is actually for: every read names the caller's own company,
+ * exactly one tenancy term per read, and no read goes out bare.
+ */
+const TENANCY_KEYS = /^(companyId|company_id|ownerCompany|ownerCompanyId|ParentCompanyID|parentCompanyId)$/;
+
+function expectScopedToOwnCompany(query) {
+  const scopeValues = Object.entries(query || {})
+    .filter(([k]) => TENANCY_KEYS.test(k))
+    .map(([, v]) => v);
+
+  expect(scopeValues).toHaveLength(1);
+  expect(scopeValues[0]).toBe(OWN);
+}
+
 const setUser = (user) => { global.__CTH1220_USER__ = user; };
 
 const app = express();
@@ -219,7 +247,7 @@ describe('Issue #1220 — health score reads its own data on a bodyless GET', ()
     // score another tenant's documents and stakeholders into this answer.
     for (const [, query] of databaseAdapter.find.mock.calls) {
       expect(query).toBeDefined();
-      expect(query.companyId).toBe(OWN);
+      expectScopedToOwnCompany(query);
     }
   });
 
@@ -232,7 +260,7 @@ describe('Issue #1220 — health score reads its own data on a bodyless GET', ()
     expect(res.body.companyId).toBe(OWN);
     // Every read must use the caller's own company, not the one they asked for.
     for (const [, query] of databaseAdapter.find.mock.calls) {
-      expect(query.companyId).toBe(OWN);
+      expectScopedToOwnCompany(query);
     }
   });
 

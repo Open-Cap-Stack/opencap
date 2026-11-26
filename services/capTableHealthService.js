@@ -53,6 +53,75 @@ const OCTA_STAKEHOLDER_FIELDS = ['stakeholderId', 'name', 'email', 'role', 'shar
 const STAKEHOLDER_PROFILE_FIELDS = ['name', 'email', 'role', 'address', 'taxId'];
 
 /**
+ * Issue #1411: map a document's `category` onto a REQUIRED_DOCUMENT_TYPES value.
+ *
+ * Documents reach this table from two writers with two different vocabularies:
+ *
+ *   documentController.createDocument   writes `type`  (snake_case)
+ *   clerkyIntegrationController         writes `category` and NO `type`,
+ *                                       title-cased ('Bylaws', 'Board Consent')
+ *
+ * `scoreDocumentCompleteness` read only `d.type`, so every Clerky-synced
+ * document contributed `undefined`, was dropped by `.filter(Boolean)`, and
+ * scored as missing. A company that had synced its bylaws, certificate of
+ * incorporation and board consents through the integration was told its
+ * document completeness was 0/100 with all five required documents absent —
+ * the #1220 failure mode in a narrower form, and worse than a blank widget,
+ * because a specific false claim invites a founder to re-upload documents they
+ * already have.
+ *
+ * AN ALLOWLIST, DELIBERATELY. Scoring an unrelated category as a required
+ * governance document would be a FALSE PASS, the more dangerous direction: it
+ * tells a founder they are compliant when they are not. So only these exact
+ * correspondences count, and 'IP Assignment', 'SAFE', 'Option Grant' and
+ * '83b Election' map to nothing even though Clerky writes them.
+ *
+ * 'Certificate of Incorporation' maps to `articles_of_incorporation` because
+ * they are the same instrument under two jurisdictions' names — Delaware
+ * issues a certificate, others call it articles.
+ */
+const CATEGORY_TO_REQUIRED_TYPE = {
+  'articles of incorporation': 'articles_of_incorporation',
+  'certificate of incorporation': 'articles_of_incorporation',
+  'bylaws': 'bylaws',
+  'stock plan': 'stock_plan',
+  'equity plan': 'stock_plan',
+  'shareholder agreement': 'shareholder_agreement',
+  'board consent': 'board_consents',
+  'board consents': 'board_consents'
+};
+
+/**
+ * Issue #1411: resolve which required type a document satisfies, reading
+ * `type` first and `category` second.
+ *
+ * `type` wins when it is already a required value, so a row carrying both is
+ * scored on the field the native writer set deliberately. Case and separator
+ * drift are normalised ('Board Consent', 'board consent', 'board_consent' are
+ * one thing) because these strings are hand-entered in places and a scoring
+ * miss here is silent.
+ */
+function resolveRequiredDocumentType(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+
+  const explicit = String(doc.type ?? '').trim();
+  if (explicit && REQUIRED_DOCUMENT_TYPES.includes(explicit)) return explicit;
+
+  const normalise = (v) => String(v ?? '')
+    .trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+
+  // A `type` that is not itself a required value may still be a category-style
+  // spelling of one (a client that filled the wrong field), so both fields go
+  // through the same mapping.
+  for (const candidate of [doc.type, doc.category]) {
+    const key = normalise(candidate);
+    if (key && CATEGORY_TO_REQUIRED_TYPE[key]) return CATEGORY_TO_REQUIRED_TYPE[key];
+  }
+
+  return null;
+}
+
+/**
  * Score document completeness (presence of required document types).
  */
 function scoreDocumentCompleteness(documents) {
@@ -60,7 +129,8 @@ function scoreDocumentCompleteness(documents) {
     return { score: 0, presentTypes: [], missingTypes: REQUIRED_DOCUMENT_TYPES };
   }
 
-  const presentTypes = new Set(documents.map(d => d.type).filter(Boolean));
+  // Issue #1411: resolved from `type` OR `category`, not `type` alone.
+  const presentTypes = new Set(documents.map(resolveRequiredDocumentType).filter(Boolean));
   const missingTypes = REQUIRED_DOCUMENT_TYPES.filter(t => !presentTypes.has(t));
   const coverage = (REQUIRED_DOCUMENT_TYPES.length - missingTypes.length) / REQUIRED_DOCUMENT_TYPES.length;
 
@@ -293,8 +363,51 @@ async function gatherCompanyData(companyId) {
 
   const scope = { companyId };
 
+  /**
+   * Issue #1411: the documents table carries tenancy under TWO field names —
+   * documentController.createDocument writes `companyId`,
+   * clerkyIntegrationController writes `ownerCompany`, and
+   * models/Document.js declares only the latter. ZeroDB supports no OR, so one
+   * equality filter cannot select both, and `{ companyId }` alone made every
+   * Clerky-synced document invisible to this score.
+   *
+   * Both are queried and unioned, deduplicated by whichever id the adapter
+   * returned (#1178: ZeroDB rows carry `row_id`, not `_id`). Each read keeps
+   * safeFind's independent fault tolerance, so one unreachable spelling
+   * degrades the number rather than throwing — the existing contract for this
+   * widget.
+   *
+   * Written as two LITERAL filter objects rather than a loop over a key list:
+   * a computed key is invisible to tests/security/undeclaredFilterKeyGuard's
+   * static scan (#1242), so the loop form would evade the guard that tracks
+   * this very defect instead of being recorded by it.
+   *
+   * This is a READER-side workaround, not the root fix. #1411 proposes
+   * normalising the writers and backfilling the live table; that is a data
+   * migration and is deliberately out of scope here.
+   */
+  const findDocumentsBothSpellings = async () => {
+    const [byCompanyId, byOwnerCompany] = await Promise.all([
+      safeFind('Document', { companyId }),
+      safeFind('Document', { ownerCompany: companyId })
+    ]);
+
+    const seen = new Set();
+    const merged = [];
+    for (const doc of [...byCompanyId, ...byOwnerCompany]) {
+      const id = doc?.row_id || doc?._id || doc?.id;
+      const key = id ? String(id) : null;
+      if (key) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      merged.push(doc);
+    }
+    return merged;
+  };
+
   const [documents, stakeholders, securities, equityGrants, valuations] = await Promise.all([
-    safeFind('Document', scope),
+    findDocumentsBothSpellings(),
     safeFind('Stakeholder', scope),
     // models/ShareClass.js and models/SAFE.js BOTH createModel('securities'),
     // so share classes and SAFEs share one table and each read returns the
