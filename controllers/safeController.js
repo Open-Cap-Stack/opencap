@@ -63,12 +63,51 @@ function assertRequestedCompany(req, res, requestedCompanyId) {
 }
 
 /**
- * Resolve a SAFE lookup ID — tries safeId first, falls back to _id/row_id.
+ * Resolve a SAFE lookup ID — tries the business `safeId` first, then falls
+ * back to the row's internal id.
+ *
+ * Issue #1353: the fallback was `findOne({ _id: id })`, which resolves
+ * NOTHING. ZeroDB rows carry `row_id`, not `_id` (#1178), and
+ * `databaseAdapter.findOne` passes its filter straight through to ZeroDB — so
+ * that lookup filtered on a column that does not exist. The doc comment
+ * already claimed "falls back to _id/row_id"; the code only ever attempted
+ * the half that cannot work.
+ *
+ * `findById` is the method that does what the comment described: the adapter's
+ * `_resolveById` tries `_id`, then `row_id`, then the model's business-id
+ * field (`SAFE: 'safeId'` is in its map), with an exact-match post-filter
+ * because ZeroDB substring-matches string fields (#979).
+ *
+ * Effect of the bug: every SAFE endpoint reached by row_id 404'd for every
+ * caller — updateStatus, sendSAFE, markFunded, cancelSAFE, getSAFE,
+ * updateSAFE and deleteSAFE all route through here. `1a2cfd7a` ("SAFE lookups
+ * resolve by both safeId and _id to prevent 404s") introduced the dead
+ * fallback and left tests/safeStatusTransition.test.js red asserting
+ * `findById`. #1353 proposed aligning that fixture to the code as test debt;
+ * the fixture was right and the code had regressed away from it, so aligning
+ * it would have pinned a fallback that can never fire.
+ *
+ * Resolution is about how a record is REACHED, not who may reach it. Every
+ * caller still goes through the ownership check at its own call site, and
+ * tests/security/safeResolveById.test.js asserts a row_id-resolved SAFE
+ * belonging to another company is still refused — widening a lookup is how
+ * #1142 quietly became an access change.
  */
 async function resolveSafe(id) {
-  let safe = await SAFE.findOne({ safeId: id });
-  if (!safe) safe = await SAFE.findOne({ _id: id });
-  return safe;
+  const safe = await SAFE.findOne({ safeId: id });
+  if (safe) return safe;
+
+  // Throw-safe, and tolerant of a model (or test double) that does not expose
+  // `findById`. Not defensive dressing: tests/unit/controllers/safeController's
+  // SAFE mock declares `findOne` but not `findById`, so an unguarded call made
+  // `getSAFE: should return 404` answer 500 instead. The same guard, for the
+  // same reason, is in middleware/spvAccessMiddleware's `resolveSPVRecord`
+  // (#1344) — a boundary that answers 500 where it should answer 404 is a
+  // boundary whose tests have stopped checking it, which is how a resolution
+  // change silently becomes an error-handling regression.
+  if (typeof SAFE.findById !== 'function') return null;
+  const byRowId = await Promise.resolve(SAFE.findById(id)).catch(() => null);
+  return byRowId || null;
 }
 
 /**
