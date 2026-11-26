@@ -228,13 +228,36 @@ const EquityGrant = {
       throw new Error('Cannot exercise more shares than available');
     }
 
+    // Issue #1234: the precedence here was inverted — `exerciseData.exercisePrice
+    // || grant.strikePrice` PREFERRED the caller's price and fell back to the
+    // grant's only when the caller omitted one. Since the caller always sent
+    // one, the grant's own authoritative price was never used, and a
+    // client-chosen figure was written into the permanent exerciseHistory that
+    // Form 3921 and the cap table's cost basis are built from.
+    //
+    // The grant is the authority on what a share costs to exercise; nothing a
+    // caller passes may override it. `exerciseData.exercisePrice` is now
+    // ignored entirely rather than merely deprioritised, so this holds for
+    // every caller of recordExercise, not just the exercise service.
+    //
+    // `??` and an explicit Number.isFinite check rather than `||`: a 0 strike
+    // price is legitimate (RSAs, founder stock) and `||` would skip it and
+    // fall through — the falsy-zero trap that lets this bug class survive its
+    // own fix.
+    const grantStrikePrice = Number.isFinite(grant.strikePrice) ? grant.strikePrice : null;
+    if (grantStrikePrice === null) {
+      throw new Error(`Grant ${grantId} has no usable strike price; cannot record an exercise`);
+    }
+
     const exerciseHistory = grant.exerciseHistory || [];
     exerciseHistory.push({
       exerciseDate: exerciseData.exerciseDate || new Date().toISOString(),
       sharesExercised: exerciseData.sharesExercised,
-      exercisePrice: exerciseData.exercisePrice || grant.strikePrice,
+      exercisePrice: grantStrikePrice,
       paymentMethod: exerciseData.paymentMethod || 'cash',
-      totalCost: exerciseData.totalCost || (exerciseData.sharesExercised * (exerciseData.exercisePrice || grant.strikePrice)),
+      // Derived, never taken from the caller: a supplied totalCost that
+      // disagreed with price x shares was the other half of the same hole.
+      totalCost: exerciseData.sharesExercised * grantStrikePrice,
       notes: exerciseData.notes || '',
       timestamp: new Date().toISOString()
     });

@@ -624,6 +624,15 @@ describe('ExerciseService', () => {
         grantId: 'grant-123',
         companyId: 'company-123',
         numberOfShares: 1000,
+        // Issue #1234: strikePrice added. These partial-exercise fixtures
+        // omitted it, which the new price check correctly refuses — a grant
+        // with no strike price is now an error rather than something priced
+        // from the request body. A fixture oversight (the schema declares
+        // strikePrice required; #1189 is why that is not enforced at runtime),
+        // not evidence that real grants lack one. These tests are about the
+        // partial-exercise share math, so the price matches the request's
+        // exercisePrice to keep them on that subject.
+        strikePrice: 1.0,
         exercisedShares: 500,
         vestingSchedule: {}
       });
@@ -640,6 +649,7 @@ describe('ExerciseService', () => {
         grantId: 'grant-123',
         companyId: 'company-123',
         numberOfShares: 1000,
+        strikePrice: 1.0,   // Issue #1234 — see note above
         exercisedShares: 800,
         vestingSchedule: {}
       });
@@ -658,6 +668,7 @@ describe('ExerciseService', () => {
         grantId: 'grant-123',
         companyId: 'company-123',
         numberOfShares: 1000,
+        strikePrice: 1.0,   // Issue #1234 — see note above
         exercisedShares: 900,
         vestingSchedule: {}
       });
@@ -676,6 +687,7 @@ describe('ExerciseService', () => {
         grantId: 'grant-789',
         companyId: 'company-123',
         numberOfShares: 1000,
+        strikePrice: 1.0,   // Issue #1234 — see note above
         exercisedShares: 800,
         vestingSchedule: {}
       });
@@ -702,6 +714,7 @@ describe('ExerciseService', () => {
         grantId: 'grant-789',
         companyId: 'company-123',
         numberOfShares: 1000,
+        strikePrice: 1.0,   // Issue #1234 — see note above
         exercisedShares: 500,
         vestingSchedule: {}
       });

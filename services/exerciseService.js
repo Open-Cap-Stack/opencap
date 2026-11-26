@@ -117,6 +117,52 @@ class ExerciseService {
       );
     }
 
+    // Issue #1234: the same lesson as #936, applied to PRICE rather than
+    // quantity. #936 stopped the caller setting its own share ceiling but left
+    // `exercisePrice` entirely unchecked — the only guard was "not negative",
+    // so 0.01 against a $10.00 strike was accepted and
+    // `totalExerciseCost = exercisePrice * sharesRequested` recorded a cost
+    // 1000x too low. That figure lands in the grant's permanent
+    // exerciseHistory, which is what Form 3921 and the cap table's cost basis
+    // are built from, so it is a durable tax-reporting defect rather than a
+    // one-off mischarge.
+    //
+    // The grant was already loaded above; `strikePrice` simply was never read.
+    const authoritativePrice = authoritative.grant?.strikePrice;
+
+    // A grant with no strike price is refused rather than priced from the
+    // request body. Per #1189 the ZeroDB base model never enforces schema
+    // `required`, so such a row CAN reach here despite the schema declaring it
+    // — and falling back to the caller's number would reinstate this exact bug
+    // for precisely the rows where the authoritative value is missing.
+    if (typeof authoritativePrice !== 'number' || !Number.isFinite(authoritativePrice)) {
+      throw new Error(
+        `Grant ${equityGrantId} has no usable strike price; cannot price an exercise against it`
+      );
+    }
+
+    // Omitting exercisePrice is the preferred shape for callers: the server
+    // already knows the price, so restating it is pure risk. When it IS sent,
+    // it must match — compared by numeric VALUE, since clients legitimately
+    // submit form fields as strings ('10' must pass, '0.01' must not).
+    if (exercisePrice !== undefined && exercisePrice !== null) {
+      const supplied = typeof exercisePrice === 'number' ? exercisePrice : Number(exercisePrice);
+
+      if (!Number.isFinite(supplied)) {
+        throw new Error('Exercise price must be a number');
+      }
+
+      // Tolerance rather than ===, because a price that round-trips through
+      // JSON/decimal arithmetic can differ in the last bit while being the
+      // same money. A half-cent window is far tighter than any real pricing
+      // error and nowhere near the 1000x discrepancy this closes.
+      if (Math.abs(supplied - authoritativePrice) > 0.005) {
+        throw new Error(
+          `Exercise price ${supplied} does not match the grant's strike price ${authoritativePrice}`
+        );
+      }
+    }
+
     const partialExerciseData = {
       grantTotalShares: authoritative.totalShares,
       previouslyExercised: authoritative.previouslyExercised,
@@ -126,9 +172,13 @@ class ExerciseService {
     };
 
     // Calculate exercise details
+    // Issue #1234: pass the GRANT's price, not the caller's. Even though the
+    // two are now verified equal, deriving the recorded figures from the
+    // authoritative value means a future loosening of the comparison above
+    // cannot silently put a client number back into the cap table.
     const exerciseDetails = this.calculateExerciseDetails({
       sharesRequested,
-      exercisePrice,
+      exercisePrice: authoritativePrice,
       currentFMV
     });
 
@@ -140,7 +190,11 @@ class ExerciseService {
       optionType,
       exerciseDetails: {
         sharesRequested,
-        exercisePrice,
+        // Issue #1234: was the caller's raw `exercisePrice`. This is the field
+        // completeExerciseRequest later hands to EquityGrant.recordExercise,
+        // so persisting the client value here was how an unchecked number
+        // reached the permanent cap-table record in the first place.
+        exercisePrice: authoritativePrice,
         currentFMV,
         ...exerciseDetails,
         ...partialExerciseData
@@ -420,12 +474,16 @@ class ExerciseService {
     // meaning a fully-exercised grant could be exercised again. recordExercise
     // also flips the grant to 'exercised' once it is used up, and independently
     // refuses to exceed numberOfShares.
+    // Issue #1234: exercisePrice and totalCost are deliberately NOT passed any
+    // more. They used to be forwarded from exerciseDetails — which is where the
+    // client-supplied, unvalidated price arrived — and recordExercise PREFERRED
+    // them over the grant's own strikePrice. recordExercise now reads the price
+    // from the grant and derives the cost itself, so forwarding them would be
+    // dead weight that still reads as though it sets the recorded amounts.
     try {
       await EquityGrant.recordExercise(exerciseRequest.equityGrantId, {
         sharesExercised: sharesToIssue,
-        exercisePrice: exerciseRequest.exerciseDetails?.exercisePrice,
         paymentMethod: exerciseRequest.paymentMethod,
-        totalCost: exerciseRequest.exerciseDetails?.totalExerciseCost,
         notes: `Exercise request ${requestId}`
       });
     } catch (error) {
