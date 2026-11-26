@@ -23,7 +23,12 @@ const accountantController = require('../controllers/accountantController');
 
 function mockReqRes(overrides = {}) {
   const req = {
-    user: { userId: 'admin-1', role: 'admin' },
+    // Issue #1441: adminAssignQueueItem reassigns ANY tenant's 409A review
+    // queue item and has no company dimension, so it is a platform action.
+    // The fixture used a company-scoped `admin` (#1007/#1008), which the old
+    // inverted `!== 'admin'` check happened to admit while refusing a real
+    // super_admin. super_admin is the role this test always meant.
+    user: { userId: 'admin-1', role: 'super_admin' },
     params: { queueId: 'queue_123' },
     body: { accountantUserId: 'acct-1' },
     ...overrides
@@ -68,6 +73,19 @@ describe('adminAssignQueueItem', () => {
     expect(res.statusCode).toBe(403);
     expect(res.body.success).toBe(false);
     expect(res.body.error).toMatch(/admin/i);
+  });
+
+  it('#1441: returns 403 for a company-scoped admin, not just a non-admin', async () => {
+    // The stronger claim. `admin` is per-company (#1007/#1008) and this action
+    // spans every tenant, so admitting it was the escalation half of the
+    // inverted check.
+    const { req, res } = mockReqRes({
+      user: { userId: 'admin-of-other-co', role: 'admin', companyId: 'COMP-OTHER' },
+    });
+    await accountantController.adminAssignQueueItem(req, res);
+
+    expect(res.statusCode).toBe(403);
+    expect(AccountantQueue.updateOne).not.toHaveBeenCalled();
   });
 
   it('should return 400 when accountantUserId is missing', async () => {

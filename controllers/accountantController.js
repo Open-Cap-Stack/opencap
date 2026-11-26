@@ -361,7 +361,20 @@ exports.approveAndSign = async (req, res) => {
 exports.releaseToCompany = async (req, res) => {
   try {
     const { valuationId } = req.params;
-    if (req.user.role !== 'admin') {
+    // Issue #1441: same inverted check — a genuine `super_admin` was refused
+    // because a bare `!==` admits exactly one literal.
+    //
+    // Unlike listAccountants this handler is NOT narrowed to the platform
+    // tier, because it IS company-bounded by the assertCompanyOwnership below:
+    // a company `admin` releasing their OWN company's 409A is the intended
+    // flow, and restricting it to super_admin would break it. So the role
+    // requirement is kept and the platform tier is ADDED alongside it.
+    //
+    // My first attempt here dropped the role check and kept only
+    // `!req.user?.companyId`, which admitted any role holding a company — a
+    // widening disguised as a fix. Caught by the existing suites.
+    const releaseRole = String(req.user?.role || '').toLowerCase();
+    if (releaseRole !== 'admin' && !isPlatformRole(req.user?.role)) {
       return res.status(403).json({ success: false, error: 'Admin role required' });
     }
 
@@ -563,11 +576,31 @@ exports.getConnectStatus = async (req, res) => {
 
 exports.listAccountants = async (req, res) => {
   try {
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, error: 'Admin role required' });
+    // Issue #1441 (second half): this read `req.user.role !== 'admin'`, which
+    // was wrong in BOTH directions — the same shape fixed in #1118/#1181/#1191.
+    // A bare `!==` admits exactly one literal, so a genuine `super_admin` was
+    // REFUSED, while a company-scoped `admin` (#1007/#1008) was admitted to a
+    // list spanning every tenant's accountants. `isPlatformRole` fixes both
+    // halves and normalises casing, so a stored 'Super_Admin' is not silently
+    // denied (#1252). It also tolerates an absent `req.user`, which the bare
+    // property read would have thrown a TypeError on.
+    if (!isPlatformRole(req.user?.role)) {
+      return res.status(403).json({ success: false, error: 'Platform administrator access required' });
     }
+
     const accountants = await User.find({ role: 'accountant' });
-    res.json({ success: true, data: accountants });
+
+    // Issue #1441 (first half): the raw User rows went straight to the client.
+    // models/User.js declares `password` (a bcrypt hash), `passwordResetToken`
+    // and `passwordResetExpires` as plain fields on the same row, and
+    // `inviteToken` — an unauthenticated account-takeover credential — lives
+    // there too. `User.toJSON` exists precisely to be the ONE place this is
+    // stripped (its own doc comment cites #922/#937 and the three-sanitiser
+    // drift it resolved), and this handler never called it.
+    res.json({
+      success: true,
+      data: (accountants || []).map((a) => User.toJSON(a)).filter(Boolean),
+    });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -614,8 +647,11 @@ exports.adminCreateQueueItem = async (req, res) => {
 
 exports.adminAssignQueueItem = async (req, res) => {
   try {
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, error: 'Admin only' });
+    // Issue #1441, found while sweeping this file for the filed handler's two
+    // defects: the same inverted `!== 'admin'` check, refusing a genuine
+    // super_admin while admitting any company's admin.
+    if (!isPlatformRole(req.user?.role)) {
+      return res.status(403).json({ success: false, error: 'Platform administrator access required' });
     }
 
     const { queueId } = req.params;
@@ -629,6 +665,15 @@ exports.adminAssignQueueItem = async (req, res) => {
     if (!item) {
       return res.status(404).json({ success: false, error: 'Queue item not found' });
     }
+
+    // And a second, worse gap at the same site: this write had NO ownership
+    // check at all, so any company's `admin` could reassign another tenant's
+    // 409A review queue item — redirecting whose accountant sees that
+    // company's valuation. Now that the gate above is platform-only this is
+    // unreachable by a company admin, but the check is added anyway rather
+    // than relying on the gate alone: #1202 is the cautionary case in this
+    // repo for a write whose only protection is a guard somewhere above it.
+    if (!assertCompanyOwnership(req, res, item)) return;
 
     const now = new Date().toISOString();
     await AccountantQueue.updateOne({ queueId }, {
