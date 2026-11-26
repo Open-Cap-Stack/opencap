@@ -10,6 +10,11 @@ const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const databaseAdapter = require('../../services/databaseAdapter');
 const { assertCompanyOwnership } = require('../../middleware/companyScope');
+// Issue #1057: shared PUT/DELETE guards — see middleware/boardRouteGuards.js.
+const {
+  makeBoardUpdateHandler,
+  makeBoardDeleteHandler,
+} = require('../../middleware/boardRouteGuards');
 
 router.use(authenticateToken);
 
@@ -64,8 +69,13 @@ router.get('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'servi
     }
     // Scope the read to the caller's company. This handler returned any
     // record by id regardless of owner — an IDOR letting any authenticated
-    // user read another tenant's board records (#847). The list and write
-    // paths were already scoped; only these single-record reads were not.
+    // user read another tenant's board records (#847).
+    //
+    // Issue #1057 corrects what this comment used to claim. It read "The list
+    // and write paths were already scoped; only these single-record reads were
+    // not" — and the write half was false: PUT /:id and DELETE /:id had no
+    // ownership check at all. #1002's pattern, and worse than no comment,
+    // because it told the next reader the question was settled.
     if (!assertCompanyOwnership(req, res, meeting)) return;
     res.status(200).json(meeting);
   } catch (error) {
@@ -74,34 +84,23 @@ router.get('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'servi
 });
 
 // PUT /api/v1/board-meetings/:id
-router.put('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), async (req, res) => {
-  try {
-    const updated = await databaseAdapter.findByIdAndUpdate(
-      'BoardMeeting',
-      req.params.id,
-      req.body,
-      { new: true }
-    );
-    if (!updated) {
-      return res.status(404).json({ message: 'Board meeting not found' });
-    }
-    res.status(200).json(updated);
-  } catch (error) {
-    res.status(400).json({ error: error.message });
-  }
-});
+// Issue #1057: this updated ANY company's board meeting by id. Note this
+// file's gate is one role WIDER than its two siblings' — it also admits
+// `service_provider` — so the unguarded write was reachable by an outside
+// party engaged by some other company, not merely by a peer tenant's staff.
+router.put(
+  '/:id',
+  hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']),
+  makeBoardUpdateHandler('BoardMeeting', 'Board meeting')
+);
 
 // DELETE /api/v1/board-meetings/:id
-router.delete('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), async (req, res) => {
-  try {
-    const deleted = await databaseAdapter.findByIdAndDelete('BoardMeeting', req.params.id);
-    if (!deleted) {
-      return res.status(404).json({ message: 'Board meeting not found' });
-    }
-    res.status(200).json({ message: 'Board meeting deleted successfully' });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
+// Issue #1057: this deleted ANY company's board meeting by id, under the same
+// wider gate as the PUT above.
+router.delete(
+  '/:id',
+  hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']),
+  makeBoardDeleteHandler('BoardMeeting', 'Board meeting')
+);
 
 module.exports = router;

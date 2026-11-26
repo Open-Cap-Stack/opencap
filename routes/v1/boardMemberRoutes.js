@@ -12,6 +12,11 @@ const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const databaseAdapter = require('../../services/databaseAdapter');
 const { assertCompanyOwnership } = require('../../middleware/companyScope');
+// Issue #1057: shared PUT/DELETE guards — see middleware/boardRouteGuards.js.
+const {
+  makeBoardUpdateHandler,
+  makeBoardDeleteHandler,
+} = require('../../middleware/boardRouteGuards');
 
 router.use(authenticateToken);
 
@@ -68,8 +73,13 @@ router.get('/:id', hasRole(BOARD_ROLES), async (req, res) => {
     }
     // Scope the read to the caller's company. This handler returned any
     // record by id regardless of owner — an IDOR letting any authenticated
-    // user read another tenant's board records (#847). The list and write
-    // paths were already scoped; only these single-record reads were not.
+    // user read another tenant's board records (#847).
+    //
+    // Issue #1057 corrects what this comment used to claim. It read "The list
+    // and write paths were already scoped; only these single-record reads were
+    // not" — and the write half was false: PUT /:id and DELETE /:id had no
+    // ownership check at all. #1002's pattern, and worse than no comment,
+    // because it told the next reader the question was settled.
     if (!assertCompanyOwnership(req, res, member)) return;
     res.status(200).json(member);
   } catch (error) {
@@ -78,34 +88,17 @@ router.get('/:id', hasRole(BOARD_ROLES), async (req, res) => {
 });
 
 // PUT /api/v1/board-members/:id
-router.put('/:id', hasRole(BOARD_ROLES), async (req, res) => {
-  try {
-    const updated = await databaseAdapter.findByIdAndUpdate(
-      'BoardMember',
-      req.params.id,
-      req.body,
-      { new: true }
-    );
-    if (!updated) {
-      return res.status(404).json({ message: 'Board member not found' });
-    }
-    res.status(200).json(updated);
-  } catch (error) {
-    res.status(400).json({ error: error.message });
-  }
-});
+// Issue #1057: this updated ANY company's board member by id. Also strips
+// tenancy fields from the body, so a legitimate owner cannot move a director
+// into another company's board.
+router.put('/:id', hasRole(BOARD_ROLES), makeBoardUpdateHandler('BoardMember', 'Board member'));
 
 // DELETE /api/v1/board-members/:id
-router.delete('/:id', hasRole(BOARD_ROLES), async (req, res) => {
-  try {
-    const deleted = await databaseAdapter.findByIdAndDelete('BoardMember', req.params.id);
-    if (!deleted) {
-      return res.status(404).json({ message: 'Board member not found' });
-    }
-    res.status(200).json({ message: 'Board member removed successfully' });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
+// Issue #1057: this removed ANY company's board member by id.
+router.delete(
+  '/:id',
+  hasRole(BOARD_ROLES),
+  makeBoardDeleteHandler('BoardMember', 'Board member', 'removed')
+);
 
 module.exports = router;
