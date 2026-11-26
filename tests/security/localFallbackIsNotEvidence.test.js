@@ -49,6 +49,24 @@
 process.env.NODE_ENV = 'test';
 process.env.SKIP_DB_SETUP = 'true';
 
+// Issue #1512: opt out of tests/setup.js's repo-wide zerodbService mock.
+//
+// This suite's entire purpose is to pin the REAL module's fallback-marking
+// behaviour, so running against the mock makes it worse than vacuous — the
+// mock does not implement the local-fallback internals at all, so 6 of these
+// 7 tests reported failures that had nothing to do with the code under test.
+//
+// I missed it when writing this file for #1409 because I verified with bare
+// `npx jest`, which does NOT load config/jest.config.js and therefore does not
+// apply setup.js — the exact trap setup.js documents as its second one. The
+// file passed 7/7 that way and failed 6/7 under `npm test`.
+//
+// Verify this suite with the project config, never bare jest:
+//
+//     NODE_ENV=test npx jest --config config/jest.config.js \
+//       tests/security/localFallbackIsNotEvidence.test.js
+jest.unmock('../../services/zerodbService');
+
 const zerodbService = require('../../services/zerodbService');
 
 describe('#1409 a fallback read is not evidence about production', () => {

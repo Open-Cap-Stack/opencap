@@ -32,6 +32,24 @@
  */
 process.env.SKIP_DB_SETUP = 'true';
 
+// Issue #1512 (instance 5): opt out of tests/setup.js's repo-wide
+// zerodbService mock.
+//
+// This suite drives the real local store via `useLocalFallback` and
+// `_localStore`, neither of which the global mock implements — reading them
+// off the mock silently yields `undefined`, so 4 of its 8 tests failed for
+// reasons unrelated to the lost-update behaviour they exist to pin.
+//
+// Not listed on #1512; found by the derived detector in
+// tests/security/globalMockMissingMethodGuard.test.js once it was broadened
+// from method CALLS to property ACCESS.
+//
+// Verify with the project config — bare `npx jest` does not load setup.js:
+//
+//     NODE_ENV=test npx jest --config config/jest.config.js \
+//       tests/security/exerciseLedgerLostUpdate.test.js
+jest.unmock('../../services/zerodbService');
+
 const zerodbService = require('../../services/zerodbService');
 
 const GRANT_ID = 'GRANT-1261';
