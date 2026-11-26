@@ -86,7 +86,11 @@ const EXTENDED_FIELDS = [
   // Wizard state
   'wizardStep', 'wizardCompletedSteps',
   // Founder-led SPV support (issue #787, additive-only)
-  'spvType', 'dealLeadUserId'
+  'spvType', 'dealLeadUserId',
+  // Issue #790. Whether ParentCompanyID also means "sponsor" — see the model.
+  // Writable so a deal whose shape was recorded wrong can be corrected without
+  // a migration; derived from spvType on create when the caller omits it.
+  'hasSponsorCompany'
 ];
 
 /**
@@ -229,6 +233,50 @@ exports.createSPV = async (req, res) => {
       return res.status(400).json({ message: extendedError });
     }
 
+    // Issues #789/#790: founder-led SPV create semantics.
+    //
+    // #790 asks literally for ParentCompanyID to become optional for a
+    // syndicate lead. That cannot be implemented as written: ParentCompanyID
+    // is this table's TENANCY field (middleware/companyScope.js lists it in
+    // COMPANY_ID_ALIASES, resourceCompanyId reads it, getSPVs queries it), and
+    // under #970 a row with no resolvable tenancy is denied to every
+    // non-super_admin — its own creator included — and matches no list query.
+    // An SPV created without it would be invisible from the moment it was
+    // written, which is not the feature; it is a row down a hole.
+    //
+    // What the issue actually needs is for the caller to stop having to name a
+    // SPONSOR company they do not have. Those are two things sharing one field
+    // name. Tenancy keeps coming from the session (never user-supplied, never
+    // absent); what becomes conditional is the sponsor, recorded as
+    // hasSponsorCompany, plus dealLeadUserId naming the individual running the
+    // deal — which is what a UI shows where a company name would otherwise go.
+    //
+    // Absent spvType stays byte-for-byte as before: no field is written, so no
+    // pre-#787 row and no fund-lead create gains anything it did not have.
+    const spvType = extendedData.spvType;
+    const founderLedFields = {};
+    if (spvType === 'syndicate_lead' || spvType === 'founder_self_raise') {
+      // The creator runs the deal unless they explicitly named someone else
+      // (a partner at the same firm leading it, say).
+      if (extendedData.dealLeadUserId === undefined) {
+        const creatorId = req.user?.userId || req.user?.id;
+        if (creatorId) founderLedFields.dealLeadUserId = creatorId;
+      }
+      // A syndicate lead invests in someone else's round, so no company
+      // sponsors this SPV. A founder raising for their own company is their
+      // own sponsor, and that company is already the tenant.
+      founderLedFields.hasSponsorCompany = spvType !== 'syndicate_lead';
+    }
+    if (spvType === 'founder_self_raise' && extendedData.founderEmails === undefined) {
+      // #789: the wizard asks "Founder emails" regardless of who is running
+      // the deal, so a founder raising for their own company has to fill it in
+      // as though someone else were the founder. For an own-raise the creator
+      // IS the founder — supply it so the UI can hide the field. A caller who
+      // did supply it (a co-founder's address) is left alone.
+      const creatorEmail = req.user?.email;
+      if (creatorEmail) founderLedFields.founderEmails = [creatorEmail];
+    }
+
     // Use SPV.create() - the model will auto-generate SPVID if not provided
     const savedSPV = await SPV.create({
       SPVID,
@@ -244,6 +292,7 @@ exports.createSPV = async (req, res) => {
         changedBy: req.user?.id || req.user?.userId || 'system'
       }],
       ...extendedData,
+      ...founderLedFields,
       // Platform fee: OpenCap Stack takes 5% carry on every SPV — fixed, not overridable
       platformCarryPercentage: 5
     });
@@ -253,6 +302,39 @@ exports.createSPV = async (req, res) => {
     res.status(500).json({ message: 'Failed to create SPV', error: error.message });
   }
 };
+
+/**
+ * Resolve the founder-led shape of an SPV row for a read.
+ *
+ * Issue #790's third bullet wants list and detail views to show the deal
+ * lead's identity instead of a company name for a syndicate-lead SPV. A view
+ * can only do that if the read says which case it is looking at, and deriving
+ * it client-side means re-implementing two rules: #787's (an ABSENT spvType
+ * means fund_lead, because every row predating the field has no value) and
+ * #790's (a syndicate lead has no sponsoring company even though the row is
+ * still tenanted to a company via ParentCompanyID). Resolved once here so
+ * every client reads the same answer.
+ *
+ * Non-destructive: it only fills in what the row does not already carry, and
+ * touches nothing else.
+ *
+ * @param {Object} spv - Raw SPV row
+ * @returns {Object} The row with spvType and hasSponsorCompany resolved
+ */
+function withFounderLedShape(spv) {
+  if (!spv || typeof spv !== 'object') return spv;
+  const spvType = SPV.normalizeSpvType
+    ? SPV.normalizeSpvType(spv.spvType)
+    : (spv.spvType || 'fund_lead');
+  return {
+    ...spv,
+    spvType,
+    hasSponsorCompany:
+      spv.hasSponsorCompany !== undefined
+        ? spv.hasSponsorCompany
+        : spvType !== 'syndicate_lead'
+  };
+}
 
 /**
  * Get all SPVs
@@ -287,7 +369,7 @@ exports.getSPVs = async (req, res) => {
         return res.status(200).json({ message: 'No SPVs found', spvs: [] });
       }
 
-      const normalized = spvs.map(s => ({
+      const normalized = spvs.map(s => withFounderLedShape({
         ...s,
         name: s.name || s.Name,
         status: s.status || s.Status,
@@ -345,7 +427,7 @@ exports.getSPVs = async (req, res) => {
       return res.status(200).json({ message: 'No SPVs found', spvs: [] });
     }
 
-    const normalized = spvs.map(s => ({
+    const normalized = spvs.map(s => withFounderLedShape({
       ...s,
       name: s.name || s.Name,
       status: s.status || s.Status,
@@ -403,7 +485,7 @@ exports.getSPVById = async (req, res) => {
       return res.status(404).json({ message: 'SPV not found' });
     }
 
-    res.status(200).json(spv);
+    res.status(200).json(withFounderLedShape(spv));
   } catch (error) {
     res.status(500).json({ message: 'Failed to retrieve SPV', error: error.message });
   }
@@ -839,11 +921,69 @@ exports.transitionStatus = async (req, res) => {
       return res.status(500).json({ message: 'Failed to update SPV status' });
     }
 
+    // Issue #752: tell the LPs. A status change is the one SPV event an LP
+    // cannot discover on their own — "raising" means they may now commit,
+    // "closing" means act or miss it, "canceled" means their money is coming
+    // back — and until now nothing notified them.
+    //
+    // Best-effort and strictly after the write: the transition has already
+    // succeeded, so a mail failure must not turn a completed transition into a
+    // 500 the caller retries. notifyLPsOfStatusChange swallows its own errors.
+    await notifyLPsOfStatusChange(updatedSPV, targetStatus);
+
     res.status(200).json(updatedSPV);
   } catch (error) {
     res.status(500).json({ message: 'Failed to transition SPV status', error: error.message });
   }
 };
+
+/**
+ * Email every real LP on an SPV about a lifecycle status change (#752).
+ *
+ * Silent for statuses an LP should not hear about: 'draft' and 'in_review' are
+ * pre-launch internal states. emailService.sendSPVStatusChange already returns
+ * without sending for a status it has no copy for; the list is repeated here
+ * only so the LP lookup and loop are skipped entirely in that case.
+ *
+ * Placeholder rows created by getInviteLink carry an @invite.invalid address
+ * and are not people — they anchor an unclaimed token — so they are skipped
+ * rather than bounced. An LP who declined is skipped too: they opted out of
+ * the deal and does not need the rest of its lifecycle.
+ *
+ * Never throws. Every call site runs after a successful write.
+ */
+async function notifyLPsOfStatusChange(spv, targetStatus) {
+  const NOTIFIABLE = ['raising', 'closing', 'wired', 'canceled'];
+  if (!NOTIFIABLE.includes(targetStatus)) return;
+
+  try {
+    const emailService = require('../services/emailService');
+    const spvId = spv.SPVID || spv.spvId;
+    if (!spvId) return;
+
+    const lps = await SPVInvestor.find({ spvId });
+    for (const lp of lps || []) {
+      if (!lp.email || lp.email.endsWith('@invite.invalid')) continue;
+      if (lp.status === 'declined') continue;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await emailService.sendSPVStatusChange({
+          to: lp.email,
+          lpName: lp.name,
+          spvName: spv.Name || spv.name,
+          status: targetStatus,
+        });
+      } catch (perRecipientErr) {
+        // One bad address must not stop the rest of the list.
+      }
+    }
+  } catch (err) {
+    // Non-critical by design — see the doc comment.
+  }
+}
+
+// Exported for tests; not a route handler.
+exports._notifyLPsOfStatusChange = notifyLPsOfStatusChange;
 
 /**
  * Get SPV Analytics

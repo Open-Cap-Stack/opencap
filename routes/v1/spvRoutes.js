@@ -14,6 +14,7 @@ const SPVController = require('../../controllers/SPV');
 const SPVNestedController = require('../../controllers/SPVNested');
 const SPVInvestorController = require('../../controllers/SPVInvestor');
 const SPVDocumentController = require('../../controllers/SPVDocument');
+const SPVWireController = require('../../controllers/SPVWire');
 const SPVTimelineController = require('../../controllers/SPVTimeline');
 const { requireAccreditation, requireSPVRoleEligibility } = require('../../middleware/kycVerification');
 const multer = require('multer');
@@ -132,6 +133,67 @@ router.get('/:id/investors', hasRole(['super_admin', 'admin', 'founder', 'manage
 router.patch('/:id/investors/me', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), requireLPMembership, SPVInvestorController.updateMyInvestorRecord);
 
 /**
+ * @route GET /api/v1/spv/:id/investors/me
+ * @desc  Investor self-service: read own LP record (status, committedAmount,
+ *        wiredAmount, lifecycle timestamps) — Issue #885
+ * @access Private (LP membership required for the investor role)
+ *
+ * MUST stay above GET /:id/investors/:investorId-shaped routes and above the
+ * generic /:id — Express matches in declaration order, so a parameterised
+ * sibling declared first would capture the literal "me" as an investor id.
+ */
+router.get('/:id/investors/me', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), requireLPMembership, SPVInvestorController.getMyInvestorRecord);
+
+/**
+ * @route POST /api/v1/spv/:id/investors/me/commit
+ * @desc  Investor self-service: submit/revise own commitment and accept the
+ *        LP terms — Issue #748
+ * @access Private (LP membership required for the investor role)
+ */
+router.post('/:id/investors/me/commit', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), requireLPMembership, SPVInvestorController.submitCommitment);
+
+/**
+ * @route GET /api/v1/spv/:id/public
+ * @desc  Investor-scoped SPV detail: terms, memo, allocation and the caller's
+ *        own commitment, with admin-only fields (carry splits, GP commitment,
+ *        statusHistory, internal notes) withheld — Issue #748
+ * @access Private (LP membership required for the investor role)
+ *
+ * "public" is the frontend's name for "not the admin view"; this route is
+ * authenticated. The genuinely unauthenticated surface for someone with no
+ * account yet is GET /spv/join/:token above, which returns strictly less.
+ */
+router.get('/:id/public', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), requireLPMembership, SPVInvestorController.getInvestorSPVDetail);
+
+/**
+ * SPV Wire Instructions & Payment Tracking (Issue #749)
+ * Declared before the generic /:id routes.
+ */
+
+/**
+ * @route PUT /api/v1/spv/:id/wire-instructions
+ * @desc  Store/replace the SPV's wire details and notify committed LPs
+ * @access Private (staff only — an LP must not set where funds go)
+ */
+router.put('/:id/wire-instructions', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), SPVWireController.setWireInstructions);
+
+/**
+ * @route GET /api/v1/spv/:id/wire-instructions
+ * @desc  Read the SPV's wire details plus the caller's own outstanding amount
+ * @access Private (investor: LP membership AND a committed/wired status)
+ */
+router.get('/:id/wire-instructions', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), requireLPMembership, SPVWireController.getWireInstructions);
+
+/**
+ * @route POST /api/v1/spv/:id/investors/:investorId/confirm-wire
+ * @desc  Record funds received for one LP (cumulative; sets status=wired once
+ *        the commitment is fully funded)
+ * @access Private (staff only — an LP must not assert their own funds landed,
+ *         which is why SELF_SERVICE_STATUSES excludes 'wired')
+ */
+router.post('/:id/investors/:investorId/confirm-wire', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), SPVWireController.confirmWireReceived);
+
+/**
  * @route POST /api/v1/spv/:id/invite
  * @desc Invite LPs to an SPV by email
  * @access Private
@@ -234,6 +296,20 @@ router.get('/:id/documents', hasRole(['super_admin', 'admin', 'founder', 'manage
  * @access Private
  */
 router.post('/:id/documents', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), spvDocUpload.single('file'), SPVDocumentController.uploadDocument);
+
+/**
+ * @route GET /api/v1/spv/:id/documents/:docId/download
+ * @desc  View or download an SPV document's file — Issue #902
+ * @access Private (LP membership required for the investor role; LP-facing
+ *         categories only for investors)
+ *
+ * No `authenticateToken`-only assumption: the handler also accepts a ?token=
+ * query param, because an inline viewer is an <iframe src> and a browser
+ * cannot set an Authorization header on one. Same contract as
+ * GET /api/v1/documents/:id/download, so the frontend's existing viewer works
+ * here unchanged.
+ */
+router.get('/:id/documents/:docId/download', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), requireLPMembership, SPVDocumentController.downloadDocument);
 
 /**
  * @route DELETE /api/v1/spv/:id/documents/:docId

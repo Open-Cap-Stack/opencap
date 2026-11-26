@@ -33,6 +33,13 @@ const spvInvestorSchema = {
   invitedAt: { type: 'date' },
   committedAt: { type: 'date' },
   wiredAt: { type: 'date' },
+  // When this LP accepted the SPV's LP terms as part of submitting their own
+  // commitment (#748). Distinct from committedAt: an admin can set an LP's
+  // status to 'committed' on their behalf after a wet-ink subscription, in
+  // which case there is no in-app acceptance to record. Absent on every row
+  // predating self-service commitment, and a missing value means "no in-app
+  // acceptance on file", never "accepted".
+  lpTermsAcceptedAt: { type: 'date' },
   tags: { type: 'array', default: [] },
   accreditation: { type: 'string' },
   notes: { type: 'string' },

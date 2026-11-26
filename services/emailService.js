@@ -409,6 +409,248 @@ async function sendCompanyClaimInvite({ to, companyName, claimUrl, expiresInDays
   await send(to, `Claim your OpenCap Stack cap table account for ${company}`, html);
 }
 
+/* ───────────────────────────────────────────────────────────────────────────
+ * SPV LP lifecycle emails — Issue #752
+ *
+ * Every value interpolated below is escaped with escapeHtml. Unlike the
+ * employee-invite templates above, where the fields come from an authenticated
+ * admin inviting their own employee, SPV LP fields reach these templates from
+ * an investor's self-service commitment (`lpName` is attacker-controllable on
+ * an invite-link join) and from free-text wire/SPV fields. The LP recipient is
+ * an outside counterparty, so markup injected into their inbox is a real
+ * phishing vector, not a cosmetic bug.
+ *
+ * Money is formatted, not interpolated raw, so a template never renders
+ * "undefined" or a 17-decimal float into a figure an LP might act on.
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * Format an amount for display in an email. Returns null for anything that is
+ * not a finite number, so callers can omit the line entirely rather than show
+ * a broken figure where a dollar amount belongs.
+ */
+function formatMoney(amount) {
+  // null, undefined and '' must NOT become 0. Number(null) is 0 and Number('')
+  // is 0, so a bare Number()+isFinite check renders a MISSING amount as "$0" —
+  // and "$0" in an email telling an LP what they committed, or what is
+  // outstanding, reads as a definite figure rather than as absent data. The
+  // caller's intent for a missing value is to omit the line.
+  if (amount === null || amount === undefined || amount === '') return null;
+  if (typeof amount === 'boolean') return null;
+  const n = Number(amount);
+  if (!Number.isFinite(n)) return null;
+  return `$${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+}
+
+/**
+ * SPV lifecycle status -> what an LP is actually being told.
+ * Keyed on models/SPV.js's VALID_STATUSES. 'draft' and 'in_review' are
+ * deliberately absent: those are pre-launch internal states and an LP must not
+ * be emailed about them.
+ */
+const SPV_STATUS_COPY = {
+  raising: {
+    subject: (s) => `${s} is now open for commitments`,
+    body: 'is now open for commitments. You can review the deal terms and submit your commitment from your investor dashboard.',
+  },
+  closing: {
+    subject: (s) => `${s} is closing — action may be required`,
+    body: 'is closing. If you intend to participate and have not yet submitted your commitment or sent your funds, please do so now.',
+  },
+  wired: {
+    subject: (s) => `${s} has closed and been funded`,
+    body: 'has closed and been fully funded. No further action is needed from you; your position will appear in your portfolio.',
+  },
+  canceled: {
+    subject: (s) => `${s} has been canceled`,
+    body: 'has been canceled and will not proceed. Any funds you sent will be returned by the fund administrator.',
+  },
+};
+
+/**
+ * LP lifecycle: invited to an SPV.
+ * Carries the invite token link so the recipient — who has no account yet —
+ * lands on the token-gated join page.
+ */
+async function sendSPVInvite({ to, lpName, spvName, inviterName, message, inviteToken }) {
+  const name = escapeHtml(lpName || 'there');
+  const spv = escapeHtml(spvName || 'an SPV');
+  const inviter = escapeHtml(inviterName || 'A fund lead');
+  const joinUrl = inviteToken
+    ? `${APP_URL}/spv/join/${encodeURIComponent(inviteToken)}`
+    : `${APP_URL}/dashboard`;
+
+  const html = layout(`
+    <p>Hi ${name},</p>
+    <p>${inviter} has invited you to participate as a limited partner in <strong>${spv}</strong>.</p>
+    ${message ? `<div class="highlight"><div>${escapeHtml(message)}</div></div>` : ''}
+    <p>Review the deal terms, memo and allocation, then submit your commitment:</p>
+    <a class="btn" href="${joinUrl}">Review the Deal &rarr;</a>
+    <p>This invitation is for you specifically — please don't forward it.</p>
+  `, `Invitation to invest in ${spv}`);
+
+  await send(to, `You're invited to invest in ${spvName || 'an SPV'}`, html);
+}
+
+/**
+ * LP lifecycle: commitment received.
+ * #752 asks for wire instructions to be included in the commitment
+ * confirmation. They are included only when the caller passes them — the
+ * instructions may not be published yet at commitment time, and this template
+ * must not imply an LP can wire when there is nowhere to wire to.
+ */
+async function sendSPVCommitmentConfirmed({
+  to, lpName, spvName, committedAmount, wireInstructions, paymentReference,
+}) {
+  const name = escapeHtml(lpName || 'there');
+  const spv = escapeHtml(spvName || 'the SPV');
+  const amount = formatMoney(committedAmount);
+
+  const wireBlock = wireInstructions && wireInstructions.accountNumber
+    ? `
+      <p><strong>Wire instructions</strong></p>
+      <div class="highlight">
+        <div>Bank: ${escapeHtml(wireInstructions.bankName || '')}</div>
+        <div>Beneficiary: ${escapeHtml(wireInstructions.beneficiaryName || '')}</div>
+        ${wireInstructions.routingNumber ? `<div>Routing / ABA: ${escapeHtml(wireInstructions.routingNumber)}</div>` : ''}
+        <div>Account: ${escapeHtml(wireInstructions.accountNumber)}</div>
+        ${wireInstructions.swiftCode ? `<div>SWIFT: ${escapeHtml(wireInstructions.swiftCode)}</div>` : ''}
+        ${paymentReference ? `<div style="margin-top:8px;"><strong>Reference: ${escapeHtml(paymentReference)}</strong></div>` : ''}
+      </div>
+      <p style="font-size:12px;color:#6b7280;">Include the reference above on your wire so your funds can be matched to your commitment. If anything about these details looks wrong, do not send funds — contact the fund administrator through the platform first.</p>
+    `
+    : `
+      <p>Wire instructions have not been published for this SPV yet. We'll email them to you as soon as they are available.</p>
+    `;
+
+  const html = layout(`
+    <p>Hi ${name},</p>
+    <p>Your commitment to <strong>${spv}</strong> has been recorded${amount ? ` at <strong>${amount}</strong>` : ''}.</p>
+    ${wireBlock}
+    <a class="btn" href="${APP_URL}/dashboard">View Your Commitment &rarr;</a>
+  `, `Commitment confirmed — ${spv}`);
+
+  await send(to, `Your commitment to ${spvName || 'the SPV'} is confirmed`, html);
+}
+
+/**
+ * LP lifecycle: wire instructions published/updated for an already-committed LP.
+ */
+async function sendSPVWireInstructions({
+  to, lpName, spvName, committedAmount, wireInstructions, paymentReference,
+}) {
+  const name = escapeHtml(lpName || 'there');
+  const spv = escapeHtml(spvName || 'the SPV');
+  const amount = formatMoney(committedAmount);
+
+  const details = wireInstructions && wireInstructions.accountNumber
+    ? `
+      <div class="highlight">
+        <div>Bank: ${escapeHtml(wireInstructions.bankName || '')}</div>
+        <div>Beneficiary: ${escapeHtml(wireInstructions.beneficiaryName || '')}</div>
+        ${wireInstructions.routingNumber ? `<div>Routing / ABA: ${escapeHtml(wireInstructions.routingNumber)}</div>` : ''}
+        <div>Account: ${escapeHtml(wireInstructions.accountNumber)}</div>
+        ${wireInstructions.swiftCode ? `<div>SWIFT: ${escapeHtml(wireInstructions.swiftCode)}</div>` : ''}
+        ${paymentReference ? `<div style="margin-top:8px;"><strong>Reference: ${escapeHtml(paymentReference)}</strong></div>` : ''}
+      </div>
+    `
+    // Deliberately does NOT put the account number in the email when the
+    // caller withheld it — the dashboard is then the only place it appears.
+    : `<div class="highlight"><div>Wire instructions are now available on your investor dashboard.</div>
+       ${paymentReference ? `<div style="margin-top:8px;"><strong>Your payment reference: ${escapeHtml(paymentReference)}</strong></div>` : ''}</div>`;
+
+  const html = layout(`
+    <p>Hi ${name},</p>
+    <p>Wire instructions for <strong>${spv}</strong> are now available${amount ? ` for your commitment of <strong>${amount}</strong>` : ''}.</p>
+    ${details}
+    <a class="btn" href="${APP_URL}/dashboard">Open Your Dashboard &rarr;</a>
+    <p style="font-size:12px;color:#6b7280;">Always confirm wire details against the platform before sending funds. We will never email you a change of bank account.</p>
+  `, `Wire instructions — ${spv}`);
+
+  await send(to, `Wire instructions for ${spvName || 'your SPV commitment'}`, html);
+}
+
+/**
+ * LP lifecycle: funds received (full or partial).
+ */
+async function sendSPVWireReceived({
+  to, lpName, spvName, amount, totalWired, committedAmount, fullyFunded,
+}) {
+  const name = escapeHtml(lpName || 'there');
+  const spv = escapeHtml(spvName || 'the SPV');
+  const received = formatMoney(amount);
+  const total = formatMoney(totalWired);
+  const committed = formatMoney(committedAmount);
+  const outstanding = formatMoney(Math.max(0, Number(committedAmount || 0) - Number(totalWired || 0)));
+
+  const html = layout(`
+    <p>Hi ${name},</p>
+    <p>We've received your wire for <strong>${spv}</strong>${received ? ` of <strong>${received}</strong>` : ''}.</p>
+    <div class="highlight">
+      ${total ? `<div>Total received: <span class="big">${total}</span></div>` : ''}
+      ${committed ? `<div style="margin-top:6px;">Your commitment: ${committed}</div>` : ''}
+      ${!fullyFunded && outstanding ? `<div style="margin-top:6px;">Still outstanding: <strong>${outstanding}</strong></div>` : ''}
+    </div>
+    <p>${fullyFunded
+      ? 'Your commitment is now fully funded. Nothing further is needed from you.'
+      : 'Please send the outstanding balance using the same wire instructions and payment reference.'}</p>
+    <a class="btn" href="${APP_URL}/dashboard">View Your Commitment &rarr;</a>
+  `, `Funds received — ${spv}`);
+
+  await send(
+    to,
+    fullyFunded
+      ? `Funds received — your ${spvName || 'SPV'} commitment is fully funded`
+      : `Partial payment received for ${spvName || 'your SPV commitment'}`,
+    html
+  );
+}
+
+/**
+ * LP lifecycle: the SPV itself changed status.
+ * Returns without sending for a status an LP should not be told about
+ * (draft/in_review), rather than sending a blank or confusing email.
+ */
+async function sendSPVStatusChange({ to, lpName, spvName, status }) {
+  const copy = SPV_STATUS_COPY[status];
+  if (!copy) return;
+
+  const name = escapeHtml(lpName || 'there');
+  const spv = escapeHtml(spvName || 'the SPV');
+
+  const html = layout(`
+    <p>Hi ${name},</p>
+    <p><strong>${spv}</strong> ${copy.body}</p>
+    <a class="btn" href="${APP_URL}/dashboard">Open Your Dashboard &rarr;</a>
+  `, copy.subject(spvName || 'Your SPV'));
+
+  await send(to, copy.subject(spvName || 'Your SPV'), html);
+}
+
+/**
+ * LP lifecycle: capital call notice.
+ */
+async function sendSPVCapitalCall({ to, lpName, spvName, amount, dueDate, paymentReference, note }) {
+  const name = escapeHtml(lpName || 'there');
+  const spv = escapeHtml(spvName || 'the SPV');
+  const called = formatMoney(amount);
+
+  const html = layout(`
+    <p>Hi ${name},</p>
+    <p>A capital call has been issued for <strong>${spv}</strong>.</p>
+    <div class="highlight">
+      ${called ? `<div>Amount called: <span class="big">${called}</span></div>` : ''}
+      ${dueDate ? `<div style="margin-top:6px;">Due by: <strong>${escapeHtml(dueDate)}</strong></div>` : ''}
+      ${paymentReference ? `<div style="margin-top:6px;">Payment reference: <strong>${escapeHtml(paymentReference)}</strong></div>` : ''}
+    </div>
+    ${note ? `<p>${escapeHtml(note)}</p>` : ''}
+    <p>Wire instructions and your outstanding balance are on your investor dashboard.</p>
+    <a class="btn" href="${APP_URL}/dashboard">View Capital Call &rarr;</a>
+  `, `Capital call — ${spv}`);
+
+  await send(to, `Capital call for ${spvName || 'your SPV commitment'}`, html);
+}
+
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
 module.exports = {
@@ -425,4 +667,14 @@ module.exports = {
   send83bDeadlineReminder,
   sendOnboardingComplete,
   sendOnboardingReminder,
+  // SPV LP lifecycle (#752)
+  sendSPVInvite,
+  sendSPVCommitmentConfirmed,
+  sendSPVWireInstructions,
+  sendSPVWireReceived,
+  sendSPVStatusChange,
+  sendSPVCapitalCall,
+  // Exported for tests and for callers that need to format a figure the same
+  // way the templates do.
+  _spvInternals: { formatMoney, SPV_STATUS_COPY },
 };

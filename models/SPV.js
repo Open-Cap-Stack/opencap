@@ -110,6 +110,17 @@ const spvSchema = {
     // fundLead (a free-text name/label field below) or any company-level
     // admin/founder role. Optional; not back-filled for existing rows.
     dealLeadUserId: { type: 'string' },
+    // Issue #790. ParentCompanyID carries TWO meanings that only diverge for a
+    // syndicate lead: which OpenCap Stack tenant owns the row, and which
+    // company is sponsoring the raise. Tenancy can never be absent —
+    // middleware/companyScope.js reads ParentCompanyID as a tenancy alias, and
+    // under #970 a row whose tenancy cannot be resolved is denied to every
+    // non-super_admin (its own creator included) and matches no list query. So
+    // ParentCompanyID stays pinned from the session, and this flag records
+    // whether it ALSO means "sponsor" — letting a list/detail view show the
+    // deal lead's identity where a sponsoring company name would otherwise go.
+    // Absent means what it always has: the parent company IS the sponsor.
+    hasSponsorCompany: { type: 'boolean' },
 
     // --- Terms ---
     transactionType: { type: 'string', enum: VALID_TRANSACTION_TYPES },
@@ -153,6 +164,18 @@ const spvSchema = {
     // --- Additional services ---
     has3c7ParallelFunds: { type: 'boolean' },
     hasFinancialStatements: { type: 'boolean' },
+
+    // --- Wire instructions (issue #749) ---
+    // Where LPs send their capital. A nested object so the whole set is
+    // replaced atomically — a half-updated routing/account pair is a wire to
+    // the wrong place. Written ONLY through PUT /spv/:id/wire-instructions,
+    // which applies a field allowlist; deliberately absent from the
+    // controller's EXTENDED_FIELDS whitelist so the details cannot be changed
+    // as a side effect of a wizard save or a generic PATCH.
+    // Shape: { bankName, bankAddress, beneficiaryName, beneficiaryAddress,
+    //          routingNumber, accountNumber, accountType, swiftCode, iban,
+    //          intermediaryBank, reference, notes, updatedAt, updatedBy }
+    wireInstructions: { type: 'object' },
 
     // --- Metrics ---
     totalRaised: { type: 'number', default: 0 },

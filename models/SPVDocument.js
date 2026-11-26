@@ -29,6 +29,22 @@ const spvDocumentSchema = {
   status: { type: 'string', enum: VALID_STATUSES, default: 'draft' },
   url: { type: 'string' },
   fileUrl: { type: 'string' },
+  // Issue #902: the file's actual bytes, base64-encoded.
+  //
+  // Uploads previously stored ONLY `url` — a path under /tmp/uploads/spv-docs
+  // on Railway, whose filesystem is ephemeral. The bytes were gone on the next
+  // deploy, so nothing could serve the file even once a download endpoint
+  // existed. Issue #235 fixed the identical problem for regular documents the
+  // same way; this is the SPV table's version of that field, deliberately
+  // named identically so documentController's resolveBase64Content and this
+  // controller agree on the spelling.
+  //
+  // Absent on every row uploaded before this change — those files are
+  // unrecoverable and downloadDocument says so explicitly rather than 404ing
+  // as if the document did not exist.
+  fileContentBase64: { type: 'string' },
+  contentType: { type: 'string' },
+  fileSize: { type: 'number' },
   uploadDate: { type: 'date' },
   uploaderName: { type: 'string' },
   uploaderId: { type: 'string' },

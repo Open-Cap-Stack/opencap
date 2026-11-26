@@ -6,9 +6,84 @@
  * sending signature reminders on a per-SPV basis.
  */
 
+const fs = require('fs');
 const SPVDocument = require('../models/SPVDocument');
 const SPVTimeline = require('../models/SPVTimeline');
 const SPV = require('../models/SPV');
+
+/**
+ * Document categories an LP may read the BYTES of — Issue #902.
+ *
+ * listDocuments returns every category to an LP today, and seeing that a
+ * compliance filing exists is a smaller step than reading it. The GP's own
+ * compliance filings are not LP material, so the read endpoint draws the line
+ * the list does not. 'Deal documents', 'Data room' and 'LP documents' are all
+ * things an LP is given in a real raise.
+ */
+const LP_READABLE_CATEGORIES = ['Deal documents', 'Data room', 'LP documents'];
+
+/**
+ * Sanitise a filename for a Content-Disposition header.
+ *
+ * The filename comes from whatever the uploader named their file, and it is
+ * being assembled into a response header. CR/LF would split the header (and
+ * let an uploader inject headers of their own); a double quote would
+ * prematurely close the quoted-string and let them forge a disposition. Both
+ * are stripped rather than escaped, since neither is meaningful in a filename.
+ */
+function safeHeaderFilename(name) {
+  return String(name || 'document')
+    .replace(/[\r\n"\\]/g, '')
+    .replace(/[^\x20-\x7E]/g, '_')
+    .slice(0, 200) || 'document';
+}
+
+/**
+ * Authenticate a download request that could not set an Authorization header.
+ *
+ * An inline document viewer is an <iframe src> or <img src>, and a browser
+ * sends neither custom headers nor, cross-origin, the session. The regular
+ * document download endpoint solved this the same way
+ * (documentController.authenticateDownloadToken) and the frontend already
+ * knows the ?token= convention, so SPV documents follow it rather than
+ * inventing a second scheme.
+ *
+ * Returns true when req.user is populated; false after sending a 401.
+ */
+async function authenticateDownloadToken(req, res) {
+  if (req.user) return true;
+
+  const token = req.query?.token;
+  if (!token) {
+    res.status(401).json({
+      message: 'Authentication required. Provide an Authorization header or ?token query param.',
+    });
+    return false;
+  }
+
+  try {
+    const jwt = require('jsonwebtoken');
+    if (!process.env.JWT_SECRET) {
+      throw new Error('JWT_SECRET environment variable is required');
+    }
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const tokenUserId = decoded.userId || decoded.sub;
+    req.user = {
+      userId: tokenUserId,
+      id: tokenUserId,
+      _id: tokenUserId,
+      email: decoded.email,
+      // No role default of 'admin' — an unspecified role must be the LEAST
+      // privileged reading, or a token minted without one would escalate.
+      role: decoded.role || 'employee',
+      companyId: decoded.companyId || null,
+    };
+    return true;
+  } catch (err) {
+    res.status(401).json({ message: 'Invalid or expired token' });
+    return false;
+  }
+}
 
 /**
  * Verify that the SPV exists and belongs to the requesting user's company.
@@ -56,7 +131,25 @@ exports.listDocuments = async (req, res) => {
     const filter = companyId ? { companyId } : {};
 
     const documents = await SPVDocument.findBySPV(spvId, filter);
-    res.status(200).json({ documents });
+
+    // Issue #902: hand the client a real link per row, and never ship the file
+    // bytes in a list response — a data room listing would otherwise return
+    // every document's full contents on one request.
+    const projected = (documents || []).map((doc) => {
+      const { fileContentBase64, ...rest } = doc || {};
+      const docId = doc.row_id || doc._id || doc.id;
+      return {
+        ...rest,
+        // null, not a URL, for a metadata-only row: a link that is certain to
+        // 404 is the dead-href problem in a different costume.
+        downloadUrl: fileContentBase64 && docId
+          ? `/api/v1/spv/${spvId}/documents/${docId}/download`
+          : null,
+        hasFile: !!fileContentBase64,
+      };
+    });
+
+    res.status(200).json({ documents: projected });
   } catch (error) {
     res.status(500).json({ message: 'Failed to list documents', error: error.message });
   }
@@ -96,14 +189,51 @@ exports.uploadDocument = async (req, res) => {
     const userId = req.user?.id || req.user?.userId;
     const userName = req.user?.name || req.user?.email || 'Unknown';
 
-    // Build file metadata from multer upload if present
+    // Build file metadata from the multer upload if present.
+    //
+    // Issue #902: this previously stored ONLY req.file.path — a path under
+    // /tmp/uploads/spv-docs on Railway. Railway's filesystem is ephemeral, so
+    // those bytes are gone on the next deploy or restart, and the stored
+    // "url" then points at nothing. That is the real reason there was no
+    // working view/download: there was nothing durable to serve, so a link
+    // would have 404'd even once one existed.
+    //
+    // Issue #235 already solved exactly this for regular documents by reading
+    // the upload into the row as base64. Doing the same here, rather than
+    // inventing a different storage path, means SPV documents behave the same
+    // way under the same operational constraints.
     let fileName = '';
     let fileUrl = '';
+    let fileContentBase64;
+    let contentType;
+    let fileSize;
+
     if (req.file) {
       fileName = req.file.originalname || req.file.filename || '';
-      // In production this would be a persistent storage URL (MinIO/S3);
-      // for now store the local path or a placeholder.
       fileUrl = req.file.path || req.file.location || '';
+      contentType = req.file.mimetype || 'application/octet-stream';
+      fileSize = req.file.size;
+
+      if (req.file.buffer) {
+        // Memory storage, if the upload middleware is ever switched over.
+        fileContentBase64 = req.file.buffer.toString('base64');
+      } else if (req.file.path) {
+        try {
+          fileContentBase64 = fs.readFileSync(req.file.path).toString('base64');
+        } catch (readErr) {
+          // Fall through with no embedded content rather than failing the
+          // upload — the metadata row is still worth creating, and
+          // downloadDocument answers an explicit "re-upload" message for a
+          // row with no bytes rather than a bare 404.
+        }
+      }
+
+      // The temp file has served its purpose once the bytes are in the row.
+      // Leaving it behind fills the container's disk over time, and on Railway
+      // it will not be there to read next time anyway.
+      if (fileContentBase64 && req.file.path) {
+        try { fs.unlinkSync(req.file.path); } catch (unlinkErr) { /* best effort */ }
+      }
     }
 
     const docData = {
@@ -120,8 +250,18 @@ exports.uploadDocument = async (req, res) => {
       uploaderId: userId,
       signatories: []
     };
+    if (fileContentBase64) docData.fileContentBase64 = fileContentBase64;
+    if (contentType) docData.contentType = contentType;
+    if (fileSize !== undefined) docData.fileSize = fileSize;
 
     const document = await SPVDocument.create(docData);
+
+    // Issue #902: hand the frontend the link in the create response too, so a
+    // freshly uploaded row is immediately clickable without a refetch.
+    const createdDocId = document?.row_id || document?._id || document?.id;
+    if (fileContentBase64 && createdDocId) {
+      document.downloadUrl = `/api/v1/spv/${spvId}/documents/${createdDocId}/download`;
+    }
 
     // Log a timeline event for the upload
     try {
@@ -141,6 +281,144 @@ exports.uploadDocument = async (req, res) => {
     res.status(201).json(document);
   } catch (error) {
     res.status(500).json({ message: 'Failed to upload document', error: error.message });
+  }
+};
+
+/**
+ * GET /api/v1/spv/:id/documents/:docId/download
+ * Issue #902
+ *
+ * View or download an SPV document's actual file.
+ *
+ * #902 reports the frontend link as a dead href="#". The backend had no read
+ * endpoint at all for SPV documents — Upload and Delete were the only working
+ * operations — so there was nothing for the link to point at. Deliberately
+ * mirrors documentController.downloadDocument's contract (the same
+ * ?disposition=inline|attachment, the same ?token= fallback, the same
+ * SAMEORIGIN framing for inline) so the frontend's existing document viewer
+ * works against SPV documents unchanged.
+ *
+ * Query params:
+ *   ?disposition=inline|attachment  (default: attachment)
+ *   ?token=<jwt>                    for iframe/img src URLs that cannot set
+ *                                   an Authorization header
+ */
+exports.downloadDocument = async (req, res) => {
+  try {
+    const { id: spvId, docId } = req.params;
+
+    if (!spvId || spvId.trim() === '') {
+      return res.status(400).json({ message: 'SPV ID is required' });
+    }
+    if (!docId || docId.trim() === '') {
+      return res.status(400).json({ message: 'Document ID is required' });
+    }
+
+    // Runs FIRST, before any lookup: an unauthenticated caller must not be
+    // able to distinguish an existing document from a missing one.
+    const authenticated = await authenticateDownloadToken(req, res);
+    if (!authenticated) return;
+
+    const isInvestor = req.user?.role === 'investor';
+
+    // For staff, the SPV's company must match the caller's. For an investor,
+    // LP membership was proved by requireLPMembership on the route — an SPV's
+    // company is the sponsor's, so comparing it to an LP's own company would
+    // deny every legitimate LP.
+    if (!isInvestor) {
+      const { error } = await verifySPVOwnership(req, res, spvId);
+      if (error) return;
+    } else {
+      const spv = await SPV.findOne({ SPVID: spvId })
+        || await SPV.findById(spvId).catch(() => null);
+      if (!spv) {
+        return res.status(404).json({ message: 'SPV not found' });
+      }
+    }
+
+    // Pinned to BOTH ids, so a docId belonging to a different SPV cannot be
+    // served through this SPV's route.
+    const document = await SPVDocument.findOne({ _id: docId, spvId });
+    if (!document) {
+      return res.status(404).json({ message: 'Document not found' });
+    }
+
+    // Belt and braces: the SPV check can pass while the document row itself
+    // was written under a different company. Two different rows carry tenancy
+    // here, so both are checked.
+    if (!isInvestor) {
+      const { isPlatformRole } = require('../middleware/companyScope');
+      if (!isPlatformRole(req.user?.role)) {
+        if (!document.companyId || document.companyId !== req.user?.companyId) {
+          return res.status(403).json({ message: 'Access denied' });
+        }
+      }
+    } else if (!LP_READABLE_CATEGORIES.includes(document.category)) {
+      // An LP has no claim on the GP's own compliance filings. Reading the
+      // bytes is a larger step than seeing the row in a list, so the line is
+      // drawn here.
+      return res.status(403).json({
+        message: 'This document category is not available to investors',
+      });
+    }
+
+    const disposition = req.query?.disposition === 'inline' ? 'inline' : 'attachment';
+    if (disposition === 'inline') {
+      // Overrides helmet's frame-deny for the in-app viewer, same-origin only.
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+    }
+
+    const contentType = document.contentType || document.mimeType || 'application/octet-stream';
+    const fileName = safeHeaderFilename(
+      document.fileName || document.name || 'document'
+    );
+
+    // --- Bytes embedded in the row (how every document uploaded from now on
+    //     is stored, per #235's fix for the ephemeral-filesystem problem) ---
+    if (document.fileContentBase64) {
+      const buffer = Buffer.from(document.fileContentBase64, 'base64');
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', `${disposition}; filename="${fileName}"`);
+      res.setHeader('Content-Length', buffer.length);
+      return res.status(200).send(buffer);
+    }
+
+    // --- Legacy rows: a path on local disk, which MAY still be there if the
+    //     container has not been recycled since the upload ---
+    const localPath = document.url || document.fileUrl || document.storagePath;
+    if (localPath && !/^https?:\/\//i.test(localPath)) {
+      try {
+        if (fs.existsSync(localPath)) {
+          const buffer = fs.readFileSync(localPath);
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('Content-Disposition', `${disposition}; filename="${fileName}"`);
+          res.setHeader('Content-Length', buffer.length);
+          return res.status(200).send(buffer);
+        }
+      } catch (readErr) {
+        // Fall through to the explicit message below.
+      }
+    }
+
+    // --- Nothing to serve ---
+    // Every SPV document uploaded before this fix stored only a path under
+    // /tmp, and on Railway those bytes are already gone. Those rows still
+    // exist, and a bare "Document not found" would read as "no such
+    // document" — the user would look for a bug in the listing rather than
+    // understand that the file itself needs re-uploading. The message says
+    // which it is.
+    return res.status(404).json({
+      message: 'The file for this document is no longer available and will need to be re-uploaded. '
+        + 'Documents uploaded before file storage was fixed were kept on temporary disk and did not survive a redeploy.',
+      documentId: docId,
+      documentName: document.name,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      message: 'Failed to download document',
+      error: error.message,
+    });
   }
 };
 

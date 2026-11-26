@@ -8,6 +8,9 @@
 
 const SPVInvestor = require('../models/SPVInvestor');
 const SPV = require('../models/SPV');
+const SPVTimeline = require('../models/SPVTimeline');
+const emailService = require('../services/emailService');
+const { buildPaymentReference } = require('../utils/spvPaymentReference');
 
 /**
  * Maximum number of emails that can be invited in a single request.
@@ -215,7 +218,41 @@ exports.inviteInvestors = async (req, res) => {
       // Failed creations are silently skipped; could be logged in production
     }
 
-    res.status(201).json({ created, skipped });
+    // Issue #752: actually send the invite. Until now this endpoint created an
+    // SPVInvestor row with an inviteToken and returned 201, but nothing ever
+    // delivered the token to the invitee — so "invited" LPs had no way to
+    // learn they had been invited or to reach the token-gated join page.
+    //
+    // Sent per-recipient and best-effort: one bad address must not fail the
+    // whole batch, and the rows are already committed by this point, so
+    // answering an error would misreport the write. The count of successful
+    // sends is returned instead so a caller can tell delivery apart from
+    // record creation.
+    const spvForEmail = await resolveSPV(spvId).catch(() => null);
+    let emailed = 0;
+    for (const inv of created) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await emailService.sendSPVInvite({
+          to: inv.email,
+          lpName: inv.name,
+          spvName: spvForEmail?.Name || spvForEmail?.name,
+          inviterName: req.user?.name || req.user?.email,
+          message: sanitizedMessage || undefined,
+          inviteToken: inv.inviteToken,
+        });
+        emailed += 1;
+      } catch (mailErr) {
+        // Non-critical per recipient.
+      }
+    }
+
+    // `created` carries inviteToken straight off the model's return value, and
+    // that token is the credential for the unauthenticated join route — one
+    // leaked row is one stranger able to join the SPV as that LP. Sanitised
+    // here rather than at the model, because getInviteLink legitimately needs
+    // the raw token for the link it builds.
+    res.status(201).json({ created: created.map(sanitizeInvestor), skipped, emailed });
   } catch (error) {
     res.status(500).json({ message: 'Failed to invite investors', error: error.message });
   }
@@ -531,5 +568,402 @@ exports.updateMyInvestorRecord = async (req, res) => {
     res.status(200).json(sanitizeInvestor(updated));
   } catch (error) {
     res.status(500).json({ message: 'Failed to update your LP record', error: error.message });
+  }
+};
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Investor-facing self-service reads and commitment submission
+ * Issues #885 (read side) and #748 (investor SPV detail + commitment)
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * Resolve the calling user's OWN LP record for an SPV.
+ *
+ * Prefers `req.lpRecord`, which requireLPMembership already resolved from the
+ * caller's own userId/email. Staff roles skip that middleware entirely, so for
+ * them (and as a defence-in-depth fallback for investors) this re-resolves by
+ * the caller's own identity.
+ *
+ * Deliberately never falls back to "the first LP on this SPV". That is the
+ * shape of bug #883 — a handler that means "mine" but queries "all" and takes
+ * index 0 hands one LP another LP's record the moment the middleware path
+ * changes. Returns null rather than guessing.
+ *
+ * @param {Object} req - Express request
+ * @param {string} spvId
+ * @returns {Promise<Object|null>} the caller's LP record, or null
+ */
+async function resolveOwnLPRecord(req, spvId) {
+  if (req.lpRecord) return req.lpRecord;
+
+  const userId = req.user?.userId || req.user?.id || req.user?._id;
+  const email = req.user?.email;
+
+  if (userId) {
+    const byUserId = await SPVInvestor.findOne({ spvId, userId });
+    if (byUserId) return byUserId;
+  }
+  if (email) {
+    const byEmail = await SPVInvestor.findOne({ spvId, email });
+    if (byEmail) return byEmail;
+  }
+  return null;
+}
+
+/**
+ * The LP-record fields an investor may see about themselves.
+ *
+ * An allowlist rather than a denylist: sanitizeInvestor only strips
+ * inviteToken, so a field added to the model later would be returned by
+ * default. `notes` and `tags` are the GP's own working annotations about this
+ * LP and are withheld — they are admin fields in UPDATABLE_FIELDS but not in
+ * SELF_SERVICE_FIELDS, and the same asymmetry applies on the read side.
+ */
+const OWN_LP_VIEW_FIELDS = [
+  'spvId',
+  'email',
+  'name',
+  'status',
+  'committedAmount',
+  'wiredAmount',
+  'invitedAt',
+  'committedAt',
+  'wiredAt',
+  'lpTermsAcceptedAt',
+  'accreditation',
+];
+
+/**
+ * Project an LP record down to the caller's own view of it.
+ * Carries the row id through under `id` so the client can address the record.
+ */
+function projectOwnLPRecord(lpRecord) {
+  if (!lpRecord) return null;
+  const view = { id: lpRecord.row_id || lpRecord._id || lpRecord.id || null };
+  for (const field of OWN_LP_VIEW_FIELDS) {
+    if (lpRecord[field] !== undefined) view[field] = lpRecord[field];
+  }
+  // Normalise the money fields so a client always gets numbers, not
+  // undefined-vs-0 ambiguity, for rows written before the defaults existed.
+  view.committedAmount = Number(view.committedAmount || 0);
+  view.wiredAmount = Number(view.wiredAmount || 0);
+  return view;
+}
+
+/**
+ * GET /api/v1/spv/:id/investors/me
+ * Issue #885
+ *
+ * The read-side counterpart to PATCH /spv/:id/investors/me, which already
+ * shipped and already returns this shape — but only as the side effect of a
+ * write, so a dashboard had no way to read the caller's own committed/wired
+ * amounts without either a pointless write or one of the all-LPs endpoints
+ * (#883). Returns exactly one record: the caller's own.
+ */
+exports.getMyInvestorRecord = async (req, res) => {
+  try {
+    const { id: spvId } = req.params;
+
+    if (!spvId || spvId.trim() === '') {
+      return res.status(400).json({ message: 'SPV ID is required' });
+    }
+
+    // Staff roles skip requireLPMembership entirely, so for them nothing
+    // upstream has established any relationship to this SPV — only hasRole
+    // ran, and that is role-shaped, not tenant-shaped. Without this check a
+    // founder at company A reading /spv/<company-B-spv>/investors/me would get
+    // 200 with company B's LP row whenever their own email happened to match
+    // one of B's invited LPs. Caught by tests/security/companyScopingRouteGuard
+    // before this shipped, which is exactly what that guard is for.
+    //
+    // Investors are not put through this: an SPV's ParentCompanyID is the
+    // SPONSOR's company, and an LP is by definition at a different company, so
+    // comparing the two would deny every legitimate LP. Their authorisation is
+    // LP membership, already proved by requireLPMembership.
+    if (req.user?.role !== 'investor') {
+      const verified = await verifySPVOwnership(req, res, spvId);
+      if (verified.error) return;
+    }
+
+    const lpRecord = await resolveOwnLPRecord(req, spvId);
+    if (!lpRecord) {
+      return res.status(404).json({ message: 'Your LP record was not found for this SPV' });
+    }
+
+    return res.status(200).json(projectOwnLPRecord(lpRecord));
+  } catch (error) {
+    return res.status(500).json({
+      message: 'Failed to retrieve your LP record',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * Fields an investor may see about an SPV they are an LP in.
+ *
+ * Allowlist, not a denylist — #748 requires that admin-only fields (carry
+ * splits, GP commitment, internal notes) not be exposed, and an SPV row has
+ * ~60 fields that keep being added to. A denylist would leak each new one by
+ * default. Everything absent from this list is withheld, including
+ * carryPercentage, carryRecipientEntity, dealPartners,
+ * platformCarryPercentage, gpCommitmentAmount, statusHistory, totalRaised,
+ * founderEmails and any free-text internal notes.
+ */
+function projectInvestorSPVView(spv) {
+  const normalizedStatus = SPV.normalizeStatus
+    ? SPV.normalizeStatus(spv.Status || spv.status)
+    : (spv.Status || spv.status);
+
+  return {
+    spvId: spv.SPVID || spv.spvId,
+    name: spv.Name || spv.name,
+    purpose: spv.Purpose,
+    status: normalizedStatus,
+    spvType: SPV.normalizeSpvType ? SPV.normalizeSpvType(spv.spvType) : (spv.spvType || 'fund_lead'),
+    // --- Deal terms an LP needs in order to decide ---
+    companyLegalName: spv.companyLegalName,
+    companyStage: spv.companyStage,
+    transactionType: spv.transactionType,
+    instrument: spv.instrument,
+    valuation: spv.valuation,
+    valuationCap: spv.valuationCap,
+    discount: spv.discount,
+    round: spv.round,
+    roundSize: spv.roundSize,
+    allocation: spv.allocation,
+    includesTokenWarrant: spv.includesTokenWarrant,
+    proRataRights: spv.proRataRights,
+    otherTerms: spv.otherTerms,
+    targetClosingDate: spv.targetClosingDate,
+    minimumCommitment: spv.lpMinimumInvestment,
+    // --- Memo and data room ---
+    memo: spv.memo,
+    pitchDeckUrl: spv.pitchDeckUrl,
+    coInvestors: spv.coInvestors,
+    risks: spv.risks,
+    disclosures: spv.disclosures,
+    // --- Adviser disclosure (an LP is entitled to know who is advising) ---
+    adviserType: spv.adviserType,
+    fundLead: spv.fundLead,
+    creationDate: spv.CreationDate,
+  };
+}
+
+/**
+ * GET /api/v1/spv/:id/public
+ * Issue #748
+ *
+ * Investor-scoped SPV detail. "public" in the issue's naming is the frontend's
+ * word for "not the admin view" — it is NOT unauthenticated. An LP's own deal
+ * terms, memo and allocation are confidential; the unauthenticated surface for
+ * a prospective LP who has no account yet is the separate token-gated
+ * GET /spv/join/:token, which returns strictly less.
+ *
+ * Authorisation is the same as every other investor-reachable SPV route:
+ * hasRole + requireLPMembership on the route, so an investor reaches this only
+ * for an SPV they hold an LP record in, and staff reach it only within their
+ * own company (verified here).
+ */
+exports.getInvestorSPVDetail = async (req, res) => {
+  try {
+    const { id: spvId } = req.params;
+
+    if (!spvId || spvId.trim() === '') {
+      return res.status(400).json({ message: 'SPV ID is required' });
+    }
+
+    // For an investor, requireLPMembership already proved membership. For
+    // staff, membership proves nothing, so the company check has to run —
+    // otherwise this route would be a cross-tenant read of another company's
+    // deal memo for any authenticated staff user.
+    let spv;
+    if (req.user?.role === 'investor') {
+      spv = await resolveSPV(spvId);
+      if (!spv) {
+        return res.status(404).json({ message: 'SPV not found' });
+      }
+    } else {
+      const verified = await verifySPVOwnership(req, res, spvId);
+      if (verified.error) return;
+      spv = verified.spv;
+    }
+
+    const lpRecord = await resolveOwnLPRecord(req, spvId);
+
+    return res.status(200).json({
+      spv: projectInvestorSPVView(spv),
+      myCommitment: projectOwnLPRecord(lpRecord),
+    });
+  } catch (error) {
+    return res.status(500).json({
+      message: 'Failed to retrieve SPV detail',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * SPV statuses during which an LP may still submit or revise a commitment.
+ * 'draft'/'in_review' are pre-launch, 'wired'/'canceled' are terminal.
+ */
+const COMMITTABLE_SPV_STATUSES = ['raising', 'closing'];
+
+/**
+ * LP statuses that a self-service commitment may NOT overwrite.
+ * Once funds are wired, the amount is a record of money actually received and
+ * only an admin may change it (the same reason SELF_SERVICE_STATUSES excludes
+ * 'wired').
+ */
+const COMMITMENT_LOCKED_LP_STATUSES = ['wired'];
+
+/**
+ * POST /api/v1/spv/:id/investors/me/commit
+ * Issue #748
+ *
+ * Submit (or revise) the caller's own commitment amount and record acceptance
+ * of the LP terms. Distinct from PATCH /spv/:id/investors/me, which is a
+ * generic field update with no terms acceptance, no minimum-commitment check
+ * and no SPV-lifecycle gate: this endpoint is the actual "I commit $X to this
+ * deal" action #748 asks for, and the compliance-relevant one, so it carries
+ * the gates and writes an audit trail entry.
+ *
+ * Addressed as `/investors/me` — never `/investors/:investorId` as the issue
+ * suggested. A caller-supplied investorId on a self-service write is the
+ * #883/#1174 shape: the id would have to be checked against the caller's own
+ * record on every path, and one missed path reassigns another LP's commitment.
+ * Taking the identity from the session removes the parameter that could be
+ * wrong.
+ */
+exports.submitCommitment = async (req, res) => {
+  try {
+    const { id: spvId } = req.params;
+
+    if (!spvId || spvId.trim() === '') {
+      return res.status(400).json({ message: 'SPV ID is required' });
+    }
+
+    const { committedAmount, acceptLPTerms } = req.body || {};
+
+    // Validate the amount before anything else — a malformed body answers 400
+    // rather than leaking whether the SPV or the LP record exists.
+    if (committedAmount === undefined || committedAmount === null || committedAmount === '') {
+      return res.status(400).json({ message: 'committedAmount is required' });
+    }
+    const amount = Number(committedAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ message: 'committedAmount must be a positive number' });
+    }
+
+    if (acceptLPTerms !== true) {
+      return res.status(400).json({
+        message: 'You must accept the LP terms to submit a commitment (acceptLPTerms: true)',
+      });
+    }
+
+    const spv = await resolveSPV(spvId);
+    if (!spv) {
+      return res.status(404).json({ message: 'SPV not found' });
+    }
+
+    // Staff callers bypass requireLPMembership, so re-verify tenancy for them
+    // exactly as the read path does.
+    if (req.user?.role !== 'investor') {
+      const verified = await verifySPVOwnership(req, res, spvId);
+      if (verified.error) return;
+    }
+
+    const spvStatus = SPV.normalizeStatus
+      ? SPV.normalizeStatus(spv.Status || spv.status)
+      : (spv.Status || spv.status);
+    if (!COMMITTABLE_SPV_STATUSES.includes(spvStatus)) {
+      return res.status(409).json({
+        message: `This SPV is not accepting commitments (status: ${spvStatus})`,
+      });
+    }
+
+    const minimum = Number(spv.lpMinimumInvestment || 0);
+    if (minimum > 0 && amount < minimum) {
+      return res.status(400).json({
+        message: `Commitment is below this SPV's minimum of ${minimum}`,
+        minimumCommitment: minimum,
+      });
+    }
+
+    const lpRecord = await resolveOwnLPRecord(req, spvId);
+    if (!lpRecord) {
+      return res.status(404).json({ message: 'Your LP record was not found for this SPV' });
+    }
+
+    if (COMMITMENT_LOCKED_LP_STATUSES.includes(lpRecord.status)) {
+      return res.status(409).json({
+        message: 'Your commitment has already been funded and can only be changed by the fund administrator',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const investorId = lpRecord.row_id || lpRecord._id || lpRecord.id;
+
+    const updated = await SPVInvestor.findOneAndUpdate(
+      { _id: investorId, spvId },
+      {
+        $set: {
+          committedAmount: amount,
+          status: 'committed',
+          committedAt: now,
+          lpTermsAcceptedAt: now,
+        },
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      return res.status(404).json({ message: 'Failed to record your commitment' });
+    }
+
+    // Audit trail. Non-blocking: a timeline write failing must not make the
+    // caller think their commitment was not recorded when it was.
+    try {
+      await SPVTimeline.create({
+        spvId,
+        companyId: spv.ParentCompanyID || spv.companyId,
+        type: 'investor',
+        description: `LP commitment of ${amount} submitted`,
+        message: `${lpRecord.name || lpRecord.email} committed ${amount}`,
+        userName: lpRecord.name || lpRecord.email,
+        userId: req.user?.userId || req.user?.id,
+      });
+    } catch (timelineErr) {
+      // Non-critical.
+    }
+
+    // Issue #752: commitment confirmation, with the wire instructions folded
+    // in when they exist. Non-blocking — the commitment IS recorded whether or
+    // not the mail goes out, and telling the caller otherwise would prompt a
+    // retry that double-submits.
+    try {
+      if (lpRecord.email && !lpRecord.email.endsWith(`@${PLACEHOLDER_EMAIL_DOMAIN}`)) {
+        await emailService.sendSPVCommitmentConfirmed({
+          to: lpRecord.email,
+          lpName: lpRecord.name,
+          spvName: spv.Name || spv.name,
+          committedAmount: amount,
+          wireInstructions: spv.wireInstructions,
+          paymentReference: buildPaymentReference(spv, lpRecord),
+        });
+      }
+    } catch (mailErr) {
+      // Non-critical.
+    }
+
+    return res.status(200).json({
+      message: 'Commitment recorded',
+      investor: projectOwnLPRecord(updated),
+    });
+  } catch (error) {
+    return res.status(500).json({
+      message: 'Failed to submit your commitment',
+      error: error.message,
+    });
   }
 };

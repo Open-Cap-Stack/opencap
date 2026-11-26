@@ -162,7 +162,14 @@ describe('SPV Controller', () => {
       SPV.findOne.mockResolvedValue(mockSPV);
       await spvController.getSPVById(req, res);
       expect(res.statusCode).toBe(200);
-      expect(JSON.parse(res._getData())).toEqual(mockSPV);
+      // Issue #790: the detail read now resolves the founder-led shape
+      // (spvType + hasSponsorCompany) so a view can show the deal lead's
+      // identity where a sponsoring company name would otherwise go. This was
+      // a strict toEqual against a three-field fixture, so it failed on any
+      // additive field. The assertion's intent is "this read returns this
+      // SPV", which toMatchObject states without also freezing the payload
+      // shape against every future additive field.
+      expect(JSON.parse(res._getData())).toMatchObject(mockSPV);
     });
 
     it('should return 404 when SPV not found', async () => {
