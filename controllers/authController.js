@@ -29,6 +29,30 @@ const googleClient = process.env.GOOGLE_CLIENT_ID
   : null;
 
 /**
+ * Secret used to sign and verify email-verification tokens.
+ *
+ * Issue #851: the sender used to fall back to JWT_SECRET while the verifier read
+ * JWT_VERIFICATION_SECRET with no fallback. JWT_VERIFICATION_SECRET is not set in
+ * production, so links were signed with one key and verified against `undefined` —
+ * every verification link failed with 400. Both sides must resolve the secret
+ * identically, which is what this helper guarantees.
+ */
+const getVerificationSecret = () =>
+  process.env.JWT_VERIFICATION_SECRET || process.env.JWT_SECRET;
+
+/**
+ * The only role a public, unauthenticated self-registration may obtain.
+ *
+ * Issue #851: `role` used to be read straight from the request body (defaulting to
+ * 'founder'), so an anonymous caller could self-assign a role that passes the
+ * hasRole() gate on equity grants, valuations, financial reports, exports, search,
+ * SPV and board routes. Elevated roles are now only reachable through a flow that
+ * proves authority: an invite (see controllers/employeeInviteController.js),
+ * an admin role change, or company-ownership onboarding.
+ */
+const SELF_REGISTRATION_ROLE = 'investor';
+
+/**
  * Register a new user
  * Feature: OCAE-202: Implement user registration endpoint
  * @param {Object} req - Express request object
@@ -36,7 +60,7 @@ const googleClient = process.env.GOOGLE_CLIENT_ID
  */
 const registerUser = async (req, res) => {
   try {
-    const { firstName, lastName, password, confirmPassword, role = 'founder', companyId } = req.body;
+    const { firstName, lastName, password, confirmPassword, companyId } = req.body;
     const email = req.body.email ? req.body.email.trim().toLowerCase() : null;
 
     // Validate required fields
@@ -77,21 +101,20 @@ const registerUser = async (req, res) => {
       });
     }
 
-    // Accountant self-registration requires a valid invite code
-    const { accountantInviteCode } = req.body;
-    if (role === 'accountant') {
+    // Issue #851: the caller does NOT choose their own role on public registration.
+    // Everyone starts at the least-privileged role; the only exception is the
+    // accountant path, which already proves authority with a shared invite code.
+    // Any `role` in the request body is ignored rather than rejected, so existing
+    // clients that still send one keep working — they just do not get what they ask for.
+    const { accountantInviteCode, role: requestedRole } = req.body;
+    let role = SELF_REGISTRATION_ROLE;
+
+    if (requestedRole === 'accountant') {
       const expectedCode = process.env.ACCOUNTANT_INVITE_CODE;
       if (!expectedCode || accountantInviteCode !== expectedCode) {
         return res.status(403).json({ message: 'Invalid accountant invite code' });
       }
-    }
-
-    // Validate role matches User model schema
-    const allowedRoles = ['founder', 'investor', 'employee', 'client', 'accountant', 'service_provider'];
-    if (!allowedRoles.includes(role)) {
-      return res.status(400).json({
-        message: `Role must be one of: ${allowedRoles.join(', ')}`
-      });
+      role = 'accountant';
     }
 
     // Check if user already exists
@@ -110,6 +133,17 @@ const registerUser = async (req, res) => {
     const userId = req.body.userId ||
                  `${email.split('@')[0]}_${Date.now().toString(36).slice(-6)}`;
 
+    // Issue #851: activation is gated on a provably-real mailbox.
+    //
+    // The gate only applies when we can actually deliver the mail. If no SMTP
+    // credential is configured there is no way for the user to ever verify, and
+    // gating would lock every new signup out of the product — which is exactly
+    // the failure #514 had to clean up after. So when email is unavailable
+    // (local dev, test, a misconfigured environment) we fall back to the previous
+    // auto-active behaviour rather than creating an unreachable account.
+    const canSendEmail = Boolean(process.env.EMAIL_PASS || process.env.RESEND_API_KEY);
+    const requireVerification = canSendEmail && !isDevelopment;
+
     // Create user object
     const userData = {
       userId,
@@ -119,17 +153,9 @@ const registerUser = async (req, res) => {
       password: hashedPassword,
       role,
       companyId,
-      // Auto-activate users — email verification is optional (sent in background)
-      status: 'active'
+      status: requireVerification ? 'pending' : 'active',
+      emailVerified: !requireVerification
     };
-
-    // Only add verification token when SMTP is configured and can send the email
-    if (!isDevelopment && (process.env.EMAIL_PASS || process.env.RESEND_API_KEY)) {
-      const verificationToken = crypto.randomBytes(32).toString('hex');
-      const verificationTokenExpires = new Date(Date.now() + 24 * 60 * 60 * 1000);
-      userData.verificationToken = verificationToken;
-      userData.verificationTokenExpires = verificationTokenExpires;
-    }
 
     // Create user using ZeroDB pattern (race condition guard — mirrors OAuth flow)
     let user;
@@ -143,26 +169,53 @@ const registerUser = async (req, res) => {
       throw createError;
     }
 
-    // Send verification and welcome emails in background (non-blocking — user is already active)
-    sendVerificationEmailToUser(user).catch(err =>
-      console.error('Failed to send verification email:', err.message)
-    );
+    // Issue #851: when activation is gated on verification, the send is awaited.
+    // A fire-and-forget send that silently fails would strand the account as
+    // 'pending' with no way to reach it. If delivery fails we activate the
+    // account instead of leaving it unreachable — availability of a real signup
+    // beats the verification gate, and the gate is a hardening measure, not the
+    // last line of defence (route-level authorization still applies).
+    let verificationSent = false;
+    if (requireVerification) {
+      try {
+        await sendVerificationEmailToUser(user);
+        verificationSent = true;
+      } catch (err) {
+        console.error('Failed to send verification email, activating account:', err.message);
+        try {
+          await User.findOneAndUpdate(
+            { userId: user.userId || user._id },
+            { status: 'active', emailVerified: true },
+            { new: true }
+          );
+          user.status = 'active';
+          user.emailVerified = true;
+        } catch (activateErr) {
+          console.error('Failed to activate account after email failure:', activateErr.message);
+        }
+      }
+    }
+
     emailService.sendWelcome({ to: user.email, firstName: user.firstName, role: user.role }).catch(err =>
       console.error('Failed to send welcome email:', err.message)
     );
 
-    // Generate auth token for immediate login
-    const token = jwt.sign(
-      {
-        userId: user.userId || user._id,
-        email: user.email,
-        role: user.role,
-        permissions: user.permissions || [],
-        companyId: user.companyId || null
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: '24h' }
-    );
+    // A pending account must not receive a usable token — authMiddleware would
+    // reject it with 403 anyway, so issuing one only misleads the client.
+    const isPending = user.status === 'pending';
+    const token = isPending
+      ? null
+      : jwt.sign(
+        {
+          userId: user.userId || user._id,
+          email: user.email,
+          role: user.role,
+          permissions: user.permissions || [],
+          companyId: user.companyId || null
+        },
+        process.env.JWT_SECRET,
+        { expiresIn: '24h' }
+      );
 
     // Track sign-up conversion (fire-and-forget)
     analyticsService.trackSignup(user.userId || user._id, user.email).catch(() => {});
@@ -170,7 +223,11 @@ const registerUser = async (req, res) => {
     // Return success response with token for immediate login
     return res.status(201).json({
       success: true,
-      message: 'Registration successful.',
+      message: isPending
+        ? 'Registration successful. Please check your email to verify your account before logging in.'
+        : 'Registration successful.',
+      emailVerificationRequired: isPending,
+      verificationEmailSent: verificationSent,
       userId: user.userId || user._id,
       token,
       ainativeToken: token,
@@ -224,6 +281,22 @@ const loginUser = async (req, res) => {
       return res.status(401).json({
         message: 'Please verify your email before logging in.',
         code: 'EMAIL_NOT_VERIFIED'
+      });
+    }
+
+    // Issue #851: do not hand a token to a deactivated account. Every API call
+    // with such a token is already rejected 403 "Account is not active" by
+    // authMiddleware, so a 200 + token here is purely misleading. Fail at login.
+    //
+    // Checked as an explicit deny-list rather than `status !== 'active'`: some
+    // rows predate the status field entirely, and those users must keep working.
+    // Treating a missing status as "not active" would lock out real accounts —
+    // the exact regression this issue warns against. authMiddleware's stricter
+    // `!== 'active'` check still backs this up for rows that do carry a status.
+    if (user.status === 'inactive' || user.status === 'suspended') {
+      return res.status(403).json({
+        message: 'Account is not active',
+        code: 'ACCOUNT_NOT_ACTIVE'
       });
     }
 
@@ -940,7 +1013,8 @@ const verifyEmail = async (req, res) => {
 
     let decoded;
     try {
-      decoded = jwt.verify(token, process.env.JWT_VERIFICATION_SECRET);
+      // Issue #851: must resolve the secret the same way the signer does.
+      decoded = jwt.verify(token, getVerificationSecret());
     } catch (error) {
       return res.status(400).json({ message: 'Invalid or expired verification token' });
     }
@@ -978,7 +1052,7 @@ const sendVerificationEmailToUser = async (user) => {
   // Generate verification token
   const verificationToken = jwt.sign(
     { userId: user.userId || user._id },
-    process.env.JWT_VERIFICATION_SECRET || process.env.JWT_SECRET,
+    getVerificationSecret(),
     { expiresIn: '24h' }
   );
 

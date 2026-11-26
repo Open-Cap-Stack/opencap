@@ -30,6 +30,13 @@ const userSchema = {
         default: 'pending',
         enum: ['active', 'pending', 'inactive', 'suspended']
     },
+    // Issue #851: whether the email address has been proven to receive mail.
+    // Declared explicitly so the field is part of the schema contract rather than
+    // an ad-hoc key that only exists on rows some write path happened to set.
+    // Rows predating this have no value at all; they are grandfathered to true by
+    // scripts/migrate-backfill-email-verified.js, never by defaulting true here —
+    // defaulting true would silently re-open the gate for every new signup.
+    emailVerified: { type: 'boolean', default: false },
     companyId: { type: 'string', default: null },
     profile: {
         type: 'object',

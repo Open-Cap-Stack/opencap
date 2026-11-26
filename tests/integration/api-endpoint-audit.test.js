@@ -762,7 +762,13 @@ describe('API Endpoint Audit', () => {
       expect(res.status).toBe(401);
     });
 
-    it('POST /api/v1/auth/register should reject role "superadmin"', async () => {
+    // Issue #851: registration no longer honours a caller-supplied role, so a
+    // bogus or privileged role is ignored rather than rejected. What matters is
+    // that the account never ends up holding the role it asked for.
+    it('POST /api/v1/auth/register should not grant a self-requested "superadmin" role', async () => {
+      User.findOne.mockResolvedValue(null);
+      User.create.mockImplementation(async (data) => ({ ...data, _id: 'user_bad' }));
+
       const res = await request(app)
         .post('/api/v1/auth/register')
         .send({
@@ -773,8 +779,8 @@ describe('API Endpoint Audit', () => {
           role: 'superadmin'
         });
 
-      expect(res.status).toBe(400);
-      expect(res.body.message).toContain('Role must be one of');
+      expect(res.status).toBe(201);
+      expect(res.body.user.role).toBe('investor');
     });
 
     it('POST /api/v1/auth/register should reject a password without special characters', async () => {

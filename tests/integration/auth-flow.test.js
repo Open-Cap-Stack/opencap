@@ -138,20 +138,25 @@ describe('Authentication Flow Integration Tests', () => {
         expect(response.body.message).toContain('already exists');
       });
 
-      it('should reject registration with invalid role', async () => {
-        const invalidRoleUser = {
+      // Issue #851: a self-chosen role is no longer honoured at all, so an
+      // unrecognised role is ignored rather than rejected. The account is
+      // created at the least-privileged role; it never receives the role asked
+      // for, which is the property that matters.
+      it('should not grant a self-requested privileged role', async () => {
+        const privilegedRoleUser = {
           ...validUser,
           email: 'invalidrole@test.com',
-          role: 'superadmin'
+          role: 'founder'
         };
 
         const response = await request(app)
           .post('/api/v1/auth/register')
-          .send(invalidRoleUser)
+          .send(privilegedRoleUser)
           .expect('Content-Type', /json/);
 
-        expect(response.status).toBe(400);
-        expect(response.body.message).toContain('Role must be one of');
+        expect(response.status).toBe(201);
+        expect(response.body.user.role).not.toBe('founder');
+        expect(response.body.user.role).toBe('investor');
       });
     });
 

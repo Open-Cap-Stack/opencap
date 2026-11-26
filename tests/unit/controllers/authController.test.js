@@ -125,11 +125,17 @@ describe('AuthController', () => {
       expect(JSON.parse(res._getData()).message).toBe('User already exists');
     });
 
-    it('should return 400 for invalid role', async () => {
+    // Issue #851: the caller no longer picks their own role, so an unrecognised
+    // role is ignored rather than rejected — the account is created at the
+    // least-privileged role instead. Ignoring rather than 400-ing keeps existing
+    // clients that still send a `role` field working.
+    it('should ignore an unrecognised role and assign the least-privileged one', async () => {
       req.body = { firstName: 'John', lastName: 'Doe', email: 'john@example.com', password: 'Password123!', role: 'superadmin' };
+      User.findOne.mockResolvedValue(null);
+      User.create.mockImplementation(async (data) => ({ ...data, _id: 'user_123' }));
       await authController.registerUser(req, res);
-      expect(res.statusCode).toBe(400);
-      expect(JSON.parse(res._getData()).message).toContain('Role must be one of');
+      expect(res.statusCode).toBe(201);
+      expect(User.create).toHaveBeenCalledWith(expect.objectContaining({ role: 'investor' }));
     });
 
     it('should normalize email to lowercase and trimmed', async () => {
