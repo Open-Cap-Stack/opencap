@@ -16,6 +16,7 @@ const financialDataService = require('../../services/financialDataService');
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const { securityLogger } = require('../../middleware/securityAuditLogger');
+const { isPlatformRole, resolveTargetCompanyId } = require('../../middleware/companyScope');
 
 // Configure multer for file uploads (use /tmp for Railway compatibility)
 const storage = multer.diskStorage({
@@ -44,7 +45,7 @@ const upload = multer({
     // Check file type
     const allowedTypes = ['.csv', '.json', '.xlsx', '.xls'];
     const fileExt = path.extname(file.originalname).toLowerCase();
-    
+
     if (allowedTypes.includes(fileExt)) {
       cb(null, true);
     } else {
@@ -114,54 +115,63 @@ router.use(authenticateToken);
  */
 router.post('/import', hasRole(['super_admin', 'admin', 'founder', 'accountant']), upload.single('file'), async (req, res) => {
   let filePath = null;
-  
+
   try {
     const { importType, companyId, format } = req.body;
-    
+
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded' });
     }
-    
+
     if (!importType) {
       return res.status(400).json({ error: 'Import type is required' });
     }
-    
+
     filePath = req.file.path;
     const fileFormat = format || path.extname(req.file.originalname).slice(1);
-    
-    // Validate permissions for company access
-    if (companyId && !await validateCompanyAccess(req.user.id, companyId)) {
+
+    // Issue #1069: the guard was `if (companyId && ...)`, so OMITTING companyId
+    // skipped it entirely and the import was then filed under `undefined`.
+    // Combined with the always-true stub this meant an import could be
+    // attributed to any company, or to none. Resolve from the JWT instead, so
+    // there is always a company and it is always the caller's (a platform role
+    // may still target another company explicitly).
+    const targetCompanyId = resolveTargetCompanyId(req);
+    if (!targetCompanyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+    if (!validateCompanyAccess(req.user, targetCompanyId)) {
       return res.status(403).json({ error: 'Access denied to specified company' });
     }
-    
+
     // Perform import
     const importResult = await financialDataService.importFinancialData(
       filePath, 
       fileFormat, 
       {
-        companyId,
+        companyId: targetCompanyId,
         userId: req.user.id,
         importType
       }
     );
-    
+
     // Clean up uploaded file
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
-    
+
     res.json({
       success: true,
       message: 'Import completed',
       ...importResult
     });
-    
+
   } catch (error) {
     // Clean up uploaded file on error
     if (filePath && fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
-    
+
     console.error('Import error:', error);
     res.status(500).json({ 
       error: error.message,
@@ -239,24 +249,42 @@ router.post('/import', hasRole(['super_admin', 'admin', 'founder', 'accountant']
 router.get('/export', hasRole(['super_admin', 'admin', 'founder', 'accountant', 'manager']), async (req, res) => {
   try {
     const { exportType, format, companyId, startDate, endDate, limit } = req.query;
-    
+
     if (!exportType || !format) {
       return res.status(400).json({ error: 'Export type and format are required' });
     }
-    
+
+    // Issue #1069: `companyId` went into the query UNCONDITIONALLY, so omitting
+    // it produced `{ companyId: undefined }` — the #1033 shape, where an
+    // undefined filter value serialises away and matches EVERY TENANT. On a
+    // financial-data EXPORT endpoint that is a platform-wide dump of every
+    // company's financials, and it needed no companyId at all to trigger:
+    // the `if (companyId && ...)` guard below was skipped precisely in the
+    // case that leaked everything.
+    //
+    // Resolved from the JWT and validated before the query is built, so the
+    // filter can never carry undefined.
+    const targetCompanyId = resolveTargetCompanyId(req);
+    if (!targetCompanyId && !isPlatformRole(req.user?.role)) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+    if (targetCompanyId && !validateCompanyAccess(req.user, targetCompanyId)) {
+      return res.status(403).json({ error: 'Access denied to specified company' });
+    }
+
     // Build query from parameters
     const query = {
-      companyId,
       startDate,
       endDate,
       limit: parseInt(limit) || 10000
     };
-    
-    // Validate company access if specified
-    if (companyId && !await validateCompanyAccess(req.user.id, companyId)) {
-      return res.status(403).json({ error: 'Access denied to specified company' });
+    // Only set the key when there is a real value: a platform operator
+    // deliberately exporting across companies omits it, which is distinct from
+    // an unscoped caller accidentally doing so.
+    if (targetCompanyId) {
+      query.companyId = targetCompanyId;
     }
-    
+
     // Perform export
     const exportedData = await financialDataService.exportFinancialData(
       query,
@@ -266,11 +294,11 @@ router.get('/export', hasRole(['super_admin', 'admin', 'founder', 'accountant', 
         exportType
       }
     );
-    
+
     // Set appropriate headers based on format
     const timestamp = new Date().toISOString().split('T')[0];
     const filename = `${exportType}-export-${timestamp}.${format}`;
-    
+
     switch (format.toLowerCase()) {
       case 'csv':
         res.setHeader('Content-Type', 'text/csv');
@@ -289,9 +317,9 @@ router.get('/export', hasRole(['super_admin', 'admin', 'founder', 'accountant', 
         res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
         break;
     }
-    
+
     res.send(exportedData);
-    
+
   } catch (error) {
     console.error('Export error:', error);
     res.status(500).json({ error: error.message });
@@ -332,11 +360,11 @@ router.get('/templates/:importType', async (req, res) => {
   try {
     const { importType } = req.params;
     const { format = 'csv' } = req.query;
-    
+
     const template = await financialDataService.generateImportTemplate(importType, format);
-    
+
     const filename = `${importType}-template.${format}`;
-    
+
     if (format === 'csv') {
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -346,7 +374,7 @@ router.get('/templates/:importType', async (req, res) => {
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.json(template);
     }
-    
+
   } catch (error) {
     console.error('Template generation error:', error);
     res.status(400).json({ error: error.message });
@@ -400,7 +428,7 @@ router.get('/templates/:importType', async (req, res) => {
 router.get('/import-status/:importId', async (req, res) => {
   try {
     const { importId } = req.params;
-    
+
     // This would typically check a job queue or database for import status
     // For now, return a placeholder response
     res.json({
@@ -411,7 +439,7 @@ router.get('/import-status/:importId', async (req, res) => {
       totalRecords: 0,
       errors: []
     });
-    
+
   } catch (error) {
     console.error('Import status error:', error);
     res.status(500).json({ error: error.message });
@@ -466,21 +494,21 @@ router.get('/import-status/:importId', async (req, res) => {
  */
 router.post('/validate', upload.single('file'), async (req, res) => {
   let filePath = null;
-  
+
   try {
     const { importType, format } = req.body;
-    
+
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded' });
     }
-    
+
     if (!importType) {
       return res.status(400).json({ error: 'Import type is required' });
     }
-    
+
     filePath = req.file.path;
     const fileFormat = format || path.extname(req.file.originalname).slice(1);
-    
+
     // Parse and validate data without importing
     let rawData;
     switch (fileFormat.toLowerCase()) {
@@ -493,27 +521,27 @@ router.post('/validate', upload.single('file'), async (req, res) => {
       default:
         throw new Error(`Unsupported format for validation: ${fileFormat}`);
     }
-    
+
     const validation = await financialDataService.validateImportData(rawData, importType);
-    
+
     // Clean up file
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
-    
+
     res.json({
       valid: validation.errors.length === 0,
       totalRecords: validation.totalRecords,
       validRecords: validation.validRecords,
       errors: validation.errors
     });
-    
+
   } catch (error) {
     // Clean up file on error
     if (filePath && fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
-    
+
     console.error('Validation error:', error);
     res.status(400).json({ error: error.message });
   }
@@ -522,10 +550,36 @@ router.post('/validate', upload.single('file'), async (req, res) => {
 /**
  * Helper function to validate company access
  */
-async function validateCompanyAccess(userId, companyId) {
-  // This would implement proper authorization logic
-  // For now, return true as placeholder
-  return true;
+/**
+ * Issue #1069: this function used to be
+ *
+ *     // This would implement proper authorization logic
+ *     // For now, return true as placeholder
+ *     return true;
+ *
+ * i.e. the import and export gates read as real authorization at both call
+ * sites — `if (companyId && !await validateCompanyAccess(...)) return 403` —
+ * while permitting everything. That is the #1002/#1099 shape: a control that
+ * LOOKS enforced is worse than a missing one, because a reviewer grepping for
+ * an ownership check finds it and moves on.
+ *
+ * Now a real comparison, taking `req.user` rather than a bare userId: the
+ * original signature could not do its job at all, since a userId alone cannot
+ * answer "is this the caller's company" without another lookup. Keeping that
+ * signature would have meant adding a DB round-trip to re-derive what the JWT
+ * already carries.
+ *
+ * Platform roles (super_admin only, post-#1007/#1008) may export across
+ * companies, which is the legitimate operator use for a data-export endpoint.
+ */
+function validateCompanyAccess(user, companyId) {
+  if (isPlatformRole(user?.role)) {
+    return true;
+  }
+  if (!user?.companyId || !companyId) {
+    return false;
+  }
+  return String(companyId) === String(user.companyId);
 }
 
 module.exports = router;
