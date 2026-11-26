@@ -13,6 +13,18 @@
 
 const emailTrackingService = require('../services/emailTrackingService');
 
+
+// Issues #988 / #989: companyId arrived from the client and was never compared
+// against req.user.companyId. The route gate only proves the caller holds a
+// privileged role at SOME company. resolveTargetCompanyId honours an override
+// only for admin/super_admin; everyone else is pinned to their JWT company,
+// and a non-admin with no resolvable company gets nothing rather than
+// everything (the #834 falsy-fallback shape).
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const SCOPE_ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isScopeAdmin = (req) =>
+  SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
 // Transparent 1x1 GIF pixel for open tracking
 const TRACKING_PIXEL = Buffer.from(
   'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
@@ -73,8 +85,14 @@ exports.getEmailTrackingByMessageId = async (req, res) => {
  */
 exports.listEmailTracking = async (req, res) => {
   try {
+    // Issues #988/#989: pin the company server-side.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      return res.status(200).json({ records: [], total: 0, page: 1, limit: 0 });
+    }
+
     const filter = {
-      companyId: req.query.companyId,
+      companyId: scopedCompanyId,
       status: req.query.status,
       templateId: req.query.templateId,
       recipientEmail: req.query.recipientEmail,

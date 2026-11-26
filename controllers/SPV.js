@@ -122,15 +122,42 @@ exports.createSPV = async (req, res) => {
     // Accept both PascalCase (legacy) and camelCase (frontend) field names
     const Name = req.body.Name || req.body.name;
     const Purpose = req.body.Purpose || req.body.purpose || req.body.description || req.body.type || 'General';
-    const ParentCompanyID = req.body.ParentCompanyID || req.body.parentCompanyId || req.user?.companyId || 'default';
+    // Issues #988/#996: client-supplied values were consulted FIRST, with no
+    // role check, on a CREATE path — so a caller could attribute a new SPV to
+    // any company by naming it, and an unscoped caller fell through to the
+    // shared 'default' tenant. Worse than a plain override: ParentCompanyID is
+    // one of the alias fields #970 taught resourceCompanyId to read, so an SPV
+    // created under 'default' is attributed to a tenant nobody owns and is then
+    // invisible to the legitimate company's own scoped reads.
+    //
+    // Non-admins are pinned to their JWT company. Admin and super_admin may
+    // still name a target company, which is how a platform admin legitimately
+    // creates an SPV on another company's behalf — but the override has to be
+    // read from THIS endpoint's own field names. resolveTargetCompanyId only
+    // looks at `companyId`, and this payload carries the company as
+    // `ParentCompanyID`/`parentCompanyId`, so relying on it alone would have
+    // returned null for a legitimate admin and refused the request.
+    const callerCompanyId = req.user?.companyId || null;
+    const requestedParent = req.body.ParentCompanyID || req.body.parentCompanyId || null;
+    const ParentCompanyID = isAdminRole(req.user?.role)
+      ? (requestedParent || callerCompanyId)
+      : callerCompanyId;
+
     const SPVID = req.body.SPVID || req.body.spvId;
     const CreationDate = req.body.CreationDate || req.body.formationDate || req.body.creationDate;
     const Status = req.body.Status || req.body.status;
     const ComplianceStatus = req.body.ComplianceStatus || req.body.complianceStatus;
 
-    // Validate required fields
+    // Validate required fields. This runs BEFORE the company-scope refusal so
+    // a malformed payload still answers 400 rather than 403 — the scope check
+    // is about who may create an SPV, not about whether the body is valid, and
+    // reordering it would have changed the contract for every bad request.
     if (!Name) {
       return res.status(400).json({ message: 'Missing required field: Name is required' });
+    }
+
+    if (!ParentCompanyID) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
     }
 
     // Normalize status — map legacy values to new lifecycle states

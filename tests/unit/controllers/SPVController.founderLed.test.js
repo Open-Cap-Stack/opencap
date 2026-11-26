@@ -68,6 +68,12 @@ describe('SPV Controller - Founder-Led Fields (Issue #787)', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+    // Issues #988/#996: createSPV no longer takes ParentCompanyID from the body
+    // for non-admin callers — client values were consulted FIRST with no role
+    // check, and an unscoped caller fell through to a shared 'default' tenant.
+    // createRequest() has no `user`, a shape that cannot occur behind
+    // authenticateToken; these fixtures use 'COMPANY001', so the caller owns it.
+    req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'COMPANY001' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
   });

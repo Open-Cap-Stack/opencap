@@ -9,6 +9,18 @@
 
 const DocumentAuditService = require('../services/documentAuditService');
 
+
+// Issues #988 / #989: companyId arrived from the client and was never compared
+// against req.user.companyId. The route gate only proves the caller holds a
+// privileged role at SOME company. resolveTargetCompanyId honours an override
+// only for admin/super_admin; everyone else is pinned to their JWT company,
+// and a non-admin with no resolvable company gets nothing rather than
+// everything (the #834 falsy-fallback shape).
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const SCOPE_ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isScopeAdmin = (req) =>
+  SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
 /**
  * Get audit trail for a specific document
  * GET /api/v1/documents/:documentId/audit
@@ -130,10 +142,18 @@ exports.getAuditByDateRange = async (req, res) => {
       });
     }
 
+    // Issue #989: companyId came from the query and `if (companyId)` meant an
+    // omitted param produced an UNCONSTRAINED audit read across every tenant —
+    // both the override and the #834 falsy-fallback shape in one line.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      return res.status(200).json({ success: true, data: [], count: 0 });
+    }
+
     const options = {};
     if (documentId) options.documentId = documentId;
     if (actionType) options.actionType = actionType;
-    if (companyId) options.companyId = companyId;
+    if (scopedCompanyId) options.companyId = scopedCompanyId;
     if (userId) options.userId = userId;
     if (limit) options.limit = parseInt(limit, 10);
     if (skip) options.skip = parseInt(skip, 10);
@@ -171,7 +191,12 @@ exports.getAuditByDateRange = async (req, res) => {
  */
 exports.generateAuditReport = async (req, res) => {
   try {
-    const { companyId, startDate, endDate, reportType } = req.body;
+    const { startDate, endDate, reportType } = req.body;
+
+    // Issue #989: the body companyId was rejected only when ABSENT, never when
+    // it named another tenant — so the absence check read like authorization
+    // while providing none. Pinned server-side instead.
+    const companyId = resolveTargetCompanyId(req);
 
     if (!companyId) {
       return res.status(400).json({

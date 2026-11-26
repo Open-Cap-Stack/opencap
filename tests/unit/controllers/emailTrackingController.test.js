@@ -20,6 +20,12 @@ describe('EmailTrackingController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
+    // Issues #988/#989: these handlers now pin the company server-side instead
+    // of trusting req.query/req.body. createRequest() has no `user` — a shape
+    // that cannot occur behind authenticateToken, and whose absence is exactly
+    // why an unchecked companyId went unnoticed here. The fixtures below use
+    // 'comp_123', so the caller belongs to it.
+    req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'comp_123' };
     res = httpMocks.createResponse();
   });
 

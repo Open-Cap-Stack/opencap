@@ -8,6 +8,18 @@
 const SemanticSearchService = require('../services/semanticSearchService');
 const { isValidObjectId } = require('../utils/inputSanitizer');
 
+
+// Issues #988 / #989: companyId arrived from the client and was never compared
+// against req.user.companyId. The route gate only proves the caller holds a
+// privileged role at SOME company. resolveTargetCompanyId honours an override
+// only for admin/super_admin; everyone else is pinned to their JWT company,
+// and a non-admin with no resolvable company gets nothing rather than
+// everything (the #834 falsy-fallback shape).
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const SCOPE_ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isScopeAdmin = (req) =>
+  SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
 /**
  * Configuration constants
  */
@@ -117,9 +129,17 @@ const getSuggestions = async (req, res) => {
       return res.status(400).json({ error: 'Invalid companyId format' });
     }
 
+    // Issue #989: companyId was format-validated but never compared to the
+    // caller's own, so suggestions could be drawn from another tenant's
+    // documents. Format validation is not authorization.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      return res.status(200).json({ suggestions: [] });
+    }
+
     const options = {
       limit: parseInt(limit, 10) || 10,
-      companyId
+      companyId: scopedCompanyId
     };
 
     const suggestions = await SemanticSearchService.getSuggestions(q, options);
@@ -150,10 +170,16 @@ const getSearchAnalytics = async (req, res) => {
       return res.status(400).json({ error: 'Invalid companyId format' });
     }
 
+    // Issue #989: same as getSuggestions — pinned server-side.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      return res.status(200).json({ analytics: {} });
+    }
+
     const options = {};
 
-    if (companyId) {
-      options.companyId = companyId;
+    if (scopedCompanyId) {
+      options.companyId = scopedCompanyId;
     }
 
     if (startDate && endDate) {

@@ -106,7 +106,12 @@ describe('DocumentTemplateController', () => {
         { _id: '2', name: 'Template 2' }
       ];
 
+      // Issue #988: a query-supplied companyId no longer reaches the service.
+      // The caller must actually belong to the company whose templates it
+      // asks for, so give the authenticated user that company — which is what
+      // a real request behind authenticateToken looks like.
       mockReq.query = { companyId };
+      mockReq.user = { ...mockReq.user, companyId };
       documentTemplateService.getTemplates.mockResolvedValue({
         templates,
         count: 2,

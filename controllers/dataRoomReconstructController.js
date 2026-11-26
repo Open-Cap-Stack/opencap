@@ -16,6 +16,14 @@ const { v4: uuidv4 } = require('uuid');
 const ReconstructionJob = require('../models/ReconstructionJob');
 const zipExtractionService = require('../services/zipExtractionService');
 
+
+// Issue #988: both handlers below resolved the company as
+// `req.user?.companyId || req.<query|body>.companyId || 'default'`. That is
+// worse than a plain override: an unscoped caller was silently pooled into a
+// SHARED 'default' tenant, so unrelated companies' reconstruction jobs landed
+// in one bucket and listJobs returned all of them to anyone unscoped.
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+
 // Lazy-loaded OCF export service
 let _ocfExportService;
 function getOCFExportService() {
@@ -41,7 +49,10 @@ function getReconstructorService() {
 exports.startJob = async (req, res) => {
   try {
     const userId    = req.user?.userId || req.user?.id || 'anonymous';
-    const companyId = req.user?.companyId || req.body.companyId || 'default';
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
 
     const { companyName, founderEmail, targetDataRoomId, sources } = req.body;
 
@@ -307,7 +318,10 @@ exports.finalizeJob = async (req, res) => {
 // ---------------------------------------------------------------------------
 exports.listJobs = async (req, res) => {
   try {
-    const companyId = req.user?.companyId || req.query.companyId || 'default';
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(200).json({ success: true, jobs: [], total: 0 });
+    }
     const limit  = parseInt(req.query.limit, 10)  || 20;
     const offset = parseInt(req.query.offset, 10) || 0;
 

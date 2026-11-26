@@ -11,6 +11,18 @@
 
 const documentTemplateService = require('../services/documentTemplateService');
 
+
+// Issues #988 / #989: companyId arrived from the client and was never compared
+// against req.user.companyId. The route gate only proves the caller holds a
+// privileged role at SOME company. resolveTargetCompanyId honours an override
+// only for admin/super_admin; everyone else is pinned to their JWT company,
+// and a non-admin with no resolvable company gets nothing rather than
+// everything (the #834 falsy-fallback shape).
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const SCOPE_ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isScopeAdmin = (req) =>
+  SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
 /**
  * Create a new document template
  */
@@ -34,7 +46,7 @@ exports.createTemplate = async (req, res) => {
 exports.getTemplates = async (req, res) => {
   try {
     const options = {
-      companyId: req.query.companyId,
+      companyId: resolveTargetCompanyId(req),
       category: req.query.category,
       isActive: req.query.isActive !== undefined ? req.query.isActive === 'true' : undefined,
       tags: req.query.tags ? (Array.isArray(req.query.tags) ? req.query.tags : [req.query.tags]) : undefined,

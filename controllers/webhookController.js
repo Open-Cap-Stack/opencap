@@ -16,7 +16,14 @@ const { resolveTargetCompanyId } = require('../middleware/companyScope');
  */
 exports.createWebhook = async (req, res) => {
   try {
-    req.body.companyId = req.user?.companyId || req.body.companyId;
+    // Issues #988/#950: the JWT already won here, but a caller with no company
+    // scope could still inject one and create a webhook under another tenant —
+    // and a webhook is an outbound delivery target, so that is an exfiltration
+    // channel, not just a misfiled row.
+    req.body.companyId = resolveTargetCompanyId(req);
+    if (!req.body.companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
     const webhookData = {
       companyId: req.body.companyId,
       name: req.body.name,

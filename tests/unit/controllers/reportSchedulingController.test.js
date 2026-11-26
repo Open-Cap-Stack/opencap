@@ -33,10 +33,14 @@ describe('ReportSchedulingController', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // Issue #988: getUpcomingReports now pins the company server-side. A
+    // request with no `user` cannot occur behind authenticateToken, and its
+    // absence is why the unchecked companyId went unnoticed here.
     mockReq = {
       body: {},
       params: {},
-      query: {}
+      query: {},
+      user: { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'COMP-001' }
     };
     mockRes = {
       status: jest.fn().mockReturnThis(),
@@ -385,7 +389,7 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.getUpcomingReports(mockReq, mockRes);
 
-      expect(ReportSchedulingService.getUpcomingReports).toHaveBeenCalledWith(60, null);
+      expect(ReportSchedulingService.getUpcomingReports).toHaveBeenCalledWith(60, 'COMP-001');
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -410,7 +414,7 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.getUpcomingReports(mockReq, mockRes);
 
-      expect(ReportSchedulingService.getUpcomingReports).toHaveBeenCalledWith(60, null);
+      expect(ReportSchedulingService.getUpcomingReports).toHaveBeenCalledWith(60, 'COMP-001');
     });
   });
 

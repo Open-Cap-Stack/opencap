@@ -10,6 +10,18 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const TriggerEngineService = require('../services/triggerEngineService');
 
+
+// Issues #988 / #989: companyId arrived from the client and was never compared
+// against req.user.companyId. The route gate only proves the caller holds a
+// privileged role at SOME company. resolveTargetCompanyId honours an override
+// only for admin/super_admin; everyone else is pinned to their JWT company,
+// and a non-admin with no resolvable company gets nothing rather than
+// everything (the #834 falsy-fallback shape).
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const SCOPE_ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isScopeAdmin = (req) =>
+  SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
 // Initialize trigger engine
 const triggerEngine = new TriggerEngineService();
 
@@ -141,7 +153,9 @@ exports.createTrigger = async (req, res) => {
       recipients: req.body.recipients,
       deliveryChannels: req.body.deliveryChannels || ['in_app'],
       isActive: req.body.isActive !== undefined ? req.body.isActive : true,
-      companyId: req.body.companyId,
+      // Issue #988: write-side — companyId came from the body, so a trigger
+      // could be created under another tenant.
+      companyId: resolveTargetCompanyId(req),
       priority: req.body.priority || 'normal',
       metadata: req.body.metadata,
       createdBy: req.user?._id

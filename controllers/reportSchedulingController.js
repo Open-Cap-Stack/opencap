@@ -7,6 +7,18 @@
 
 const ReportSchedulingService = require('../services/reportSchedulingService');
 
+
+// Issues #988 / #989: companyId arrived from the client and was never compared
+// against req.user.companyId. The route gate only proves the caller holds a
+// privileged role at SOME company. resolveTargetCompanyId honours an override
+// only for admin/super_admin; everyone else is pinned to their JWT company,
+// and a non-admin with no resolvable company gets nothing rather than
+// everything (the #834 falsy-fallback shape).
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const SCOPE_ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isScopeAdmin = (req) =>
+  SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
 /**
  * Create a new scheduled report
  * POST /api/v1/reports/schedules
@@ -261,7 +273,15 @@ const getExecutionHistory = async (req, res) => {
 const getUpcomingReports = async (req, res) => {
   try {
     const minutes = req.query.minutes ? parseInt(req.query.minutes, 10) : 60;
-    const companyId = req.query.companyId || null;
+
+    // Issue #988: this was `req.query.companyId || null`, and the service
+    // treats null as EVERY company — so omitting the param returned
+    // platform-wide upcoming reports and supplying another company's returned
+    // theirs.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId && !isScopeAdmin(req)) {
+      return res.status(200).json({ success: true, data: [], count: 0 });
+    }
 
     const reports = await ReportSchedulingService.getUpcomingReports(minutes, companyId);
 

@@ -21,7 +21,10 @@ describe('Semantic Search Controller', () => {
       body: {},
       query: {},
       params: {},
-      user: { id: 'user-123' }
+      // Issue #989: suggestions and analytics now pin the company server-side,
+      // so the caller needs one. Previously companyId came from the query and
+      // was format-validated only — validation is not authorization.
+      user: { id: 'user-123', _id: 'user-123', userId: 'user-123', role: 'founder', companyId: 'company-1' }
     };
     mockRes = {
       status: jest.fn().mockReturnThis(),
@@ -320,10 +323,18 @@ describe('Semantic Search Controller', () => {
       expect(SemanticSearchService.getSuggestions).toHaveBeenCalledWith('doc', expect.objectContaining({ limit: 3 }));
     });
 
-    it('should filter suggestions by company', async () => {
+    it('should filter suggestions by the CALLER\'S company, not a query param', async () => {
+      // Issue #989: this asserted that a query-supplied companyId reached the
+      // service — which is the vulnerability, not the contract. The company is
+      // pinned from the JWT now, so naming another tenant has no effect.
       mockReq.query = { q: 'doc', companyId: '507f1f77bcf86cd799439011' };
       await semanticSearchController.getSuggestions(mockReq, mockRes);
-      expect(SemanticSearchService.getSuggestions).toHaveBeenCalledWith('doc', expect.objectContaining({ companyId: '507f1f77bcf86cd799439011' }));
+      expect(SemanticSearchService.getSuggestions).toHaveBeenCalledWith(
+        'doc',
+        expect.objectContaining({ companyId: 'company-1' })
+      );
+      const passed = SemanticSearchService.getSuggestions.mock.calls[0][1];
+      expect(passed.companyId).not.toBe('507f1f77bcf86cd799439011');
     });
   });
 

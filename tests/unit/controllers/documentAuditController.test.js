@@ -28,6 +28,12 @@ describe('DocumentAuditController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
+    // Issues #988/#989: these handlers now pin the company server-side instead
+    // of trusting req.query/req.body. createRequest() has no `user` — a shape
+    // that cannot occur behind authenticateToken, and whose absence is exactly
+    // why an unchecked companyId went unnoticed here. The fixtures below use
+    // 'company-789', so the caller belongs to it.
+    req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'company-789' };
     res = httpMocks.createResponse();
   });
 
@@ -244,8 +250,15 @@ describe('DocumentAuditController', () => {
       expect(data.data).toEqual(mockReport);
     });
 
-    it('should return 400 when companyId is missing', async () => {
+    it('should return 400 when the caller has no company scope', async () => {
+      // Issue #989: the body companyId is now ignored entirely — it was only
+      // ever rejected when ABSENT, never when it named another tenant, so the
+      // absence check read like authorization while providing none. The 400
+      // now means "this caller has no company", which is the only way the
+      // company can be unresolvable.
+      req.user = { _id: 'u1', userId: 'u1', role: 'founder' };
       req.body = {
+        companyId: 'company-someone-else',
         startDate: '2024-01-01',
         endDate: '2024-01-31'
       };
