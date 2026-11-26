@@ -9,6 +9,12 @@ const zerodbService = require('../../services/zerodbService');
 const {
   resolveTargetCompanyId,
   isCompanyScopeSatisfied,
+  // Issue #1207: updateFinancialReport spread raw req.body into the write, so a
+  // caller who legitimately owned a report could RETENANT it by including a
+  // companyId. Shared rather than hand-written — #1161/#1162's first fix
+  // defined this twice and a correction to either would not have reached the
+  // other (#984's drift).
+  stripTenancyFields,
 } = require('../../middleware/companyScope');
 
 /**
@@ -49,6 +55,53 @@ const calculateTotals = (data) => {
 };
 
 /**
+ * Issues #1124 / #1207: unwrap a ZeroDB query response into flat rows.
+ *
+ * getAllFinancialReports already does this inline. searchFinancialReports and
+ * getFinancialReportAnalytics did NOT — and that is not merely untidy, it is
+ * load-bearing for the scoping fix:
+ *
+ *   - search returned the raw envelope `{ data: [{ row_id, row_data }] }` to
+ *     the client, so a post-filter on `row.companyId` would have inspected the
+ *     WRAPPER (which has no companyId) and silently dropped every row. A
+ *     tenancy filter that reads a field one level above where the field lives
+ *     returns an empty list for everyone and looks like a correct fix.
+ *   - analytics mapped `r.totalRevenue` over wrapped rows, so every revenue
+ *     read `undefined`, every `|| 0` fired, and the endpoint reported zeros.
+ *     That is the #1080 shape (totalRaised: 0 over real investments) in a
+ *     second place, and it also means the pre-fix analytics leak was quieter
+ *     than it looks: the rows were read cross-tenant, then mis-summed.
+ *
+ * Shared so the three read paths cannot drift on the row shape.
+ */
+const unwrapRows = (raw) => {
+  const rows = raw?.data || raw?.rows || raw || [];
+  if (!Array.isArray(rows)) return [];
+  return rows.map((r) => (r?.row_data ? { ...r.row_data, row_id: r.row_id } : r));
+};
+
+/**
+ * Issues #1124 / #1207: enforce exact companyId equality on rows read back.
+ *
+ * Pinning the ZeroDB filter is necessary but not sufficient. ZeroDB
+ * substring-matches string fields with no exact-match post-filter (#979/#875),
+ * and this deployment hosts 'ainative-studio' alongside 'ainative-studio-team'
+ * — two real customers in a prefix relationship. A filter-only fix still leaks
+ * revenue, margins and notes between those two.
+ *
+ * Unlike securityIssuanceController's aggregate equivalent, a row with NO
+ * companyId is DROPPED here rather than kept. The difference is deliberate: a
+ * security-issuance aggregate feeds a filing-obligation count, where omitting
+ * an untenanted row understates a legal deadline, whereas an untenanted
+ * financial report has no obligation attached and showing it to an arbitrary
+ * tenant discloses revenue. So this follows #970's default — indeterminable
+ * tenancy denies — and the asymmetry is stated here so it reads as a decision
+ * rather than drift.
+ */
+const filterRowsToCompany = (rows, companyId) =>
+  (rows || []).filter((row) => row?.companyId === companyId);
+
+/**
  * Create a new financial report
  */
 const createFinancialReport = async (req, res) => {
@@ -63,10 +116,25 @@ const createFinancialReport = async (req, res) => {
     if (body.type && !body.reportType) body.reportType = body.type;
     if (body.period && !body.reportingPeriod) body.reportingPeriod = body.period;
     if (body.name && !body.reportName) body.reportName = body.name;
-    // companyId from user if not provided
-    if (!body.companyId && req.user?.companyId) body.companyId = req.user.companyId;
 
-    const { companyId, reportingPeriod, reportType } = body;
+    // Issue #1124: this was
+    //   `if (!body.companyId && req.user?.companyId) body.companyId = ...`
+    // — the body value won whenever it was PRESENT, and was never compared to
+    // the caller's own company. So a founder could create a financial report
+    // attributed to another tenant: a PLANT, not a read leak. The row survives
+    // the request and then looks native to the victim company, after which
+    // every ownership comparison agrees they own it.
+    //
+    // resolveTargetCompanyId was already imported in this file and used
+    // nowhere. It honours a body/query override for platform roles only and
+    // pins everyone else to their JWT company.
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+    if (!resolvedCompanyId) {
+      return res.status(400).json({ error: 'companyId is required' });
+    }
+    body.companyId = resolvedCompanyId;
+
+    const { reportingPeriod, reportType } = body;
 
     // Validate required fields — only reportType is truly required for frontend usage
     if (!reportType && !body.type) {
@@ -241,9 +309,29 @@ const updateFinancialReport = async (req, res) => {
       return res.status(403).json({ error: 'Access denied: report belongs to another company' });
     }
 
+    // Issue #1207: the ownership check above answers "may this caller EDIT
+    // this report?" and never "may this caller change which company OWNS it?".
+    // Those are different questions, and the check sitting immediately above
+    // the write is exactly what made this handler read as complete — so the
+    // payload never got a second look. Same shape as #1161/#1162/#1168/#1140/
+    // #1145/#894/#1021/#1102.
+    //
+    // Reassignment is worse than a read leak and self-legitimising: once
+    // `companyId` is rewritten, every subsequent isCompanyScopeSatisfied call
+    // agrees the attacker owns the report, so there is no later refusal for
+    // anyone to notice. The report carries revenue, expenses and free-text
+    // notes, and it MOVES rather than being copied — the rightful owner loses
+    // it.
+    //
+    // stripTenancyFields removes the whole COMPANY_ID_ALIASES list rather than
+    // just `companyId`, because resourceCompanyId READS any of those
+    // spellings, so writing any one of them is enough to retenant a row. It
+    // leaves platform roles able to move a record deliberately.
+    const safeBody = stripTenancyFields(req.body, req.user);
+
     // Calculate totals and prepare update data
     const updateData = calculateTotals({
-      ...req.body,
+      ...safeBody,
       lastModifiedBy: req.user?.userId,
       updatedAt: new Date().toISOString()
     });
@@ -345,11 +433,33 @@ const searchFinancialReports = async (req, res) => {
       return res.status(400).json({ error: 'Search query is required' });
     }
 
+    // Issue #1124: there was no companyId term in this filter at ALL — not an
+    // override to pin, nothing. Any caller holding one of the four gated roles
+    // (super_admin, admin, founder, accountant — the last three ordinary
+    // customer-facing roles) could search every tenant's financial reports by
+    // keyword and read revenue, expenses, net income and free-text `notes`.
+    //
+    // Worse than the sibling leaks in this file because `notes` is searchable:
+    // an attacker does not need to guess ids or periods, they can fish the
+    // narrative commentary directly. A one-character query matches broadly.
+    //
+    // #845 fixed exactly this shape in getAllFinancialReports above and did not
+    // reach here — search had no companyId expression for that sweep to notice.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(200).json([]);
+    }
+
     // Escape regex special characters to prevent injection
     const escapedQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-    // Build search filter using regex-like pattern
+    // Build search filter using regex-like pattern. companyId sits OUTSIDE the
+    // $or so it conjoins with it rather than becoming a fourth alternative —
+    // adding it as another $or branch would have widened the search instead of
+    // narrowing it, which is the kind of correct-looking edit that reads as a
+    // fix in review.
     const filter = {
+      companyId,
       $or: [
         { reportingPeriod: { $regex: escapedQ, $options: 'i' } },
         { reportType: { $regex: escapedQ, $options: 'i' } },
@@ -362,7 +472,12 @@ const searchFinancialReports = async (req, res) => {
       sort: { reportDate: -1 }
     });
 
-    return res.status(200).json(financialReports);
+    // Unwrap and enforce exact company equality. This handler previously
+    // returned the raw ZeroDB envelope, which is why the post-filter has to
+    // unwrap first — see the note on unwrapRows.
+    const reports = filterRowsToCompany(unwrapRows(financialReports), companyId);
+
+    return res.status(200).json(reports);
   } catch (error) {
     console.error('Error searching financial reports:', error);
     return res.status(500).json({ error: 'Failed to search financial reports' });
@@ -374,14 +489,38 @@ const searchFinancialReports = async (req, res) => {
  */
 const getFinancialReportAnalytics = async (req, res) => {
   try {
-    const { companyId, reportType, year } = req.query;
+    const { reportType, year } = req.query;
 
-    // Build filter
-    const filter = {};
-
-    if (companyId) {
-      filter.companyId = companyId;
+    // Issue #1124: `if (companyId) filter.companyId = companyId` — both
+    // defects in one expression. A supplied companyId was never compared to
+    // the caller's own (the #950 override), and an OMITTED one left the filter
+    // constrained by nothing but an optional reportType/year, so an ordinary
+    // parameterless request aggregated every tenant's revenue, margins and
+    // growth into one response (#834/#1033's falsy-fallback). The omitted case
+    // is the worse half: it needs no attacker input at all.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      // Same empty-analytics shape the no-reports branch below returns, so a
+      // scopeless caller is indistinguishable from one with no data — and
+      // emphatically not handed everyone else's.
+      return res.status(200).json({
+        totalReports: 0,
+        averageRevenue: 0,
+        averageExpenses: 0,
+        totalRevenue: 0,
+        totalExpenses: 0,
+        totalNetIncome: 0,
+        maxRevenue: 0,
+        minRevenue: 0,
+        revenueVariance: 0,
+        averageProfitMargin: 0,
+        revenueGrowthRate: 0
+      });
     }
+
+    // Build filter. Unconditional now — the company is resolved server-side
+    // and a caller without one was already refused above.
+    const filter = { companyId };
 
     if (reportType) {
       filter.reportType = reportType;
@@ -393,9 +532,9 @@ const getFinancialReportAnalytics = async (req, res) => {
       filter.reportDate = { $gte: startDate, $lte: endDate };
     }
 
-    let reports = [];
+    let rawReports = [];
     try {
-      reports = await zerodbService.queryTable('financial_reports', {
+      rawReports = await zerodbService.queryTable('financial_reports', {
         filter,
         sort: { reportDate: -1 }
       });
@@ -403,11 +542,17 @@ const getFinancialReportAnalytics = async (req, res) => {
       // Table may not exist yet - return empty analytics
       if (dbError.message?.includes('not found') || dbError.response?.data?.detail?.includes('not found')) {
         console.warn('financial_reports table not found, returning empty analytics');
-        reports = [];
+        rawReports = [];
       } else {
         throw dbError;
       }
     }
+
+    // Unwrap before filtering and before summing. Both matter: a post-filter
+    // on `row.companyId` over WRAPPED rows reads the envelope (no companyId)
+    // and drops everything, and `r.totalRevenue` over wrapped rows reads
+    // undefined so every figure below collapses to 0 — the #1080 shape.
+    const reports = filterRowsToCompany(unwrapRows(rawReports), companyId);
 
     if (!reports || reports.length === 0) {
       return res.status(200).json({

@@ -422,8 +422,16 @@ describe('Financial Report Controller (ZeroDB)', () => {
   describe('searchFinancialReports', () => {
     it('should search financial reports by keyword', async () => {
       mockReq.query = { q: 'Q2 2024' };
+      // Issue #1124: this fixture carried NO companyId — a row belonging to
+      // nobody, which is exactly what the unscoped search returned
+      // indiscriminately. Now that search post-filters on exact company
+      // equality (#970: indeterminable tenancy denies), an untenanted fixture
+      // is correctly withheld, and leaving it would make this test assert the
+      // outage rather than the behaviour. Tenanted to the caller's own
+      // company ('company-123', see mockReq) so it exercises the legitimate
+      // path it was written for.
       const searchResults = [
-        { id: 'report-1', reportingPeriod: 'Q2 2024' }
+        { id: 'report-1', reportingPeriod: 'Q2 2024', companyId: 'company-123' }
       ];
 
       zerodbService.queryTable.mockResolvedValue(searchResults);
@@ -434,6 +442,11 @@ describe('Financial Report Controller (ZeroDB)', () => {
         'financial_reports',
         expect.objectContaining({
           filter: expect.objectContaining({
+            // Issue #1124: the company term is asserted here too, not only in
+            // tests/security/financialReportZerodbScope.test.js. This test
+            // already pinned the filter's shape, so leaving it company-blind
+            // would let a revert pass the file that looks most relevant.
+            companyId: 'company-123',
             $or: expect.arrayContaining([
               { reportingPeriod: expect.any(Object) }
             ])
@@ -466,10 +479,14 @@ describe('Financial Report Controller (ZeroDB)', () => {
   });
 
   describe('getFinancialReportAnalytics', () => {
+    // Issue #1124: same correction as the search fixture above — these rows
+    // carried no companyId, so the newly-scoped analytics correctly withholds
+    // them (#970). Tenanted to the caller's own company so the aggregate is
+    // computed over rows they may actually see.
     const mockReports = [
-      { totalRevenue: 100000, totalExpenses: 60000, netIncome: 40000 },
-      { totalRevenue: 120000, totalExpenses: 70000, netIncome: 50000 },
-      { totalRevenue: 150000, totalExpenses: 80000, netIncome: 70000 }
+      { companyId: 'company-123', totalRevenue: 100000, totalExpenses: 60000, netIncome: 40000 },
+      { companyId: 'company-123', totalRevenue: 120000, totalExpenses: 70000, netIncome: 50000 },
+      { companyId: 'company-123', totalRevenue: 150000, totalExpenses: 80000, netIncome: 70000 }
     ];
 
     it('should calculate analytics for financial reports', async () => {
