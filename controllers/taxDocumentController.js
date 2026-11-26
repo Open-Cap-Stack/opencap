@@ -114,24 +114,45 @@ const hasDocumentAccess = (user, document) => {
  *
  * Returns the document, or null after sending the response.
  *
- * Answers 403 'Access denied' on a cross-company document, matching the two
- * handlers that already called hasDocumentAccess. 404 would be the stronger
- * anti-enumeration choice here — tax documents carry SSNs/TINs, so confirming
- * one exists for a given id is itself a disclosure — but an existing test
- * (tests/unit/controllers/taxDocumentController.test.js:450) pins the 403, and
- * silently changing an established API contract is not this issue's remit.
- * Raised separately rather than bundled in.
+ * Issue #1037: answers 404 — NOT 403 — on a cross-company document, with a
+ * body byte-identical to a genuinely missing one. #944 left this as 403 and
+ * raised the contract change separately rather than bundling it under a
+ * security headline, which was the right call. Resolved now that #1037's open
+ * question is answered.
+ *
+ * What #1037 said would settle it: whether anything branches on 403-vs-404 for
+ * these endpoints. Nothing does. `tax-documents` has zero hits across the
+ * opencap-frontend repo (app/, components/, lib/) and zero across this repo's
+ * own packages/ and scripts/. The only tax-adjacent 403/404 branching in the
+ * frontend is on /compliance/83b-status — a different endpoint on a different
+ * router. So the coordination risk #1037 flagged is absent, and its own stated
+ * default applies.
+ *
+ * Why 404 matters more here than for most record types: a 403 confirms the id
+ * names a real tax document somewhere on the platform, and for this record type
+ * that confirmation IS the disclosure — it reveals that a particular
+ * stakeholder has a particular form for a particular year at a particular
+ * company. Confirming someone received a K-1 discloses an equity relationship
+ * with no response body required. These records also carry SSNs/TINs and
+ * distribution amounts.
+ *
+ * The two cases must be INDISTINGUISHABLE, not merely both 404: a differing
+ * message ("Access denied" vs "not found") would re-leak precisely what the
+ * status change hides. Hence one shared response object below, rather than two
+ * branches that happen to share a code and could drift apart later.
+ *
+ * Scoped deliberately to tax documents. securityIssuanceController (#876)
+ * stays 403 — #1037 cites it as evidence 404 is not universal here, and a
+ * security issuance is not a record whose mere existence is sensitive.
  */
+const NOT_FOUND_RESPONSE = { message: 'Tax document not found' };
+
 const resolveOwnedDocument = async (req, res, id) => {
     const document = await databaseAdapter.findById(MODEL_NAME, id);
 
-    if (!document) {
-        res.status(404).json({ message: 'Tax document not found' });
-        return null;
-    }
-
-    if (!hasDocumentAccess(req.user, document)) {
-        res.status(403).json({ message: 'Access denied' });
+    // Absent and not-yours are answered identically, on purpose (#1037).
+    if (!document || !hasDocumentAccess(req.user, document)) {
+        res.status(404).json(NOT_FOUND_RESPONSE);
         return null;
     }
 
@@ -151,17 +172,13 @@ exports.downloadTaxDocument = async (req, res) => {
             return res.status(400).json({ message: 'Invalid document ID' });
         }
 
-        // Fetch document metadata from database
-        const document = await databaseAdapter.findById(MODEL_NAME, id);
-
-        if (!document) {
-            return res.status(404).json({ message: 'Tax document not found' });
-        }
-
-        // Check authorization
-        if (!hasDocumentAccess(req.user, document)) {
-            return res.status(403).json({ message: 'Access denied' });
-        }
+        // Issue #1037: was an inline copy of resolveOwnedDocument's fetch plus a
+        // two-branch 404/403 guard — the #984 drift shape, which is exactly why
+        // the 403 survived here after #944 centralised the decision. Delegated,
+        // so there is one definition of "may this caller see this document" and
+        // one response for absent-or-not-yours.
+        const document = await resolveOwnedDocument(req, res, id);
+        if (!document) return;
 
         // Check if document has a file ID
         if (!document.fileId) {
@@ -223,17 +240,10 @@ exports.getTaxDocument = async (req, res) => {
             return res.status(400).json({ message: 'Invalid document ID' });
         }
 
-        // Fetch document from database
-        const document = await databaseAdapter.findById(MODEL_NAME, id);
-
-        if (!document) {
-            return res.status(404).json({ message: 'Tax document not found' });
-        }
-
-        // Check authorization
-        if (!hasDocumentAccess(req.user, document)) {
-            return res.status(403).json({ message: 'Access denied' });
-        }
+        // Issue #1037: see downloadTaxDocument — same inline duplicate, same
+        // reason the 403 survived #944 here. Delegated to the shared helper.
+        const document = await resolveOwnedDocument(req, res, id);
+        if (!document) return;
 
         return res.status(200).json({ taxDocument: document });
 

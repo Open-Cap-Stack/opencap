@@ -134,7 +134,11 @@ describe('Issue #944 — tax document ownership', () => {
       // not their document.
       const res = await call('getTaxDocument', UNRELATED_EMPLOYEE, { params: { id: 'tax-victim' } });
 
-      expect(res.statusCode).toBe(403);
+      // #1037: 404 now. Note this case is SAME-company — the refusal is about
+      // the role and the document not being theirs, not about tenancy — and it
+      // still answers identically to a missing document, which is the point:
+      // an insider must not be able to enumerate colleagues' tax forms either.
+      expect(res.statusCode).toBe(404);
       expect(JSON.stringify(res.body)).not.toContain('SSN_MARKER_123456789');
     });
   });
@@ -143,12 +147,15 @@ describe('Issue #944 — tax document ownership', () => {
     it.each(['getTaxDocument', 'downloadTaxDocument'])('%s refuses and leaks no taxpayer id', async (handler) => {
       const res = await call(handler, OUTSIDER_ACCOUNTANT, { params: { id: 'tax-victim' } });
 
-      // 403, matching the contract the two already-guarded handlers set and
-      // which tests/unit/controllers/taxDocumentController.test.js:450 pins.
-      // 404 would be stronger anti-enumeration for records carrying SSNs/TINs,
-      // but changing an established response contract is out of scope here —
-      // filed separately instead.
-      expect(res.statusCode).toBe(403);
+      // Issue #1037: this was 403, and the comment here said 404 "would be
+      // stronger anti-enumeration for records carrying SSNs/TINs, but changing
+      // an established response contract is out of scope here — filed
+      // separately instead." That separate issue was #1037, and it is now
+      // resolved: nothing consumes these endpoints (zero `tax-documents` hits
+      // across opencap-frontend, packages/ and scripts/), so no client branches
+      // on 403-vs-404 and the stronger choice is free to take.
+      expect(res.statusCode).toBe(404);
+      expect(res.statusCode).not.toBe(403);
       expect(JSON.stringify(res.body)).not.toContain('SSN_MARKER_123456789');
       expect(JSON.stringify(res.body)).not.toContain('K-1 2026');
     });
@@ -161,7 +168,9 @@ describe('Issue #944 — tax document ownership', () => {
         body: { name: 'tampered' },
       });
 
-      expect(res.statusCode).toBe(403);
+      // #1037: 404 now, see the cross-company block above. The load-bearing
+      // half is unchanged — refused means nothing was written.
+      expect(res.statusCode).toBe(404);
       expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
     });
 
@@ -170,7 +179,8 @@ describe('Issue #944 — tax document ownership', () => {
         params: { id: 'tax-victim' },
       });
 
-      expect(res.statusCode).toBe(403);
+      // #1037: 404 now. Refused still means nothing was destroyed.
+      expect(res.statusCode).toBe(404);
       expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
 
@@ -256,7 +266,10 @@ describe('Issue #944 — tax document ownership', () => {
 
       const res = await call('getTaxDocument', OWNER_ACCOUNTANT, { params: { id: 'tax-orphan' } });
 
-      expect(res.statusCode).toBe(403);
+      // #1037: 404 now. #970's deny-on-indeterminable rule is unchanged — an
+      // untenanted document is still refused, just indistinguishably from one
+      // that does not exist.
+      expect(res.statusCode).toBe(404);
       expect(JSON.stringify(res.body)).not.toContain('ORPHAN_DOC');
     });
 

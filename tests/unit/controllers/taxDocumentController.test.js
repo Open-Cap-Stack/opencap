@@ -447,10 +447,21 @@ describe('Tax Document Controller', () => {
       await downloadTaxDocument(req, res);
 
       // Assert
-      expect(res.status).toHaveBeenCalledWith(403);
+      // Issue #1037: was 403 'Access denied'. Tax documents now answer 404 with
+      // a body identical to a genuinely missing document, because a 403
+      // confirms the id names a real tax document somewhere on the platform —
+      // and for this record type that confirmation IS the disclosure (it
+      // reveals a given stakeholder has a given form for a given year at a
+      // given company). #944 raised the contract change separately rather than
+      // bundling it; #1037 resolved it after confirming nothing consumes these
+      // endpoints (zero `tax-documents` hits in opencap-frontend, packages/ or
+      // scripts/), so no client branches on 403-vs-404.
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(res.status).not.toHaveBeenCalledWith(403);
       expect(res.json).toHaveBeenCalledWith({
-        message: 'Access denied'
+        message: 'Tax document not found'
       });
+      // Still the load-bearing half: denied means the file was never fetched.
       expect(fileStorageService.downloadFile).not.toHaveBeenCalled();
     });
 
