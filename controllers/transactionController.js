@@ -164,9 +164,19 @@ const listTransactions = async (req, res, next) => {
     const limitNum = Math.min(Math.max(parseInt(limit) || 10, 1), 100);
     const skip = (pageNum - 1) * limitNum;
 
-    // Build filter
-    const filter = {};
-    if (companyId) filter.companyId = companyId;
+    // Build filter.
+    //
+    // companyId came only from the query string — this file has no req.user
+    // references at all — so a falsy value left an unconstrained filter
+    // returning every company's transactions (#843). Scope to the caller's
+    // company and return nothing when there is none.
+    const scopedCompanyId = companyId || req.user?.companyId;
+    if (!scopedCompanyId) {
+      return res.status(200).json({
+        transactions: [], totalCount: 0, currentPage: pageNum, totalPages: 0, limit: limitNum
+      });
+    }
+    const filter = { companyId: scopedCompanyId };
     if (userId) filter.userId = userId;
     if (status) filter.status = status;
     if (type) filter.type = type;

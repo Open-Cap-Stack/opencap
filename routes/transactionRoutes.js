@@ -9,9 +9,32 @@ const express = require('express');
 const router = express.Router();
 const transactionController = require('../controllers/transactionController');
 const authMiddleware = require('../middleware/authMiddleware');
+const { hasRole } = require('../middleware/rbacMiddleware');
+
+// NOTE: this router is not currently mounted in app.js. It is kept secured
+// anyway so that mounting it later is safe by default — it previously had
+// authentication but NO role gate at all, in front of a controller whose list
+// handler read companyId only from the query string (#843). Mounting it in
+// that state would have exposed every company's transactions to any
+// authenticated user, with no further code change required.
+const TRANSACTION_ROLES = ['super_admin', 'admin', 'founder', 'accountant', 'manager'];
 
 // Apply authentication middleware to all routes
 router.use(authMiddleware.authenticate);
+
+// Every route is company-scoped data; require a real company association on
+// top of the role check, consistent with the pattern applied in #832/#834.
+router.use((req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  if (!req.user.companyId) {
+    return res.status(403).json({ error: 'Company association required' });
+  }
+  return next();
+});
+
+router.use(hasRole(TRANSACTION_ROLES));
 
 /**
  * @route   POST /api/transactions

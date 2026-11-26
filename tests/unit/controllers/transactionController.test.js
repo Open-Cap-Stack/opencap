@@ -23,7 +23,10 @@ describe('Transaction Controller (ZeroDB)', () => {
       params: {},
       query: {},
       body: {},
-      user: { id: 'user-123', role: 'employee' }
+      // Transactions are company-scoped: without a companyId the list
+      // handler now correctly returns nothing rather than querying every
+      // company (#843).
+      user: { id: 'user-123', userId: 'user-123', role: 'employee', companyId: 'test-company' }
     };
 
     mockRes = {
@@ -787,5 +790,57 @@ describe('Transaction Controller (ZeroDB)', () => {
 
       expect(mockRes.status).toHaveBeenCalledWith(400);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #843 — unscoped list behind a router with no role gate
+// ---------------------------------------------------------------------------
+
+/**
+ * listTransactions built its filter from the query string only — this file has
+ * no req.user references at all — so a falsy companyId left an unconstrained
+ * filter returning every company's transactions.
+ *
+ * It was not exploitable because routes/transactionRoutes.js is never mounted
+ * in app.js. But that router also had authentication with NO role gate
+ * whatsoever, so mounting it would have exposed every company's transactions
+ * to any authenticated user with no further code change. Both halves are now
+ * fixed so that mounting it later is safe by default.
+ */
+describe('listTransactions company scoping (#843)', () => {
+  const unscopedUsers = [
+    ['user with companyId null', { userId: 'u1', companyId: null }],
+    ['user with undefined companyId', { userId: 'u1' }],
+    ['user with empty-string companyId', { userId: 'u1', companyId: '' }],
+    ['no user object at all', undefined],
+  ];
+
+  it.each(unscopedUsers)('returns nothing and issues no query for a %s', async (_l, user) => {
+    jest.clearAllMocks();
+    const req = { params: {}, query: {}, body: {}, user };
+    const res = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
+
+    await transactionController.listTransactions(req, res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.json.mock.calls[0][0].transactions).toEqual([]);
+    expect(zerodbService.queryTable).not.toHaveBeenCalled();
+  });
+
+  it('scopes the query to the caller company', async () => {
+    jest.clearAllMocks();
+    zerodbService.queryTable.mockResolvedValue([]);
+    const req = {
+      params: {}, query: {}, body: {},
+      user: { userId: 'u1', companyId: 'comp-1' },
+    };
+    const res = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
+
+    await transactionController.listTransactions(req, res);
+
+    expect(zerodbService.queryTable.mock.calls[0][1].filter).toEqual(
+      expect.objectContaining({ companyId: 'comp-1' })
+    );
   });
 });
