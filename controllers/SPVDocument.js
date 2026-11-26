@@ -8,6 +8,8 @@
 
 const fs = require('fs');
 const SPVDocument = require('../models/SPVDocument');
+// Issue #1489: the shared version-asserted keyed merge (#1361's primitive).
+const { guardedMerge } = require('../models/base/guardedTransition');
 const SPVTimeline = require('../models/SPVTimeline');
 const SPV = require('../models/SPV');
 
@@ -593,29 +595,17 @@ exports.signDocument = async (req, res) => {
       return res.status(404).json({ message: 'Document not found' });
     }
 
-    const signatories = Array.isArray(document.signatories) ? document.signatories : [];
-
     // Resolve the caller's OWN entry. Email compared exactly (lowercased), not
     // by substring: ZeroDB substring-matches string fields (#979), and
     // 'lp@fundco.example' must never be satisfied by 'xlp@fundco.example' — a
     // different person, possibly at a different company.
     const myUserId = req.user?.userId || req.user?.id || req.user?._id;
     const myEmail = String(req.user?.email || '').toLowerCase();
-    const myIndex = signatories.findIndex((s) => {
+    const findMyIndex = (list) => list.findIndex((s) => {
       const byUserId = myUserId && s?.userId && String(s.userId) === String(myUserId);
       const byEmail = myEmail && s?.email && String(s.email).toLowerCase() === myEmail;
       return byUserId || byEmail;
     });
-
-    if (myIndex === -1) {
-      // Same answer whether the document has no signatories or the caller is
-      // not among them, so the signatory list cannot be probed.
-      return res.status(404).json({ message: 'You are not a signatory on this document' });
-    }
-
-    if (signatories[myIndex].status === 'signed') {
-      return res.status(409).json({ message: 'You have already signed this document' });
-    }
 
     const now = new Date();
     const ipAddress = req.ip || req.headers?.['x-forwarded-for'] || null;
@@ -623,32 +613,82 @@ exports.signDocument = async (req, res) => {
       || req.headers?.['user-agent']
       || null;
 
-    // Only the caller's own index is replaced. Every other entry is carried
-    // through byte-for-byte.
-    const updatedSignatories = signatories.map((s, i) => (
-      i === myIndex
-        ? {
-          ...s,
-          status: 'signed',
-          signedAt: now.toISOString(),
-          signatureData: { ...signatureData, ipAddress, userAgent, timestamp: now.toISOString() }
+    // Issue #1489: this was read-derive-write — the whole `signatories` array
+    // was rebuilt from the snapshot read above and `$set` back, filtered only
+    // by id/spvId with no version assertion. Two signatories inside the same
+    // window each built their own copy showing the OTHER as unsigned, and
+    // whichever wrote second silently reverted the first signature to pending
+    // — while that caller had already been sent
+    // `200 { message: 'Signature recorded' }`. `allSigned` was computed from
+    // the same stale snapshot, so the document's own status could be promoted
+    // or withheld on the losing view too.
+    //
+    // This is a MERGE, not a transition: when two LPs sign, both signatures
+    // are legitimate and both must survive, so refusing one would be (in
+    // guardedMerge's own words) "not a correct outcome, just a politer bug".
+    // Hence guardedMerge rather than guardedTransition — the same primitive
+    // that fixed #1361's identical per-member-array shape.
+    //
+    // Everything the write depends on — the caller's index, the merged array,
+    // allSigned — is recomputed from the FRESHLY READ row inside the callbacks
+    // on every attempt. Nothing closes over the snapshot above; that is
+    // guardedMerge's entire contract, and closing over it is the bug.
+    let allSigned = false;
+    let updated;
+    try {
+      updated = await guardedMerge({
+        model: SPVDocument,
+        filter: { _id: docId, spvId },
+        notFoundMessage: 'Document not found',
+        precondition: (row) => {
+          const list = Array.isArray(row.signatories) ? row.signatories : [];
+          const i = findMyIndex(list);
+          // Same answer whether the document has no signatories or the caller
+          // is not among them, so the signatory list cannot be probed.
+          if (i === -1) return 'You are not a signatory on this document';
+          if (list[i].status === 'signed') return 'You have already signed this document';
+          return null;
+        },
+        merge: (row) => {
+          const list = Array.isArray(row.signatories) ? row.signatories : [];
+          const i = findMyIndex(list);
+          // Only the caller's own index is replaced. Every other entry is
+          // carried through byte-for-byte — including a signature another
+          // signatory added between this request's first read and this attempt.
+          const next = list.map((s, idx) => (idx === i
+            ? {
+              ...s,
+              status: 'signed',
+              signedAt: now.toISOString(),
+              signatureData: { ...signatureData, ipAddress, userAgent, timestamp: now.toISOString() }
+            }
+            : s));
+          allSigned = next.every((s) => s.status === 'signed');
+          return {
+            signatories: next,
+            // Only promote the document's own status once every signatory is in.
+            ...(allSigned ? { status: 'signed', signedAt: now.toISOString() } : {}),
+            updatedAt: now.toISOString()
+          };
         }
-        : s
-    ));
-
-    const allSigned = updatedSignatories.every((s) => s.status === 'signed');
-
-    const updated = await SPVDocument.findOneAndUpdate(
-      { _id: docId, spvId },
-      {
-        $set: {
-          signatories: updatedSignatories,
-          // Only promote the document's own status once every signatory is in.
-          ...(allSigned ? { status: 'signed', signedAt: now.toISOString() } : {}),
-          updatedAt: now.toISOString()
-        }
+      });
+    } catch (err) {
+      // The two domain refusals keep their original status codes and messages,
+      // matched on the strings the precondition returns.
+      if (/not a signatory/i.test(err.message)) {
+        return res.status(404).json({ message: 'You are not a signatory on this document' });
       }
-    );
+      if (/already signed/i.test(err.message)) {
+        return res.status(409).json({ message: 'You have already signed this document' });
+      }
+      if (err.code === 'TRANSITION_CONFLICT') {
+        // Never report a signature as recorded when it is not in the record.
+        return res.status(409).json({
+          message: 'This document was being signed concurrently. Please retry.'
+        });
+      }
+      throw err;
+    }
 
     const signerName = req.user?.name || req.user?.email || 'A signatory';
     await SPVTimeline.create({
@@ -670,7 +710,11 @@ exports.signDocument = async (req, res) => {
       documentId: docId,
       signedAt: now.toISOString(),
       allSignatoriesSigned: allSigned,
-      signatories: (updated?.signatories || updatedSignatories).map((s) => ({
+      // Issue #1489: guardedMerge returns the row AFTER the merge, so this is
+      // the authoritative post-write state. The old fallback echoed the
+      // handler's own pre-write snapshot, which on a lost race showed the
+      // caller a signatory list that did not match the record.
+      signatories: (updated?.signatories || []).map((s) => ({
         // Projected: never echo another signatory's captured signature data,
         // IP or user agent back to this caller. Status is what a signing UI
         // needs; the evidence is not.
