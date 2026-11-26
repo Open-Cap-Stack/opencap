@@ -32,8 +32,27 @@
  *   - Closing only the cross-company hole would still leave an `investor` or
  *     `client` at the SAME company able to PUT `{ role: 'super_admin' }` or a
  *     new password onto a colleague's record, because the route admits them.
- *     Privileged fields now need an account-administration role unless the
- *     target is the caller's own record.
+ *     Privileged fields now need an account-administration role.
+ *
+ * ISSUE #1227 NARROWED THE SELF-TARGET EXEMPTION — see the second suite below.
+ *
+ * #1077's fix exempted the caller's OWN record from the privileged-field gate,
+ * and this docstring used to end "...unless the target is the caller's own
+ * record". That was written for one case the comment names explicitly —
+ * changing your own password — and it is right for that. But `role`,
+ * `permissions` and `status` rode the same exemption, so
+ * `PUT /api/v1/users/<own id>` with `{"role":"super_admin"}` was accepted from
+ * any role the route admits, which is every role including `client`.
+ *
+ * That is the SAME escalation #693/#1197 closed on `PUT /auth/profile`,
+ * surviving at the endpoint meant to be the hardened alternative to it — and
+ * it escalates for the same reason: authMiddleware reads the role back off the
+ * STORED ROW, which wins over the signed token
+ * (`const effectiveRole = user.role || decoded.role`, authMiddleware:239).
+ *
+ * Self-targeting is now a reason to REFUSE these three, not to allow them, for
+ * every role including super_admin. An admin setting someone ELSE'S role in
+ * their own company stays legitimate; nobody sets their own.
  */
 
 process.env.SKIP_DB_SETUP = 'true';
@@ -482,5 +501,145 @@ describe('Issue #1077 — userController by-ID company ownership', () => {
       expect(res).toBeNull();
       expect(User.findByIdAndDelete).not.toHaveBeenCalled();
     });
+  });
+});
+
+
+describe('Issue #1227 — authorization state is never self-editable', () => {
+  // The caller IS the target in every case here: `targetIsSelf` is true, which
+  // is exactly the branch #1077's exemption waved through.
+  const SELF_CLIENT = {
+    _id: 'row-self', userId: 'self-user', companyId: ATTACKER_CO,
+    email: 'low@attacker.example', role: 'client', status: 'active', deletedAt: null,
+  };
+  const SELF_SUSPENDED = { ...SELF_CLIENT, status: 'suspended' };
+  const SELF_ADMIN = {
+    _id: 'row-self-admin', userId: 'self-admin', companyId: ATTACKER_CO,
+    email: 'admin@attacker.example', role: 'admin', status: 'active', deletedAt: null,
+  };
+
+  const asSelf = (record, body) => {
+    User.findById.mockResolvedValue(record);
+    return call('updateUserById', { userId: record.userId, role: record.role, companyId: record.companyId },
+      { id: record._id, body });
+  };
+
+  it('refuses a client promoting ITSELF to super_admin', async () => {
+    // The headline exploit: PUT /users/<own id> {"role":"super_admin"}.
+    const res = await asSelf(SELF_CLIENT, { role: 'super_admin' });
+
+    expect(res.statusCode).toBe(403);
+    expect(res.body.fields).toContain('role');
+    expectNoWrite();
+  });
+
+  it('refuses a self-granted permissions array', async () => {
+    const res = await asSelf(SELF_CLIENT, { permissions: ['admin:all'] });
+
+    expect(res.statusCode).toBe(403);
+    expect(res.body.fields).toContain('permissions');
+    expectNoWrite();
+  });
+
+  it('refuses a suspended user reactivating itself', async () => {
+    // authMiddleware:235 refuses non-active accounts, so self-setting
+    // status: 'active' defeats a suspension.
+    const res = await asSelf(SELF_SUSPENDED, { status: 'active' });
+
+    expect(res.statusCode).toBe(403);
+    expect(res.body.fields).toContain('status');
+    expectNoWrite();
+  });
+
+  it('refuses an ADMIN promoting itself to super_admin', async () => {
+    // Deliberately no exemption for account administrators. Allowing it means
+    // one compromised admin session silently becomes a compromised platform
+    // session — and super_admin is the only tier that may cross companies
+    // (#1007/#1008), so this is the step from tenant to platform compromise.
+    const res = await asSelf(SELF_ADMIN, { role: 'super_admin' });
+
+    expect(res.statusCode).toBe(403);
+    expectNoWrite();
+  });
+
+  it('refuses a super_admin self-edit too — no role is exempt', async () => {
+    const selfSuper = { ...SELF_ADMIN, userId: 'self-super', role: 'super_admin' };
+    const res = await asSelf(selfSuper, { permissions: ['admin:all'] });
+
+    expect(res.statusCode).toBe(403);
+    expectNoWrite();
+  });
+
+  it('names only the escalating fields, and refuses before any write', async () => {
+    const res = await asSelf(SELF_CLIENT, {
+      role: 'super_admin', permissions: ['admin:all'], status: 'active', firstName: 'Legit',
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(res.body.fields.sort()).toEqual(['permissions', 'role', 'status']);
+    expectNoWrite();
+  });
+
+  it('refuses before probing the company\'s admin headcount', async () => {
+    // The last-admin guard runs a User.find(). A refusal must land first, so a
+    // self-targeted role change cannot be used to count a company's admins.
+    await asSelf(SELF_ADMIN, { role: 'client' });
+
+    expect(User.find).not.toHaveBeenCalled();
+  });
+
+  // ── What must STILL work. The #1077 flows this narrowing must not break. ──
+
+  it('STILL allows a caller to change its own password', async () => {
+    // The one case #1077's exemption was actually written for.
+    User.findById.mockResolvedValue(SELF_CLIENT);
+    User.findByIdAndUpdate.mockResolvedValue({ ...SELF_CLIENT });
+
+    const res = await call('updateUserById',
+      { userId: SELF_CLIENT.userId, role: 'client', companyId: ATTACKER_CO },
+      { id: SELF_CLIENT._id, body: { password: 'a-new-password' } });
+
+    expect(res.statusCode).not.toBe(403);
+    expect(User.findByIdAndUpdate).toHaveBeenCalled();
+  });
+
+  it('STILL allows a caller to change its own email', async () => {
+    User.findById.mockResolvedValue(SELF_CLIENT);
+    User.findOne.mockResolvedValue(null);
+    User.findByIdAndUpdate.mockResolvedValue({ ...SELF_CLIENT });
+
+    const res = await call('updateUserById',
+      { userId: SELF_CLIENT.userId, role: 'client', companyId: ATTACKER_CO },
+      { id: SELF_CLIENT._id, body: { email: 'new@attacker.example' } });
+
+    expect(res.statusCode).not.toBe(403);
+    expect(User.findByIdAndUpdate).toHaveBeenCalled();
+  });
+
+  it('STILL allows an admin to set a COLLEAGUE\'s role in its own company', async () => {
+    // The account-management flow #1077 deliberately preserved. Only the
+    // self-targeted case is refused.
+    User.findById.mockResolvedValue(COLLEAGUE);
+    User.find.mockResolvedValue([{ _id: 'other-admin' }]);
+    User.findByIdAndUpdate.mockResolvedValue({ ...COLLEAGUE, role: 'manager' });
+
+    const res = await call('updateUserById', ATTACKER_ADMIN, {
+      id: COLLEAGUE._id, body: { role: 'manager' },
+    });
+
+    expect(res.statusCode).not.toBe(403);
+    expect(User.findByIdAndUpdate).toHaveBeenCalled();
+  });
+
+  it('STILL allows a plain self profile edit', async () => {
+    User.findById.mockResolvedValue(SELF_CLIENT);
+    User.findByIdAndUpdate.mockResolvedValue({ ...SELF_CLIENT, firstName: 'New' });
+
+    const res = await call('updateUserById',
+      { userId: SELF_CLIENT.userId, role: 'client', companyId: ATTACKER_CO },
+      { id: SELF_CLIENT._id, body: { firstName: 'New' } });
+
+    expect(res.statusCode).not.toBe(403);
+    expect(User.findByIdAndUpdate).toHaveBeenCalled();
   });
 });

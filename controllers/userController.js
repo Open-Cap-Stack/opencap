@@ -209,6 +209,42 @@ const denyCrossCompanyUser = (req, res, targetUser) => {
 const PRIVILEGED_USER_FIELDS = ['role', 'password', 'permissions', 'status', 'email'];
 
 /**
+ * Issue #1227: the list above mixes two kinds of field, and #1077's
+ * `targetIsSelf` exemption was only ever valid for one of them.
+ *
+ * #1077's comment names exactly one motivating case — "changing your own
+ * password is the normal flow" — and that is right. But `role`, `permissions`
+ * and `status` rode the same exemption, so `PUT /api/v1/users/<own id>` with
+ * `{"role":"super_admin"}` was accepted from any role the route admits, which
+ * is every role including `client` and `investor`.
+ *
+ * That is the SAME escalation #693/#1197 closed on `PUT /auth/profile`, at the
+ * endpoint that was supposed to be the hardened alternative to it, and it
+ * escalates for the same reason: authMiddleware reads the role back off the
+ * STORED ROW and the row wins over the signed token
+ * (`const effectiveRole = user.role || decoded.role` — authMiddleware:239), so
+ * the next request really is super_admin.
+ *
+ * `status` is the smaller variant of the same thing: a suspended user could set
+ * `status: 'active'` on themselves, defeating the check at authMiddleware:235
+ * that refuses non-active accounts.
+ *
+ * SELF-TARGETING IS A REASON TO REFUSE THESE, NOT A REASON TO ALLOW THEM.
+ * Nobody sets their own role, permissions or status — not an admin, not a
+ * super_admin. An admin changing SOMEONE ELSE'S role within their own company
+ * stays legitimate (the account-management flow #1077 deliberately preserved);
+ * only the self-targeted case is refused. Without that, one compromised admin
+ * session silently becomes a compromised platform session.
+ *
+ * Verified before narrowing: the invite-acceptance flow activates accounts via
+ * `User.findByIdAndUpdate` in employeeInviteController, not through this
+ * handler, so refusing a self-targeted `status` write breaks no onboarding
+ * path; and no test or flow relies on an admin self-demoting to reach the
+ * last-admin guard below.
+ */
+const NEVER_SELF_EDITABLE_FIELDS = ['role', 'permissions', 'status'];
+
+/**
  * Issue #1077: roles permitted to change the privileged fields above.
  *
  * Intentionally NOT middleware/companyScope.js's PLATFORM_ROLES — that set
@@ -309,9 +345,9 @@ const updateUserById = async (req, res) => {
     // Issue #1077: role/password/permissions/status/email are authentication
     // and authorization controls, not profile data. The route admits every
     // role, so without this an investor or client could promote themselves or
-    // overwrite a colleague's password. Callers may always edit these on their
-    // OWN record (changing your own password is the normal flow); editing them
-    // on someone else's requires administering this company's accounts.
+    // overwrite a colleague's password. Callers may edit their OWN password and
+    // email (the normal self-service flow); editing any of these on someone
+    // else's record requires administering this company's accounts.
     const targetIsSelf =
       !!req.user?.userId && String(existingUser.userId) === String(req.user.userId);
     if (!targetIsSelf && !canAdministerUsers(req.user)) {
@@ -322,6 +358,25 @@ const updateUserById = async (req, res) => {
           fields: attempted
         });
       }
+    }
+
+    // Issue #1227: authorization state is never self-editable, whoever asks.
+    // #1077's targetIsSelf exemption above was written for "changing your own
+    // password", which is correct, but role/permissions/status rode it too —
+    // leaving the #693/#1197 escalation open at this endpoint. Note the
+    // `targetIsSelf ||`: an admin may still set SOMEONE ELSE'S role in their own
+    // company (the flow #1077 preserved), but nobody sets their own, including
+    // an admin or super_admin. Granting yourself authority is the definition of
+    // escalation, and allowing it for admins means one compromised admin
+    // session silently becomes a compromised platform session.
+    const escalating = NEVER_SELF_EDITABLE_FIELDS.filter((f) => updateData[f] !== undefined);
+    if (escalating.length > 0 && (targetIsSelf || !canAdministerUsers(req.user))) {
+      return res.status(403).json({
+        error: targetIsSelf
+          ? 'Forbidden — role, permissions and status cannot be changed on your own account'
+          : 'Forbidden — changing role, permissions or status requires an admin or founder role',
+        fields: escalating
+      });
     }
 
     // Prevent role demotion if user is the last admin/founder in their company
