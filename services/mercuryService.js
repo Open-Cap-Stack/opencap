@@ -52,11 +52,41 @@ function _maybeDecryptToken(token) {
  * @returns {string} Valid access token
  */
 async function _getToken(userId) {
-    // Fallback to MERCURY_API_KEY env var if set (direct API key auth)
+    // Shared-key auth for single-tenant deployments, as an alternative to
+    // per-user Mercury OAuth.
+    //
+    // This previously returned MERCURY_API_KEY unconditionally for any userId,
+    // before ever consulting the per-user integrations table — so with that env
+    // var set (as it is in production) EVERY caller received the same real bank
+    // connection. Combined with 'founder' being the default self-registration
+    // role, an anonymous signup could read real balances and unmasked ACH
+    // account and routing numbers (#853).
+    //
+    // The shared key is now bound to a specific owner. MERCURY_OWNER_USER_ID
+    // names the user it belongs to; without that binding the key is not used at
+    // all, and callers fall through to their own OAuth connection. A caller who
+    // is neither the owner nor OAuth-connected gets "not connected" rather than
+    // somebody else's bank account.
     const apiKey = process.env.MERCURY_API_KEY;
     if (apiKey) {
-        // Return the full API key as-is — _mercuryGet uses it directly
-        return apiKey;
+        const ownerUserId = process.env.MERCURY_OWNER_USER_ID;
+
+        if (!ownerUserId) {
+            // An unbound shared key cannot be attributed to anyone, so it must
+            // not be used. Fail loudly rather than serving it to every caller.
+            throw new Error(
+                'Mercury shared credentials are not bound to an owner: set ' +
+                'MERCURY_OWNER_USER_ID to the user that owns MERCURY_API_KEY'
+            );
+        }
+
+        if (userId && String(userId) === String(ownerUserId)) {
+            // Return the full API key as-is — _mercuryGet uses it directly
+            return apiKey;
+        }
+
+        // Not the owner. Fall through to this caller's own OAuth connection
+        // below rather than handing over the shared one.
     }
 
     const result = await zerodbService.queryRows(

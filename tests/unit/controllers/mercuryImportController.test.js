@@ -18,13 +18,16 @@ process.env.ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
 jest.mock('../../../middleware/authMiddleware', () => ({
   authenticateToken: (req, res, next) => {
     if (req.headers.authorization === 'Bearer founder-token') {
+      // 'founder' was removed from the Mercury allow-list in #853 — it is the
+      // default self-registration role, and these routes expose real banking
+      // data. Admin-tier callers are what reach these endpoints now.
       req.user = {
         userId: 'user-1',
-        role: 'founder',
+        role: 'admin',
         companyId: 'company-1',
       };
     } else if (req.headers.authorization === 'Bearer no-company') {
-      req.user = { userId: 'user-2', role: 'founder' };
+      req.user = { userId: 'user-2', role: 'admin' };  // admin but no companyId
     }
     // No token => no req.user
     next();

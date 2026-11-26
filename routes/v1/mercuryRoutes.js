@@ -33,6 +33,31 @@ const ALLOWED_ROLES = ['super_admin', 'admin'];
 // All Mercury routes require authentication
 router.use(authenticateToken);
 
+/**
+ * Require a real company scope on every Mercury route, on top of the role
+ * check below.
+ *
+ * Defense in depth for #853. The role allow-list and the owner-bound shared
+ * key in mercuryService._getToken each block the documented exploit on their
+ * own; this guard means a token with no company can never reach the Mercury
+ * service at all, whatever role it claims. Applied at the router level
+ * deliberately — it covers all 14 routes including the payment-initiating
+ * ones, and cannot be forgotten on a route added later.
+ */
+router.use((req, res, next) => {
+    // Preserve 401-vs-403 semantics: an unauthenticated caller is not
+    // authenticated, not merely unscoped.
+    if (!req.user) {
+        return res.status(401).json({ message: 'Authentication required' });
+    }
+    if (!req.user.companyId) {
+        return res.status(403).json({
+            error: 'Company association required to access banking data',
+        });
+    }
+    return next();
+});
+
 // GET  /status          — Mercury connection status (#671)
 router.get('/status', hasRole(ALLOWED_ROLES), mercuryController.getStatus);
 
