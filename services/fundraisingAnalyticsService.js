@@ -12,6 +12,49 @@
 
 const databaseAdapter = require('./databaseAdapter');
 
+/**
+ * Issue #1080 — why these reads filter on companyId ALONE.
+ *
+ * Every query in this service used to carry a `_type` discriminator as well:
+ *
+ *     databaseAdapter.find('FundraisingRound', { companyId, _type: 'fundraising_round' })
+ *     databaseAdapter.find('Investor',         { companyId, _type: 'investor' })
+ *
+ * `_type` is written by the model wrappers' own create only
+ * (`models/FundraisingRoundModel.js`, `models/Investor.js`). The REST paths
+ * that actually create these rows do not go through those wrappers — they call
+ * `databaseAdapter.create`, which hands `data` straight to
+ * `zerodbService.insertRow` and never adds a discriminator:
+ *
+ *     controllers/fundraisingRoundController.js  createFundraisingRound
+ *     controllers/investorController.js          (two create sites)
+ *
+ * So every round and investor created through the API has no `_type`, and each
+ * of these filters silently excluded all of them. The rows were never missing
+ * and the aggregation arithmetic was never wrong — the reads simply matched
+ * nothing, so the endpoint answered `totalRaised: 0`, `numberOfRounds: 0`,
+ * `roundsByType: {}`, `latestRound: null` for companies holding real rounds.
+ *
+ * The giveaway that this was a filter bug rather than "working as designed":
+ * the list endpoint for the same table (`getFundraisingRounds`) filters on
+ * companyId alone, so the identical rows appeared on the rounds page while the
+ * analytics page read zero. One table, two different notions of which rows
+ * exist.
+ *
+ * Dropping the discriminator rather than backfilling it: `_type` carries no
+ * information here. `FundraisingRound` maps to the `fundraising_rounds` table
+ * and `Investor` to its own, so the table already IS the type — the
+ * discriminator is a vestige of a shared-collection layout this storage does
+ * not use. Backfilling would mean writing a value to every existing row AND
+ * adding it to both create paths, leaving two places to forget it again, with
+ * the list endpoints still disagreeing with the analytics ones in the interim.
+ * Removing it makes both create paths equivalent by construction.
+ *
+ * What must NOT be lost in the loosening: `companyId` is the tenancy term on
+ * every one of these reads. Dropping `_type` must never drop or weaken that —
+ * tests/unit/services/fundraisingAnalyticsTypeFilter.test.js asserts each
+ * filter still pins the company, with another tenant's round in the table.
+ */
 class FundraisingAnalyticsService {
   constructor() {
     // Default benchmark values for different industries
@@ -38,10 +81,7 @@ class FundraisingAnalyticsService {
     }
 
     // Fetch all fundraising rounds for the company
-    const rounds = await databaseAdapter.find('FundraisingRound', {
-      companyId,
-      _type: 'fundraising_round'
-    });
+    const rounds = await databaseAdapter.find('FundraisingRound', { companyId });
 
     const totalRaised = rounds.reduce((sum, round) => sum + (round.amountRaised || 0), 0);
     const totalEquityGiven = rounds.reduce((sum, round) => sum + (round.equityGiven || 0), 0);
@@ -84,10 +124,7 @@ class FundraisingAnalyticsService {
     }
 
     // Fetch fundraising rounds
-    const rounds = await databaseAdapter.find('FundraisingRound', {
-      companyId,
-      _type: 'fundraising_round'
-    });
+    const rounds = await databaseAdapter.find('FundraisingRound', { companyId });
 
     // Sort by date to get latest
     const sortedRounds = [...rounds].sort((a, b) => new Date(b.date) - new Date(a.date));
@@ -143,10 +180,7 @@ class FundraisingAnalyticsService {
     }
 
     // Fetch all fundraising rounds
-    const rounds = await databaseAdapter.find('FundraisingRound', {
-      companyId,
-      _type: 'fundraising_round'
-    });
+    const rounds = await databaseAdapter.find('FundraisingRound', { companyId });
 
     // Sort by date ascending
     const sortedRounds = [...rounds].sort((a, b) => new Date(a.date) - new Date(b.date));
@@ -196,10 +230,7 @@ class FundraisingAnalyticsService {
     }
 
     // Fetch all investors for the company
-    const investors = await databaseAdapter.find('Investor', {
-      companyId,
-      _type: 'investor'
-    });
+    const investors = await databaseAdapter.find('Investor', { companyId });
 
     const totalInvestors = investors.length;
 
@@ -274,10 +305,7 @@ class FundraisingAnalyticsService {
     }
 
     // Fetch all fundraising rounds
-    const rounds = await databaseAdapter.find('FundraisingRound', {
-      companyId,
-      _type: 'fundraising_round'
-    });
+    const rounds = await databaseAdapter.find('FundraisingRound', { companyId });
 
     // Sort by date ascending
     const sortedRounds = [...rounds].sort((a, b) => new Date(a.date) - new Date(b.date));
@@ -331,10 +359,7 @@ class FundraisingAnalyticsService {
     const { industry } = options;
 
     // Fetch company's fundraising data
-    const rounds = await databaseAdapter.find('FundraisingRound', {
-      companyId,
-      _type: 'fundraising_round'
-    });
+    const rounds = await databaseAdapter.find('FundraisingRound', { companyId });
 
     // Try to fetch industry benchmarks
     let industryBenchmarks = null;
@@ -390,10 +415,7 @@ class FundraisingAnalyticsService {
     }
 
     // Fetch fundraising rounds
-    const rounds = await databaseAdapter.find('FundraisingRound', {
-      companyId,
-      _type: 'fundraising_round'
-    });
+    const rounds = await databaseAdapter.find('FundraisingRound', { companyId });
 
     // Fetch financial data
     const financials = await databaseAdapter.findOne('FinancialReport', { companyId });
