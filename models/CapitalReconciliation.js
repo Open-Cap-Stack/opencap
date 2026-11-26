@@ -93,6 +93,13 @@ const capitalReconciliationSchema = {
   capitalRecordId: { type: 'string' },
   confidenceScore: { type: 'number' },
   status: { type: 'string', required: true, enum: VALID_STATUSES, default: 'UNMATCHED' },
+  // Issue #764: the structured reason a match was suggested — the engine's
+  // amount / entity / date signals. An explicit requirement of #764 ("must be
+  // able to explain WHY a match was suggested") and not decoration: every tier
+  // below HIGH is REVIEW_REQUIRED, and a reviewer cannot act on a bare
+  // confidence number. `notes` carries the same thing as a sentence, for
+  // surfaces that only render text.
+  matchSignals: { type: 'object' },
   // userId of whoever confirmed/rejected/ignored; absent while the row is
   // still only a system suggestion.
   matchedBy: { type: 'string' },
