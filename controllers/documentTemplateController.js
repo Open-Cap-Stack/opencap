@@ -45,8 +45,18 @@ exports.createTemplate = async (req, res) => {
  */
 exports.getTemplates = async (req, res) => {
   try {
+    // Issue #1030: documentTemplateService.getTemplates builds its query as
+    // `if (companyId) query.companyId = companyId`, so a FALSY company means
+    // no company filter — every tenant's templates. Pinning the company
+    // (#988) was necessary but not sufficient; the absence case has to be
+    // refused too.
+    const scopedCompanyIdOrRefuse = resolveTargetCompanyId(req);
+    if (!scopedCompanyIdOrRefuse && !isScopeAdmin(req)) {
+      return res.status(200).json({ templates: [], count: 0, skip: 0, limit: 0 });
+    }
+
     const options = {
-      companyId: resolveTargetCompanyId(req),
+      companyId: scopedCompanyIdOrRefuse,
       category: req.query.category,
       isActive: req.query.isActive !== undefined ? req.query.isActive === 'true' : undefined,
       tags: req.query.tags ? (Array.isArray(req.query.tags) ? req.query.tags : [req.query.tags]) : undefined,

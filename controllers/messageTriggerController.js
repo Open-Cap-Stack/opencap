@@ -140,6 +140,14 @@ exports.createTrigger = async (req, res) => {
         message: `Validation failed: ${validation.errors.join(', ')}`
       });
     }
+    // Issue #1030: a null company must not be written onto a new trigger —
+    // it would create a row no tenant owns, which the list path then can
+    // only surface to an unscoped reader.
+    const triggerCompanyId = resolveTargetCompanyId(req);
+    if (!triggerCompanyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
+
 
     const triggerData = {
       triggerId: req.body.triggerId,
@@ -155,7 +163,7 @@ exports.createTrigger = async (req, res) => {
       isActive: req.body.isActive !== undefined ? req.body.isActive : true,
       // Issue #988: write-side — companyId came from the body, so a trigger
       // could be created under another tenant.
-      companyId: resolveTargetCompanyId(req),
+      companyId: triggerCompanyId,
       priority: req.body.priority || 'normal',
       metadata: req.body.metadata,
       createdBy: req.user?._id
@@ -183,7 +191,16 @@ exports.createTrigger = async (req, res) => {
  */
 exports.getTriggers = async (req, res) => {
   try {
-    const filter = buildTriggerFilter(req.query);
+    // Issue #1030: buildTriggerFilter read companyId straight from req.query
+    // with `if (query.companyId)`, so naming another tenant read theirs and
+    // OMITTING it read every tenant's triggers. My #988 fix pinned the CREATE
+    // path in this file and left the list path entirely unscoped.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      return res.status(200).json({ triggers: [], total: 0, page: 1, limit: 0 });
+    }
+
+    const filter = buildTriggerFilter({ ...req.query, companyId: scopedCompanyId });
 
     // Pagination
     const page = Math.max(parseInt(req.query.page) || 1, 1);

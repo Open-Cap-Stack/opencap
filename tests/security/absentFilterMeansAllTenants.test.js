@@ -228,6 +228,79 @@ describe('auditLogService.getAuditLogs (#1030)', () => {
   });
 });
 
+describe('documentTemplateService.getTemplates and messageTrigger list (#1030, round 2)', () => {
+  // Found by re-auditing every file I had already fixed for the SAME pattern,
+  // after two of the first three instances turned out to be my own gaps. Both
+  // of these were also in files my #988 fix had touched: there I pinned the
+  // company on one handler and left the sibling unscoped.
+  let docTemplate;
+  let msgTrigger;
+  let documentTemplateService;
+  let databaseAdapter;
+
+  beforeAll(() => {
+    jest.resetModules();
+    jest.doMock('../../services/documentTemplateService', () => ({
+      getTemplates: jest.fn().mockResolvedValue({ templates: [], count: 0 }),
+      getTemplateById: jest.fn(),
+      createTemplate: jest.fn(),
+      updateTemplate: jest.fn(),
+      deleteTemplate: jest.fn(),
+      renderTemplate: jest.fn()
+    }));
+    jest.doMock('../../services/databaseAdapter', () => ({
+      find: jest.fn().mockResolvedValue([]),
+      count: jest.fn().mockResolvedValue(0),
+      create: jest.fn().mockResolvedValue({}),
+      findById: jest.fn(),
+      findOne: jest.fn(),
+      findByIdAndUpdate: jest.fn(),
+      findByIdAndDelete: jest.fn()
+    }));
+    docTemplate = require('../../controllers/documentTemplateController');
+    msgTrigger = require('../../controllers/messageTriggerController');
+    documentTemplateService = require('../../services/documentTemplateService');
+    databaseAdapter = require('../../services/databaseAdapter');
+  });
+
+  beforeEach(() => jest.clearAllMocks());
+
+  it('getTemplates refuses a scopeless caller rather than listing every tenant', async () => {
+    await docTemplate.getTemplates(scopelessReq('manager'), makeRes());
+
+    expect(documentTemplateService.getTemplates).not.toHaveBeenCalled();
+  });
+
+  it('messageTrigger list is company-scoped, not built from the raw query', async () => {
+    // buildTriggerFilter read req.query.companyId directly, so naming another
+    // tenant read theirs and omitting it read everyone's. #988 pinned only the
+    // create path in this file.
+    await msgTrigger.getTriggers(scopedReq('manager', { companyId: VICTIM }), makeRes());
+
+    const filter = databaseAdapter.find.mock.calls[0]?.[1] || {};
+    expect(filter.companyId).toBe(OWN);
+    expect(filter.companyId).not.toBe(VICTIM);
+  });
+
+  it('messageTrigger list refuses a scopeless caller', async () => {
+    await msgTrigger.getTriggers(scopelessReq('manager'), makeRes());
+
+    expect(databaseAdapter.find).not.toHaveBeenCalled();
+  });
+
+  it('messageTrigger create will not write a null company', async () => {
+    // A row no tenant owns is only readable by an unscoped reader, which is
+    // the same leak from the write side.
+    const res = makeRes();
+    await msgTrigger.createTrigger(
+      { ...scopelessReq('manager'), body: { name: 'T', triggerType: 'manual', messageTemplate: 'x' } },
+      res
+    );
+
+    expect(databaseAdapter.create).not.toHaveBeenCalled();
+  });
+});
+
 describe('the pattern itself, so new instances are caught by reading not luck', () => {
   it('documents the three-state contract a scoped service parameter needs', () => {
     // From #942/#916: collapsing undefined and null either refuses legitimate

@@ -132,8 +132,13 @@ describe('DocumentTemplateController', () => {
     });
 
     it('should pass filter parameters to service', async () => {
+      // Issue #1030: a query companyId no longer reaches the service, and a
+      // caller with no company of its own is refused rather than reading every
+      // tenant's templates. Give the caller the company it asks about.
+      const scopedCompany = generateObjectId();
+      mockReq.user = { ...mockReq.user, companyId: scopedCompany };
       mockReq.query = {
-        companyId: generateObjectId(),
+        companyId: scopedCompany,
         category: 'Legal',
         isActive: 'true',
         skip: '10',
@@ -158,7 +163,11 @@ describe('DocumentTemplateController', () => {
     });
 
     it('should handle service errors with 500', async () => {
-      mockReq.query = { companyId: generateObjectId() };
+      // Issue #1030: the caller needs a company, or the refusal fires before
+      // the service is reached and this never exercises the 500 path.
+      const errCompany = generateObjectId();
+      mockReq.user = { ...mockReq.user, companyId: errCompany };
+      mockReq.query = { companyId: errCompany };
       documentTemplateService.getTemplates.mockRejectedValue(new Error('Database error'));
 
       await documentTemplateController.getTemplates(mockReq, mockRes);

@@ -160,7 +160,14 @@ describe('MessageTriggerController', () => {
       await messageTriggerController.getTriggers(req, res);
 
       expect(res.statusCode).toBe(200);
-      expect(databaseAdapter.find).toHaveBeenCalledWith('MessageTrigger', {}, expect.any(Object));
+      // Issue #1030: this asserted an EMPTY filter — i.e. the unscoped
+      // cross-tenant read — as the expected contract. The list is now
+      // confined to the caller's company.
+      expect(databaseAdapter.find).toHaveBeenCalledWith(
+        'MessageTrigger',
+        expect.objectContaining({ companyId: 'company-001' }),
+        expect.any(Object)
+      );
     });
 
     it('should filter triggers by eventType', async () => {
@@ -216,9 +223,11 @@ describe('MessageTriggerController', () => {
 
       await messageTriggerController.getTriggers(req, res);
 
+      // Issue #1030: the filter is company-scoped now; pagination is what this
+      // case is about, so the company is asserted loosely.
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'MessageTrigger',
-        {},
+        expect.objectContaining({ companyId: 'company-001' }),
         expect.objectContaining({ skip: 10, limit: 10 })
       );
     });
