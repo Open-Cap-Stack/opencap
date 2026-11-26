@@ -434,13 +434,17 @@ const KNOWN_UNSCOPED = {
   'waterfallAnalysisRoutes.js|POST /waterfall-analyses/:id/clone': true,
   'waterfallAnalysisRoutes.js|POST /waterfall-analyses/:id/run': true,
   'waterfallAnalysisRoutes.js|PUT /waterfall-analyses/:id': true,
-  // webhookRoutes.js
-  'webhookRoutes.js|GET /webhooks/:id': true,
-  'webhookRoutes.js|GET /webhooks/:id/deliveries': true,
-  'webhookRoutes.js|POST /webhooks/:id/pause': true,
-  'webhookRoutes.js|POST /webhooks/:id/regenerate-secret': true,
-  'webhookRoutes.js|POST /webhooks/:id/resume': true,
-  'webhookRoutes.js|PUT /webhooks/:id': true,
+  // webhookRoutes.js — ratchet turned for #1063. All six listed entries now
+  // refuse (verified 200 -> 404 each with this guard's own probe against
+  // pristine main), and so do four MORE that were never listed:
+  // POST /webhooks/:id/test and GET /webhooks/:id/statistics were both serving
+  // a foreign row (200) yet absent from this ledger; DELETE /webhooks/:id
+  // recorded 500 because the stubbed write path throws; and
+  // POST /webhooks/retry-failed takes no :param at all so this guard never
+  // enumerates it — it was retrying EVERY tenant's failed deliveries
+  // platform-wide, each retry a real outbound request to that tenant's
+  // endpoint. The last one is a category this guard structurally cannot see:
+  // an unscoped route with no path parameter.
 };
 
 // ───────────────────────────────────────────────────────────────────────────

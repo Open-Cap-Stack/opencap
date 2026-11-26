@@ -277,12 +277,39 @@ class WebhookService {
    * Retry failed deliveries that are due
    * @returns {Object} Retry results
    */
-  async retryFailedDeliveries() {
-    // Find failed deliveries that are due for retry
-    const failedDeliveries = await databaseAdapter.find('WebhookDelivery', {
+  async retryFailedDeliveries(companyId) {
+    // Issue #1063: this query had NO company constraint, so one call retried
+    // every tenant's failed deliveries platform-wide — each retry being a real
+    // outbound HTTP request to that tenant's endpoint. Omitting companyId keeps
+    // the platform-wide behaviour for the scheduled/operator path, which is the
+    // legitimate use.
+    //
+    // Scoping is done by resolving the COMPANY'S WEBHOOK IDS first and
+    // filtering deliveries to those, NOT by adding `companyId` to the delivery
+    // query. WebhookDelivery rows do not carry a companyId at all — the create
+    // calls in _deliverWebhook record only `webhookId` — so a
+    // `{ companyId }` filter would have matched zero rows and silently turned
+    // retries into a no-op for every tenant. That would have looked like a
+    // clean fix and quietly broken the retry feature, which is the #1023-class
+    // trap: confirm a field exists on the rows before filtering on it.
+    const allFailed = await databaseAdapter.find('WebhookDelivery', {
       status: 'failed',
       nextRetryAt: { $lte: new Date(), $ne: null }
     });
+
+    let failedDeliveries = allFailed;
+    if (companyId) {
+      const ownWebhooks = await databaseAdapter.find('Webhook', { companyId });
+      // Exact-match the companyId in memory as well: ZeroDB substring-matches
+      // JSON fields on reads and queryTable has no exact-match post-filter
+      // (#979), so 'ainative-studio' would also match 'ainative-studio-team'.
+      const ownIds = new Set(
+        (ownWebhooks || [])
+          .filter(w => String(w.companyId) === String(companyId))
+          .map(w => w.webhookId)
+      );
+      failedDeliveries = (allFailed || []).filter(d => ownIds.has(d.webhookId));
+    }
 
     const results = {
       retried: 0,
@@ -497,10 +524,20 @@ class WebhookService {
    * @param {Object} updates - Fields to update
    * @returns {Object} Updated webhook
    */
-  async updateWebhook(webhookId, updates) {
+  async updateWebhook(webhookId, updates, expectedCompanyId) {
     // Prevent direct secret updates
     if (updates.secret) {
       throw new Error('Cannot update secret directly');
+    }
+
+    // Issue #1063: tenancy enforced here too, not only in the controller.
+    if (!(await this._assertWebhookCompany(webhookId, expectedCompanyId))) {
+      return null;
+    }
+
+    // Tenancy is never updatable through this path.
+    if (updates && Object.prototype.hasOwnProperty.call(updates, 'companyId')) {
+      delete updates.companyId;
     }
 
     // Validate URL if being updated (with SSRF protection)
@@ -517,11 +554,43 @@ class WebhookService {
   }
 
   /**
+   * Issue #1063/#1060: assert a webhook belongs to the expected company before
+   * mutating it.
+   *
+   * The controller already checks ownership, so this is the second layer the
+   * #973 lesson asks for and #1060 generalised: an ownership check that lives
+   * ONLY in the controller is one careless new caller away from being bypassed,
+   * and these service methods are plain exported functions that anything in the
+   * process can reach. #1068 is the live proof — a controller-level fix there
+   * was silently bypassed because the service one frame down resolved by id
+   * alone.
+   *
+   * `expectedCompanyId` is optional so existing internal callers keep working;
+   * when supplied it is ENFORCED. Deliberately not defaulted to anything
+   * permissive: an omitted value means "caller has already authorized", a
+   * supplied value that does not match means refuse.
+   *
+   * @private
+   */
+  async _assertWebhookCompany(webhookId, expectedCompanyId) {
+    if (expectedCompanyId === undefined || expectedCompanyId === null) {
+      return true;
+    }
+    const existing = await databaseAdapter.findById('Webhook', webhookId);
+    if (!existing) return false;
+    return String(existing.companyId) === String(expectedCompanyId);
+  }
+
+  /**
    * Regenerate webhook secret
    * @param {string} webhookId - Webhook document ID
    * @returns {Object} Updated webhook with new secret
    */
-  async regenerateSecret(webhookId) {
+  async regenerateSecret(webhookId, expectedCompanyId) {
+    // Issue #1063: see _assertWebhookCompany.
+    if (!(await this._assertWebhookCompany(webhookId, expectedCompanyId))) {
+      return null;
+    }
     const newSecret = this._generateSecret();
 
     const updated = await databaseAdapter.findByIdAndUpdate(
@@ -547,7 +616,11 @@ class WebhookService {
    * @param {string} webhookId - Webhook document ID
    * @returns {Object} Updated webhook
    */
-  async pauseWebhook(webhookId) {
+  async pauseWebhook(webhookId, expectedCompanyId) {
+    // Issue #1063: see _assertWebhookCompany.
+    if (!(await this._assertWebhookCompany(webhookId, expectedCompanyId))) {
+      return null;
+    }
     return await databaseAdapter.findByIdAndUpdate(
       'Webhook',
       webhookId,
@@ -561,7 +634,11 @@ class WebhookService {
    * @param {string} webhookId - Webhook document ID
    * @returns {Object} Updated webhook
    */
-  async resumeWebhook(webhookId) {
+  async resumeWebhook(webhookId, expectedCompanyId) {
+    // Issue #1063: see _assertWebhookCompany.
+    if (!(await this._assertWebhookCompany(webhookId, expectedCompanyId))) {
+      return null;
+    }
     return await databaseAdapter.findByIdAndUpdate(
       'Webhook',
       webhookId,
@@ -575,7 +652,11 @@ class WebhookService {
    * @param {string} webhookId - Webhook document ID
    * @returns {Object} Deleted webhook
    */
-  async deleteWebhook(webhookId) {
+  async deleteWebhook(webhookId, expectedCompanyId) {
+    // Issue #1063: see _assertWebhookCompany.
+    if (!(await this._assertWebhookCompany(webhookId, expectedCompanyId))) {
+      return null;
+    }
     const webhook = await databaseAdapter.findByIdAndDelete('Webhook', webhookId);
 
     if (webhook) {

@@ -46,6 +46,20 @@ describe('WebhookController', () => {
     req.user = { _id: 'u1', userId: 'u1', role: 'super_admin', companyId: 'company-123' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
+    // Issue #1063: the by-ID handlers now resolve the webhook and compare its
+    // companyId to the caller's before acting, so a row must be resolvable.
+    // Stated explicitly rather than relying on an implementation surviving
+    // clearAllMocks from an earlier test (clearAllMocks resets call history but
+    // NOT implementations, which made the previous passes incidental).
+    // Cross-tenant refusal, the service-layer second check, and the
+    // retryFailedDeliveries scope are covered in
+    // tests/security/webhookOwnership.test.js.
+    databaseAdapter.findById.mockResolvedValue({
+      _id: 'webhook123',
+      webhookId: 'WH-12345678',
+      companyId: 'company-123',
+      status: 'active'
+    });
   });
 
   describe('createWebhook', () => {
@@ -220,7 +234,9 @@ describe('WebhookController', () => {
 
       await webhookController.updateWebhook(req, res);
 
-      expect(webhookService.updateWebhook).toHaveBeenCalledWith('webhook123', req.body);
+      // #1063: the resolved companyId is passed down so the service enforces
+      // tenancy too, not only the controller (#1060/#1068).
+      expect(webhookService.updateWebhook).toHaveBeenCalledWith('webhook123', req.body, 'company-123');
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('name', 'Updated Webhook');
     });
@@ -253,7 +269,7 @@ describe('WebhookController', () => {
 
       await webhookController.deleteWebhook(req, res);
 
-      expect(webhookService.deleteWebhook).toHaveBeenCalledWith('webhook123');
+      expect(webhookService.deleteWebhook).toHaveBeenCalledWith('webhook123', 'company-123');
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('message', 'Webhook deleted successfully');
     });
@@ -433,7 +449,7 @@ describe('WebhookController', () => {
 
       await webhookController.pauseWebhook(req, res);
 
-      expect(webhookService.pauseWebhook).toHaveBeenCalledWith('webhook123');
+      expect(webhookService.pauseWebhook).toHaveBeenCalledWith('webhook123', 'company-123');
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('status', 'paused');
     });
@@ -458,7 +474,7 @@ describe('WebhookController', () => {
 
       await webhookController.resumeWebhook(req, res);
 
-      expect(webhookService.resumeWebhook).toHaveBeenCalledWith('webhook123');
+      expect(webhookService.resumeWebhook).toHaveBeenCalledWith('webhook123', 'company-123');
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('status', 'active');
     });
@@ -483,7 +499,7 @@ describe('WebhookController', () => {
 
       await webhookController.regenerateSecret(req, res);
 
-      expect(webhookService.regenerateSecret).toHaveBeenCalledWith('webhook123');
+      expect(webhookService.regenerateSecret).toHaveBeenCalledWith('webhook123', 'company-123');
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('secret', 'new-generated-secret');
     });

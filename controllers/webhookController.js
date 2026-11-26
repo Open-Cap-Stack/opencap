@@ -10,7 +10,64 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const webhookService = require('../services/webhookService');
 
-const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  isPlatformRole,
+  isCompanyScopeSatisfied
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #1063: resolve a webhook by id AND prove it is the caller's.
+ *
+ * The list and create paths were scoped by #950/#988, but every by-ID handler
+ * fetched by `req.params.id` and acted on the result with no comparison against
+ * the caller. `req.user` appeared nowhere in a tenancy comparison below
+ * getWebhooks.
+ *
+ * WHY THIS IS WORSE THAN A TYPICAL BY-ID IDOR. A webhook is an OUTBOUND
+ * DELIVERY TARGET, so the write paths are not data corruption, they are
+ * redirection of another tenant's event stream:
+ *
+ *   - updateWebhook can repoint a victim's `url` at an attacker-controlled
+ *     endpoint, after which that tenant's cap-table events are delivered to the
+ *     attacker continuously, with no further access needed. That is a durable
+ *     exfiltration channel established by a single request.
+ *   - regenerateSecret RETURNS the new secret and invalidates the old one, so
+ *     it both breaks the victim's signature verification and hands the caller
+ *     the key needed to forge deliveries to them.
+ *   - pause/delete silently stop a tenant's integrations — a denial of service
+ *     against their downstream systems.
+ *   - getDeliveryHistory and getWebhookStatistics expose payload delivery
+ *     records and endpoint URLs.
+ *   - trigger/test cause a real outbound HTTP request to the victim's endpoint
+ *     carrying their own event shape, usable to probe or flood it.
+ *
+ * Returns the webhook when the caller may act on it, or null after answering
+ * the request. Callers must `if (!webhook) return undefined;`.
+ *
+ * 404 rather than 403, matching this controller's existing 'Webhook not found'
+ * envelope: a webhook's existence, and therefore roughly who integrates with
+ * what, is itself worth concealing, and these ids are enumerable.
+ */
+const resolveOwnedWebhook = async (req, res) => {
+  const webhook = await databaseAdapter.findById('Webhook', req.params.id);
+
+  if (!webhook) {
+    res.status(404).json({ message: 'Webhook not found' });
+    return null;
+  }
+
+  // isCompanyScopeSatisfied carries the #970 untenanted-row rule (a webhook
+  // with no companyId is denied, not treated as public) and the post-#1007
+  // super_admin-only platform scope, so neither is reimplemented here (#984).
+  if (!isCompanyScopeSatisfied(webhook, req.user)) {
+    res.status(404).json({ message: 'Webhook not found' });
+    return null;
+  }
+
+  return webhook;
+};
+
 /**
  * Create a new webhook
  */
@@ -89,11 +146,9 @@ exports.getWebhooks = async (req, res) => {
  */
 exports.getWebhookById = async (req, res) => {
   try {
-    const webhook = await databaseAdapter.findById('Webhook', req.params.id);
-
-    if (!webhook) {
-      return res.status(404).json({ message: 'Webhook not found' });
-    }
+    // Issue #1063: resolve AND prove ownership.
+    const webhook = await resolveOwnedWebhook(req, res);
+    if (!webhook) return undefined;
 
     // Remove secret from response
     const { secret, ...sanitizedWebhook } = webhook;
@@ -109,7 +164,21 @@ exports.getWebhookById = async (req, res) => {
  */
 exports.updateWebhook = async (req, res) => {
   try {
-    const webhook = await webhookService.updateWebhook(req.params.id, req.body);
+    // Issue #1063: resolve and authorize BEFORE the service writes. This is
+    // the sharpest handler in the file — `url` is updatable, so an unguarded
+    // write repoints a victim tenant's event stream at an attacker endpoint
+    // and establishes a durable exfiltration channel in one request. The old
+    // code called the service first and decided the 404 from its return value,
+    // so the write had already landed.
+    const existing = await resolveOwnedWebhook(req, res);
+    if (!existing) return undefined;
+
+    // Tenancy is not client-editable: otherwise an authorized caller could
+    // reassign their own webhook to another company and then act on it there.
+    const updates = { ...req.body };
+    delete updates.companyId;
+
+    const webhook = await webhookService.updateWebhook(req.params.id, updates, existing.companyId);
 
     if (!webhook) {
       return res.status(404).json({ message: 'Webhook not found' });
@@ -132,7 +201,12 @@ exports.updateWebhook = async (req, res) => {
  */
 exports.deleteWebhook = async (req, res) => {
   try {
-    const webhook = await webhookService.deleteWebhook(req.params.id);
+    // Issue #1063: authorize before the delete, not from its return value —
+    // deleting a foreign webhook silently breaks that tenant's integrations.
+    const existing = await resolveOwnedWebhook(req, res);
+    if (!existing) return undefined;
+
+    const webhook = await webhookService.deleteWebhook(req.params.id, existing.companyId);
 
     if (!webhook) {
       return res.status(404).json({ message: 'Webhook not found' });
@@ -155,11 +229,11 @@ exports.triggerWebhook = async (req, res) => {
       return res.status(400).json({ error: 'eventType is required' });
     }
 
-    const webhook = await databaseAdapter.findById('Webhook', req.params.id);
-
-    if (!webhook) {
-      return res.status(404).json({ message: 'Webhook not found' });
-    }
+    // Issue #1063: checked before any outbound delivery is attempted. A
+    // trigger against a foreign webhook causes a real HTTP request to that
+    // tenant's endpoint carrying their own event shape.
+    const webhook = await resolveOwnedWebhook(req, res);
+    if (!webhook) return undefined;
 
     if (webhook.status === 'paused') {
       return res.status(400).json({ message: 'Webhook is paused' });
@@ -186,11 +260,9 @@ exports.triggerWebhook = async (req, res) => {
  */
 exports.getDeliveryHistory = async (req, res) => {
   try {
-    const webhook = await databaseAdapter.findById('Webhook', req.params.id);
-
-    if (!webhook) {
-      return res.status(404).json({ message: 'Webhook not found' });
-    }
+    // Issue #1063: delivery records expose payloads and endpoint URLs.
+    const webhook = await resolveOwnedWebhook(req, res);
+    if (!webhook) return undefined;
 
     const options = {
       limit: req.query.limit ? parseInt(req.query.limit, 10) : 50,
@@ -222,7 +294,22 @@ exports.getDeliveryHistory = async (req, res) => {
  */
 exports.retryFailedDeliveries = async (req, res) => {
   try {
-    const result = await webhookService.retryFailedDeliveries();
+    // Issue #1063: this handler was NOT in the filed list, and is arguably the
+    // broadest gap in the file — it takes no id and called the service with no
+    // company scope at all, so a single request retried EVERY TENANT's failed
+    // deliveries platform-wide. Each retry is a real outbound HTTP request to
+    // that tenant's endpoint, so this was a cross-tenant delivery amplifier
+    // usable by any caller: the route carries only a rate limiter, no hasRole
+    // gate whatsoever (see the note on the route file).
+    //
+    // Scoped to the caller's own company; a platform operator may still run it
+    // platform-wide, which is the legitimate operational use.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId && !isPlatformRole(req.user?.role)) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
+    const result = await webhookService.retryFailedDeliveries(companyId);
 
     res.status(200).json(result);
   } catch (error) {
@@ -235,7 +322,12 @@ exports.retryFailedDeliveries = async (req, res) => {
  */
 exports.pauseWebhook = async (req, res) => {
   try {
-    const webhook = await webhookService.pauseWebhook(req.params.id);
+    // Issue #1063: pausing a foreign webhook is a denial of service against
+    // that tenant's downstream systems.
+    const existing = await resolveOwnedWebhook(req, res);
+    if (!existing) return undefined;
+
+    const webhook = await webhookService.pauseWebhook(req.params.id, existing.companyId);
 
     if (!webhook) {
       return res.status(404).json({ message: 'Webhook not found' });
@@ -255,7 +347,12 @@ exports.pauseWebhook = async (req, res) => {
  */
 exports.resumeWebhook = async (req, res) => {
   try {
-    const webhook = await webhookService.resumeWebhook(req.params.id);
+    // Issue #1063: resuming a webhook another tenant deliberately paused
+    // restarts deliveries they chose to stop.
+    const existing = await resolveOwnedWebhook(req, res);
+    if (!existing) return undefined;
+
+    const webhook = await webhookService.resumeWebhook(req.params.id, existing.companyId);
 
     if (!webhook) {
       return res.status(404).json({ message: 'Webhook not found' });
@@ -275,7 +372,14 @@ exports.resumeWebhook = async (req, res) => {
  */
 exports.regenerateSecret = async (req, res) => {
   try {
-    const webhook = await webhookService.regenerateSecret(req.params.id);
+    // Issue #1063: this handler RETURNS the new secret and invalidates the old
+    // one, so against a foreign webhook it both breaks that tenant's signature
+    // verification and hands the caller the key needed to forge deliveries to
+    // them. Authorized before the rotation, never after.
+    const existing = await resolveOwnedWebhook(req, res);
+    if (!existing) return undefined;
+
+    const webhook = await webhookService.regenerateSecret(req.params.id, existing.companyId);
 
     if (!webhook) {
       return res.status(404).json({ message: 'Webhook not found' });
@@ -312,11 +416,9 @@ exports.verifySignature = async (req, res) => {
  */
 exports.testWebhook = async (req, res) => {
   try {
-    const webhook = await databaseAdapter.findById('Webhook', req.params.id);
-
-    if (!webhook) {
-      return res.status(404).json({ message: 'Webhook not found' });
-    }
+    // Issue #1063: checked before sending a real request to the endpoint.
+    const webhook = await resolveOwnedWebhook(req, res);
+    if (!webhook) return undefined;
 
     // Send test event
     const testPayload = {
@@ -345,11 +447,9 @@ exports.testWebhook = async (req, res) => {
  */
 exports.getWebhookStatistics = async (req, res) => {
   try {
-    const webhook = await databaseAdapter.findById('Webhook', req.params.id);
-
-    if (!webhook) {
-      return res.status(404).json({ message: 'Webhook not found' });
-    }
+    // Issue #1063: statistics disclose a foreign tenant's integration health.
+    const webhook = await resolveOwnedWebhook(req, res);
+    if (!webhook) return undefined;
 
     // Get delivery statistics
     const deliveries = await databaseAdapter.find('WebhookDelivery', {
