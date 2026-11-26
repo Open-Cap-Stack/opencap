@@ -61,6 +61,29 @@ function resolveFormat(query) {
   return fmt;
 }
 
+/**
+ * Guard against unscoped exports.
+ *
+ * Every export here filters by companyId. Building that filter as
+ * `companyId ? { companyId } : {}` meant a caller with no company scope got an
+ * UNCONSTRAINED query — every row of every company in the database.
+ *
+ * That is reachable with zero privileges: POST /api/v1/agents/self-provision is
+ * a deliberately public endpoint and mints tokens with `company_id: null` by
+ * design, so an anonymous caller could export every company's cap table.
+ *
+ * A caller with no company scope has nothing to export, so refuse rather than
+ * fall back to an unfiltered read. Returns true when the request was refused.
+ */
+function refuseIfNoCompanyScope(req, res, what) {
+  if (req.user?.companyId) return false;
+  res.status(403).json({
+    error: `Cannot export ${what} without a company scope`,
+    details: 'This token is not associated with a company.',
+  });
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Controllers
 // ---------------------------------------------------------------------------
@@ -73,12 +96,14 @@ function resolveFormat(query) {
  */
 async function exportCapTable(req, res) {
   try {
-    const companyId = req.user?.companyId;
+    if (refuseIfNoCompanyScope(req, res, 'a cap table')) return;
+    const companyId = req.user.companyId;
     const format = resolveFormat(req.query);
 
-    // Fetch stakeholders and share classes in parallel
-    const stakeholderQuery = companyId ? { companyId } : {};
-    const shareClassQuery = companyId ? { companyId } : {};
+    // Fetch stakeholders and share classes in parallel. Both filters are
+    // always company-scoped — never fall back to an unfiltered query.
+    const stakeholderQuery = { companyId };
+    const shareClassQuery = { companyId };
 
     const [stakeholders, shareClasses] = await Promise.all([
       databaseAdapter.find('Stakeholder', stakeholderQuery),
@@ -136,11 +161,11 @@ async function exportCapTable(req, res) {
  */
 async function exportStakeholders(req, res) {
   try {
-    const companyId = req.user?.companyId;
+    if (refuseIfNoCompanyScope(req, res, 'stakeholders')) return;
+    const companyId = req.user.companyId;
     const format = resolveFormat(req.query);
 
-    const query = companyId ? { companyId } : {};
-    const stakeholders = await databaseAdapter.find('Stakeholder', query);
+    const stakeholders = await databaseAdapter.find('Stakeholder', { companyId });
 
     const totalShares = (stakeholders || []).reduce(
       (sum, s) => sum + (Number(s.sharesHeld) || Number(s.currentSharesHeld) || 0), 0
@@ -182,11 +207,11 @@ async function exportStakeholders(req, res) {
  */
 async function exportDocuments(req, res) {
   try {
-    const companyId = req.user?.companyId;
+    if (refuseIfNoCompanyScope(req, res, 'documents')) return;
+    const companyId = req.user.companyId;
     const format = resolveFormat(req.query);
 
-    const query = companyId ? { companyId } : {};
-    const documents = await databaseAdapter.find('Document', query);
+    const documents = await databaseAdapter.find('Document', { companyId });
 
     const rows = (documents || []).map(d => ({
       title: d.title || d.name || '',

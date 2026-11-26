@@ -262,3 +262,62 @@ describe('exportDocuments', () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// Company scoping (issue #832 — P0 cross-tenant data exfiltration)
+// ---------------------------------------------------------------------------
+
+/**
+ * All three exports built their filter as `companyId ? { companyId } : {}`.
+ * A caller with no company scope therefore ran an UNCONSTRAINED query and
+ * received every row of every company in the database.
+ *
+ * This was reachable with zero privileges: POST /api/v1/agents/self-provision
+ * is a deliberately public endpoint that mints tokens with `company_id: null`
+ * by design, so an anonymous caller could export any company's cap table.
+ * Confirmed live against production before the fix.
+ */
+describe('company scoping (issue #832)', () => {
+  const exporters = [
+    ['exportCapTable', exportCapTable, 'Stakeholder'],
+    ['exportStakeholders', exportStakeholders, 'Stakeholder'],
+    ['exportDocuments', exportDocuments, 'Document'],
+  ];
+
+  // A self-provisioned agent token carries company_id: null by design.
+  const unscopedCallers = [
+    ['agent token with companyId null', { companyId: null, type: 'agent', capabilities: ['read:cap-table'] }],
+    ['user with undefined companyId', { companyId: undefined }],
+    ['user with empty-string companyId', { companyId: '' }],
+    ['request with no user at all', undefined],
+  ];
+
+  describe.each(exporters)('%s', (_name, handler) => {
+    it.each(unscopedCallers)('refuses a %s with 403 and no data', async (_label, user) => {
+      databaseAdapter.find.mockReset();
+
+      const res = mockRes();
+      await handler({ user, query: {} }, res);
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      // The critical assertion: no query was ever issued, so nothing leaked.
+      expect(databaseAdapter.find).not.toHaveBeenCalled();
+      expect(res.send).not.toHaveBeenCalled();
+    });
+
+    it('never issues an unfiltered query for a scoped caller', async () => {
+      databaseAdapter.find.mockReset();
+      databaseAdapter.find.mockResolvedValue([]);
+
+      const res = mockRes();
+      await handler(mockReq({ user: { companyId: 'comp-1' } }), res);
+
+      expect(databaseAdapter.find).toHaveBeenCalled();
+      for (const call of databaseAdapter.find.mock.calls) {
+        // Every query must carry the caller's companyId — an empty filter
+        // object is the exact shape that caused the breach.
+        expect(call[1]).toEqual(expect.objectContaining({ companyId: 'comp-1' }));
+      }
+    });
+  });
+});
