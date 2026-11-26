@@ -368,12 +368,6 @@ const KNOWN_UNSCOPED = {
   'stakeholderReportRoutes.js|GET /:id/reports/:reportId': true,
   // taxCalculatorRoutes.js
   'taxCalculatorRoutes.js|GET /:id': true,
-  // tenderOfferRoutes.js
-  'tenderOfferRoutes.js|GET /tender-offers/:id': true,
-  'tenderOfferRoutes.js|GET /tender-offers/:id/submissions': true,
-  'tenderOfferRoutes.js|GET /tender-offers/:id/summary': true,
-  'tenderOfferRoutes.js|GET /tender-submissions/:id': true,
-  'tenderOfferRoutes.js|POST /tender-offers/:id/cancel': true,
   // terminationRoutes.js
   'terminationRoutes.js|GET /:id': true,
   'terminationRoutes.js|POST /:id/update-status': true,

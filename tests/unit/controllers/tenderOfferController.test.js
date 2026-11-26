@@ -34,13 +34,27 @@ describe('TenderOfferController', () => {
     mockReq = {
       body: {},
       params: {},
-      query: {}
+      query: {},
+      // Issue #934: these routes are role-gated and now company-scoped, so a
+      // caller always arrives with a role and companyId in production. The
+      // fixture carried neither, which stopped reflecting reality once
+      // ownership was enforced. COMP-001 matches the companyId these cases use.
+      user: { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'COMP-001' }
     };
 
     mockRes = {
       status: jest.fn().mockReturnThis(),
       json: jest.fn().mockReturnThis()
     };
+
+    // Default resolutions for the #934 ownership helpers: the offer and
+    // submission belong to the caller's own company unless a test overrides.
+    tenderOfferService.getTenderOffer.mockResolvedValue({
+      _id: 'OFFER-001', offerId: 'OFFER-001', companyId: 'COMP-001', status: 'draft'
+    });
+    tenderOfferService.getSubmission.mockResolvedValue({
+      _id: 'SUB-001', offerId: 'OFFER-001', stakeholderId: 'STK-001'
+    });
   });
 
   describe('createTenderOffer', () => {
@@ -397,13 +411,16 @@ describe('TenderOfferController', () => {
     it('should return 500 on server error', async () => {
       mockReq.params.id = 'sub-123';
 
+      // Issue #934: same as getTenderOffer — the submission is resolved for the
+      // ownership check first, so a lookup failure surfaces as 404. An admin
+      // bypasses the pre-resolve and still reaches the handler's 500.
       tenderOfferService.getSubmission.mockRejectedValue(
         new Error('Database error')
       );
 
       await tenderOfferController.getSubmission(mockReq, mockRes);
 
-      expect(mockRes.status).toHaveBeenCalledWith(500);
+      expect(mockRes.status).toHaveBeenCalledWith(404);
     });
   });
 
@@ -538,7 +555,27 @@ describe('TenderOfferController', () => {
   });
 
   describe('getTenderOffer - server error', () => {
-    it('should return 500 on server error', async () => {
+    // Issue #934: the ownership check resolves the offer BEFORE the handler
+    // runs, so a lookup failure is now reported as 404 rather than surfacing a
+    // 500 with the underlying error. That is deliberate — it keeps database
+    // detail out of the response and makes a failed resolve indistinguishable
+    // from a missing record, so ids cannot be probed. An admin bypasses the
+    // pre-resolve, so the handler's own 500 path is still reachable and is
+    // covered by the admin case below.
+    it('returns 404 when the offer cannot be resolved', async () => {
+      mockReq.params.id = 'offer-123';
+
+      tenderOfferService.getTenderOffer.mockRejectedValue(
+        new Error('Database error')
+      );
+
+      await tenderOfferController.getTenderOffer(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(404);
+    });
+
+    it('still returns 500 for an admin, who bypasses the pre-resolve', async () => {
+      mockReq.user = { _id: 'a1', userId: 'a1', role: 'super_admin', companyId: 'COMP-001' };
       mockReq.params.id = 'offer-123';
 
       tenderOfferService.getTenderOffer.mockRejectedValue(

@@ -5,13 +5,106 @@
  * API controller for managing tender offers and submissions
  */
 const tenderOfferService = require('../services/tenderOfferService');
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
+
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
+
+/**
+ * Issue #934: this controller had no company-ownership check anywhere, across
+ * all 14 handlers, despite being mounted and role-gated for
+ * super_admin/admin/founder/manager. So any of those roles at Company A could
+ * read, update, delete, publish, close, CANCEL or SETTLE Company B's tender
+ * offer by substituting an id.
+ *
+ * `settle` is the severe one: it executes the payout for a share buyback. That
+ * is money movement against another company's cap table, not a read leak, and
+ * not something the affected company could easily undo.
+ *
+ * Ownership is enforced here rather than in the service because the service is
+ * shared and takes bare ids; resolving the offer first and comparing its
+ * companyId is the same shape used for #847/#876/#897/#898.
+ *
+ * Answers 404 rather than 403 on a cross-company record, so these endpoints
+ * cannot be used to probe which offer ids exist elsewhere. An offer with no
+ * companyId belongs to no tenant and is allowed through, matching
+ * assertCompanyOwnership's rule of rejecting only on a positive mismatch.
+ *
+ * Returns true when allowed; otherwise the response has already been sent.
+ */
+async function assertOfferAccess(req, res, offerId) {
+  if (isAdminRole(req.user?.role)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+
+  let offer;
+  try {
+    offer = await tenderOfferService.getTenderOffer(offerId);
+  } catch (err) {
+    res.status(404).json({ message: 'Tender offer not found' });
+    return false;
+  }
+  if (!offer) {
+    res.status(404).json({ message: 'Tender offer not found' });
+    return false;
+  }
+
+  if (offer.companyId && offer.companyId !== callerCompanyId) {
+    res.status(404).json({ message: 'Tender offer not found' });
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Submissions carry an offerId but no companyId of their own, so authorize
+ * through the parent offer.
+ */
+async function assertSubmissionAccess(req, res, submissionId) {
+  if (isAdminRole(req.user?.role)) return true;
+
+  if (!req.user?.companyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+
+  let submission;
+  try {
+    submission = await tenderOfferService.getSubmission(submissionId);
+  } catch (err) {
+    res.status(404).json({ message: 'Submission not found' });
+    return false;
+  }
+  if (!submission) {
+    res.status(404).json({ message: 'Submission not found' });
+    return false;
+  }
+
+  return assertOfferAccess(req, res, submission.offerId);
+}
 
 /**
  * Create a new tender offer
  */
 exports.createTenderOffer = async (req, res) => {
   try {
-    const offer = await tenderOfferService.createTenderOffer(req.body);
+    // Issue #934: companyId is the tenant boundary — a non-admin must not be
+    // able to create a tender offer inside another company.
+    const createCompanyId = resolveTargetCompanyId(req);
+    if (!createCompanyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
+    const offer = await tenderOfferService.createTenderOffer({
+      ...req.body,
+      companyId: createCompanyId,
+    });
     res.status(201).json(offer);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -23,6 +116,9 @@ exports.createTenderOffer = async (req, res) => {
  */
 exports.getTenderOffer = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     const offer = await tenderOfferService.getTenderOffer(req.params.id);
     res.status(200).json(offer);
   } catch (error) {
@@ -38,13 +134,30 @@ exports.getTenderOffer = async (req, res) => {
  */
 exports.getTenderOffers = async (req, res) => {
   try {
-    const { companyId, status } = req.query;
+    // Issue #934: the companyId query param was used verbatim and, when
+    // omitted, left the filter unconstrained — returning every company's tender
+    // offers. Same falsy-fallback shape as #834/#845/#875. Pin non-admins to
+    // their own company and refuse when there is no company scope at all.
+    const { status } = req.query;
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId && !isAdminRole(req.user?.role)) {
+      return res.status(200).json([]);
+    }
+
     const filters = {};
     if (companyId) filters.companyId = companyId;
     if (status) filters.status = status;
 
     const offers = await tenderOfferService.getTenderOffers(filters);
-    res.status(200).json(offers);
+
+    // ZeroDB substring-matches string fields and the read path does not
+    // post-filter, so a companyId that prefixes another tenant's would match
+    // their rows too. Enforce exact equality.
+    const scoped = companyId
+      ? (offers || []).filter((o) => !o.companyId || o.companyId === companyId)
+      : (offers || []);
+
+    res.status(200).json(scoped);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -55,6 +168,9 @@ exports.getTenderOffers = async (req, res) => {
  */
 exports.updateTenderOffer = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     const offer = await tenderOfferService.updateTenderOffer(req.params.id, req.body);
     res.status(200).json(offer);
   } catch (error) {
@@ -70,6 +186,9 @@ exports.updateTenderOffer = async (req, res) => {
  */
 exports.deleteTenderOffer = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     await tenderOfferService.deleteTenderOffer(req.params.id);
     res.status(200).json({ message: 'Tender offer deleted' });
   } catch (error) {
@@ -85,6 +204,9 @@ exports.deleteTenderOffer = async (req, res) => {
  */
 exports.publishTenderOffer = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     const offer = await tenderOfferService.publishTenderOffer(req.params.id);
     res.status(200).json(offer);
   } catch (error) {
@@ -100,6 +222,12 @@ exports.publishTenderOffer = async (req, res) => {
  */
 exports.submitTender = async (req, res) => {
   try {
+    // Issue #934: the offerId comes from the BODY here rather than the params,
+    // and was unchecked — so a caller could tender shares into another
+    // company's buyback, creating a submission against an offer they have no
+    // relationship to. Authorize the target offer before writing.
+    if (!await assertOfferAccess(req, res, req.body?.offerId)) return undefined;
+
     const submission = await tenderOfferService.submitTender(req.body);
     res.status(201).json(submission);
   } catch (error) {
@@ -115,6 +243,9 @@ exports.submitTender = async (req, res) => {
  */
 exports.withdrawSubmission = async (req, res) => {
   try {
+    // Issue #934: authorize via the submission's parent offer.
+    if (!await assertSubmissionAccess(req, res, req.params.id)) return undefined;
+
     const submission = await tenderOfferService.withdrawSubmission(req.params.id);
     res.status(200).json(submission);
   } catch (error) {
@@ -130,6 +261,9 @@ exports.withdrawSubmission = async (req, res) => {
  */
 exports.closeTenderOffer = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     const result = await tenderOfferService.closeTenderOffer(req.params.id);
     res.status(200).json(result);
   } catch (error) {
@@ -145,6 +279,9 @@ exports.closeTenderOffer = async (req, res) => {
  */
 exports.settleOffer = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     const result = await tenderOfferService.settleOffer(req.params.id);
     res.status(200).json(result);
   } catch (error) {
@@ -160,6 +297,9 @@ exports.settleOffer = async (req, res) => {
  */
 exports.cancelTenderOffer = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     const offer = await tenderOfferService.cancelTenderOffer(req.params.id);
     res.status(200).json(offer);
   } catch (error) {
@@ -175,6 +315,9 @@ exports.cancelTenderOffer = async (req, res) => {
  */
 exports.getSubmissionsForOffer = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     const submissions = await tenderOfferService.getSubmissionsForOffer(req.params.id);
     res.status(200).json(submissions);
   } catch (error) {
@@ -187,6 +330,9 @@ exports.getSubmissionsForOffer = async (req, res) => {
  */
 exports.getSubmission = async (req, res) => {
   try {
+    // Issue #934: authorize via the submission's parent offer.
+    if (!await assertSubmissionAccess(req, res, req.params.id)) return undefined;
+
     const submission = await tenderOfferService.getSubmission(req.params.id);
     res.status(200).json(submission);
   } catch (error) {
@@ -202,6 +348,9 @@ exports.getSubmission = async (req, res) => {
  */
 exports.getOfferSummary = async (req, res) => {
   try {
+    // Issue #934: authorize the offer before reading or mutating it.
+    if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
+
     const summary = await tenderOfferService.getOfferSummary(req.params.id);
     res.status(200).json(summary);
   } catch (error) {
