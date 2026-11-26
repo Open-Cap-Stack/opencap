@@ -34,6 +34,25 @@ const TABLE_NOT_FOUND = 'TABLE_NOT_FOUND';
  * pathological request: a caller asking for 1000 rows should not cause a
  * 4000-row fetch.
  */
+/**
+ * Issue #972: the Mongo-style update operators this adapter implements.
+ *
+ * Anything else `$`-prefixed is REFUSED rather than written into the row as a
+ * literal field. That silent spread is the #972 defect itself, and the reason
+ * the pattern recurred three times without anyone noticing: the write
+ * "succeeded" and reported a modified row while discarding the caller's
+ * intent. Keeping this list closed means a fourth recurrence fails at the
+ * first call instead of corrupting rows for months.
+ *
+ * Deliberately NOT implemented: $unset, $rename, $min, $max, $mul, and the
+ * positional operators. No caller needs them today, and guessing at semantics
+ * for an unused operator is how the next silent-wrong-write gets added. Add
+ * one here, with tests, when a caller actually needs it.
+ */
+const SUPPORTED_UPDATE_OPERATORS = new Set([
+  '$set', '$inc', '$push', '$addToSet', '$pull',
+]);
+
 const READ_OVER_FETCH_FACTOR = 4;
 const READ_OVER_FETCH_FLOOR = 50;
 const READ_OVER_FETCH_CEILING = 2000;
@@ -568,6 +587,178 @@ class ZeroDBService {
   }
 
   /**
+   * Issue #972: apply a Mongo-style update to a row's current data and return
+   * the new row_data.
+   *
+   * THE DEFECT THIS REPLACES
+   *
+   * All three write sites in this service unwrapped the update as
+   *
+   *     const updateData = update.$set || update;
+   *
+   * `$set` was the only operator understood. So for `{ $push: { history: e } }`
+   * there is no `$set` key, the whole object becomes `updateData`, and the
+   * spread writes a row field LITERALLY NAMED `$push`. The array is never
+   * appended to, nothing errors, and `modified_count: 1` is returned — the
+   * caller cannot tell its intent was discarded.
+   *
+   * That silently froze: every Subscription lifecycle audit-history entry (7
+   * call sites), billing plan-change history, email open/click arrays and
+   * counters, webhook `failureCount` (so disable-after-N-failures could never
+   * fire), trigger `fireCount`/`attempts`, sync `consecutiveFailures`/
+   * `totalErrors` (defeating a circuit breaker), marketplace `installCount`,
+   * and document-template `version`.
+   *
+   * WHY THE UNKNOWN-OPERATOR THROW IS PART OF THE FIX, NOT A FLOURISH
+   *
+   * This is the THIRD independent recurrence of the pattern (#341's files,
+   * then securityIssuanceController patched ad hoc, then the nine in #972),
+   * and it recurred because the failure is silent. Implementing four operators
+   * without closing that door just sets up a fourth recurrence with
+   * `$rename`/`$unset`/`$min`. An unrecognised `$`-prefixed key therefore
+   * THROWS, naming what is supported. A fourth recurrence then fails at the
+   * first call rather than corrupting rows for months.
+   *
+   * VALIDATION BEFORE ANY WRITE
+   *
+   * The throw happens while computing the new row_data, i.e. before the PUT,
+   * so a bad update leaves the row untouched rather than half-applied.
+   *
+   * MIXED UPDATES ARE THE NORMAL SHAPE
+   *
+   * Almost every real call site mixes bare fields with operators —
+   * `{ ...updates, $push: { history } }`,
+   * `{ lastTriggeredAt, $inc: { failureCount: 1 } }` — so bare keys and
+   * operator keys are applied together in one write.
+   *
+   * @param {Object} currentData - the row's existing row_data
+   * @param {Object} update - the Mongo-style update
+   * @param {string} [tableName] - for error messages
+   * @returns {Object} the new row_data
+   * @throws {Error} on an unsupported operator, or an operator applied to an
+   *   incompatible field
+   */
+  _applyUpdateToRowData(currentData, update, tableName = 'unknown') {
+    const base = currentData && typeof currentData === 'object' ? currentData : {};
+    if (!update || typeof update !== 'object') return { ...base };
+
+    const bare = {};
+    const operators = {};
+    for (const [key, value] of Object.entries(update)) {
+      if (key.startsWith('$')) operators[key] = value;
+      else bare[key] = value;
+    }
+
+    // Validate EVERY operator before applying anything, so an update carrying
+    // one good and one unsupported operator writes neither.
+    for (const key of Object.keys(operators)) {
+      if (!SUPPORTED_UPDATE_OPERATORS.has(key)) {
+        throw new Error(
+          `[ZeroDB #972] Unsupported update operator '${key}' for table '${tableName}'. ` +
+          `Supported: ${[...SUPPORTED_UPDATE_OPERATORS].join(', ')}. ` +
+          `Refusing the write rather than storing '${key}' as a literal row field — ` +
+          `that silent behaviour is the #972 defect (it froze subscription history, ` +
+          `webhook failure counters and document versions). Rewrite the caller using a ` +
+          `supported operator, or read-modify-write explicitly.`
+        );
+      }
+    }
+
+    // Bare fields and $set are both plain merges. $set wins over a bare key of
+    // the same name, matching Mongo (where mixing them is actually an error;
+    // being permissive here keeps existing callers working).
+    const next = { ...base, ...bare, ...(operators.$set || {}) };
+
+    for (const [field, value] of Object.entries(operators.$inc || {})) {
+      const raw = next[field];
+      const current = raw === undefined || raw === null ? 0 : Number(raw);
+      if (!Number.isFinite(current)) {
+        throw new Error(
+          `[ZeroDB #972] $inc on '${field}' of table '${tableName}': the field holds ` +
+          `${JSON.stringify(raw)}, which is not numeric. Refusing rather than writing NaN.`
+        );
+      }
+      const delta = Number(value);
+      if (!Number.isFinite(delta)) {
+        throw new Error(
+          `[ZeroDB #972] $inc on '${field}' of table '${tableName}': the delta ` +
+          `${JSON.stringify(value)} is not numeric.`
+        );
+      }
+      // Numeric, not string-concatenated: row_data is JSON text and several
+      // writers store numbers as strings, so '3' + 1 must be 4, not '31'.
+      next[field] = current + delta;
+    }
+
+    for (const [field, value] of Object.entries(operators.$push || {})) {
+      const arr = this._asArrayForOperator(next[field], field, '$push', tableName);
+      // $each pushes several values; a bare value pushes one, even if it is
+      // itself an array (Mongo semantics).
+      const additions = value && typeof value === 'object' && Array.isArray(value.$each)
+        ? value.$each
+        : [value];
+      next[field] = [...arr, ...additions];
+    }
+
+    for (const [field, value] of Object.entries(operators.$addToSet || {})) {
+      const arr = this._asArrayForOperator(next[field], field, '$addToSet', tableName);
+      const additions = value && typeof value === 'object' && Array.isArray(value.$each)
+        ? value.$each
+        : [value];
+      const out = [...arr];
+      for (const candidate of additions) {
+        // Deep equality by serialisation: the values here are JSON row data by
+        // construction, and reference equality would re-add an equal object
+        // every time (the uniqueUrlsClicked case).
+        const exists = out.some((existing) => this._sameJsonValue(existing, candidate));
+        if (!exists) out.push(candidate);
+      }
+      next[field] = out;
+    }
+
+    for (const [field, value] of Object.entries(operators.$pull || {})) {
+      const existing = next[field];
+      // A $pull against a field that does not exist is a no-op, not an error:
+      // removing from nothing has already achieved its intent.
+      if (existing === undefined || existing === null) continue;
+      const arr = this._asArrayForOperator(existing, field, '$pull', tableName);
+      next[field] = arr.filter((item) => !this._sameJsonValue(item, value));
+    }
+
+    return next;
+  }
+
+  /**
+   * Issue #972: coerce a field to an array for an array operator, or refuse.
+   *
+   * A missing field becomes `[]` — pushing to an absent array is the ordinary
+   * first-write case and must work. A field that EXISTS and is not an array is
+   * a caller bug: silently discarding the value or clobbering the scalar with
+   * an array would both be worse than failing.
+   */
+  _asArrayForOperator(value, field, operator, tableName) {
+    if (value === undefined || value === null) return [];
+    if (Array.isArray(value)) return value;
+    throw new Error(
+      `[ZeroDB #972] ${operator} on '${field}' of table '${tableName}': the field holds ` +
+      `${JSON.stringify(value)}, which is not an array. Refusing rather than overwriting it.`
+    );
+  }
+
+  /** Issue #972: deep value equality for JSON row data. */
+  _sameJsonValue(a, b) {
+    if (a === b) return true;
+    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+      return false;
+    }
+    try {
+      return JSON.stringify(a) === JSON.stringify(b);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
    * Issue #979: does this row exactly satisfy every post-filterable key of the
    * filter?
    *
@@ -910,10 +1101,13 @@ class ZeroDBService {
           `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`
         ));
         const currentData = existing?.data?.row_data || existing?.data || {};
-        const updateData = update.$set || update;
+        // Issue #972: read-modify-write through the shared operator applier,
+        // which is why this path fetches the row first. `update.$set || update`
+        // used to live here and silently dropped $push/$inc/$addToSet/$pull.
+        const newRowData = this._applyUpdateToRowData(currentData, update, tableName);
         await this._withRetry(() => this.client.put(
           `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`,
-          { row_data: { ...currentData, ...updateData } }
+          { row_data: newRowData }
         ));
         return { modified_count: 1, matched_count: 1 };
       }
@@ -948,9 +1142,12 @@ class ZeroDBService {
       for (const row of rows) {
         const rowId = row.row_id;
         if (rowId) {
-          // Merge existing row_data with updates
-          const updateData = update.$set || update;
-          const newRowData = { ...row.row_data, ...updateData };
+          // Issue #972: the SECOND copy of the broken `update.$set || update`
+          // unwrap lived here. This is the more commonly taken path, since
+          // databaseAdapter resolves business ids into non-row_id filters — so
+          // fixing only the fast path above would have left most of the nine
+          // affected call sites still silently no-op'ing.
+          const newRowData = this._applyUpdateToRowData(row.row_data, update, tableName);
 
           await this._withRetry(() => this.client.put(
             `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${rowId}`,
@@ -1538,14 +1735,31 @@ class ZeroDBService {
   _localUpdate(tableName, options) {
     const { filter, update } = options;
     const table = this._localStore[tableName] || [];
-    const updateData = update.$set || update;
     let modifiedCount = 0;
 
-    for (const entry of table) {
-      if (this._localMatchesFilter(entry.row_data, filter)) {
-        Object.assign(entry.row_data, updateData);
-        modifiedCount++;
+    // Issue #972: the THIRD copy of the broken `update.$set || update` unwrap
+    // lived here. Keeping it broken while fixing the remote paths would be
+    // worse than leaving both broken: the local store backs dev mode and a
+    // large part of the test suite, so tests would pass on semantics
+    // production does not have — the same class of false confidence #1355
+    // documents for the global ZeroDB mock.
+    const matched = table.filter((entry) => this._localMatchesFilter(entry.row_data, filter));
+
+    // Compute every new row BEFORE mutating any, so an unsupported operator
+    // throws with the store untouched rather than half-applied across rows.
+    const computed = matched.map((entry) => ({
+      entry,
+      next: this._applyUpdateToRowData(entry.row_data, update, tableName),
+    }));
+
+    for (const { entry, next } of computed) {
+      // Replace the contents in place: callers hold references to row_data,
+      // and $pull/$push produce new arrays that must land on the same object.
+      for (const key of Object.keys(entry.row_data)) {
+        if (!Object.prototype.hasOwnProperty.call(next, key)) delete entry.row_data[key];
       }
+      Object.assign(entry.row_data, next);
+      modifiedCount++;
     }
     return { modified_count: modifiedCount, matched_count: modifiedCount };
   }
