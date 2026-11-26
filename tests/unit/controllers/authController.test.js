@@ -411,8 +411,12 @@ describe('AuthController', () => {
   describe('verifyResetToken', () => {
     it('should verify a valid reset token', async () => {
       req.params = { token: 'valid_reset_token' };
-      jwt.verify.mockReturnValue({ userId: 'user_123' });
-      User.findOne.mockResolvedValue({ _id: 'user_123' });
+      // Issue #1233: a reset token must now carry type:'password_reset' and a
+      // jti. The old mock returned a bare { userId }, which is exactly the
+      // shape an access token has — i.e. this test previously asserted the
+      // vulnerable behaviour was accepted.
+      jwt.verify.mockReturnValue({ userId: 'user_123', type: 'password_reset', jti: 'jti-1' });
+      User.findOne.mockResolvedValue({ _id: 'user_123', passwordResetToken: 'jti-1' });
       await authController.verifyResetToken(req, res);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData()).message).toBe('Token is valid');
@@ -430,8 +434,10 @@ describe('AuthController', () => {
     it('should reset password successfully', async () => {
       req.params = { token: 'valid_reset_token' };
       req.body = { password: 'NewPassword123!' };
-      jwt.verify.mockReturnValue({ userId: 'user_123' });
-      User.findOne.mockResolvedValue({ _id: 'user_123', userId: 'user_123' });
+      // Issue #1233: see above — the token needs the purpose claim, and the
+      // stored jti must match for single-use enforcement to pass.
+      jwt.verify.mockReturnValue({ userId: 'user_123', type: 'password_reset', jti: 'jti-1' });
+      User.findOne.mockResolvedValue({ _id: 'user_123', userId: 'user_123', passwordResetToken: 'jti-1' });
       bcrypt.hash.mockResolvedValue('new_hashed_password');
       User.findOneAndUpdate.mockResolvedValue({ _id: 'user_123', password: 'new_hashed_password' });
       await authController.resetPassword(req, res);

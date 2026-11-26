@@ -23,6 +23,62 @@ const analyticsService = require('../services/analyticsService');
 // AINative API URL for token validation
 const AINATIVE_API_URL = process.env.AINATIVE_API_URL || process.env.ZERODB_BASE_URL || 'https://api.ainative.studio';
 
+/**
+ * Issue #1233 — the claim that makes a password-reset token distinguishable
+ * from every other JWT this file mints.
+ *
+ * Reset tokens carried only { userId }, signed with
+ * JWT_RESET_SECRET || JWT_SECRET. JWT_RESET_SECRET is NOT set in production
+ * (verified via `railway variables`), so the fallback is the live path — and
+ * login access tokens are signed with that same JWT_SECRET carrying
+ * { userId, email, role, permissions, companyId }, a superset of what the
+ * reset path inspected. Any stolen access token was therefore a working
+ * password-reset token: no inbox access needed, and no reset email for the
+ * victim to notice.
+ */
+const PASSWORD_RESET_TOKEN_TYPE = 'password_reset';
+
+/**
+ * Verifies a password-reset token, returning { decoded } or { error }.
+ *
+ * Shared by verifyResetToken and resetPassword so the two cannot drift — the
+ * #984 lesson, where the same comparison was reimplemented per call site and
+ * one copy missed a later correction.
+ */
+const verifyPasswordResetToken = (token) => {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, process.env.JWT_RESET_SECRET || process.env.JWT_SECRET);
+  } catch (tokenError) {
+    return { error: 'Invalid or expired token' };
+  }
+
+  // The decisive check. Without it any JWT signed with the same secret — an
+  // access token, a refresh token, a verification token — passes.
+  if (decoded?.type !== PASSWORD_RESET_TOKEN_TYPE) {
+    return { error: 'Invalid or expired token' };
+  }
+
+  if (!decoded.userId) {
+    return { error: 'Invalid or expired token' };
+  }
+
+  return { decoded };
+};
+
+/**
+ * Single-use enforcement: the token's jti must still match the one stored on
+ * the user row at mint time.
+ *
+ * Tokens minted before this change carry no jti and have no stored value to
+ * match, so they are refused — correct, since those are precisely the tokens
+ * that are currently replayable.
+ */
+const resetTokenIsUnused = (decoded, user) => {
+  if (!decoded.jti) return false;
+  return user?.passwordResetToken === decoded.jti;
+};
+
 // Initialize Google OAuth client only when configured
 const googleClient = process.env.GOOGLE_CLIENT_ID
   ? new OAuth2Client(process.env.GOOGLE_CLIENT_ID)
@@ -742,10 +798,31 @@ const requestPasswordReset = async (req, res) => {
     if (user) {
       // Generate reset token
       const resetSecret = process.env.JWT_RESET_SECRET || process.env.JWT_SECRET;
+
+      // Issue #1233: the `type` claim is what closes the token confusion, and
+      // it works without any environment change — which matters, because
+      // making JWT_RESET_SECRET mandatory would break password reset the
+      // moment it deployed without the variable set. The jti makes the token
+      // single-use: stored here, cleared on a successful reset, so an
+      // intercepted link cannot be replayed inside its 24h window and
+      // requesting a new link invalidates the previous one.
+      const resetJti = crypto.randomBytes(16).toString('hex');
       const resetToken = jwt.sign(
-        { userId: user.userId || user._id },
+        { userId: user.userId || user._id, type: PASSWORD_RESET_TOKEN_TYPE, jti: resetJti },
         resetSecret,
         { expiresIn: '24h' }
+      );
+
+      // models/User.js already declared passwordResetToken and
+      // passwordResetExpires and nothing used them — the original design
+      // before the JWT rewrite. Reusing them rather than adding a field.
+      await User.findOneAndUpdate(
+        { userId: user.userId || user._id },
+        {
+          passwordResetToken: resetJti,
+          passwordResetExpires: new Date(Date.now() + 24 * 60 * 60 * 1000)
+        },
+        { new: true }
       );
 
       // Send reset email via unified email service (gracefully skips if no key configured)
@@ -771,17 +848,21 @@ const requestPasswordReset = async (req, res) => {
  */
 const verifyResetToken = async (req, res) => {
   try {
-    const { token } = req.params || req.body;
+    // Issue #1233: this read `req.params || req.body`, but req.params is
+    // always a truthy object — so the `|| req.body` fallback was dead code.
+    // The route is POST /password/verify-token with no :token path param
+    // (routes/v1/authRoutes.js:46), so this handler ALWAYS returned
+    // 'Token is required'. Confirmed live against api.opencapstack.com.
+    const token = req.params?.token || req.body?.token;
 
     if (!token) {
       return res.status(400).json({ message: 'Token is required' });
     }
 
-    let decoded;
-    try {
-      decoded = jwt.verify(token, process.env.JWT_RESET_SECRET || process.env.JWT_SECRET);
-    } catch (tokenError) {
-      return res.status(400).json({ message: 'Invalid or expired token' });
+    // Issue #1233: rejects any JWT that is not a purpose-built reset token.
+    const { decoded, error: tokenRejection } = verifyPasswordResetToken(token);
+    if (tokenRejection) {
+      return res.status(400).json({ message: tokenRejection });
     }
 
     // Find user (ZeroDB-compatible — no $or)
@@ -837,11 +918,10 @@ const resetPassword = async (req, res) => {
       });
     }
 
-    let decoded;
-    try {
-      decoded = jwt.verify(token, process.env.JWT_RESET_SECRET || process.env.JWT_SECRET);
-    } catch (tokenError) {
-      return res.status(400).json({ message: 'Invalid or expired token' });
+    // Issue #1233: rejects any JWT that is not a purpose-built reset token.
+    const { decoded, error: tokenRejection } = verifyPasswordResetToken(token);
+    if (tokenRejection) {
+      return res.status(400).json({ message: tokenRejection });
     }
 
     // Find user (ZeroDB-compatible — no $or)
@@ -855,11 +935,23 @@ const resetPassword = async (req, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    // Issue #1233: single-use. Deliberately the same 400 as an invalid token,
+    // so a consumed link is indistinguishable from a forged one.
+    if (!resetTokenIsUnused(decoded, user)) {
+      return res.status(400).json({ message: 'Invalid or expired token' });
+    }
+
     // Hash and update password
     const hashedPassword = await bcrypt.hash(password, 10);
     await User.findOneAndUpdate(
       { userId: user.userId || user._id },
-      { password: hashedPassword },
+      {
+        password: hashedPassword,
+        // Consumed in the same write that changes the password, so a
+        // concurrent replay cannot land between the two.
+        passwordResetToken: null,
+        passwordResetExpires: null
+      },
       { new: true }
     );
 
