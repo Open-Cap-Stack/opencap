@@ -205,7 +205,20 @@ describe('Business-id resolution guard (#964)', () => {
         'Termination', 'TERM-2026-4821', { status: 'extended' }
       );
 
-      expect(result.modified_count).toBe(1);
+      // #1452 (PR #1459) deliberately changed findByIdAndUpdate to return the
+      // updated ROW rather than ZeroDB's `{ modified_count }` object, and to
+      // honour `{ new: true }` — a correct fix, since the docstring had always
+      // promised "Updated document". This guard still asserted the old count
+      // contract, so it began failing on a change that IMPROVED the thing it
+      // guards, and PR #1459 did not update it.
+      //
+      // The property this test exists for is the FILTER (write by the internal
+      // key, never the prefixed business id), not the return shape. So assert
+      // the row came back and leave the shape to #1452's own tests — re-pinning
+      // it here would just recreate the coupling that broke.
+      expect(result).toBeTruthy();
+      expect(result.terminationId).toBe('TERM-2026-4821');
+
       // The successful write must target an internal key, never the prefixed
       // business id — ZeroDB would substring-match that.
       const lastFilter = zerodbService.updateRows.mock.calls.at(-1)[1].filter;
