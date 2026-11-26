@@ -293,6 +293,64 @@ describe('InvestorRightsService', () => {
       expect(result).toBeDefined();
       expect(result.status).toBe('WAIVED');
     });
+
+    // Issue #973: waiveRight had no status guard at all, while its sibling
+    // exerciseRight has had both of these since it was written. The guard
+    // belongs in the SERVICE and not only the controller: #941 added
+    // controller-level checks, but any other caller of waiveRight() — another
+    // service, a script, a future route — bypassed them, which is why #973 was
+    // re-opened after being closed alongside #941.
+    it.each(['EXERCISED', 'WAIVED', 'EXPIRED', 'SUSPENDED'])(
+      'refuses to waive a right whose status is %s',
+      async (status) => {
+        databaseAdapter.findById.mockResolvedValue({
+          _id: 'r1',
+          rightId: 'RIGHT-001',
+          status,
+          auditLog: []
+        });
+
+        await expect(
+          investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1')
+        ).rejects.toThrow(/cannot be waived/);
+        expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
+      }
+    );
+
+    it('refuses to waive an expired right even when its status is still ACTIVE', async () => {
+      // Status and expiry are independent: a right can be past its expiration
+      // date without anything having flipped its status yet.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'r1',
+        rightId: 'RIGHT-001',
+        status: 'ACTIVE',
+        expirationDate: '2020-01-01T00:00:00.000Z',
+        auditLog: []
+      });
+
+      await expect(
+        investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1')
+      ).rejects.toThrow(/expired/);
+      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('agrees with exerciseRight on an already-EXERCISED right', async () => {
+      // The invariant that was broken: the two sibling operations must both
+      // refuse a right that has already been consumed.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'r1',
+        rightId: 'RIGHT-001',
+        status: 'EXERCISED',
+        auditLog: []
+      });
+
+      await expect(
+        investorRightsService.exerciseRight('r1', {}, 'u1')
+      ).rejects.toThrow(/cannot be exercised/);
+      await expect(
+        investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1')
+      ).rejects.toThrow(/cannot be waived/);
+    });
   });
 
   describe('findExpiringRights', () => {

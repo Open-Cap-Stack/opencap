@@ -40,6 +40,14 @@ const ONE_TIME_RIGHTS = ['BOARD_SEAT', 'OBSERVER_SEAT', 'REDEMPTION'];
 // Non-exercisable statuses
 const NON_EXERCISABLE_STATUSES = ['EXPIRED', 'EXERCISED', 'WAIVED', 'SUSPENDED'];
 
+// Issue #973: statuses from which a right cannot be waived. Deliberately the
+// same set as NON_EXERCISABLE_STATUSES and defined alongside it, because the
+// two rules are the same rule: a right that has already been consumed,
+// relinquished, expired or suspended has nothing left to act on. Waiving an
+// already-EXERCISED right is the worst case — it rewrites the record of a
+// transfer that has already legally occurred.
+const NON_WAIVABLE_STATUSES = ['EXPIRED', 'EXERCISED', 'WAIVED', 'SUSPENDED'];
+
 class InvestorRightsService {
   /**
    * Create a new investor right
@@ -204,6 +212,25 @@ class InvestorRightsService {
     const right = await databaseAdapter.findById('InvestorRights', id);
     if (!right) {
       throw new Error('Investor right not found');
+    }
+
+    // Issue #973: this had NO status guard, while its sibling exerciseRight
+    // has had both of these checks since it was written. So an already-
+    // EXERCISED right could be waived afterwards, and an expired right could
+    // be waived when there was nothing left to waive.
+    //
+    // The checks live HERE rather than only in the controller because the
+    // service is the enforcement point: #941 added controller-level guards,
+    // but any other caller of waiveRight() — another service, a script, a
+    // future route — bypassed them entirely. That is exactly why #973 was
+    // re-opened after being closed alongside #941.
+    if (NON_WAIVABLE_STATUSES.includes(right.status)) {
+      throw new Error(`Right cannot be waived - current status: ${right.status}`);
+    }
+
+    // Check expiration
+    if (right.expirationDate && new Date() > new Date(right.expirationDate)) {
+      throw new Error('Right has expired and cannot be waived');
     }
 
     // Prepare audit entry
