@@ -151,7 +151,12 @@ const KNOWN_UNFIXED = {
   // reading one site at a time.
   //
   // ONE-WAY: lower a count when a site is fixed; never raise one.
-  'controllers/accountantController.js': 1,
+  //
+  // #1126 UPDATE: all 5 genuine overrides are fixed and their entries deleted
+  // (accountantController, dataRoomController, safeController,
+  // scenarioFundraiseController, vestingScheduleController). Only the
+  // admin-gated securityIssuanceController occurrence remains below — the
+  // ratchet tightened from 5 to 0 real sites, which is what it is for.
 
   // NOT a bug — recorded here rather than in ACCEPTED because that list is
   // deliberately restricted to the canonical resolver alone, and weakening
@@ -166,10 +171,6 @@ const KNOWN_UNFIXED = {
   // rewriting the ternary to use resolveTargetCompanyId, which is tidier but
   // not a security fix. Flagged so nobody "fixes" it expecting a vulnerability.
   'controllers/securityIssuanceController.js': 1,
-  'controllers/dataRoomController.js': 1,
-  'controllers/safeController.js': 1,
-  'controllers/scenarioFundraiseController.js': 1,
-  'controllers/vestingScheduleController.js': 1,
 
   // The #950 sweep itself is complete — all 30 of ITS occurrences across 24
   // files were

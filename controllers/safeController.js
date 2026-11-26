@@ -8,6 +8,7 @@ const SAFEConversion = require('../models/SAFEConversion');
 const SAFEConversionService = require('../services/safeConversionService');
 const { assertCompanyOwnership,
   PLATFORM_ROLES,
+  resolveTargetCompanyId,
 } = require('../middleware/companyScope');
 
 // Issue #1007/#1008: this file used to define its own
@@ -100,7 +101,12 @@ exports.createSAFE = async (req, res) => {
     } = req.body;
 
     const userId = req.user?._id || req.user?.userId;
-    const resolvedCompanyId = companyId || req.user?.companyId;
+    // Issue #1126: the body value won, so a SAFE could be created inside
+    // another company — a financial instrument on their cap table.
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+    if (!resolvedCompanyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
     const safe = await SAFE.create({
       companyId: resolvedCompanyId,
       investorId,

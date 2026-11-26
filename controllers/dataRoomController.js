@@ -14,10 +14,18 @@ const {
 
 exports.createDataRoom = async (req, res) => {
   try {
-    const { name, description, accessSettings, metadata, companyId, settings } = req.body;
+    const { name, description, accessSettings, metadata, settings } = req.body;
     if (!name) return res.status(400).json({ message: 'Data room name is required' });
     // Support both frontend (companyId, settings) and backend (ownerCompany, accessSettings) formats
-    const targetCompanyId = companyId || req.user?.companyId;
+    // Issue #1126: companyId came from the BODY and was consulted first, then
+    // persisted as `ownerCompany` — so a caller could create a data room owned
+    // by another company. A plant vector, not a read leak, and ownerCompany is
+    // the #970 alias that left 19 real spacetime-industries rooms exposed, so a
+    // planted room inherits that company's member access rules.
+    const targetCompanyId = resolveTargetCompanyId(req);
+    if (!targetCompanyId) {
+      return res.status(403).json({ message: 'Access denied: no company scope' });
+    }
     const roomAccessSettings = accessSettings || {
       downloadEnabled: settings?.allowDownload !== false,
       watermarkEnabled: settings?.watermarkDocuments || false,

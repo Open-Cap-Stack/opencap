@@ -16,6 +16,7 @@
 
 const { v4: uuidv4 } = require('uuid');
 const DilutionCalculatorService = require('../services/dilutionCalculationService');
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const SAFEDilutionService = require('../services/safeDilutionService');
 
 const VALID_INSTRUMENTS = ['priced', 'safe', 'note'];
@@ -58,7 +59,9 @@ exports.fundraise = async (req, res) => {
 
     if (instrument === 'priced') {
       calculationResult = await DilutionCalculatorService.calculateFundingRound({
-        companyId: companyId || req.user?.companyId,
+        // Issue #1126: the body value won, so dilution could be computed
+        // against another company's cap table.
+        companyId: resolveTargetCompanyId(req),
         preMoney,
         newInvestment: raiseAmount,
         existingShares: effectiveExistingShares,

@@ -10,7 +10,11 @@ const Valuation409A = require('../models/Valuation409A');
 const User = require('../models/User');
 const emailService = require('../services/emailService');
 const stripeService = require('../services/stripeService');
-const { assertCompanyOwnership, isPlatformRole } = require('../middleware/companyScope');
+const {
+  assertCompanyOwnership,
+  isPlatformRole,
+  resolveTargetCompanyId,
+} = require('../middleware/companyScope');
 
 // ─── Queue ────────────────────────────────────────────────────────────────────
 
@@ -532,14 +536,16 @@ exports.getTransferHistory = async (req, res) => {
 
 exports.adminCreateQueueItem = async (req, res) => {
   try {
-    const { valuationId, companyId, priority } = req.body;
+    const { valuationId, priority } = req.body;
     if (!valuationId) {
       return res.status(400).json({ success: false, error: 'valuationId is required' });
     }
 
     const item = await AccountantQueue.create({
       valuationId,
-      companyId: companyId || req.user.companyId,
+      // Issue #1126: the body value won, so a queue item could be filed
+      // against another company's valuation.
+      companyId: resolveTargetCompanyId(req),
       priority: priority || 'normal',
       status: 'unassigned',
       createdBy: req.user.userId

@@ -9,6 +9,7 @@
  * - Timeline and visualization data
  */
 const databaseAdapter = require('../services/databaseAdapter');
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const VestingCalculatorService = require('../services/vestingCalculatorService');
 const { v4: uuidv4 } = require('uuid');
 
@@ -43,10 +44,12 @@ exports.createVestingSchedule = async (req, res) => {
  */
 exports.getVestingSchedules = async (req, res) => {
   try {
-    const { stakeholderId, equityPlanId, companyId, status } = req.query;
+    const { stakeholderId, equityPlanId, status } = req.query;
     const query = {};
 
-    const effectiveCompanyId = companyId || req.user?.companyId;
+    // Issue #1126: the query param won, so a caller could list another
+    // company's vesting schedules by naming it.
+    const effectiveCompanyId = resolveTargetCompanyId(req);
     if (effectiveCompanyId) query.companyId = effectiveCompanyId;
     if (stakeholderId) query.stakeholderId = stakeholderId;
     if (equityPlanId) query.equityPlanId = equityPlanId;
