@@ -9,17 +9,33 @@ const mongoose = require('mongoose');
 const bcrypt = require('bcrypt');
 require('dotenv').config();
 
-// Generate secure passwords if not provided via environment
-const crypto = require('crypto');
-const generateSecurePassword = () => {
-  const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*';
-  let password = '';
-  const bytes = crypto.randomBytes(16);
-  for (let i = 0; i < 16; i++) {
-    password += charset[bytes[i] % charset.length];
-  }
-  return password;
-};
+// Generate secure passwords if not provided via environment.
+//
+// Issue #1035: this file previously defined its own generator, a byte-for-byte
+// equivalent of a copy inlined in
+// tests/security/no-hardcoded-credentials.test.js. That duplication is why a
+// test ostensibly checking password complexity never caught the two weaknesses
+// in the generator that actually issues credentials here:
+//
+//   1. NO CLASS GUARANTEE. Every character was drawn independently from the
+//      mixed alphabet, so a digit-free (or uppercase-free) password was
+//      uncommon but routine. This function is the fallback for ADMIN_PASSWORD
+//      and TEST_USER_PASSWORD below, so real 'admin' accounts could be issued
+//      passwords missing a character class. It is also what made the test
+//      flaky: it asserted a property the code did not provide, and failed
+//      whenever chance went the other way.
+//
+//   2. MODULO BIAS. `charset[bytes[i] % 70]` maps 256 byte values onto 70
+//      characters unevenly — the first 46 are each reachable from 4 byte
+//      values and the remaining 24 from 3, making the early alphabet ~33%
+//      likelier per character.
+//
+// Both are fixed in the shared utils/securePassword, which guarantees one
+// character per class, shuffles so the guaranteed characters do not sit in
+// predictable positions, and draws by rejection sampling rather than modulo.
+// Shared rather than copied: the #1352/#984 shape is a helper duplicated
+// instead of exported, so neither copy ever gets fixed.
+const { generateSecurePassword } = require('../utils/securePassword');
 
 const productionUsers = [
   {

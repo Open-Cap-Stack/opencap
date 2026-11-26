@@ -334,21 +334,37 @@ describe('Security: No Hardcoded Credentials', () => {
   });
 
   test('should enforce minimum password complexity for generated passwords', () => {
-    // Test password generation function if it exists
-    const crypto = require('crypto');
-
-    // Simulate secure password generation
-    const generateSecurePassword = (length = 16) => {
-      const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*';
-      let password = '';
-      const randomBytes = crypto.randomBytes(length);
-
-      for (let i = 0; i < length; i++) {
-        password += charset[randomBytes[i] % charset.length];
-      }
-
-      return password;
-    };
+    /**
+     * Issue #1035: this case was flaky, and for an instructive reason — it
+     * defined its OWN generator inline ("Simulate secure password
+     * generation") and then asserted a complexity property that generator did
+     * not guarantee. Every character was drawn independently from a mixed
+     * alphabet, so a digit-free password was uncommon but routine and the
+     * digit assertion failed by chance. It had appeared in BOTH the "fixed by
+     * your change" and "newly failing" columns of separate full-suite
+     * comparisons.
+     *
+     * The inline copy was also why the flake mattered beyond the noise: it
+     * was a byte-for-byte equivalent of a generator in
+     * scripts/createProductionUsers.js that issues REAL production
+     * credentials (the fallback for ADMIN_PASSWORD / TEST_USER_PASSWORD, on
+     * accounts with role 'admin'). So this test was describing a genuine
+     * weakness in a live credential path while testing a copy of it, and
+     * could never fail in a way that pointed at the real code.
+     *
+     * Now exercises the shared utils/securePassword that the production
+     * script uses, which guarantees one character per class. The assertions
+     * below are unchanged and are now true BY CONSTRUCTION rather than by
+     * luck — which is what makes them deterministic; seeding an RNG would
+     * have made a fixture deterministic and left production untouched.
+     *
+     * Deliberately NOT deleted, as #1035 warns against: the property is worth
+     * asserting, it just needed to be asserted about the real generator.
+     * Fuller coverage — the modulo bias, positional predictability, length
+     * refusals, and distribution across thousands of samples — lives in
+     * tests/security/securePasswordGenerator.test.js.
+     */
+    const { generateSecurePassword } = require('../../utils/securePassword');
 
     const password = generateSecurePassword(16);
 
