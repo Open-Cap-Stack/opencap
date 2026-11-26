@@ -393,9 +393,12 @@ class ReportLibraryService {
    * @returns {Object} Created share
    */
   static async shareReport(reportId, shareData) {
-    // Verify report exists (check both generated reports and templates)
-    const report = await databaseAdapter.findOne('GeneratedReport', { reportId }) ||
-                   await databaseAdapter.findOne('ReportTemplate', { templateId: reportId });
+    // Verify report exists (check both generated reports and templates).
+    // Issue #918: goes through findReportForScope so this resolution chain has
+    // exactly one definition — the controller authorises against the same
+    // lookup this write uses, which is what stops it authorising one table
+    // while writing against the other.
+    const report = await this.findReportForScope(reportId);
 
     if (!report) {
       throw new Error('Report not found');
@@ -435,6 +438,42 @@ class ReportLibraryService {
    */
   static async getShares(reportId) {
     return await databaseAdapter.find('ReportShare', { reportId });
+  }
+
+  /**
+   * Issue #918: resolve the REPORT behind a reportId so the controller can
+   * decide tenancy before sharing, listing or revoking.
+   *
+   * This exists as its own method rather than inline in the controller because
+   * `shareReport` already performs exactly this two-table lookup (a reportId
+   * may name a GeneratedReport OR a ReportTemplate) and the controller must
+   * make the same resolution to check ownership. Two copies of a fallback
+   * chain drift; the share path would then authorise against one table while
+   * writing against the other.
+   *
+   * Returns the row with no filtering — the tenancy DECISION belongs to the
+   * controller, which is the only place `req.user` exists.
+   *
+   * @param {string} reportId
+   * @returns {Promise<Object|null>} the GeneratedReport or ReportTemplate row
+   */
+  static async findReportForScope(reportId) {
+    return await databaseAdapter.findOne('GeneratedReport', { reportId }) ||
+           await databaseAdapter.findOne('ReportTemplate', { templateId: reportId });
+  }
+
+  /**
+   * Issue #918: fetch a share by id without mutating it, so revokeShare and
+   * validateShareAccess can be ownership-checked before they act.
+   *
+   * Both previously resolved the share only INSIDE the mutating/answering
+   * call, leaving the controller nothing to authorise against.
+   *
+   * @param {string} shareId
+   * @returns {Promise<Object|null>}
+   */
+  static async getShareById(shareId) {
+    return await databaseAdapter.findOne('ReportShare', { shareId });
   }
 
   /**
