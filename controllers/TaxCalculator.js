@@ -6,7 +6,43 @@
 
 const TaxCalculator = require('../models/TaxCalculator');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  assertCompanyOwnership,
+  stripTenancyFields,
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #1073: resolve a tax calculation and confirm it belongs to the caller's
+ * company, before reading, writing or deleting it.
+ *
+ * The three by-ID handlers had no tenancy check at all, so any
+ * super_admin/admin/founder/accountant could read, overwrite or delete another
+ * company's record by id. The route gate (`hasRole([...])`) only establishes
+ * that the caller HAS a role, never that the record is theirs.
+ *
+ * This could not be fixed as the issue described until `companyId` existed on
+ * the model — see the note in models/TaxCalculator.js. With no tenancy field,
+ * `assertCompanyOwnership` would have denied every row.
+ *
+ * Returns the record when access is allowed; otherwise the response has already
+ * been sent (404 for absent, 403 for another company's) and the caller must
+ * return immediately.
+ */
+const resolveOwnedCalculation = async (req, res) => {
+  const record = await TaxCalculator.findById(req.params.id);
+  if (!record) {
+    res.status(404).json({ message: 'Tax calculation not found' });
+    return null;
+  }
+  // assertCompanyOwnership sends its own 403, and denies a record whose tenancy
+  // cannot be established under any known field (#970) — which is exactly what
+  // legacy pre-#1146 rows look like.
+  if (!assertCompanyOwnership(req, res, record)) {
+    return null;
+  }
+  return record;
+};
 // Calculate tax and create a new tax calculation record
 exports.calculateTax = async (req, res) => {
   try {
@@ -18,7 +54,18 @@ exports.calculateTax = async (req, res) => {
 
     const CalculatedTax = SaleAmount * TaxRate;
 
+    // Issue #1146/#1073: companyId was never persisted, so every row was
+    // created company-less — which is what made the list filter match nothing
+    // and the by-ID handlers impossible to scope. Refuse rather than write
+    // another untenanted row: a record nobody can be shown to own is the thing
+    // both issues are about.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ message: 'Access denied: no company scope' });
+    }
+
     const taxData = {
+      companyId,
       calculationId,
       SaleScenario,
       ShareClassInvolved,
@@ -46,10 +93,16 @@ exports.calculateTax = async (req, res) => {
 // Get all tax calculations
 exports.getTaxCalculations = async (req, res) => {
   try {
-    const query = {};
+    // Issue #1146: this was `if (companyId) query.companyId = companyId`, whose
+    // failure direction was the unsafe one — a caller with no company scope got
+    // an UNFILTERED list of every company's tax calculations, while a
+    // legitimate user got an empty one (no row carried the field). Refuse the
+    // scopeless caller outright (#970/#1033) rather than widening the query.
     const companyId = resolveTargetCompanyId(req);
-    if (companyId) query.companyId = companyId;
-    const taxCalculations = await TaxCalculator.find(query);
+    if (!companyId) {
+      return res.status(403).json({ message: 'Access denied: no company scope' });
+    }
+    const taxCalculations = await TaxCalculator.find({ companyId });
     // Return 200 with empty array for consistent REST API behavior
     res.status(200).json({ taxCalculations: taxCalculations || [] });
   } catch (error) {
@@ -61,10 +114,8 @@ exports.getTaxCalculations = async (req, res) => {
 // Get a tax calculation by ID
 exports.getTaxCalculationById = async (req, res) => {
   try {
-    const taxCalculation = await TaxCalculator.findById(req.params.id);
-    if (!taxCalculation) {
-      return res.status(404).json({ message: 'Tax calculation not found' });
-    }
+    const taxCalculation = await resolveOwnedCalculation(req, res);
+    if (!taxCalculation) return undefined;
     res.status(200).json({ taxCalculation });
   } catch (error) {
     console.error('Error fetching tax calculation:', error);
@@ -75,6 +126,11 @@ exports.getTaxCalculationById = async (req, res) => {
 // Delete a tax calculation by ID
 exports.deleteTaxCalculation = async (req, res) => {
   try {
+    // Issue #1073: resolve and authorize BEFORE the irreversible delete. This
+    // previously deleted by raw id with no check of any kind.
+    const existing = await resolveOwnedCalculation(req, res);
+    if (!existing) return undefined;
+
     const taxCalculation = await TaxCalculator.findByIdAndDelete(req.params.id);
     if (!taxCalculation) {
       return res.status(404).json({ message: 'Tax calculation not found' });
@@ -92,14 +148,21 @@ exports.updateTaxCalculation = async (req, res) => {
     const { id } = req.params;
     const { SaleAmount, TaxRate } = req.body;
 
-    // If updating SaleAmount or TaxRate, recalculate CalculatedTax
-    if ((SaleAmount !== undefined || TaxRate !== undefined) && !req.body.CalculatedTax) {
-      // Get current calculation if needed
-      const currentCalculation = await TaxCalculator.findById(id);
-      if (!currentCalculation) {
-        return res.status(404).json({ message: 'Tax calculation not found' });
-      }
+    // Issue #1073: resolve and authorize once, up front. This handler used to
+    // fetch the record (only on the recalculation branch) with no tenancy
+    // check, then write by raw id — so a caller could overwrite another
+    // company's record, and could skip even the fetch by supplying
+    // CalculatedTax directly.
+    const currentCalculation = await resolveOwnedCalculation(req, res);
+    if (!currentCalculation) return undefined;
 
+    // Issue #1170's shape: the ownership check above answers "may this caller
+    // edit this record?" — not "may this caller change which company owns it?".
+    // Strip before anything is derived from the payload.
+    const updates = stripTenancyFields(req.body, req.user);
+
+    // If updating SaleAmount or TaxRate, recalculate CalculatedTax
+    if ((SaleAmount !== undefined || TaxRate !== undefined) && !updates.CalculatedTax) {
       // Use provided values or existing values
       const updatedSaleAmount = SaleAmount !== undefined ? SaleAmount : currentCalculation.SaleAmount;
       const updatedTaxRate = TaxRate !== undefined ? TaxRate : currentCalculation.TaxRate;
@@ -110,18 +173,17 @@ exports.updateTaxCalculation = async (req, res) => {
       }
 
       // Calculate new tax amount
-      const updatedCalculatedTax = updatedSaleAmount * updatedTaxRate;
-      req.body.CalculatedTax = updatedCalculatedTax;
+      updates.CalculatedTax = updatedSaleAmount * updatedTaxRate;
     }
 
     // Prevent calculationId from being updated (it's the unique identifier)
-    if (req.body.calculationId) {
-      delete req.body.calculationId;
+    if (updates.calculationId) {
+      delete updates.calculationId;
     }
 
     const updatedCalculation = await TaxCalculator.findByIdAndUpdate(
       id,
-      req.body,
+      updates,
       { new: true }
     );
 

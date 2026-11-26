@@ -5,9 +5,34 @@
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #1146/#1073: `companyId` added.
+ *
+ * Its absence was the root cause of BOTH open issues on this model, and they
+ * could not be fixed independently:
+ *
+ *   - #1146: `getTaxCalculations` filtered on `query.companyId` against rows
+ *     that never carried the field, so it returned NOTHING to a legitimate
+ *     user and — because the filter was guarded `if (companyId)` — EVERYTHING
+ *     to a caller with no company scope. A guard that reads as protective and
+ *     does the exact opposite.
+ *   - #1073: asked for an ownership check on the by-ID handlers, which was not
+ *     implementable as written: with no tenancy field to compare against, any
+ *     such check would have denied every row.
+ *
+ * Not declared `required`, deliberately. Rows written before this change carry
+ * no company, and `isCompanyScopeSatisfied` denies a resource whose tenancy
+ * cannot be established under any known field (#970) — so legacy rows become
+ * inaccessible to per-company roles rather than world-readable. That is the
+ * correct failure direction and needs no backfill to be SAFE; a backfill is
+ * only needed to make such rows reachable by their rightful owner again, and
+ * that is blocked on #1082 (row counts from zerodbService cannot be trusted,
+ * so "the table is empty" is not yet a conclusion anyone can draw).
+ */
 // Schema definition (for documentation)
 const schema = {
     _id: { type: 'string', required: true },
+    companyId: { type: 'string' },
     calculationId: { type: 'string', required: true, unique: true },
     SaleScenario: { type: 'object', required: true },
     ShareClassInvolved: { type: 'string', required: true },

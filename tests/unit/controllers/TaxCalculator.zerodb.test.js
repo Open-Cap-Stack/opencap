@@ -1,6 +1,20 @@
 /**
  * TaxCalculator Controller ZeroDB Migration Tests
  * Issue #20 - Batch 3 Controllers
+ *
+ * Issue #1146/#1073 fixture corrections. Every record fixture below gained a
+ * `companyId`, and the delete/update cases gained a `findById` stub.
+ *
+ * Both follow from the same root cause: tax calculation rows never carried a
+ * company at all, which is why #1146's list filter matched nothing and #1073's
+ * requested ownership check was unimplementable. These fixtures modelled that
+ * untenanted shape, so they were asserting behaviour that only made sense while
+ * the data was unscoped — the same class of correction #1087 made to
+ * documentDownloadPreview.
+ *
+ * The `findById` stubs are not padding: the by-ID handlers now resolve and
+ * authorize BEFORE writing or deleting, so a test that stubs only
+ * findByIdAndDelete is describing a delete that never checks whose record it is.
  */
 
 // Mock the TaxCalculator model (controller uses this directly, not databaseAdapter)
@@ -65,6 +79,7 @@ describe('TaxCalculator Controller - ZeroDB Migration', () => {
       await calculateTax(req, res);
 
       expect(TaxCalculator.create).toHaveBeenCalledWith({
+        companyId: 'company_123',
         ...taxData,
         CalculatedTax: 25000,
       });
@@ -140,6 +155,7 @@ describe('TaxCalculator Controller - ZeroDB Migration', () => {
     it('should return a tax calculation by ID', async () => {
       const mockCalculation = {
         _id: 'calc123',
+        companyId: 'company_123',
         calculationId: 'TAX001',
         SaleAmount: 100000,
       };
@@ -178,8 +194,12 @@ describe('TaxCalculator Controller - ZeroDB Migration', () => {
   describe('deleteTaxCalculation', () => {
     it('should delete a tax calculation successfully', async () => {
       req.params.id = 'calc123';
-      const mockDeletedCalculation = { _id: 'calc123', calculationId: 'TAX001' };
+      const mockDeletedCalculation = {
+        _id: 'calc123', companyId: 'company_123', calculationId: 'TAX001',
+      };
 
+      // Resolve-then-authorize: the handler fetches before deleting now.
+      TaxCalculator.findById.mockResolvedValue(mockDeletedCalculation);
       TaxCalculator.findByIdAndDelete.mockResolvedValue(mockDeletedCalculation);
 
       await deleteTaxCalculation(req, res);
@@ -191,6 +211,8 @@ describe('TaxCalculator Controller - ZeroDB Migration', () => {
 
     it('should return 404 when calculation not found', async () => {
       req.params.id = 'nonexistent';
+      // The 404 now comes from the resolve step, before any delete is attempted.
+      TaxCalculator.findById.mockResolvedValue(null);
       TaxCalculator.findByIdAndDelete.mockResolvedValue(null);
 
       await deleteTaxCalculation(req, res);
@@ -201,6 +223,7 @@ describe('TaxCalculator Controller - ZeroDB Migration', () => {
 
     it('should return 500 on database error', async () => {
       req.params.id = 'calc123';
+      TaxCalculator.findById.mockRejectedValue(new Error('Database error'));
       TaxCalculator.findByIdAndDelete.mockRejectedValue(new Error('Database error'));
 
       await deleteTaxCalculation(req, res);
@@ -217,6 +240,7 @@ describe('TaxCalculator Controller - ZeroDB Migration', () => {
 
       const existingCalculation = {
         _id: 'calc123',
+        companyId: 'company_123',
         calculationId: 'TAX001',
         SaleAmount: 100000,
         TaxRate: 0.25,
@@ -256,6 +280,7 @@ describe('TaxCalculator Controller - ZeroDB Migration', () => {
 
       const existingCalculation = {
         _id: 'calc123',
+        companyId: 'company_123',
         SaleAmount: 100000,
         TaxRate: 0.25,
       };
@@ -272,7 +297,11 @@ describe('TaxCalculator Controller - ZeroDB Migration', () => {
       req.params.id = 'calc123';
       req.body = { SaleScenario: 'M&A' };
 
-      // When not updating SaleAmount or TaxRate, controller goes directly to findByIdAndUpdate
+      // The handler resolves and authorizes first now, so the owned record has
+      // to exist for the write — and its failure — to be reached at all.
+      TaxCalculator.findById.mockResolvedValue({
+        _id: 'calc123', companyId: 'company_123', SaleAmount: 100000, TaxRate: 0.25,
+      });
       TaxCalculator.findByIdAndUpdate.mockRejectedValue(new Error('Database error'));
 
       await updateTaxCalculation(req, res);
