@@ -10,6 +10,10 @@ const {
   resolveTargetCompanyId,
   isCompanyScopeSatisfied,
   ADMIN_ROLES,
+  // Issue #1208: #897 answered "may this caller touch this valuation?" on every
+  // single-record handler here. updateValuation never answered the second
+  // question — "may this caller change which company OWNS it?".
+  stripTenancyFields,
 } = require('../middleware/companyScope');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
@@ -228,7 +232,30 @@ exports.getValuation = async (req, res) => {
 exports.updateValuation = async (req, res) => {
   try {
     const { valuationId } = req.params;
-    const updates = req.body;
+
+    // Issue #1208: this was `const updates = req.body` — a raw ALIAS, not even
+    // a shallow copy, so nothing stood between a client-supplied companyId and
+    // the `$set`. A caller who legitimately owns a valuation (and so passes
+    // #897's ownership gate immediately below) could MOVE it into their own
+    // company by including one field.
+    //
+    // Reassignment is worse than a read leak and self-legitimising: once
+    // companyId is rewritten, every subsequent assertValuationOwnership call
+    // agrees the attacker owns it, so there is no later refusal for anyone to
+    // notice. And the record does not merely leak — it LEAVES. The rightful
+    // owner loses the 409A their option strike prices are justified by, which
+    // for a 409A is an audit-trail problem as much as a confidentiality one.
+    //
+    // This is the #1161/#1162/#1168/#1140/#1145/#894/#1021/#1102/#1199/#1207
+    // shape, and it recurs for a consistent reason: #897's ownership check sits
+    // directly above the write, which makes the handler read as complete, so
+    // the payload never gets a second look.
+    //
+    // stripTenancyFields also makes this a COPY, which fixes a second, quieter
+    // problem: `delete updates.statusHistory` and the alias-mapping lines below
+    // were mutating req.body itself, so any later middleware or logger saw a
+    // request body the client never sent.
+    const updates = stripTenancyFields(req.body, req.user);
 
     // Try to find by valuationId field first, then by row_id / _id
     let valuation = await Valuation409A.findOne({ valuationId });

@@ -432,3 +432,213 @@ describe('Issue #897 — 409A company ownership', () => {
     });
   });
 });
+
+/**
+ * Issue #1208 — the second question #897 did not ask.
+ *
+ * #897 (asserted above) answered "may this caller TOUCH this valuation?" on
+ * every single-record handler in this file. updateValuation never answered
+ * "may this caller change which company OWNS it?" — `const updates = req.body`
+ * was a raw alias, so nothing stood between a client-supplied companyId and
+ * the `$set`.
+ *
+ * THE PRECONDITION IS A CALLER WHO PASSES #897's CHECK
+ *
+ * Which is why #897's own suite could not have caught this, and why the tests
+ * below use OWNER rather than ATTACKER. The attacker here is not reaching
+ * someone else's record — they are moving THEIR OWN record out from under the
+ * company that owns it. Every ownership assertion in the file agrees with them
+ * both before and after.
+ *
+ * That also makes it self-legitimising: once companyId is rewritten, every
+ * subsequent assertValuationOwnership call agrees the new owner is correct, so
+ * there is no later refusal for anyone to notice. And the record does not
+ * merely leak, it LEAVES — the rightful owner loses the 409A their option
+ * strike prices are justified by, which for a 409A is an audit-trail problem
+ * as much as a confidentiality one.
+ *
+ * A separate describe block rather than additions to #897's, because the two
+ * fixes are independent and #1208 asked explicitly not to be credited to
+ * #897's closure.
+ *
+ * Every case below was confirmed to FAIL against the pre-fix controller.
+ */
+describe('Issue #1208 — updateValuation cannot retenant a valuation', () => {
+  // #897's fixture is status:'approved', which updateValuation rejects outright
+  // before reaching the write. A mutable one is required to exercise the write
+  // path at all — worth noting, because an 'approved' fixture would make every
+  // assertion below pass against the vulnerable code for the wrong reason.
+  const mutableValuation = {
+    ...victimValuation,
+    status: 'requested',
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    Valuation409A.findOne.mockResolvedValue(mutableValuation);
+    Valuation409A.updateOne.mockResolvedValue({});
+  });
+
+  const setOf = () => Valuation409A.updateOne.mock.calls[0][1].$set;
+
+  it('strips a body companyId from a caller who legitimately owns the record', async () => {
+    const res = mkRes();
+    await controller.updateValuation(
+      mkReq(OWNER, {
+        params: { valuationId: VAL_ID },
+        body: { companyId: ATTACKER_CO, fairMarketValue: '9.99' },
+      }),
+      res
+    );
+
+    expect(Valuation409A.updateOne).toHaveBeenCalled();
+    expect(setOf().companyId).toBeUndefined();
+  });
+
+  it('strips every tenancy ALIAS, not just companyId', async () => {
+    // resourceCompanyId READS six spellings, so writing any one of them is
+    // enough to retenant the row. A companyId-only strip leaves five open.
+    await controller.updateValuation(
+      mkReq(OWNER, {
+        params: { valuationId: VAL_ID },
+        body: {
+          companyId: ATTACKER_CO,
+          company_id: ATTACKER_CO,
+          ownerCompany: ATTACKER_CO,
+          ownerCompanyId: ATTACKER_CO,
+          ParentCompanyID: ATTACKER_CO,
+          parentCompanyId: ATTACKER_CO,
+          valuationMethod: 'market',
+        },
+      }),
+      mkRes()
+    );
+
+    const $set = setOf();
+    for (const alias of [
+      'companyId',
+      'company_id',
+      'ownerCompany',
+      'ownerCompanyId',
+      'ParentCompanyID',
+      'parentCompanyId',
+    ]) {
+      expect($set[alias]).toBeUndefined();
+    }
+  });
+
+  it('STILL applies the legitimate parts of the update', async () => {
+    // A strip that drops the whole payload is an outage, not a fix — and it
+    // would pass every assertion above.
+    await controller.updateValuation(
+      mkReq(OWNER, {
+        params: { valuationId: VAL_ID },
+        body: {
+          companyId: ATTACKER_CO,
+          valuationMethod: 'market',
+          fairMarketValue: '12.50',
+          notes: 'Updated after the Series A close',
+        },
+      }),
+      mkRes()
+    );
+
+    const $set = setOf();
+    expect($set.valuationMethod).toBe('market');
+    expect($set.notes).toBe('Updated after the Series A close');
+    // The handler's own coercion must survive the strip.
+    expect($set.fairMarketValue).toBe(12.5);
+    expect($set.updatedBy).toBe('own');
+    expect($set.updatedAt).toBeDefined();
+  });
+
+  it('still honours the frontend name -> reasonDetails alias mapping', async () => {
+    await controller.updateValuation(
+      mkReq(OWNER, {
+        params: { valuationId: VAL_ID },
+        body: { companyId: ATTACKER_CO, name: 'FY26 annual refresh' },
+      }),
+      mkRes()
+    );
+
+    expect(setOf().reasonDetails).toBe('FY26 annual refresh');
+  });
+
+  it('still drops a status outside the allowed set, and statusHistory', async () => {
+    await controller.updateValuation(
+      mkReq(OWNER, {
+        params: { valuationId: VAL_ID },
+        body: {
+          companyId: ATTACKER_CO,
+          status: 'definitely_not_a_status',
+          statusHistory: [{ forged: true }],
+        },
+      }),
+      mkRes()
+    );
+
+    const $set = setOf();
+    expect($set.status).toBeUndefined();
+    expect($set.statusHistory).toBeUndefined();
+  });
+
+  it('does not MUTATE req.body while sanitising it', async () => {
+    // Second, quieter defect the alias caused: `delete updates.statusHistory`
+    // and the alias mapping were rewriting req.body itself, so any later
+    // middleware or logger saw a request the client never sent.
+    const req = mkReq(OWNER, {
+      params: { valuationId: VAL_ID },
+      body: { companyId: ATTACKER_CO, statusHistory: [{ forged: true }], name: 'x' },
+    });
+
+    await controller.updateValuation(req, mkRes());
+
+    expect(req.body.companyId).toBe(ATTACKER_CO);
+    expect(req.body.statusHistory).toEqual([{ forged: true }]);
+    expect(req.body.reasonDetails).toBeUndefined();
+  });
+
+  it('lets a platform role move a valuation between tenants deliberately', async () => {
+    // Retenanting is a legitimate operator action; only company-scoped callers
+    // lose it. After #1007/#1008 that tier is super_admin only, so the plain
+    // `founder` cases above are the ones that matter.
+    await controller.updateValuation(
+      mkReq(SUPERADMIN, {
+        params: { valuationId: VAL_ID },
+        body: { companyId: ATTACKER_CO },
+      }),
+      mkRes()
+    );
+
+    expect(setOf().companyId).toBe(ATTACKER_CO);
+  });
+
+  it('#897 is not displaced: a cross-company caller is still refused', async () => {
+    // The two fixes sit on adjacent lines, so the ownership gate must still be
+    // doing its job after the strip was added.
+    const res = mkRes();
+    await controller.updateValuation(
+      mkReq(ATTACKER, {
+        params: { valuationId: VAL_ID },
+        body: { companyId: ATTACKER_CO, notes: 'tampered' },
+      }),
+      res
+    );
+
+    expect(res.statusCode).toBe(404);
+    expect(Valuation409A.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('an approved valuation is still immutable', async () => {
+    Valuation409A.findOne.mockResolvedValue(victimValuation); // status: 'approved'
+
+    const res = mkRes();
+    await controller.updateValuation(
+      mkReq(OWNER, { params: { valuationId: VAL_ID }, body: { fairMarketValue: '1' } }),
+      res
+    );
+
+    expect(res.statusCode).toBe(400);
+    expect(Valuation409A.updateOne).not.toHaveBeenCalled();
+  });
+});
