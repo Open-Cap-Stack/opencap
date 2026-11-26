@@ -20,6 +20,12 @@ describe('ActivityController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
+    // Issue #893: these routes sit behind authenticateToken, so req.user is
+    // always present in production. Omitting it stopped reflecting reality once
+    // the company scope became auth-derived — an absent user now correctly
+    // matches nothing rather than every tenant's rows. An admin is used so the
+    // companyId query param (the behaviour issue #124 specified) still applies.
+    req.user = { userId: 'admin-1', role: 'super_admin', companyId: 'COMP-001' };
     res = httpMocks.createResponse();
   });
 
@@ -72,7 +78,7 @@ describe('ActivityController', () => {
       await activityController.getActivities(req, res);
 
       expect(res.statusCode).toBe(200);
-      expect(databaseAdapter.find).toHaveBeenCalledWith('Activity', {}, expect.any(Object));
+      expect(databaseAdapter.find).toHaveBeenCalledWith('Activity', expect.objectContaining({ companyId: 'COMP-001' }), expect.any(Object));
     });
 
     it('should support pagination', async () => {
@@ -85,7 +91,8 @@ describe('ActivityController', () => {
 
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'Activity',
-        {},
+        // Issue #893: the read is now always company-scoped, never an empty filter.
+        expect.objectContaining({ companyId: 'COMP-001' }),
         expect.objectContaining({ skip: 10, limit: 10 })
       );
     });

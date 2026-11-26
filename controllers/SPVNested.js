@@ -217,7 +217,23 @@ exports.getSPVReport = async (req, res) => {
     }
 
     const assets = await SPVAsset.find({ spvId: spv._id });
-    const investments = await SPVInvestment.find({ spvId: spv._id });
+    const allInvestments = await SPVInvestment.find({ spvId: spv._id });
+
+    // Issue #891: #889 scoped getSPVInvestments but left this sibling handler —
+    // behind the identical route gate, reachable by the same `investor` role —
+    // untouched. So an LP could still read every co-investor's investorName,
+    // amount and equityPercentage via the `detailed` report, and in the `tax`
+    // report their proportional dollar gain as well.
+    //
+    // Same rule as /investments: an investor sees only their own rows;
+    // company-side roles keep the full list, which they legitimately need for
+    // cap-table and tax reporting. (liquidateSPV deliberately keeps the
+    // unfiltered list — its route excludes `investor`, and distributions must
+    // be computed across every LP to be correct.)
+    const isInvestor = req.user?.role === 'investor';
+    const investments = isInvestor
+      ? (allInvestments || []).filter((inv) => investmentBelongsToCaller(inv, req))
+      : (allInvestments || []);
 
     const baseReport = {
       reportType: type,
@@ -232,6 +248,12 @@ exports.getSPVReport = async (req, res) => {
     const nav = assets.reduce((sum, asset) => sum + (asset.currentValue || 0), 0);
     const totalInvestment = assets.reduce((sum, asset) => sum + (asset.acquisitionCost || 0), 0);
     const totalInvested = investments.reduce((sum, inv) => sum + inv.investmentAmount, 0);
+
+    // For an investor the summary below is derived from their own rows only, so
+    // it describes their position rather than the SPV's. Flag the narrowing so
+    // a client cannot misread totalInvestors/totalInvested as deal-wide — those
+    // deal-wide figures are themselves something an LP should not infer.
+    if (isInvestor) baseReport.scopedToCaller = true;
 
     if (type === 'summary') {
       return res.status(200).json({

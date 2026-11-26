@@ -1,0 +1,369 @@
+/**
+ * Issues #891 and #893 — two incomplete fixes from this session, completed.
+ *
+ * Both are the same mistake on my part: I fixed the handlers a filing's
+ * acceptance criteria named, and missed a sibling behind the identical gate
+ * that the filing described only in passing.
+ *
+ *   #893  controllers/activityController.js::buildActivityFilter was the THIRD
+ *         sibling of the falsy-companyId-fallback family. #875 fixed
+ *         kycController::getAuditLog and Notification::buildNotificationFilter
+ *         and left this one byte-for-byte unchanged.
+ *
+ *   #891  controllers/SPVNested.js::getSPVReport sits behind the same route
+ *         gate as getSPVInvestments and is reachable by the same `investor`
+ *         role. #889 scoped /investments only, so the `detailed` report still
+ *         returned every co-investor's name/amount/equity and the `tax` report
+ *         additionally returned each one's proportional dollar gain.
+ */
+
+process.env.SKIP_DB_SETUP = 'true';
+
+jest.mock('../../services/databaseAdapter', () => ({
+  find: jest.fn(),
+  findById: jest.fn(),
+  count: jest.fn(),
+  create: jest.fn(),
+  findOne: jest.fn()
+}));
+
+jest.mock('../../models/SPV', () => ({
+  findById: jest.fn(),
+  findOne: jest.fn(),
+  findByIdAndUpdate: jest.fn(),
+  findOneAndUpdate: jest.fn()
+}));
+jest.mock('../../models/SPVAssetModel', () => ({ find: jest.fn(), updateMany: jest.fn() }));
+jest.mock('../../models/SPVInvestment', () => ({ find: jest.fn() }));
+
+const httpMocks = require('node-mocks-http');
+const activityController = require('../../controllers/activityController');
+const spvNested = require('../../controllers/SPVNested');
+const databaseAdapter = require('../../services/databaseAdapter');
+const SPV = require('../../models/SPV');
+const SPVAsset = require('../../models/SPVAssetModel');
+const SPVInvestment = require('../../models/SPVInvestment');
+
+const CO_A = 'ainative-studio-team';
+const CO_B = 'ainative-studio'; // a real, different company — also a prefix of CO_A
+
+// ───────────────────────────────────────────────────────────────── #893
+describe('Issue #893 — activity feed company scoping', () => {
+  const act = (companyId, extra = {}) => ({
+    activityId: `a-${companyId}`, companyId, activityType: 'created', ...extra
+  });
+
+  const call = async ({ user, query = {} }) => {
+    const req = httpMocks.createRequest({ query });
+    req.user = user;
+    const res = httpMocks.createResponse();
+    await activityController.getActivities(req, res);
+    return { res, body: res._getData() ? JSON.parse(res._getData()) : null };
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    databaseAdapter.find.mockResolvedValue([act(CO_A)]);
+    databaseAdapter.count.mockResolvedValue(1);
+  });
+
+  it('returns nothing to a caller with no company scope', async () => {
+    databaseAdapter.find.mockResolvedValue([]);
+    databaseAdapter.count.mockResolvedValue(0);
+
+    const { res, body } = await call({ user: { userId: 'u1', role: 'founder', companyId: null } });
+
+    expect(res.statusCode).toBe(200);
+    expect(body.activities).toEqual([]);
+    // Never an unconstrained filter — that was the bug.
+    const used = databaseAdapter.find.mock.calls[0][1];
+    expect(Object.keys(used)).toContain('companyId');
+    expect(used.companyId).toBeTruthy();
+  });
+
+  it.each([undefined, ''])('returns nothing when companyId is %p', async (companyId) => {
+    databaseAdapter.find.mockResolvedValue([]);
+    databaseAdapter.count.mockResolvedValue(0);
+
+    await call({ user: { userId: 'u1', role: 'founder', companyId } });
+
+    const used = databaseAdapter.find.mock.calls[0][1];
+    expect(used.companyId).toBeTruthy();
+  });
+
+  it('scopes to the caller company', async () => {
+    await call({ user: { userId: 'u1', role: 'founder', companyId: CO_A } });
+
+    expect(databaseAdapter.find).toHaveBeenCalledWith(
+      'Activity', expect.objectContaining({ companyId: CO_A }), expect.anything()
+    );
+  });
+
+  it('ignores a companyId query override from a non-admin', async () => {
+    await call({ user: { userId: 'u1', role: 'founder', companyId: CO_B }, query: { companyId: CO_A } });
+
+    expect(databaseAdapter.find).toHaveBeenCalledWith(
+      'Activity', expect.objectContaining({ companyId: CO_B }), expect.anything()
+    );
+  });
+
+  it('honours a companyId query param for an admin', async () => {
+    await call({ user: { userId: 'a1', role: 'super_admin', companyId: CO_B }, query: { companyId: CO_A } });
+
+    expect(databaseAdapter.find).toHaveBeenCalledWith(
+      'Activity', expect.objectContaining({ companyId: CO_A }), expect.anything()
+    );
+  });
+
+  it('lets an admin with no company read platform-wide', async () => {
+    await call({ user: { userId: 'a1', role: 'admin', companyId: null } });
+
+    const used = databaseAdapter.find.mock.calls[0][1];
+    expect(used.companyId).toBeUndefined();
+  });
+
+  // ZeroDB substring-matches string fields; "ainative-studio" is a prefix of
+  // "ainative-studio-team", so the filter alone is not a guarantee.
+  it('post-filters a prefix companyId match', async () => {
+    databaseAdapter.find.mockResolvedValue([act(CO_B), act(CO_A)]);
+    databaseAdapter.count.mockResolvedValue(2);
+
+    const { body } = await call({ user: { userId: 'u1', role: 'founder', companyId: CO_B } });
+
+    expect(body.activities).toHaveLength(1);
+    expect(body.activities[0].companyId).toBe(CO_B);
+  });
+
+  it('keeps rows that carry no companyId at all (legacy/global)', async () => {
+    databaseAdapter.find.mockResolvedValue([{ activityId: 'legacy', activityType: 'created' }]);
+    databaseAdapter.count.mockResolvedValue(1);
+
+    const { body } = await call({ user: { userId: 'u1', role: 'founder', companyId: CO_A } });
+
+    expect(body.activities).toHaveLength(1);
+  });
+
+  it('keeps hasMore consistent after post-filtering', async () => {
+    databaseAdapter.find.mockResolvedValue([act(CO_B), act(CO_A)]);
+    databaseAdapter.count.mockResolvedValue(2);
+
+    const { body } = await call({ user: { userId: 'u1', role: 'founder', companyId: CO_B } });
+
+    expect(body.activities).toHaveLength(1);
+    expect(body.hasMore).toBe(true); // 1 shown of 2 counted
+  });
+
+  // getActivityById had no ownership check at all — any caller who knew or
+  // guessed an id received the record regardless of which company owned it.
+  describe('getActivityById', () => {
+    const byId = async (user) => {
+      const req = httpMocks.createRequest({ params: { id: 'a-1' } });
+      req.user = user;
+      const res = httpMocks.createResponse();
+      await activityController.getActivityById(req, res);
+      // This handler uses res.send(), so _getData() may already be an object.
+      const raw = res._getData();
+      const body = typeof raw === 'string' ? (raw ? JSON.parse(raw) : null) : (raw || null);
+      return { res, body };
+    };
+
+    beforeEach(() => {
+      databaseAdapter.findById.mockResolvedValue(act(CO_A));
+    });
+
+    it('does not serve another company\'s activity', async () => {
+      const { res } = await byId({ userId: 'u1', role: 'founder', companyId: CO_B });
+
+      // 404 not 403, so ids at other companies cannot be probed.
+      expect(res.statusCode).toBe(404);
+    });
+
+    it('does not serve it to a caller with no company', async () => {
+      const { res } = await byId({ userId: 'u1', role: 'founder', companyId: null });
+      expect(res.statusCode).toBe(404);
+    });
+
+    it('serves it to the owning company', async () => {
+      const { res, body } = await byId({ userId: 'u1', role: 'founder', companyId: CO_A });
+      expect(res.statusCode).toBe(200);
+      expect(body.companyId).toBe(CO_A);
+    });
+
+    it.each(['admin', 'super_admin'])('serves it to "%s" platform-wide', async (role) => {
+      const { res } = await byId({ userId: 'a1', role, companyId: CO_B });
+      expect(res.statusCode).toBe(200);
+    });
+
+    it('serves a record that carries no companyId', async () => {
+      databaseAdapter.findById.mockResolvedValue({ activityId: 'legacy' });
+      const { res } = await byId({ userId: 'u1', role: 'founder', companyId: CO_A });
+      expect(res.statusCode).toBe(200);
+    });
+
+    it('still 404s a genuinely missing activity', async () => {
+      databaseAdapter.findById.mockResolvedValue(null);
+      const { res } = await byId({ userId: 'u1', role: 'founder', companyId: CO_A });
+      expect(res.statusCode).toBe(404);
+    });
+  });
+});
+
+// ───────────────────────────────────────────────────────────────── #891
+describe('Issue #891 — SPV report must not leak co-investors', () => {
+  const SPV_ID = '507f1f77bcf86cd799439011';
+  const spv = { _id: SPV_ID, SPVID: 'SPV001', Name: 'Test SPV', Status: 'raising', ComplianceStatus: 'Compliant' };
+
+  const ALICE = {
+    _id: 'i-alice', investorId: 'alice-1', investorName: 'Alice Anderson', email: 'alice@example.com',
+    investmentAmount: 25000, equityPercentage: 2.5, investmentDate: '2026-01-01'
+  };
+  // Bob's amount is deliberately a value that appears NOWHERE in the SPV's own
+  // asset figures, so the no-leak assertion below cannot pass or fail by
+  // coincidence with legitimate SPV-level data (acquisitionCost/currentValue).
+  const BOB = {
+    _id: 'i-bob', investorId: 'bob-2', investorName: 'Bob Brown', email: 'bob@example.com',
+    investmentAmount: 987654, equityPercentage: 60, investmentDate: '2026-01-02'
+  };
+  const CAROL = {
+    _id: 'i-carol', investorId: 'carol-3', investorName: 'Carol Chen', email: 'carol@example.com',
+    investmentAmount: 400000, equityPercentage: 37.5, investmentDate: '2026-01-03'
+  };
+
+  const call = async (type, { user, lpRecord } = {}) => {
+    const req = httpMocks.createRequest({ params: { id: SPV_ID, type } });
+    req.user = user;
+    if (lpRecord) req.lpRecord = lpRecord;
+    const res = httpMocks.createResponse();
+    await spvNested.getSPVReport(req, res);
+    return { res, body: res._getData() ? JSON.parse(res._getData()) : null };
+  };
+
+  const asAlice = {
+    user: { userId: 'alice-1', role: 'investor', email: 'alice@example.com' },
+    lpRecord: { _id: 'lp-alice', email: 'alice@example.com' }
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    SPV.findById.mockResolvedValue(spv);
+    SPV.findOne.mockResolvedValue(spv);
+    SPVAsset.find.mockResolvedValue([
+      { _id: 'as-1', name: 'Asset 1', type: 'equity', acquisitionCost: 1000000, currentValue: 1500000, status: 'active' }
+    ]);
+    SPVInvestment.find.mockResolvedValue([ALICE, BOB, CAROL]);
+  });
+
+  describe('detailed report', () => {
+    it('shows an LP only their own investment row', async () => {
+      const { res, body } = await call('detailed', asAlice);
+
+      expect(res.statusCode).toBe(200);
+      expect(body.investments).toHaveLength(1);
+      expect(body.investments[0].investorName).toBe('Alice Anderson');
+    });
+
+    it('leaks no co-investor name, amount or equity anywhere in the payload', async () => {
+      const { body } = await call('detailed', asAlice);
+      const s = JSON.stringify(body);
+
+      for (const leaked of ['Bob Brown', 'Carol Chen', '987654', '400000']) {
+        expect(s).not.toContain(leaked);
+      }
+    });
+
+    it('derives the summary from the caller rows and flags the narrowing', async () => {
+      const { body } = await call('detailed', asAlice);
+
+      expect(body.summary.totalInvestors).toBe(1);
+      expect(body.summary.totalInvested).toBe(25000);
+      expect(body.scopedToCaller).toBe(true);
+    });
+
+    it.each(['super_admin', 'admin', 'founder', 'manager', 'service_provider'])(
+      '"%s" still sees every investment',
+      async (role) => {
+        const { body } = await call('detailed', { user: { userId: 'u1', role, companyId: 'C1' } });
+
+        expect(body.investments).toHaveLength(3);
+        expect(body.summary.totalInvestors).toBe(3);
+        expect(body.scopedToCaller).toBeUndefined();
+      }
+    );
+  });
+
+  describe('tax report', () => {
+    it('shows an LP only their own distribution', async () => {
+      const { res, body } = await call('tax', asAlice);
+
+      expect(res.statusCode).toBe(200);
+      expect(body.investorDistributions).toHaveLength(1);
+      expect(body.investorDistributions[0].investorName).toBe('Alice Anderson');
+    });
+
+    it('does not disclose another LP\'s proportional gain', async () => {
+      const { body } = await call('tax', asAlice);
+      const s = JSON.stringify(body);
+
+      expect(s).not.toContain('Bob Brown');
+      expect(s).not.toContain('Carol Chen');
+      expect(s).not.toContain('bob-2');
+      expect(s).not.toContain('carol-3');
+    });
+
+    it('still gives company-side roles every distribution', async () => {
+      const { body } = await call('tax', { user: { userId: 'u1', role: 'founder', companyId: 'C1' } });
+
+      expect(body.investorDistributions).toHaveLength(3);
+    });
+  });
+
+  describe('summary report', () => {
+    it('narrows the investor totals for an LP', async () => {
+      const { body } = await call('summary', asAlice);
+
+      expect(body.summary.totalInvestors).toBe(1);
+      expect(body.summary.totalInvested).toBe(25000);
+      expect(body.scopedToCaller).toBe(true);
+    });
+
+    it('keeps SPV-level asset metrics, which are not per-LP data', async () => {
+      const { body } = await call('summary', asAlice);
+
+      // NAV and acquisition cost describe the SPV's assets, not other LPs.
+      expect(body.summary.nav).toBe(1500000);
+      expect(body.summary.totalInvestment).toBe(1000000);
+      expect(body.summary.assetCount).toBe(1);
+    });
+
+    it('gives company-side roles the deal-wide totals', async () => {
+      const { body } = await call('summary', { user: { userId: 'u1', role: 'admin', companyId: 'C1' } });
+
+      expect(body.summary.totalInvestors).toBe(3);
+      expect(body.summary.totalInvested).toBe(1412654);
+    });
+  });
+
+  describe('unchanged behaviour', () => {
+    it('rejects an invalid report type', async () => {
+      const { res } = await call('bogus', asAlice);
+      expect(res.statusCode).toBe(400);
+    });
+
+    it('404s an unknown SPV', async () => {
+      SPV.findById.mockResolvedValue(null);
+      SPV.findOne.mockResolvedValue(null);
+      const { res } = await call('detailed', asAlice);
+      expect(res.statusCode).toBe(404);
+    });
+
+    it('returns an empty list rather than everyone when the LP matches nothing', async () => {
+      const { body } = await call('detailed', {
+        user: { userId: 'stranger', role: 'investor', email: 'stranger@example.com' },
+        lpRecord: { _id: 'lp-x', email: 'stranger@example.com' }
+      });
+
+      expect(body.investments).toEqual([]);
+      expect(body.summary.totalInvested).toBe(0);
+    });
+  });
+});

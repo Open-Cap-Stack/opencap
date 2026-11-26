@@ -28,6 +28,12 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+    // Issue #893: these routes sit behind authenticateToken, so req.user is
+    // always present in production. Omitting it stopped reflecting reality once
+    // the company scope became auth-derived — an absent user now correctly
+    // matches nothing rather than every tenant's rows. An admin is used so the
+    // companyId query param (the behaviour issue #124 specified) still applies.
+    req.user = { userId: 'admin-1', role: 'super_admin', companyId: 'COMP-001' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
   });

@@ -11,19 +11,39 @@
 
 const databaseAdapter = require('../services/databaseAdapter');
 
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
 /**
  * Build query filter from request query parameters
+ *
+ * Issue #893: the third sibling of the falsy-companyId-fallback bug. #875 fixed
+ * kycController's getAuditLog and Notification's buildNotificationFilter but
+ * left this one byte-for-byte unchanged — that fix followed the issue's named
+ * acceptance criteria rather than the whole family the issue described, so the
+ * file it mentioned only in passing was missed.
+ *
+ * A falsy companyId used to mean "apply no company filter", so a caller with no
+ * company produced an unconstrained {} filter and received every tenant's
+ * activity feed. It now means "match nothing". The companyId query param is
+ * also no longer honoured for non-admins — otherwise any caller could read
+ * another tenant's activities simply by passing its id.
+ *
  * @param {Object} query - Request query parameters
+ * @param {Object} user - Authenticated user
  * @returns {Object} MongoDB-style query filter
  */
 const buildActivityFilter = (query, user) => {
   const filter = {};
 
-  // Scope by companyId: prefer explicit query param, fall back to the
-  // authenticated user's companyId so users only see their own data.
-  const companyId = query.companyId || user?.companyId;
+  const isAdmin = ADMIN_ROLES.has((user?.role || '').toLowerCase());
+  const companyId = isAdmin ? (query.companyId || user?.companyId) : user?.companyId;
+
   if (companyId) {
     filter.companyId = companyId;
+  } else if (!isAdmin) {
+    // No resolvable company and not an admin. Return a filter that cannot
+    // match any row rather than an empty one that matches every row.
+    filter.companyId = '__no_company_scope__';
   }
 
   // Filter by activity type
@@ -94,7 +114,7 @@ exports.getActivities = async (req, res) => {
       skip = (page - 1) * limit;
     }
 
-    const [activities, total] = await Promise.all([
+    const [rawActivities, rawTotal] = await Promise.all([
       databaseAdapter.find('Activity', filter, {
         limit,
         skip,
@@ -102,6 +122,25 @@ exports.getActivities = async (req, res) => {
       }),
       databaseAdapter.count('Activity', filter)
     ]);
+
+    // Issue #893: ZeroDB substring-matches string fields and the read path does
+    // not post-filter for exact equality, so a companyId that is a prefix of
+    // another tenant's id ("ainative-studio" vs "ainative-studio-team") matched
+    // that tenant's rows too. A row carrying no companyId belongs to no tenant
+    // and is kept, matching assertCompanyOwnership's rule of rejecting only on
+    // a positive mismatch. Same guard as Notification.js (#875).
+    const activities = Array.isArray(rawActivities)
+      ? rawActivities.filter(
+        (a) => !filter.companyId || !a?.companyId || a.companyId === filter.companyId
+      )
+      : rawActivities;
+
+    // Keep the count consistent with the rows actually returned. The adapter's
+    // count was fixed in #875, but a post-filtered page can still be smaller
+    // than the server-side count, which would leave hasMore wrong.
+    const total = Number.isFinite(rawTotal) && rawTotal >= activities.length
+      ? rawTotal
+      : skip + activities.length;
 
     const hasMore = skip + activities.length < total;
 
@@ -120,12 +159,25 @@ exports.getActivityById = async (req, res) => {
   try {
     const activity = await databaseAdapter.findById('Activity', req.params.id);
     if (!activity) {
-      res.status(404).send({ message: 'Activity not found' });
-    } else {
-      res.send(activity);
+      return res.status(404).send({ message: 'Activity not found' });
     }
+
+    // Issue #893: this single-record read had no ownership check at all — any
+    // caller who knew or guessed an activity id received it, regardless of
+    // which company it belonged to. Same shape as #847/#876.
+    //
+    // 404 rather than 403, so the endpoint cannot be used to probe which
+    // activity ids exist at other companies. A record with no companyId belongs
+    // to no tenant and is allowed through, matching assertCompanyOwnership's
+    // rule of rejecting only on a positive mismatch.
+    const isAdmin = ADMIN_ROLES.has((req.user?.role || '').toLowerCase());
+    if (!isAdmin && activity.companyId && activity.companyId !== req.user?.companyId) {
+      return res.status(404).send({ message: 'Activity not found' });
+    }
+
+    return res.send(activity);
   } catch (error) {
-    res.status(500).json({ error: 'Error fetching activity' });
+    return res.status(500).json({ error: 'Error fetching activity' });
   }
 };
 
