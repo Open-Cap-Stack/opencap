@@ -19,6 +19,7 @@ const TriggerEngineService = require('../services/triggerEngineService');
 // everything (the #834 falsy-fallback shape).
 const { resolveTargetCompanyId,
   PLATFORM_ROLES,
+  isCompanyScopeSatisfied,
 } = require('../middleware/companyScope');
 // Issue #1007/#1008: this file used to define its own
 // `SCOPE_ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
@@ -28,6 +29,54 @@ const { resolveTargetCompanyId,
 const SCOPE_ADMIN_ROLES = PLATFORM_ROLES;
 const isScopeAdmin = (req) =>
   SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Issue #1102: resolve a trigger by id and confirm the caller's company owns it.
+ *
+ * NINE handlers in this file fetched or mutated by `req.params.id` with no
+ * company check — while the list and create paths in this same file were
+ * correctly hardened by #988/#989/#1030. That is the third file today with
+ * exactly that asymmetry (#1021, #1015, #1022), and it is dangerous precisely
+ * because the file carries recent security commits and correct
+ * resolveTargetCompanyId calls: it reviews as done.
+ *
+ * The send side is the serious half. fireManualTrigger and testTrigger cause a
+ * message to be DISPATCHED, so cross-tenant reach here is the ability to
+ * transmit under another tenant's name — the same shape as #1022's
+ * sendBulkMessage — while activateTrigger/deactivateTrigger are the withholding
+ * direction: silencing another company's automation without their knowledge.
+ *
+ * Four handlers were worse than unguarded: updateTrigger, deleteTrigger,
+ * activateTrigger and deactivateTrigger MUTATED FIRST and then inspected the
+ * return value for existence. That could never express ownership — by the time
+ * there was anything to check, the write had happened — and the check itself was
+ * dead code, because databaseAdapter's findByIdAndUpdate/Delete return the raw
+ * ZeroDB result (a count object), which is always truthy. So a delete of a
+ * nonexistent id reported success. Same trap as #940/#975/#1022; note
+ * models/Task's equivalent DOES return the document, so the two layers differ
+ * and each needs checking rather than inferring one from the other.
+ *
+ * Answers 404 rather than 403 for a foreign trigger, identical to the not-found
+ * these handlers already return, so trigger ids cannot be enumerated.
+ */
+const resolveOwnedTrigger = async (req, res) => {
+  const trigger = await databaseAdapter.findById('MessageTrigger', req.params.id);
+
+  if (!trigger) {
+    res.status(404).json({ message: 'Trigger not found' });
+    return null;
+  }
+
+  // One shared decision (#984): reads the #970 tenancy aliases, denies when
+  // tenancy is indeterminable, and already reflects #1007's narrowing of
+  // `admin` with no local role list here to go stale.
+  if (!isCompanyScopeSatisfied(trigger, req.user)) {
+    res.status(404).json({ message: 'Trigger not found' });
+    return null;
+  }
+
+  return trigger;
+};
 
 // Initialize trigger engine
 const triggerEngine = new TriggerEngineService();
@@ -250,11 +299,8 @@ exports.getTriggers = async (req, res) => {
  */
 exports.getTriggerById = async (req, res) => {
   try {
-    const trigger = await databaseAdapter.findById('MessageTrigger', req.params.id);
-
-    if (!trigger) {
-      return res.status(404).json({ message: 'Trigger not found' });
-    }
+    const trigger = await resolveOwnedTrigger(req, res);
+    if (!trigger) return undefined;
 
     res.status(200).json({ trigger });
 
@@ -272,10 +318,19 @@ exports.getTriggerById = async (req, res) => {
  */
 exports.updateTrigger = async (req, res) => {
   try {
-    // Prevent updating triggerId
+    // Issue #1102: `companyId` was NOT stripped, so this was a tenancy
+    // reassignment primitive as well as an unguarded edit — the same shape as
+    // #1021's updateTask. The global gate blocks a body naming the VICTIM's
+    // company (the one request an attacker has no reason to send) but ALLOWS
+    // one naming the attacker's own, since that matches the caller. So the
+    // theft direction was the one left open. Stripped rather than validated:
+    // this endpoint has no legitimate reason to move a trigger between
+    // companies, and a field that cannot be set cannot be set wrongly.
     const updateData = { ...req.body };
     delete updateData.triggerId;
     delete updateData._id;
+    delete updateData.row_id;
+    delete updateData.companyId;
 
     // Validate eventType if provided
     if (updateData.eventType && !VALID_EVENT_TYPES.includes(updateData.eventType)) {
@@ -291,16 +346,17 @@ exports.updateTrigger = async (req, res) => {
       });
     }
 
+    // Validation above runs FIRST, so a malformed eventType/triggerType still
+    // answers 400 rather than having the scope check turn it into a 404.
+    const existing = await resolveOwnedTrigger(req, res);
+    if (!existing) return undefined;
+
     const updatedTrigger = await databaseAdapter.findByIdAndUpdate(
       'MessageTrigger',
       req.params.id,
       updateData,
       { new: true }
     );
-
-    if (!updatedTrigger) {
-      return res.status(404).json({ message: 'Trigger not found' });
-    }
 
     res.status(200).json({ trigger: updatedTrigger });
 
@@ -318,14 +374,14 @@ exports.updateTrigger = async (req, res) => {
  */
 exports.deleteTrigger = async (req, res) => {
   try {
-    const deletedTrigger = await databaseAdapter.findByIdAndDelete(
-      'MessageTrigger',
-      req.params.id
-    );
+    // Authorize before destroying. Inspecting the delete's return value, as
+    // this did, is both too late to deny AND dead code: the adapter returns a
+    // count object, always truthy, so deleting a nonexistent id reported
+    // success. The 404 is now reachable for the first time.
+    const existing = await resolveOwnedTrigger(req, res);
+    if (!existing) return undefined;
 
-    if (!deletedTrigger) {
-      return res.status(404).json({ message: 'Trigger not found' });
-    }
+    await databaseAdapter.findByIdAndDelete('MessageTrigger', req.params.id);
 
     res.status(200).json({ message: 'Trigger deleted successfully' });
 
@@ -343,16 +399,17 @@ exports.deleteTrigger = async (req, res) => {
  */
 exports.activateTrigger = async (req, res) => {
   try {
+    // Silencing or enabling another company's automation without their
+    // knowledge — the withholding half of this controller's exposure.
+    const existing = await resolveOwnedTrigger(req, res);
+    if (!existing) return undefined;
+
     const updatedTrigger = await databaseAdapter.findByIdAndUpdate(
       'MessageTrigger',
       req.params.id,
       { isActive: true },
       { new: true }
     );
-
-    if (!updatedTrigger) {
-      return res.status(404).json({ message: 'Trigger not found' });
-    }
 
     res.status(200).json({
       message: 'Trigger activated',
@@ -373,16 +430,17 @@ exports.activateTrigger = async (req, res) => {
  */
 exports.deactivateTrigger = async (req, res) => {
   try {
+    // Silencing or enabling another company's automation without their
+    // knowledge — the withholding half of this controller's exposure.
+    const existing = await resolveOwnedTrigger(req, res);
+    if (!existing) return undefined;
+
     const updatedTrigger = await databaseAdapter.findByIdAndUpdate(
       'MessageTrigger',
       req.params.id,
       { isActive: false },
       { new: true }
     );
-
-    if (!updatedTrigger) {
-      return res.status(404).json({ message: 'Trigger not found' });
-    }
 
     res.status(200).json({
       message: 'Trigger deactivated',
@@ -403,11 +461,8 @@ exports.deactivateTrigger = async (req, res) => {
  */
 exports.testTrigger = async (req, res) => {
   try {
-    const trigger = await databaseAdapter.findById('MessageTrigger', req.params.id);
-
-    if (!trigger) {
-      return res.status(404).json({ message: 'Trigger not found' });
-    }
+    const trigger = await resolveOwnedTrigger(req, res);
+    if (!trigger) return undefined;
 
     const testPayload = req.body.testPayload || {};
 
@@ -448,11 +503,8 @@ exports.testTrigger = async (req, res) => {
  */
 exports.getTriggerHistory = async (req, res) => {
   try {
-    const trigger = await databaseAdapter.findById('MessageTrigger', req.params.id);
-
-    if (!trigger) {
-      return res.status(404).json({ message: 'Trigger not found' });
-    }
+    const trigger = await resolveOwnedTrigger(req, res);
+    if (!trigger) return undefined;
 
     const limit = Math.min(parseInt(req.query.limit) || 50, 100);
     const skip = parseInt(req.query.offset) || 0;
@@ -490,11 +542,8 @@ exports.getTriggerHistory = async (req, res) => {
  */
 exports.fireManualTrigger = async (req, res) => {
   try {
-    const trigger = await databaseAdapter.findById('MessageTrigger', req.params.id);
-
-    if (!trigger) {
-      return res.status(404).json({ message: 'Trigger not found' });
-    }
+    const trigger = await resolveOwnedTrigger(req, res);
+    if (!trigger) return undefined;
 
     const payload = req.body.payload || {};
     const recipientIds = req.body.recipientIds;

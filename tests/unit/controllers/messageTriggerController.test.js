@@ -28,6 +28,21 @@ describe('MessageTriggerController', () => {
     // why an unchecked companyId went unnoticed here. The fixtures below use
     // 'company-001', so the caller belongs to it.
     req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'company-001' };
+
+    // Issue #1102: the by-ID handlers now RESOLVE the trigger and check
+    // ownership before acting, so findById is on the path of
+    // update/delete/activate/deactivate as well — those previously stubbed only
+    // findByIdAndUpdate, because the old code mutated first and never read.
+    // Defaulted to a trigger in the caller's own company; tests needing another
+    // shape override it.
+    databaseAdapter.findById.mockResolvedValue({
+      _id: 'mongo_123',
+      triggerId: 'TRG-001',
+      companyId: 'company-001',
+      name: 'Test Trigger',
+      isActive: true
+    });
+
     res = httpMocks.createResponse();
   });
 
@@ -51,6 +66,7 @@ describe('MessageTriggerController', () => {
 
       const mockCreatedTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         ...triggerData,
         createdAt: new Date(),
         updatedAt: new Date()
@@ -238,6 +254,7 @@ describe('MessageTriggerController', () => {
       req.params = { id: 'mongo_123' };
       const mockTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001',
         name: 'Test Trigger'
       };
@@ -271,6 +288,7 @@ describe('MessageTriggerController', () => {
 
       const mockUpdatedTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001',
         name: 'Updated Trigger Name',
         isActive: false
@@ -293,7 +311,14 @@ describe('MessageTriggerController', () => {
       req.params = { id: 'nonexistent_id' };
       req.body = { name: 'New Name' };
 
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
+      // Issue #1102: this stubbed the MUTATOR to null and expected a 404. That
+      // assertion could never have been meaningful — databaseAdapter's
+      // findByIdAndUpdate/Delete return the raw ZeroDB result (a count object),
+      // always truthy, so `if (!x)` was dead code and acting on a nonexistent
+      // id reported success. The handler now resolves and authorizes via
+      // findById BEFORE mutating, so not-found is driven from there and the 404
+      // is reachable for the first time.
+      databaseAdapter.findById.mockResolvedValue(null);
 
       await messageTriggerController.updateTrigger(req, res);
 
@@ -309,6 +334,7 @@ describe('MessageTriggerController', () => {
 
       const mockUpdatedTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001', // Original ID preserved
         name: 'Updated Name'
       };
@@ -331,7 +357,7 @@ describe('MessageTriggerController', () => {
     it('should delete trigger successfully', async () => {
       req.params = { id: 'mongo_123' };
 
-      databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'mongo_123' });
+      databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'mongo_123', companyId: 'company-001' });
 
       await messageTriggerController.deleteTrigger(req, res);
 
@@ -342,7 +368,14 @@ describe('MessageTriggerController', () => {
     it('should return 404 when trigger to delete not found', async () => {
       req.params = { id: 'nonexistent_id' };
 
-      databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
+      // Issue #1102: this stubbed the MUTATOR to null and expected a 404. That
+      // assertion could never have been meaningful — databaseAdapter's
+      // findByIdAndUpdate/Delete return the raw ZeroDB result (a count object),
+      // always truthy, so `if (!x)` was dead code and acting on a nonexistent
+      // id reported success. The handler now resolves and authorizes via
+      // findById BEFORE mutating, so not-found is driven from there and the 404
+      // is reachable for the first time.
+      databaseAdapter.findById.mockResolvedValue(null);
 
       await messageTriggerController.deleteTrigger(req, res);
 
@@ -356,6 +389,7 @@ describe('MessageTriggerController', () => {
 
       const mockUpdatedTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001',
         isActive: true
       };
@@ -380,6 +414,7 @@ describe('MessageTriggerController', () => {
 
       const mockUpdatedTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001',
         isActive: false
       };
@@ -410,6 +445,7 @@ describe('MessageTriggerController', () => {
 
       const mockTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001',
         messageTemplate: {
           subject: 'Vesting: {{vestingAmount}} shares',
@@ -441,6 +477,7 @@ describe('MessageTriggerController', () => {
 
       const mockTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001',
         messageTemplate: {
           subject: 'Test',
@@ -482,6 +519,7 @@ describe('MessageTriggerController', () => {
 
       const mockTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001',
         fireCount: 5,
         lastFiredAt: new Date()
@@ -533,6 +571,7 @@ describe('MessageTriggerController', () => {
 
       const mockTrigger = {
         _id: 'mongo_123',
+        companyId: 'company-001',
         triggerId: 'TRG-001',
         name: 'Manual Trigger',
         messageTemplate: {
