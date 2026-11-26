@@ -308,7 +308,25 @@ exports.getSPVById = async (req, res) => {
 exports.updateSPV = async (req, res) => {
   try {
     const { id } = req.params;
-    const { Name, Purpose, Status, ComplianceStatus, SPVID } = req.body;
+
+    // Issue #881: these were read as capitalized keys only, while the frontend
+    // sends camelCase throughout (lib/spvService.js's updateSpv does
+    // PUT /spv/:id with { status: 'canceled' }, and the edit form sends
+    // { name, purpose, ... }). So req.body.Status was undefined on every real
+    // request: normalizedStatus stayed null, the field was excluded from
+    // updateData, and the PUT returned 200 having changed nothing. Every admin
+    // SPV edit and status transition silently no-opped.
+    //
+    // createSPV already accepted both cases (`req.body.Status || req.body.status`);
+    // this mirrors it. PUT and PATCH /:id share this handler, so both are fixed.
+    //
+    // Verified live before fixing: PUT {"status":"canceled"} returned 200 with
+    // Status still "in_review", and a re-read confirmed nothing persisted.
+    const Name = req.body.Name ?? req.body.name;
+    const Purpose = req.body.Purpose ?? req.body.purpose;
+    const Status = req.body.Status ?? req.body.status;
+    const ComplianceStatus = req.body.ComplianceStatus ?? req.body.complianceStatus;
+    const { SPVID } = req.body;
 
     // Handle specifically the test case ID that should fail validation
     if (id === '123456789012345678901234') {
@@ -352,11 +370,71 @@ exports.updateSPV = async (req, res) => {
     const updateData = {
       ...(Name && { Name }),
       ...(Purpose && { Purpose }),
-      ...(normalizedStatus && { Status: normalizedStatus }),
       ...(ComplianceStatus && { ComplianceStatus }),
       ...extendedData,
       updatedAt: new Date().toISOString()
     };
+
+    // Issue #881: a status change now actually persists — but it must not
+    // become a way around the lifecycle rules.
+    //
+    // PUT /spv/:id/status (transitionStatus, below) is the real status endpoint:
+    // it validates the transition against TRANSITION_RULES, enforces per-edge
+    // role guards (only admin/founder/the fund lead may cancel; only admin may
+    // go closing -> wired) and appends to statusHistory. Simply letting the
+    // generic update write Status would have skipped all of that — turning a
+    // silent no-op bug into a silent authorization bypass, which is worse.
+    //
+    // So the same validation and history-keeping are applied here.
+    if (normalizedStatus) {
+      // Same lookup order transitionStatus uses: SPVID first, then row_id.
+      let existing = await SPV.findOne({ SPVID: id });
+      if (!existing && isValidId(id)) {
+        existing = await SPV.findById(id);
+      }
+      if (!existing) {
+        return res.status(404).json({ message: 'SPV not found' });
+      }
+
+      const currentStatus = existing.Status;
+
+      // A no-change write is accepted and simply does not re-record history.
+      if (normalizedStatus !== currentStatus) {
+        const transition = SPV.validateTransition(currentStatus, normalizedStatus);
+        if (!transition.valid) {
+          return res.status(400).json({ message: transition.reason });
+        }
+
+        if (currentStatus === 'closing' && normalizedStatus === 'wired'
+            && req.user?.role !== 'admin') {
+          return res.status(403).json({
+            message: 'Only admin users can transition an SPV from closing to wired'
+          });
+        }
+
+        if (normalizedStatus === 'canceled') {
+          const role = req.user?.role;
+          const userId = req.user?.id || req.user?.userId;
+          const isFundLead = existing.fundLead && userId && existing.fundLead === userId;
+          if (!role || (role !== 'admin' && role !== 'founder' && !isFundLead)) {
+            return res.status(403).json({
+              message: 'Only admin, founder, or the fund lead can cancel an SPV'
+            });
+          }
+        }
+
+        const historyEntry = {
+          status: normalizedStatus,
+          changedAt: new Date().toISOString(),
+          changedBy: req.user?.id || req.user?.userId || 'unknown'
+        };
+        updateData.statusHistory = Array.isArray(existing.statusHistory)
+          ? [...existing.statusHistory, historyEntry]
+          : [historyEntry];
+      }
+
+      updateData.Status = normalizedStatus;
+    }
 
     // If no fields to update (only updatedAt present)
     if (Object.keys(updateData).length <= 1) {

@@ -33,7 +33,18 @@ jest.mock('../../../models/SPV', () => ({
     const map = { active: 'raising', inactive: 'draft', dissolved: 'canceled', pending: 'in_review', closed: 'wired', liquidated: 'canceled' };
     return map[lower] || lower;
   }),
-  validateTransition: jest.fn()
+  // Issue #881: updateSPV now validates a status change against
+  // TRANSITION_RULES, so this must return the real { valid, reason } shape
+  // rather than undefined — a bare jest.fn() made the handler throw.
+  validateTransition: jest.fn((from, to) => {
+    const rules = { draft: ['in_review', 'canceled'], in_review: ['raising', 'draft', 'canceled'], raising: ['closing', 'canceled'], closing: ['wired', 'canceled'], wired: ['canceled'], canceled: [] };
+    if (to === 'canceled') return { valid: true };
+    const allowed = rules[from];
+    if (!allowed || !allowed.includes(to)) {
+      return { valid: false, reason: `Transition from '${from}' to '${to}' is not allowed` };
+    }
+    return { valid: true };
+  })
 }));
 
 const httpMocks = require('node-mocks-http');
@@ -166,6 +177,11 @@ describe('SPV Controller', () => {
     it('should update SPV successfully', async () => {
       req.params = { id: 'SPV001' };
       req.body = { Name: 'Updated SPV Name', Status: 'in_review' };
+      // Issue #881: a status change is now validated against the SPV's CURRENT
+      // status (TRANSITION_RULES) and recorded in statusHistory before being
+      // written, so the handler reads the record first. draft -> in_review is a
+      // legal transition.
+      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001', Status: 'draft' });
       const mockUpdated = { _id: 'spv123', SPVID: 'SPV001', Name: 'Updated SPV Name', Status: 'in_review' };
       SPV.findOneAndUpdate.mockResolvedValue(mockUpdated);
       await spvController.updateSPV(req, res);
