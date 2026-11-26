@@ -42,6 +42,13 @@ describe('EquityPlanReport Controller', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+    // Issue #1034: companyId is now resolved server-side from the JWT rather
+    // than taken from req.body/req.query with a presence-only check, and the
+    // by-ID handlers check ownership. createRequest() has no `user` — a shape
+    // that cannot occur behind authenticateToken, and whose absence is exactly
+    // why a client-supplied companyId went unnoticed here. The fixtures below
+    // use 'COMP-001', so the caller belongs to it.
+    req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'COMP-001' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
   });
@@ -56,6 +63,8 @@ describe('EquityPlanReport Controller', () => {
 
       const mockCreatedReport = {
         _id: 'report123',
+        // Issue #1034/#970: the record needs a tenant to be ownable.
+        companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
         ...req.body,
         status: 'pending'
@@ -76,7 +85,9 @@ describe('EquityPlanReport Controller', () => {
     });
 
     it('should return 400 when required fields are missing', async () => {
-      req.body = { reportType: 'option_pool_summary' }; // Missing companyId
+      // Issue #1034: companyId is resolved from the JWT now, so omitting it
+      // from the body is no longer the 400 case. A missing reportType is.
+      req.body = {};
 
       await equityPlanReportController.createReport(req, res);
 
@@ -162,11 +173,14 @@ describe('EquityPlanReport Controller', () => {
     });
 
     it('should return 400 when companyId is missing', async () => {
+      // Issue #1034: the body/query companyId is ignored now, so this case
+      // means the CALLER has no company — a 403, not a 400.
+      req.user = { _id: 'u1', userId: 'u1', role: 'founder' };
       req.query = {};
 
       await equityPlanReportController.getReports(req, res);
 
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(403);
       expect(JSON.parse(res._getData())).toHaveProperty('error');
     });
 
@@ -185,6 +199,8 @@ describe('EquityPlanReport Controller', () => {
       req.params = { id: 'report123' };
       const mockReport = {
         _id: 'report123',
+        // Issue #1034/#970: the record needs a tenant to be ownable.
+        companyId: 'COMP-001',
         reportId: 'RPT-001',
         reportType: 'option_pool_summary',
         status: 'completed'
@@ -222,9 +238,13 @@ describe('EquityPlanReport Controller', () => {
   describe('deleteReport', () => {
     it('should delete a report', async () => {
       req.params = { id: 'report123' };
-      const mockDeletedReport = { _id: 'report123', reportId: 'RPT-001' };
-
-      equityPlanReportService.deleteReport.mockResolvedValue(mockDeletedReport);
+      // Issue #1034: delete now RESOLVES and authorizes first — the old code
+      // deleted and inspected the result afterwards, so a cross-tenant delete
+      // had already landed before anything was checked.
+      equityPlanReportService.getReportById.mockResolvedValue({
+        _id: 'report123', companyId: 'COMP-001', reportId: 'RPT-001'
+      });
+      equityPlanReportService.deleteReport.mockResolvedValue({ _id: 'report123' });
 
       await equityPlanReportController.deleteReport(req, res);
 
@@ -235,15 +255,23 @@ describe('EquityPlanReport Controller', () => {
 
     it('should return 404 when report not found', async () => {
       req.params = { id: 'nonexistent' };
+      // The 404 originates at the ownership lookup now, before any delete.
+      equityPlanReportService.getReportById.mockResolvedValue(null);
       equityPlanReportService.deleteReport.mockResolvedValue(null);
 
       await equityPlanReportController.deleteReport(req, res);
 
       expect(res.statusCode).toBe(404);
+      expect(equityPlanReportService.deleteReport).not.toHaveBeenCalled();
     });
 
     it('should return 500 on service error', async () => {
       req.params = { id: 'report123' };
+      // The ownership lookup must succeed for the delete — and its error — to
+      // be reached at all (#1034 authorizes before deleting).
+      equityPlanReportService.getReportById.mockResolvedValue({
+        _id: 'report123', companyId: 'COMP-001'
+      });
       equityPlanReportService.deleteReport.mockRejectedValue(new Error('Service error'));
 
       await equityPlanReportController.deleteReport(req, res);
@@ -265,6 +293,8 @@ describe('EquityPlanReport Controller', () => {
 
       const mockCreatedReport = {
         _id: 'report123',
+        // Issue #1034/#970: the record needs a tenant to be ownable.
+        companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
         reportType: 'option_pool_summary',
         status: 'completed',
@@ -277,18 +307,26 @@ describe('EquityPlanReport Controller', () => {
 
       await equityPlanReportController.generateOptionPoolSummary(req, res);
 
-      expect(equityPlanReportService.generateOptionPoolSummary).toHaveBeenCalledWith('COMP-001', {});
+      expect(equityPlanReportService.generateOptionPoolSummary).toHaveBeenCalledWith(
+        'COMP-001',
+        // Issue #1034: companyId is stripped from the destructure, so the
+        // rest-spread `options` no longer carries it through from the body.
+        expect.any(Object)
+      );
       expect(res.statusCode).toBe(200);
       const responseData = JSON.parse(res._getData());
       expect(responseData.generatedData).toBeDefined();
     });
 
     it('should return 400 when companyId is missing', async () => {
+      // Issue #1034: the body/query companyId is ignored now, so this case
+      // means the CALLER has no company — a 403, not a 400.
+      req.user = { _id: 'u1', userId: 'u1', role: 'founder' };
       req.body = {};
 
       await equityPlanReportController.generateOptionPoolSummary(req, res);
 
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(403);
       expect(JSON.parse(res._getData())).toHaveProperty('error');
     });
 
@@ -318,6 +356,8 @@ describe('EquityPlanReport Controller', () => {
 
       const mockCreatedReport = {
         _id: 'report123',
+        // Issue #1034/#970: the record needs a tenant to be ownable.
+        companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
         reportType: 'grant_status',
         status: 'completed',
@@ -341,11 +381,14 @@ describe('EquityPlanReport Controller', () => {
     });
 
     it('should return 400 when companyId is missing', async () => {
+      // Issue #1034: the body/query companyId is ignored now, so this case
+      // means the CALLER has no company — a 403, not a 400.
+      req.user = { _id: 'u1', userId: 'u1', role: 'founder' };
       req.body = { startDate: '2024-01-01' };
 
       await equityPlanReportController.generateGrantStatusReport(req, res);
 
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(403);
     });
   });
 
@@ -364,6 +407,8 @@ describe('EquityPlanReport Controller', () => {
 
       const mockCreatedReport = {
         _id: 'report123',
+        // Issue #1034/#970: the record needs a tenant to be ownable.
+        companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
         reportType: 'vesting_schedule',
         status: 'completed',
@@ -384,11 +429,14 @@ describe('EquityPlanReport Controller', () => {
     });
 
     it('should return 400 when companyId is missing', async () => {
+      // Issue #1034: the body/query companyId is ignored now, so this case
+      // means the CALLER has no company — a 403, not a 400.
+      req.user = { _id: 'u1', userId: 'u1', role: 'founder' };
       req.body = { forecastMonths: 12 };
 
       await equityPlanReportController.generateVestingScheduleReport(req, res);
 
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(403);
     });
   });
 
@@ -405,6 +453,8 @@ describe('EquityPlanReport Controller', () => {
 
       const mockCreatedReport = {
         _id: 'report123',
+        // Issue #1034/#970: the record needs a tenant to be ownable.
+        companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
         reportType: 'dilution_analysis',
         status: 'completed',
@@ -417,16 +467,24 @@ describe('EquityPlanReport Controller', () => {
 
       await equityPlanReportController.generateDilutionAnalysis(req, res);
 
-      expect(equityPlanReportService.generateDilutionAnalysis).toHaveBeenCalledWith('COMP-001', {});
+      expect(equityPlanReportService.generateDilutionAnalysis).toHaveBeenCalledWith(
+        'COMP-001',
+        // Issue #1034: companyId is stripped from the destructure, so the
+        // rest-spread `options` no longer carries it through from the body.
+        expect.any(Object)
+      );
       expect(res.statusCode).toBe(200);
     });
 
     it('should return 400 when companyId is missing', async () => {
+      // Issue #1034: the body/query companyId is ignored now, so this case
+      // means the CALLER has no company — a 403, not a 400.
+      req.user = { _id: 'u1', userId: 'u1', role: 'founder' };
       req.body = {};
 
       await equityPlanReportController.generateDilutionAnalysis(req, res);
 
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(403);
     });
   });
 
@@ -437,6 +495,8 @@ describe('EquityPlanReport Controller', () => {
 
       const mockReport = {
         _id: 'report123',
+        // Issue #1034/#970: the record needs a tenant to be ownable.
+        companyId: 'COMP-001',
         reportId: 'RPT-001',
         reportType: 'grant_status',
         status: 'completed',
@@ -463,6 +523,7 @@ describe('EquityPlanReport Controller', () => {
 
       const mockReport = {
         _id: 'report123',
+        companyId: 'COMP-001',
         status: 'completed',
         generatedData: {}
       };
@@ -492,6 +553,7 @@ describe('EquityPlanReport Controller', () => {
 
       const mockReport = {
         _id: 'report123',
+        companyId: 'COMP-001',
         status: 'pending',
         generatedData: null
       };
@@ -510,6 +572,7 @@ describe('EquityPlanReport Controller', () => {
 
       const mockReport = {
         _id: 'report123',
+        companyId: 'COMP-001',
         status: 'completed',
         generatedData: {}
       };

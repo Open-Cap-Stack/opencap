@@ -6,6 +6,31 @@
  */
 const equityPlanReportService = require('../services/equityPlanReportService');
 
+
+const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
+
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Resolve the company these report endpoints may act for (issue #1034).
+ *
+ * Five generators took `companyId` from req.body and checked only that it was
+ * PRESENT. A presence check reads like authorization and provides none — the
+ * same shape as #989's generateAuditReport, which rejected an absent companyId
+ * but never a foreign one. Equity-plan reports are cap-table derivatives
+ * (option pool headroom, per-grant vesting status, dilution analysis), and
+ * every route here admits `manager`.
+ *
+ * resolveTargetCompanyId honours a body/query override only for admin tiers.
+ * Returns null when no company can be resolved, which callers must refuse
+ * rather than pass on — a falsy company reaching a report service produces an
+ * unscoped read (the #1030 class).
+ *
+ * @param {Object} req - Express request
+ * @returns {string|null}
+ */
+const scopedCompanyId = (req) => resolveTargetCompanyId(req);
 // Valid report types
 const VALID_REPORT_TYPES = ['option_pool_summary', 'grant_status', 'vesting_schedule', 'dilution_analysis'];
 
@@ -43,11 +68,13 @@ const REPORT_TYPE_INFO = [
  */
 exports.createReport = async (req, res) => {
   try {
-    const { reportType, companyId, format, startDate, endDate, parameters, requestedBy } = req.body;
+    const { reportType, format, startDate, endDate, parameters, requestedBy } = req.body;
 
-    // Validate required fields
+    // Issue #1034: companyId came from req.body with a presence-only check, so
+    // a report record could be created under another tenant.
+    const companyId = scopedCompanyId(req);
     if (!companyId) {
-      return res.status(400).json({ error: 'Company ID is required' });
+      return res.status(403).json({ error: 'Access denied: no company scope' });
     }
 
     if (!reportType) {
@@ -90,10 +117,15 @@ exports.createReport = async (req, res) => {
  */
 exports.getReports = async (req, res) => {
   try {
-    const { companyId, reportType, status } = req.query;
+    const { reportType, status } = req.query;
 
+    // Issue #1034: companyId arrived from req.query and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // report. Resolved server-side instead; a falsy company is refused
+    // rather than passed on, which would be the #1030 unscoped-read class.
+    const companyId = scopedCompanyId(req);
     if (!companyId) {
-      return res.status(400).json({ error: 'Company ID is required' });
+      return res.status(403).json({ error: 'Access denied: no company scope' });
     }
 
     const options = {};
@@ -118,6 +150,9 @@ exports.getReportById = async (req, res) => {
       return res.status(404).json({ message: 'Report not found' });
     }
 
+    // Issue #1034: the record was returned without checking whose it was.
+    if (!assertCompanyOwnership(req, res, report)) return;
+
     res.status(200).json(report);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -129,11 +164,16 @@ exports.getReportById = async (req, res) => {
  */
 exports.deleteReport = async (req, res) => {
   try {
-    const report = await equityPlanReportService.deleteReport(req.params.id);
-
-    if (!report) {
+    // Issue #1034: this DELETED first and inspected the result afterwards, so
+    // a cross-tenant delete had already landed by the time anything was
+    // checked. Resolve and authorize before destroying the record.
+    const existing = await equityPlanReportService.getReportById(req.params.id);
+    if (!existing) {
       return res.status(404).json({ message: 'Report not found' });
     }
+    if (!assertCompanyOwnership(req, res, existing)) return;
+
+    await equityPlanReportService.deleteReport(req.params.id);
 
     res.status(200).json({ message: 'Report deleted successfully' });
   } catch (error) {
@@ -146,10 +186,15 @@ exports.deleteReport = async (req, res) => {
  */
 exports.generateOptionPoolSummary = async (req, res) => {
   try {
-    const { companyId, format, requestedBy, ...options } = req.body;
+    const { format, requestedBy, ...options } = req.body;
 
+    // Issue #1034: companyId arrived from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // report. Resolved server-side instead; a falsy company is refused
+    // rather than passed on, which would be the #1030 unscoped-read class.
+    const companyId = scopedCompanyId(req);
     if (!companyId) {
-      return res.status(400).json({ error: 'Company ID is required' });
+      return res.status(403).json({ error: 'Access denied: no company scope' });
     }
 
     // Create report record
@@ -184,10 +229,15 @@ exports.generateOptionPoolSummary = async (req, res) => {
  */
 exports.generateGrantStatusReport = async (req, res) => {
   try {
-    const { companyId, startDate, endDate, grantTypes, format, requestedBy } = req.body;
+    const { startDate, endDate, grantTypes, format, requestedBy } = req.body;
 
+    // Issue #1034: companyId arrived from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // report. Resolved server-side instead; a falsy company is refused
+    // rather than passed on, which would be the #1030 unscoped-read class.
+    const companyId = scopedCompanyId(req);
     if (!companyId) {
-      return res.status(400).json({ error: 'Company ID is required' });
+      return res.status(403).json({ error: 'Access denied: no company scope' });
     }
 
     // Create report record
@@ -225,10 +275,15 @@ exports.generateGrantStatusReport = async (req, res) => {
  */
 exports.generateVestingScheduleReport = async (req, res) => {
   try {
-    const { companyId, forecastMonths, format, requestedBy } = req.body;
+    const { forecastMonths, format, requestedBy } = req.body;
 
+    // Issue #1034: companyId arrived from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // report. Resolved server-side instead; a falsy company is refused
+    // rather than passed on, which would be the #1030 unscoped-read class.
+    const companyId = scopedCompanyId(req);
     if (!companyId) {
-      return res.status(400).json({ error: 'Company ID is required' });
+      return res.status(403).json({ error: 'Access denied: no company scope' });
     }
 
     // Create report record
@@ -264,10 +319,15 @@ exports.generateVestingScheduleReport = async (req, res) => {
  */
 exports.generateDilutionAnalysis = async (req, res) => {
   try {
-    const { companyId, format, requestedBy, ...options } = req.body;
+    const { format, requestedBy, ...options } = req.body;
 
+    // Issue #1034: companyId arrived from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // report. Resolved server-side instead; a falsy company is refused
+    // rather than passed on, which would be the #1030 unscoped-read class.
+    const companyId = scopedCompanyId(req);
     if (!companyId) {
-      return res.status(400).json({ error: 'Company ID is required' });
+      return res.status(403).json({ error: 'Access denied: no company scope' });
     }
 
     // Create report record
@@ -308,6 +368,11 @@ exports.exportReport = async (req, res) => {
     if (!report) {
       return res.status(404).json({ message: 'Report not found' });
     }
+
+    // Issue #1034: export returns the full generated report payload — the
+    // cap-table derivative itself, not just metadata — so this is the most
+    // consequential of the by-ID handlers.
+    if (!assertCompanyOwnership(req, res, report)) return;
 
     if (report.status !== 'completed') {
       return res.status(400).json({
