@@ -13,6 +13,57 @@ const { v4: uuidv4 } = require('uuid');
 
 const TABLE_NAME = 'access_groups';
 
+const { assertCompanyOwnership } = require('../middleware/companyScope');
+
+/**
+ * Resolve the access group named by :id and confirm the caller's company owns
+ * it, before any read or mutation (issue #960).
+ *
+ * This controller manages access-control infrastructure, so a cross-tenant
+ * write here reconfigures ANOTHER company's RBAC rather than leaking a row —
+ * the same severity class as #955's document access grants. The list and
+ * create endpoints were already scoped by req.user.companyId; every by-ID
+ * handler was keyed purely on groupId.
+ *
+ * Returns the group when access is allowed, or null once a 404/403 has been
+ * sent. Delegates the comparison to the SHARED assertCompanyOwnership() rather
+ * than reimplementing it, so this file cannot drift out of sync with that
+ * helper the way the six local copies in #984 did.
+ *
+ * @param {Object} req - Express request (reads req.params.id)
+ * @param {Object} res - Express response
+ * @returns {Promise<Object|null>} The authorized group, or null if refused
+ */
+const resolveOwnedGroup = async (req, res) => {
+  const { id } = req.params;
+
+  // A falsy id must never reach a ZeroDB filter: an undefined filter value is
+  // treated as "match everything", which is how #818 became a data-loss
+  // incident.
+  if (!id) {
+    res.status(400).json({ error: 'Access group id is required' });
+    return null;
+  }
+
+  const result = await zerodbService.queryTable(TABLE_NAME, {
+    filter: { groupId: id },
+    limit: 1
+  });
+  const groups = unwrapZeroDBResponse(result) || [];
+  // ZeroDB substring-matches string fields, so require exact equality before
+  // trusting the hit — a prefix of a real id must not resolve a different
+  // group, which on the delete path would destroy the wrong one.
+  const group = groups.find((g) => g && g.groupId === id) || null;
+
+  if (!group) {
+    res.status(404).json({ error: 'Access group not found' });
+    return null;
+  }
+  if (!assertCompanyOwnership(req, res, group)) return null;
+
+  return group;
+};
+
 /**
  * Helper to unwrap ZeroDB response data
  * ZeroDB returns { data: [{ row_data: {...}, row_id: ... }] }
@@ -95,26 +146,20 @@ exports.getAccessGroupById = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const result = await zerodbService.queryTable(TABLE_NAME, {
-      filter: { groupId: id },
-      limit: 1
-    });
-
-    const groups = unwrapZeroDBResponse(result);
-
-    if (!groups || groups.length === 0) {
-      // Check if it's a default group
-      const defaultGroups = getDefaultAccessGroups(req.user?.companyId);
-      const defaultGroup = defaultGroups.find(g => g.id === id);
-
-      if (defaultGroup) {
-        return res.status(200).json(defaultGroup);
-      }
-
-      return res.status(404).json({ error: 'Access group not found' });
+    // Default groups are synthetic — generated per-company rather than stored
+    // — so they are inherently scoped to the caller and are resolved first,
+    // before any lookup. Checking them here also means a stored group from
+    // another company can no longer shadow the caller's own default (#960).
+    const defaultGroups = getDefaultAccessGroups(req.user?.companyId);
+    const defaultGroup = defaultGroups.find(g => g.id === id);
+    if (defaultGroup) {
+      return res.status(200).json(defaultGroup);
     }
 
-    res.status(200).json(groups[0]);
+    const group = await resolveOwnedGroup(req, res);
+    if (!group) return;
+
+    res.status(200).json(group);
   } catch (error) {
     console.error('Error fetching access group:', error);
     res.status(500).json({ error: 'Error fetching access group' });
@@ -186,15 +231,24 @@ exports.createAccessGroup = async (req, res) => {
 exports.updateAccessGroup = async (req, res) => {
   try {
     const { id } = req.params;
+
+    // Issue #960: authorize BEFORE the write. The previous code updated first
+    // and inferred "not found" from modified_count afterwards, so a
+    // cross-tenant write had already landed by the time anything was checked.
+    if (!(await resolveOwnedGroup(req, res))) return;
+
     const updateData = {
       ...req.body,
       updatedAt: new Date().toISOString()
     };
 
-    // Remove fields that shouldn't be updated
+    // Remove fields that shouldn't be updated. companyId is added here: letting
+    // it through would allow a caller to move an access group into or out of
+    // their own company.
     delete updateData.groupId;
     delete updateData.createdAt;
     delete updateData.createdBy;
+    delete updateData.companyId;
 
     const result = await zerodbService.updateRows(TABLE_NAME, {
       filter: { groupId: id },
@@ -232,6 +286,9 @@ exports.updateAccessGroup = async (req, res) => {
 exports.deleteAccessGroup = async (req, res) => {
   try {
     const { id } = req.params;
+
+    // Issue #960: authorize before destroying another company's access group.
+    if (!(await resolveOwnedGroup(req, res))) return;
 
     const result = await zerodbService.deleteRows(TABLE_NAME, {
       filter: { groupId: id }

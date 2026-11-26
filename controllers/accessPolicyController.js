@@ -13,6 +13,53 @@ const { v4: uuidv4 } = require('uuid');
 
 const TABLE_NAME = 'access_policies';
 
+const { assertCompanyOwnership } = require('../middleware/companyScope');
+
+/**
+ * Resolve the access policy named by :id and confirm the caller's company owns
+ * it, before any read or mutation (issue #960).
+ *
+ * Same severity reasoning as accessGroupController: this is access-control
+ * infrastructure, so a cross-tenant write reconfigures another company's RBAC
+ * rather than leaking a row. The list and create endpoints were already scoped
+ * by req.user.companyId; every by-ID handler was keyed purely on policyId.
+ *
+ * Returns the policy when access is allowed, or null once a 404/403 has been
+ * sent. Delegates to the SHARED assertCompanyOwnership() rather than
+ * reimplementing the comparison (#984's drift finding).
+ *
+ * @param {Object} req - Express request (reads req.params.id)
+ * @param {Object} res - Express response
+ * @returns {Promise<Object|null>} The authorized policy, or null if refused
+ */
+const resolveOwnedPolicy = async (req, res) => {
+  const { id } = req.params;
+
+  // A falsy id must never reach a ZeroDB filter — an undefined filter value is
+  // treated as "match everything" (#818).
+  if (!id) {
+    res.status(400).json({ error: 'Access policy id is required' });
+    return null;
+  }
+
+  const result = await zerodbService.queryTable(TABLE_NAME, {
+    filter: { policyId: id },
+    limit: 1
+  });
+  const policies = unwrapZeroDBResponse(result) || [];
+  // Exact equality: ZeroDB substring-matches string fields, so a prefix of a
+  // real id must not resolve a different policy.
+  const policy = policies.find((p) => p && p.policyId === id) || null;
+
+  if (!policy) {
+    res.status(404).json({ error: 'Access policy not found' });
+    return null;
+  }
+  if (!assertCompanyOwnership(req, res, policy)) return null;
+
+  return policy;
+};
+
 /**
  * Helper to unwrap ZeroDB response data
  * ZeroDB returns { data: [{ row_data: {...}, row_id: ... }] }
@@ -141,18 +188,10 @@ exports.getAccessPolicyById = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const result = await zerodbService.queryTable(TABLE_NAME, {
-      filter: { policyId: id },
-      limit: 1
-    });
+    const policy = await resolveOwnedPolicy(req, res);
+    if (!policy) return;
 
-    const policies = unwrapZeroDBResponse(result);
-
-    if (!policies || policies.length === 0) {
-      return res.status(404).json({ error: 'Access policy not found' });
-    }
-
-    res.status(200).json(policies[0]);
+    res.status(200).json(policy);
   } catch (error) {
     console.error('Error fetching access policy:', error);
     res.status(500).json({ error: 'Error fetching access policy' });
@@ -171,15 +210,22 @@ exports.getAccessPolicyById = async (req, res) => {
 exports.updateAccessPolicy = async (req, res) => {
   try {
     const { id } = req.params;
+
+    // Issue #960: authorize BEFORE the write — the previous code updated first
+    // and inferred not-found from modified_count afterwards.
+    if (!(await resolveOwnedPolicy(req, res))) return;
+
     const updateData = {
       ...req.body,
       updatedAt: new Date().toISOString()
     };
 
-    // Remove fields that shouldn't be updated
+    // Remove fields that shouldn't be updated. companyId is added here:
+    // letting it through would let a caller move a policy between tenants.
     delete updateData.policyId;
     delete updateData.createdAt;
     delete updateData.createdBy;
+    delete updateData.companyId;
 
     const result = await zerodbService.updateRows(TABLE_NAME, {
       filter: { policyId: id },
@@ -218,6 +264,9 @@ exports.deleteAccessPolicy = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // Issue #960: authorize before destroying another company's policy.
+    if (!(await resolveOwnedPolicy(req, res))) return;
+
     const result = await zerodbService.deleteRows(TABLE_NAME, {
       filter: { policyId: id }
     });
@@ -245,6 +294,11 @@ exports.deleteAccessPolicy = async (req, res) => {
  */
 exports.getAccessPolicyTemplates = async (req, res) => {
   try {
+    // No company scoping here, deliberately (issue #960): these are static
+    // predefined templates, identical for every tenant, read from code rather
+    // than from the database. There is no stored record and so no tenant to
+    // compare against. Stated explicitly so a later sweep does not read the
+    // absence of a check as the same bug.
     const templates = [
       {
         id: 'TPL-DOCUMENT-READ',

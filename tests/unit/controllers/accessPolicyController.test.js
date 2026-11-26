@@ -27,6 +27,11 @@ describe('Access Policy Controller (ZeroDB)', () => {
     jest.clearAllMocks();
 
     // Setup mock request and response
+    // Issue #960: every by-ID handler now resolves the record and checks it
+    // belongs to the caller's company before acting. Default the lookup to a
+    // record owned by the caller, so the behavioural assertions below exercise
+    // the post-authorization path. Tests about not-found or the authorization
+    // decision itself override this.
     mockReq = {
       body: {},
       params: {},
@@ -43,12 +48,24 @@ describe('Access Policy Controller (ZeroDB)', () => {
       json: jest.fn().mockReturnThis()
     };
 
+
     // Reset ZeroDB service mock
     zerodbService.insertRow = jest.fn();
     zerodbService.queryRows = jest.fn();
     zerodbService.queryTable = jest.fn();
     zerodbService.updateRows = jest.fn();
     zerodbService.deleteRows = jest.fn();
+
+    // Issue #960: install the ownership-lookup default AFTER the block
+    // above, which reassigns zerodbService.queryTable to a fresh jest.fn()
+    // and would otherwise wipe this stub. Echo back whatever id the
+    // handler asks for, owned by the caller, so each test's own id works.
+    // Tests about not-found or cross-company override this.
+    zerodbService.queryTable.mockImplementation(async (_t, opts) => ({
+      data: opts?.filter?.policyId
+        ? [{ policyId: opts.filter.policyId, companyId: 'company-123' }]
+        : []
+    }));
   });
 
   describe('Given the createAccessPolicy function', () => {
