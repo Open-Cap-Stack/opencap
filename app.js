@@ -138,6 +138,44 @@ app.post(
   clerkyWebhookController.handleWebhook
 );
 
+/**
+ * Issue #1336 (point 2) / #947 / #1062: Mercury webhook — raw body required.
+ *
+ * This route was previously mounted with the rest of the versioned routers,
+ * which happens AFTER `express.json()` below. By then `req.body` is a parsed
+ * object and the original bytes are gone, so the controller fell back to
+ * `JSON.stringify(req.body)` and computed its HMAC over a RE-SERIALISED
+ * payload. That is not the string Mercury signed: key order, whitespace,
+ * unicode escaping and number formatting are all free to differ, so a
+ * genuinely valid signature can fail to verify — and, more to the point, the
+ * bytes being authenticated are not the bytes that arrived.
+ *
+ * Mounted here, before the JSON parser, following exactly the pattern the Clerk
+ * and Clerky webhooks above already use: take the raw buffer, expose it as
+ * `req.rawBody` for signature verification, and still hand the controller a
+ * parsed `req.body` so nothing downstream changes.
+ *
+ * NOTE: this does NOT change the fail-open behaviour when
+ * `MERCURY_WEBHOOK_SECRET` is unset — that is point 1 of #1336, deliberately
+ * left to an operator, because failing closed before the secret exists in
+ * production would reject every real Mercury webhook. This change makes the
+ * verification correct FOR WHEN that secret is set.
+ */
+const mercuryWebhookControllerRaw = require('./controllers/mercuryWebhookController');
+app.post(
+  '/api/v1/webhooks/mercury',
+  webhookRateLimiter,
+  express.raw({ type: '*/*' }),
+  (req, res, next) => {
+    if (Buffer.isBuffer(req.body)) {
+      req.rawBody = req.body.toString('utf8');
+      try { req.body = JSON.parse(req.rawBody); } catch { /* handled in controller */ }
+    }
+    next();
+  },
+  mercuryWebhookControllerRaw.handleWebhook
+);
+
 // Body parsers
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -390,7 +428,11 @@ const routes = {
   emailTemplateRoutes: safeRequire(path.join(__dirname, 'routes/v1/emailTemplateRoutes')), // Email template CRUD
   mercuryRoutes: safeRequire(path.join(__dirname, 'routes/v1/mercuryRoutes')), // Issue #671: Mercury banking integration
   quickbooksRoutes: safeRequire(path.join(__dirname, 'routes/v1/quickbooksRoutes')), // Issue #763: QuickBooks transaction sync
-  mercuryWebhookRoutes: safeRequire(path.join(__dirname, 'routes/v1/mercuryWebhookRoutes')), // Issue #678: Mercury webhooks
+  // Issue #1336: mercuryWebhookRoutes is NOT listed here. It is mounted far
+  // earlier, before express.json(), because its HMAC signature check needs the
+  // raw request bytes. Registering it here as well would leave a second
+  // post-JSON route for the same path — harmless only by accident of Express
+  // matching the first registration, and a trap for whoever reorders this list.
   investorPortalRoutes: safeRequire(path.join(__dirname, 'routes/v1/investorPortalRoutes')), // Issue #684: Investor portal summary, invite, access
   kycRoutes: safeRequire(path.join(__dirname, 'routes/v1/kycRoutes')), // KYC/Accredited Investor Verification
   // Optional routes that may not exist in all environments
@@ -928,8 +970,6 @@ Object.entries(routes).forEach(([key, route]) => {
       path = '/api/v1/integrations/mercury'; // Issue #671: Mercury banking integration
     } else if (key === 'quickbooksRoutes') {
       path = '/api/v1/integrations/quickbooks'; // Issue #763: QuickBooks transaction sync
-    } else if (key === 'mercuryWebhookRoutes') {
-      path = '/api/v1/webhooks/mercury'; // Issue #678: Mercury webhooks
     } else if (key === 'investorPortalRoutes') {
       path = '/api/v1/investor-portal'; // Issue #684: Investor portal summary, invite, access
     } else if (key === 'kycRoutes') {

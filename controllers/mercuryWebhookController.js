@@ -142,9 +142,40 @@ async function handleWebhook(req, res) {
       if (!signature) {
         return res.status(401).json({ success: false, error: 'Missing X-Mercury-Signature header' });
       }
-      const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+      // Issue #1336 (point 2): verify over the RAW REQUEST BYTES.
+      //
+      // This previously fell back to `JSON.stringify(req.body)` — an HMAC over
+      // a re-serialised copy of an already-parsed object, which is not the
+      // string Mercury signed. Key order, whitespace, unicode escaping and
+      // number formatting are all free to differ from the wire format, so a
+      // genuinely valid signature can fail to verify, and the bytes being
+      // authenticated are not the bytes that arrived. `req.rawBody` is now
+      // populated by the express.raw() mount in app.js, matching the pattern
+      // the Clerk and Clerky webhooks already use.
+      //
+      // Deliberately NO JSON.stringify fallback: silently authenticating the
+      // wrong bytes is worse than refusing, and an absent rawBody means the
+      // route was re-mounted after express.json() — a regression worth
+      // surfacing rather than papering over.
+      const rawBody = typeof req.rawBody === 'string'
+        ? req.rawBody
+        : (typeof req.body === 'string' ? req.body : null);
+
+      if (rawBody === null) {
+        console.error('[Mercury Webhook] No raw body available for signature verification — ' +
+          'is the route still mounted before express.json()?');
+        return res.status(401).json({ success: false, error: 'Invalid webhook signature' });
+      }
+
       const expected = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
-      if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+      const sigBuf = Buffer.from(String(signature), 'utf8');
+      const expBuf = Buffer.from(expected, 'utf8');
+
+      // crypto.timingSafeEqual THROWS on unequal buffer lengths, so a short or
+      // malformed signature produced a 500 rather than a clean 401. Compare
+      // lengths first; that comparison leaks only the length, which is already
+      // public in the request itself.
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
         return res.status(401).json({ success: false, error: 'Invalid webhook signature' });
       }
     }
