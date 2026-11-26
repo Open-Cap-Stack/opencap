@@ -484,8 +484,16 @@ describe('TerminationService', () => {
         }]
       };
 
-      databaseAdapter.findById.mockResolvedValue(mockTermination);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(updatedTermination);
+      // Issue #1289: recordExercise now re-reads the record to answer, because
+      // in production `databaseAdapter.findByIdAndUpdate` returns ZeroDB's
+      // modified-count object rather than the row (the #961/#969 shape). This
+      // fixture previously asserted against a mock that returned a document,
+      // which production never does. So the reads are sequenced: the row as it
+      // stands before the write, then as it stands after.
+      databaseAdapter.findById
+        .mockResolvedValueOnce(mockTermination)    // read inside appendToLedger
+        .mockResolvedValue(updatedTermination);    // verification + response reads
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1, matched_count: 1 });
 
       const result = await TerminationService.recordExercise('term123', {
         shares: 2000,
@@ -495,6 +503,13 @@ describe('TerminationService', () => {
 
       expect(result.sharesExercised).toBe(2000);
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
+
+      // The ledger write itself must carry the appended event and a total
+      // derived from the state that was validated.
+      const [, , payload] = databaseAdapter.findByIdAndUpdate.mock.calls[0];
+      expect(payload.sharesExercised).toBe(2000);
+      expect(payload.exerciseHistory).toHaveLength(1);
+      expect(payload.exerciseHistory[0].shares).toBe(2000);
     });
 
     it('should throw error if exercise window expired', async () => {

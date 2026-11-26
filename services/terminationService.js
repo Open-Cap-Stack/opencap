@@ -8,6 +8,9 @@
  */
 
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1289: the shared re-read-and-append ledger write, so this service and
+// models/Termination.js stop carrying separate copies of the same racy rule.
+const { appendToLedger } = require('../models/base/appendToLedger');
 
 const VALID_TERMINATION_TYPES = [
   'voluntary',
@@ -398,54 +401,76 @@ class TerminationService {
    * @param {Object} exerciseData - Exercise details
    * @returns {Object} Updated termination record
    */
+  /**
+   * Issue #1289: was read-validate-write with the write filtered only by the
+   * termination's id. `sharesExercised` was an absolute total computed from a
+   * snapshot read at the top, and `exerciseHistory` was rebuilt from that same
+   * snapshot and `$set` wholesale. Two concurrent exercises on one termination
+   * both passed the available-shares check against the same stale read, and the
+   * second write ERASED the first's event from the permanent ledger while its
+   * caller was told the exercise succeeded.
+   *
+   * Reachable live: POST /api/v1/terminations/:id/exercise.
+   *
+   * Now goes through the shared `appendToLedger` (same fix as #1261, and the
+   * same one applied to the duplicate copy in models/Termination.js): re-reads
+   * immediately before writing, append-merges onto the fresh array, persists
+   * the total it actually validated, and retries a lost race rather than
+   * reporting a success that is not in the ledger. See
+   * models/base/appendToLedger.js for why an optimistic lock, `$inc` or a CAS
+   * is not available at this storage layer.
+   *
+   * The window and available-shares checks move into the precondition, so they
+   * are evaluated against the re-read row rather than the stale snapshot —
+   * which is what stops two individually-legal exercises combining to exceed
+   * the vested balance. Their messages are unchanged, because the controller
+   * maps both to 400 by exact string.
+   */
   async recordExercise(terminationId, exerciseData) {
     const { shares, exercisePrice, fmvAtExercise } = exerciseData;
 
-    const termination = await databaseAdapter.findById('Termination', terminationId);
-
-    if (!termination) {
-      throw new Error('Termination not found');
-    }
-
-    const now = new Date();
-    if (new Date(termination.exerciseWindowEndDate) < now) {
-      throw new Error('Exercise window has expired');
-    }
-
-    const availableShares = termination.vestedSharesAtTermination - termination.sharesExercised;
-    if (shares > availableShares) {
-      throw new Error('Insufficient shares available');
-    }
-
-    const exerciseRecord = {
-      date: new Date(),
-      shares,
-      exercisePrice,
-      fmvAtExercise,
-      totalCost: shares * exercisePrice
-    };
-
-    const newSharesExercised = termination.sharesExercised + shares;
-    const exerciseHistory = [...(termination.exerciseHistory || []), exerciseRecord];
-
-    // Determine new status
-    let newStatus = termination.status;
-    if (newSharesExercised >= termination.vestedSharesAtTermination) {
-      newStatus = 'completed';
-    }
-
-    const updatedTermination = await databaseAdapter.findByIdAndUpdate(
-      'Termination',
-      terminationId,
-      {
-        sharesExercised: newSharesExercised,
-        exerciseHistory,
-        status: newStatus
+    await appendToLedger({
+      read: () => databaseAdapter.findById('Termination', terminationId),
+      write: (payload) => databaseAdapter.findByIdAndUpdate(
+        'Termination',
+        terminationId,
+        payload,
+        { new: true }
+      ),
+      historyField: 'exerciseHistory',
+      totalField: 'sharesExercised',
+      amountField: 'shares',
+      amount: shares,
+      entry: {
+        date: new Date(),
+        shares,
+        exercisePrice,
+        fmvAtExercise,
+        totalCost: shares * exercisePrice
       },
-      { new: true }
-    );
+      precondition: (row, newTotal) => {
+        if (new Date(row.exerciseWindowEndDate) < new Date()) {
+          return 'Exercise window has expired';
+        }
+        if (newTotal > Number(row.vestedSharesAtTermination)) {
+          return 'Insufficient shares available';
+        }
+        return null;
+      },
+      // Written in the SAME row write as the ledger, so there is no window in
+      // which the shares say fully-exercised and the status still says open.
+      extraFields: (row, newTotal) => (
+        newTotal >= Number(row.vestedSharesAtTermination)
+          ? { status: 'completed' }
+          : {}
+      ),
+      notFoundMessage: 'Termination not found'
+    });
 
-    return updatedTermination;
+    // `findByIdAndUpdate` returns ZeroDB's modified-count object rather than the
+    // row (the #961/#969 shape), so re-read to answer with the record itself —
+    // the controller sends this straight back to the client.
+    return databaseAdapter.findById('Termination', terminationId);
   }
 
   /**

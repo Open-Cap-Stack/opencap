@@ -9,6 +9,9 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+// Issue #1289: the shared re-read-and-append ledger write, so this model and
+// terminationService stop carrying separate copies of the same racy rule.
+const { appendToLedger } = require('./base/appendToLedger');
 
 // Valid termination types
 const TERMINATION_TYPES = ['voluntary', 'involuntary', 'for_cause', 'layoff', 'retirement', 'death', 'disability'];
@@ -248,33 +251,53 @@ const Termination = {
    * @param {Object} exerciseData - Exercise details
    * @returns {Object} Updated termination
    */
+  /**
+   * Issue #1289: this was the SECOND copy of the racy exercise-ledger write in
+   * the termination flow (the other being terminationService.recordExercise),
+   * and the weaker of the two — it pushed onto `termination.exerciseHistory`
+   * IN PLACE, `$set` the whole array built from a stale read, derived
+   * `sharesExercised` from that same stale snapshot, and had no share-ceiling
+   * check at all. So concurrent calls erased each other's events, and a single
+   * call could exercise past the vested balance.
+   *
+   * Both paths now go through the shared `appendToLedger`, which re-reads
+   * immediately before writing, append-merges onto the fresh array, persists
+   * the total it actually validated, and retries a lost race rather than
+   * reporting a success that is not in the ledger. See
+   * models/base/appendToLedger.js for why an optimistic lock or `$inc` is not
+   * available at this storage layer.
+   */
   async recordExercise(terminationId, exerciseData) {
-    const termination = await this.findByTerminationId(terminationId);
-    if (!termination) {
-      throw new Error('Termination not found');
-    }
-
-    const exerciseHistory = termination.exerciseHistory || [];
-    exerciseHistory.push({
-      date: exerciseData.date || new Date().toISOString(),
-      shares: exerciseData.shares,
-      exercisePrice: exerciseData.exercisePrice,
-      fmvAtExercise: exerciseData.fmvAtExercise,
-      totalCost: exerciseData.totalCost,
-      taxWithholding: exerciseData.taxWithholding
+    return appendToLedger({
+      read: () => this.findByTerminationId(terminationId),
+      write: (payload) => baseModel.updateOne.call(baseModel,
+        { terminationId },
+        { $set: payload }
+      ),
+      historyField: 'exerciseHistory',
+      totalField: 'sharesExercised',
+      amountField: 'shares',
+      amount: exerciseData.shares,
+      entry: {
+        date: exerciseData.date || new Date().toISOString(),
+        shares: exerciseData.shares,
+        exercisePrice: exerciseData.exercisePrice,
+        fmvAtExercise: exerciseData.fmvAtExercise,
+        totalCost: exerciseData.totalCost,
+        taxWithholding: exerciseData.taxWithholding
+      },
+      // Issue #1289: a ceiling this copy never had, evaluated against the
+      // re-read row so two individually-legal exercises cannot combine to
+      // exceed the vested balance. Skipped when the row carries no vested
+      // figure, so this does not start refusing rows it previously accepted
+      // for a reason unrelated to the race.
+      precondition: (row, newTotal) => {
+        const vested = Number(row.vestedSharesAtTermination);
+        if (!Number.isFinite(vested)) return null;
+        return newTotal > vested ? 'Insufficient shares available' : null;
+      },
+      notFoundMessage: 'Termination not found'
     });
-
-    const sharesExercised = (termination.sharesExercised || 0) + exerciseData.shares;
-
-    return baseModel.updateOne.call(baseModel,
-      { terminationId },
-      {
-        $set: {
-          exerciseHistory,
-          sharesExercised
-        }
-      }
-    );
   },
 
   /**

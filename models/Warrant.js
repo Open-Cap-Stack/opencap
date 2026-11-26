@@ -7,6 +7,9 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+// Issue #1334: the shared re-read-and-append ledger write (same fix as #1261
+// and #1289), so this model does not carry its own copy of the racy rule.
+const { appendToLedger } = require('./base/appendToLedger');
 const { v4: uuidv4 } = require('uuid');
 
 // Enum definitions for validation
@@ -298,55 +301,94 @@ const Warrant = {
      * @param {Object} exerciseDetails - { pricePerShare, method: 'cash'|'cashless', date }
      * @returns {Object} Updated warrant
      */
+    /**
+     * Issue #1334: was read-validate-write with the write filtered only by
+     * `{ warrantId }`, and `findOneAndUpdate` delegates to `updateOne` without
+     * `expectedVersion`, so no compare-and-set existed anywhere in the path.
+     * `exercisedShares` and `remainingShares` were absolute values computed
+     * from a snapshot read at the top, and `exerciseHistory` was rebuilt from
+     * that same snapshot and written wholesale. Two concurrent exercises both
+     * passed the remaining-shares check against the same stale read, and the
+     * second write erased the first's event from the ledger — identical shape
+     * to #1261 and to the termination copies in #1289.
+     *
+     * Now uses the shared `appendToLedger`: re-reads immediately before
+     * writing, append-merges onto the fresh array, persists the total it
+     * actually validated, and retries a lost race rather than reporting a
+     * success that is not in the ledger. `remainingShares` and `status` are
+     * written in the SAME row write, so there is no window in which the share
+     * counts and the status disagree about whether the warrant is used up.
+     * See models/base/appendToLedger.js for why an optimistic lock, `$inc` or a
+     * CAS is not available at this storage layer.
+     *
+     * Also fixed here, the same tampering bug as #1234/#1291 one layer over:
+     * `exerciseDetails.pricePerShare || warrant.exercisePrice` PREFERRED the
+     * caller's price and fell back to the warrant's own only when the caller
+     * omitted one — so a caller that always sends a price always won, writing a
+     * chosen figure into the permanent exercise record that cost basis is built
+     * from. The warrant is the authority on what a share costs to exercise, so
+     * `pricePerShare` is no longer read from the caller at all. `??` plus an
+     * explicit finite check rather than `||`, because a 0 exercise price is
+     * legitimate and `||` would skip it — the falsy-zero trap that let this bug
+     * class survive its own fix in #1234.
+     */
     async exerciseShares(warrantId, sharesToExercise, exerciseDetails = {}) {
-        const warrant = await this.findByWarrantId(warrantId);
+        return appendToLedger({
+            read: () => this.findByWarrantId(warrantId),
+            write: (payload) => baseModel.findOneAndUpdate.call(baseModel,
+                { warrantId },
+                { ...payload, updatedAt: new Date() }
+            ),
+            historyField: 'exerciseHistory',
+            totalField: 'exercisedShares',
+            amountField: 'shares',
+            amount: sharesToExercise,
+            entry: {
+                date: exerciseDetails.date || new Date(),
+                shares: sharesToExercise,
+                method: exerciseDetails.method || 'cash'
+            },
+            // The price is still recorded on every event — it just comes from
+            // the warrant, never the caller (see the #1234/#1291 note above).
+            // Resolved inside the callback so it reads the same freshly re-read
+            // row every other decision here is based on.
+            entryFromRow: (warrant) => {
+                const price = Number(warrant.exercisePrice);
+                return { pricePerShare: Number.isFinite(price) ? price : null };
+            },
+            // Every guard now runs against the re-read warrant rather than a
+            // snapshot, which is what stops two individually-legal exercises
+            // combining to exceed the remaining balance. Messages unchanged.
+            precondition: (warrant, newTotal) => {
+                if (['exercised', 'expired', 'cancelled'].includes(warrant.status)) {
+                    return `Cannot exercise warrant with status: ${warrant.status}`;
+                }
+                if (new Date(warrant.expirationDate) < new Date()) {
+                    return 'Warrant has expired';
+                }
 
-        if (!warrant) {
-            throw new Error('Warrant not found');
-        }
+                const total = Number(warrant.numberOfShares) || 0;
+                const alreadyExercised = newTotal - Number(sharesToExercise);
+                const remaining = total - alreadyExercised;
 
-        if (warrant.status === 'exercised' || warrant.status === 'expired' || warrant.status === 'cancelled') {
-            throw new Error(`Cannot exercise warrant with status: ${warrant.status}`);
-        }
-
-        const remainingShares = warrant.remainingShares || warrant.numberOfShares;
-
-        if (sharesToExercise > remainingShares) {
-            throw new Error(`Cannot exercise ${sharesToExercise} shares. Only ${remainingShares} remaining.`);
-        }
-
-        if (!warrant.partialExercise && sharesToExercise < remainingShares) {
-            throw new Error('Partial exercise not allowed for this warrant');
-        }
-
-        // Check expiration
-        if (new Date(warrant.expirationDate) < new Date()) {
-            throw new Error('Warrant has expired');
-        }
-
-        const newExercisedShares = (warrant.exercisedShares || 0) + sharesToExercise;
-        const newRemainingShares = remainingShares - sharesToExercise;
-        const newStatus = newRemainingShares === 0 ? 'exercised' : 'partially_exercised';
-
-        const exerciseRecord = {
-            date: exerciseDetails.date || new Date(),
-            shares: sharesToExercise,
-            pricePerShare: exerciseDetails.pricePerShare || warrant.exercisePrice,
-            method: exerciseDetails.method || 'cash'
-        };
-
-        const exerciseHistory = [...(warrant.exerciseHistory || []), exerciseRecord];
-
-        return baseModel.findOneAndUpdate.call(baseModel,
-            { warrantId },
-            {
-                exercisedShares: newExercisedShares,
-                remainingShares: newRemainingShares,
-                status: newStatus,
-                exerciseHistory,
-                updatedAt: new Date()
-            }
-        );
+                if (sharesToExercise > remaining) {
+                    return `Cannot exercise ${sharesToExercise} shares. Only ${remaining} remaining.`;
+                }
+                if (!warrant.partialExercise && sharesToExercise < remaining) {
+                    return 'Partial exercise not allowed for this warrant';
+                }
+                return null;
+            },
+            extraFields: (warrant, newTotal) => {
+                const total = Number(warrant.numberOfShares) || 0;
+                const newRemaining = total - newTotal;
+                return {
+                    remainingShares: newRemaining,
+                    status: newRemaining === 0 ? 'exercised' : 'partially_exercised'
+                };
+            },
+            notFoundMessage: 'Warrant not found'
+        });
     },
 
     /**

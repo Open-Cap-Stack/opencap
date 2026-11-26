@@ -378,11 +378,21 @@ const EquityGrant = {
     const exerciseHistory = [...priorHistory, entry];
 
     const updateData = {
-      // Derived from the array we are about to write, so the counter and the
-      // ledger cannot disagree by construction.
-      exercisedShares: exerciseHistory.reduce(
-        (sum, e) => sum + (Number(e?.sharesExercised) || 0), 0
-      ),
+      // `newExercisedTotal` — the SAME figure the overshoot check above was
+      // evaluated against — rather than a fresh sum of `exerciseHistory`.
+      //
+      // For an undrifted grant the two are identical. They differ only when the
+      // stored counter sat ABOVE its own history sum (a ledger entry lost or
+      // never written while the counter advanced), and there a fresh array sum
+      // would silently write the total DOWN — undoing exercised shares the
+      // ceiling check had just counted, and re-opening headroom that should not
+      // exist. `baseExercised` already takes the larger of the two for exactly
+      // that reason; writing the checked figure keeps the validated value and
+      // the persisted value the same number, which is what makes the ceiling
+      // meaningful. Caught by the shared helper's test suite
+      // (tests/unit/models/exerciseLedgerAppendRace.test.js) while factoring
+      // this logic out for #1289/#1334.
+      exercisedShares: newExercisedTotal,
       exerciseHistory
     };
 
