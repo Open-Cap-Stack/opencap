@@ -56,14 +56,33 @@ jest.mock('data-forge', () => {
     asCSV: jest.fn(() => ({
       writeFile: jest.fn()
     })),
-    fromArray: jest.fn(() => mockDataFrame)
   };
 
-  return {
-    DataFrame: {
-      fromArray: jest.fn(() => mockDataFrame)
+  /**
+   * Issue #1480: DataFrame is a CONSTRUCTOR, not an object with a static
+   * `fromArray`.
+   *
+   * This mock previously exported `{ DataFrame: { fromArray } }` — mirroring
+   * the service's nine `DataFrame.fromArray(...)` calls. Since the real
+   * data-forge has no such static (`typeof DataFrame.fromArray` is
+   * 'undefined'), the mock was encoding the bug, which is exactly why a
+   * thorough 128-test suite never caught a service that could not run at all.
+   *
+   * A mock that mirrors the code rather than the dependency's real API cannot
+   * detect a wrong call into that dependency — it will agree with whatever the
+   * code does. That is the generalisable lesson here, and the reason this is
+   * now a constructor: `new DataFrame(rows)` is what the library actually
+   * supports, so the mock fails if the service stops calling it that way.
+   */
+  function MockDataFrame(rows) {
+    if (!(this instanceof MockDataFrame)) {
+      throw new TypeError('DataFrame must be called with new');
     }
-  };
+    this._rows = Array.isArray(rows) ? rows : [];
+    Object.assign(this, mockDataFrame);
+  }
+
+  return { DataFrame: MockDataFrame };
 });
 
 // Mock csv-parser

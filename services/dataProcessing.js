@@ -14,6 +14,42 @@
 const { DataFrame } = require('data-forge');
 
 /**
+ * Issue #1480: build a DataFrame from whatever a caller or a remote supplied.
+ *
+ * THE BUG THIS REPLACES. Nine sites called the static `fromArray` method on
+ * DataFrame, and that method DOES NOT EXIST on data-forge:
+ *
+ *     typeof DataFrame.fromArray        -> 'undefined'
+ *     new DataFrame([{a:1}]).toArray()  -> works
+ *
+ * So the constructor was always fine; only the static was imaginary. Every
+ * loader in this file threw a TypeError AFTER completing its I/O — the CSV was
+ * read, the Mongo query ran, the HTTP request went out, and only then did it
+ * fail. The caller saw a TypeError rather than a data problem, with the
+ * fetch's side effects already done.
+ *
+ * WHY A HELPER RATHER THAN NINE `new DataFrame(x)` SUBSTITUTIONS. #1480 notes
+ * that `loadFromAPI` receives whatever shape the remote returned, so the
+ * mechanical substitution would simply move the error there: `new DataFrame`
+ * on a string, a number or null does not produce a usable frame. Normalising
+ * in one place means every site behaves identically on a surprising payload,
+ * and the next loader added gets that for free.
+ *
+ * A lone object becomes ONE ROW rather than being discarded — a detail
+ * endpoint returning a single record is an ordinary shape, and dropping it
+ * would lose data silently. Anything that is neither an array nor an object
+ * yields an empty frame: there is no honest way to read a row out of `42`.
+ *
+ * @param {*} value - rows, a single row, or an unexpected payload
+ * @returns {DataFrame} always a usable DataFrame, never a throw
+ */
+function toDataFrame(value) {
+  if (Array.isArray(value)) return new DataFrame(value);
+  if (value && typeof value === 'object') return new DataFrame([value]);
+  return new DataFrame([]);
+}
+
+/**
  * Issue #1228: a non-executing evaluator, replacing four raw `eval()` calls.
  *
  * The four sites (filter/map transformations at ~453 and ~455, compliance rules
@@ -283,7 +319,7 @@ class DataProcessingService {
       aggregationLevel = 'monthly'
     } = options;
 
-    let processedData = DataFrame.fromArray(data);
+    let processedData = toDataFrame(data);
 
     // Financial data transformations
     processedData = processedData
@@ -330,7 +366,7 @@ class DataProcessingService {
    * Process compliance data with validation and anomaly detection
    */
   async processComplianceData(data, complianceRules = []) {
-    let processedData = DataFrame.fromArray(data);
+    let processedData = toDataFrame(data);
     const violations = [];
     const anomalies = [];
 
@@ -470,7 +506,7 @@ class DataProcessingService {
       invalidRecords: 0
     };
 
-    const dataFrame = DataFrame.fromArray(data);
+    const dataFrame = toDataFrame(data);
     
     for (const rule of validationRules) {
       const ruleResults = await this.applyValidationRule(dataFrame, rule);
@@ -592,7 +628,7 @@ class DataProcessingService {
       createReadStream(filePath)
         .pipe(csv())
         .on('data', (data) => results.push(data))
-        .on('end', () => resolve(DataFrame.fromArray(results)))
+        .on('end', () => resolve(toDataFrame(results)))
         .on('error', reject);
     });
   }
@@ -840,7 +876,7 @@ class DataProcessingService {
     const mongooseInstance = getMongoose();
     const db = mongooseInstance.connection.db;
     const data = await db.collection(collection).find(query).toArray();
-    return DataFrame.fromArray(data);
+    return toDataFrame(data);
   }
 
   /**
@@ -874,7 +910,7 @@ class DataProcessingService {
     const safeEndpoint = validateWebhookUrl(endpoint);
 
     const response = await axios.get(safeEndpoint, { params });
-    return DataFrame.fromArray(response.data);
+    return toDataFrame(response.data);
   }
 
   /**
@@ -895,7 +931,7 @@ class DataProcessingService {
    * Process data chunk
    */
   async processDataChunk(chunk, transformations, chunkId) {
-    let processedChunk = DataFrame.fromArray(chunk);
+    let processedChunk = toDataFrame(chunk);
     
     for (const transformation of transformations) {
       processedChunk = await this.applyTransformation(processedChunk, transformation);
@@ -945,8 +981,15 @@ class DataProcessingService {
    * Save data as CSV
    */
   async saveAsCSV(data, filePath) {
-    const DataFrame = require('data-forge');
-    const df = DataFrame.fromArray(data);
+    // Issue #1480: a local `const DataFrame = require('data-forge')` stood
+    // here and SHADOWED the correct top-level destructured import with the
+    // MODULE OBJECT, which is not a constructor:
+    //     typeof require('data-forge')           -> 'object'
+    //     new (require('data-forge'))([{a:1}])   -> "not a constructor"
+    // So this site had two defects stacked, and the mechanical substitution
+    // #1480 suggests would have fixed eight sites and swapped one TypeError
+    // for another here.
+    const df = toDataFrame(data);
     await df.asCSV().writeFile(filePath);
   }
 
@@ -961,7 +1004,7 @@ class DataProcessingService {
    * Generate quality report
    */
   async generateQualityReport(data) {
-    return await this.validateDataQuality(DataFrame.fromArray(data));
+    return await this.validateDataQuality(toDataFrame(data));
   }
 
   /**

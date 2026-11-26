@@ -148,24 +148,27 @@ describe('#1444 a legitimate external API is still reached', () => {
    * These assert that the guard LETS THE FETCH HAPPEN for a safe URL — not
    * that the method returns successfully.
    *
-   * It cannot return successfully, for a reason unrelated to this fix:
-   * `DataFrame.fromArray` DOES NOT EXIST on data-forge (verified:
-   * `typeof DataFrame.fromArray === 'undefined'`), and this file calls it at
-   * NINE sites. So every loader here throws after its fetch, on pristine main
-   * as much as with this change.
+   * UPDATED BY #1480. When this was written the method could not return
+   * successfully: `DataFrame.fromArray` does not exist on data-forge and this
+   * file called it at nine sites, so every loader threw after its fetch. This
+   * case therefore asserted `rejects.toThrow(/fromArray/)` — deliberately
+   * pinning the *other* defect — and noted that asserting `axios.get` was
+   * called with the validated URL was "the strongest honest claim available".
    *
-   * That is a second, independent defect in the same unmounted service —
-   * reported separately rather than folded in, since fixing it means choosing
-   * the right data-forge constructor for nine call sites and is a correctness
-   * change, not a security one. Asserting `axios.get` was called with the
-   * validated URL is therefore the strongest honest claim available: it proves
-   * the guard admits safe URLs rather than blocking everything, which is the
-   * failure mode that would make this fix useless.
+   * #1480 fixed those nine sites, so the honest claim is now stronger: the
+   * loader both reaches the fetch AND returns usable rows. Asserting the
+   * success is strictly better evidence that the guard admits safe URLs than
+   * asserting a downstream TypeError was reached, which could in principle
+   * have been thrown before the request too.
+   *
+   * The `axios.get` assertion is kept, because it is what proves the
+   * VALIDATED url was the one fetched rather than the raw input.
    */
   test('an https endpoint reaches the fetch, with the validated URL', async () => {
-    await expect(
-      svc.loadFromAPI('https://api.legit-partner.test/v1/data'),
-    ).rejects.toThrow(/fromArray/); // the pre-existing defect, not the guard
+    const result = await svc.loadFromAPI('https://api.legit-partner.test/v1/data');
+
+    // #1480: a real DataFrame now, not a TypeError.
+    expect(typeof result.toArray).toBe('function');
 
     expect(axios.get).toHaveBeenCalledWith(
       'https://api.legit-partner.test/v1/data', { params: {} });
