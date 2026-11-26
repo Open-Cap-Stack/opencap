@@ -107,16 +107,49 @@ async function requireLPMembership(req, res, next) {
  * @param {Object} res - express response, written to on refusal
  * @param {string} spvId - the SPVID or row id from the route
  */
-async function verifySPVOwnership(req, res, spvId) {
-  // `findBySPVID` is the model's own named accessor for this lookup and is
-  // exactly `findOne({ SPVID })` (models/SPV.js:289). Using the named method
-  // rather than hand-rolling the filter keeps the three callers on one
-  // documented entry point — two of the copies this replaces reached past it
-  // to `findOne` directly, which is how a lookup rule drifts from its model.
-  let spv = await SPV.findBySPVID(spvId);
+/**
+ * Resolve an SPV by either id a route may carry: the business `SPVID`, or the
+ * ZeroDB `row_id`. Returns null when neither matches.
+ *
+ * ONE resolver, shared by `verifySPVOwnership` and `resolveSPVForLPOrStaff`, so
+ * the staff and LP branches cannot disagree about which record they are
+ * deciding on — the #984 lesson applied to the lookup as well as the check.
+ *
+ * `findBySPVID` is the model's own named accessor and is exactly
+ * `findOne({ SPVID })` (models/SPV.js:312). It is preferred, but this falls
+ * back to the `findOne` spelling when a model (or a test double) does not
+ * expose the named accessor. Both spellings are live in this codebase —
+ * `controllers/SPV.js`'s `loadOwnedSPV` has always used `findOne` — and
+ * tolerating either is not cosmetic: #1344 routed `getSPVById` through this
+ * helper, and three existing suites whose SPV mock declares `findOne` but not
+ * `findBySPVID` began returning 500 where they assert 403/404
+ * (spvByIdOwnership, SPVController, spvFounderLedCreate). A boundary that
+ * answers 500 instead of 403 is a boundary whose tests no longer check it.
+ *
+ * The `row_id` fallback stays UNCONDITIONAL, deliberately unlike
+ * `loadOwnedSPV`, which guards it with an `isValidId` accepting only a bare
+ * uuid or all-digits. Real SPV ids here are shaped
+ * `spv_9a097271-4df9-4cf1-8efa-889fa7411a60` (production transcript at
+ * controllers/SPV.js:82; fixture in spvUpdateCamelCase.test.js), and the
+ * `spv_` prefix fails that regex — so adopting the guard would narrow the
+ * lookup for every caller and 404 real rows reachable only by row_id, which is
+ * #1142's failure mode. It is only made throw-safe: `Promise.resolve(...)`
+ * tolerates a `findById` double that returns a non-promise, where a bare
+ * `.catch()` raises a TypeError and surfaces as a 500 rather than the intended
+ * 404.
+ */
+async function resolveSPVRecord(spvId) {
+  let spv = typeof SPV.findBySPVID === 'function'
+    ? await SPV.findBySPVID(spvId)
+    : await SPV.findOne({ SPVID: spvId });
   if (!spv) {
-    spv = await SPV.findById(spvId).catch(() => null);
+    spv = await Promise.resolve(SPV.findById(spvId)).catch(() => null);
   }
+  return spv || null;
+}
+
+async function verifySPVOwnership(req, res, spvId) {
+  const spv = await resolveSPVRecord(spvId);
   if (!spv) {
     res.status(404).json({ message: 'SPV not found' });
     return { spv: null, error: true };
@@ -201,10 +234,11 @@ async function resolveSPVForLPOrStaff(req, res, spvId) {
   // LP path: membership is the scope, so resolve the SPV without comparing
   // companies. Still 404 on an absent SPV — requireLPMembership matched an LP
   // row by spvId, which does not guarantee the SPV row itself still exists.
-  let spv = await SPV.findBySPVID(spvId);
-  if (!spv) {
-    spv = await SPV.findById(spvId).catch(() => null);
-  }
+  //
+  // Through the SAME resolveSPVRecord the staff branch above uses (#1344), so
+  // the two branches of this function cannot resolve the same id to different
+  // records.
+  const spv = await resolveSPVRecord(spvId);
   if (!spv) {
     res.status(404).json({ message: 'SPV not found' });
     return { spv: null, filter: null, error: true };

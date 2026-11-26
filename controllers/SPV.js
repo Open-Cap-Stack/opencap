@@ -12,6 +12,12 @@ const {
   assertCompanyOwnership
 } = require('../middleware/companyScope');
 
+// Issue #1344: used by getSPVById ONLY. #1340 built this helper for the three
+// sibling LP endpoints; reusing it here keeps all four on one rule instead of
+// adding a fourth spelling of the same carve-out. See the note at the call site
+// for why it is not pushed down into loadOwnedSPV.
+const { resolveSPVForLPOrStaff } = require('../middleware/spvAccessMiddleware');
+
 /**
  * Issues #911/#919: every by-ID endpoint in this file was role-gated and
  * nothing else.
@@ -517,11 +523,31 @@ exports.getSPVById = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV ID format' });
     }
 
-    // Issues #911/#919: read-side IDOR. Fetch and tenancy-check together —
-    // loadOwnedSPV answers 404 when absent and 403 when it belongs to another
-    // company, so the body is never serialised for a caller outside it.
-    const spv = await loadOwnedSPV(req, res, id);
-    if (!spv) return;
+    // Issues #911/#919: read-side IDOR. Fetch and tenancy-check together, so
+    // the body is never serialised for a caller outside the owning company —
+    // 404 when absent, 403 when it belongs to someone else.
+    //
+    // Issue #1344: via resolveSPVForLPOrStaff rather than loadOwnedSPV, because
+    // this route — alone among loadOwnedSPV's callers — is gated
+    // `requireLPMembership`, and its own JSDoc promises "investors see only
+    // SPVs they are an LP in". An SPV's tenancy is the SPONSOR's company, and
+    // an LP is by definition at a different one (or, since #851, at none), so
+    // the plain company comparison refused every genuine LP — the exact
+    // opposite of that promise, and the fourth endpoint of #892's class after
+    // #1340 fixed /documents, /timeline and /investors.
+    //
+    // The helper's gate is `role === 'investor' && req.lpRecord`, so an
+    // investor who did NOT clear the LP middleware still gets the ordinary
+    // company check. Its `filter` return is for row-list callers; a single
+    // record needs no row narrowing, so it is deliberately unused here.
+    //
+    // DELIBERATELY NOT PUSHED DOWN INTO loadOwnedSPV. Its other callers are
+    // updateSPV/deleteSPV/transitionStatus, whose routes carry no LP gate — an
+    // investor carve-out there would be a cross-tenant WRITE, strictly worse
+    // than the over-refusal being fixed. tests/security/spvGetByIdLPAccess
+    // pins that containment.
+    const { spv, error } = await resolveSPVForLPOrStaff(req, res, id);
+    if (error) return;
 
     res.status(200).json(withFounderLedShape(spv));
   } catch (error) {
