@@ -21,10 +21,26 @@ jest.mock('../../../services/databaseAdapter');
 describe('EmployeeController', () => {
   let req, res;
 
+  // Issue #1323: this file is the `.zerodb` sibling of
+  // employeeController.test.js, and #1119 updated only that one when it added
+  // company-ownership checks to employeeController. The fixtures here carried
+  // no `req.user` at all, so `resolveTargetCompanyId` found no scope and the
+  // by-ID handlers correctly refused — the tests were asserting the pre-#1119
+  // contract against post-#1119 code.
+  //
+  // A scoped caller is what production always produces: every route in
+  // employeeRoutes sits behind authenticateToken, so `req.user` with a
+  // companyId is the only shape these handlers ever see. Record fixtures carry
+  // the MATCHING companyId for the same reason — #970 denies a row whose
+  // tenancy cannot be established, so an untenanted fixture is also a shape
+  // production does not produce.
+  const TEST_COMPANY = 'test-company';
+
   beforeEach(() => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    req.user = { userId: 'test-user', role: 'admin', companyId: TEST_COMPANY };
   });
 
   describe('createEmployee', () => {
@@ -36,7 +52,9 @@ describe('EmployeeController', () => {
       };
 
       databaseAdapter.findOne.mockResolvedValue(null);
-      databaseAdapter.create.mockResolvedValue({ _id: 'mongo_123', ...req.body });
+      databaseAdapter.create.mockResolvedValue({
+        _id: 'mongo_123', companyId: TEST_COMPANY, ...req.body
+      });
 
       await employeeController.createEmployee(req, res);
 
@@ -53,7 +71,9 @@ describe('EmployeeController', () => {
 
     it('should return 400 for duplicate EmployeeID', async () => {
       req.body = { EmployeeID: 'EMP-001', Name: 'John', Email: 'john@company.com' };
-      databaseAdapter.findOne.mockResolvedValue({ EmployeeID: 'EMP-001' });
+      databaseAdapter.findOne.mockResolvedValue({
+        EmployeeID: 'EMP-001', companyId: TEST_COMPANY
+      });
 
       await employeeController.createEmployee(req, res);
 
@@ -76,7 +96,9 @@ describe('EmployeeController', () => {
     it('should return employee by ID', async () => {
       const validId = generateObjectId();
       req.params = { id: validId };
-      databaseAdapter.findById.mockResolvedValue({ _id: validId, EmployeeID: 'EMP-001' });
+      databaseAdapter.findById.mockResolvedValue({
+        _id: validId, EmployeeID: 'EMP-001', companyId: TEST_COMPANY
+      });
 
       await employeeController.getEmployeeById(req, res);
 
@@ -107,7 +129,14 @@ describe('EmployeeController', () => {
       const validId = generateObjectId();
       req.params = { id: validId };
       req.body = { Name: 'Updated Name' };
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ _id: validId, Name: 'Updated Name' });
+      // The ownership read (#1119), then the re-read findByIdAndUpdate now
+      // performs to answer with the row rather than a count object (#1452).
+      databaseAdapter.findById.mockResolvedValue({
+        _id: validId, EmployeeID: 'EMP-001', companyId: TEST_COMPANY
+      });
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({
+        _id: validId, Name: 'Updated Name', companyId: TEST_COMPANY
+      });
 
       await employeeController.updateEmployee(req, res);
 
@@ -129,6 +158,13 @@ describe('EmployeeController', () => {
     it('should delete an employee successfully', async () => {
       const validId = generateObjectId();
       req.params = { id: validId };
+      // Issue #1323: the ownership read (#1065) stubbed EXPLICITLY. This case
+      // happened to pass without it only because jest.clearAllMocks() does not
+      // reset mockResolvedValue, so a prior test's findById stub leaked in —
+      // a pass that depends on test ordering is not a pass.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: validId, EmployeeID: 'EMP-001', companyId: TEST_COMPANY
+      });
       databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: validId });
 
       await employeeController.deleteEmployee(req, res);

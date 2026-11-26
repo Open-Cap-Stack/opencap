@@ -24,6 +24,16 @@ describe('FundraisingRoundController', () => {
     // company-scoped. Without a companyId the list handler now correctly
     // returns nothing rather than querying every company (#834).
     req.user = { userId: 'test-user', role: 'admin', companyId: 'test-company' };
+    // Issue #1323: this file is the plain sibling of
+    // fundraisingRoundController.zerodb.test.js, and #1299 updated only that
+    // one when it added by-ID company-ownership checks. `req.user` here
+    // already carried a companyId, but the RECORD fixtures did not — so every
+    // by-ID handler correctly 403'd on a row whose tenancy did not match the
+    // caller's, and these cases were asserting the pre-#1299 contract.
+    //
+    // #970 denies a row whose tenancy cannot be established, so an untenanted
+    // fixture is a shape production does not produce: createFundraisingRound
+    // pins companyId server-side on every row it writes.
     res = httpMocks.createResponse();
   });
 
@@ -43,6 +53,7 @@ describe('FundraisingRoundController', () => {
 
       const mockCreatedRound = {
         _id: 'mongo_123',
+        companyId: 'test-company',
         ...roundData
       };
 
@@ -133,6 +144,7 @@ describe('FundraisingRoundController', () => {
       req.params = { id: 'mongo_123' };
       const mockRound = {
         _id: 'mongo_123',
+        companyId: 'test-company',
         RoundID: 'FR-001',
         RoundName: 'Series A',
         TargetAmount: 10000000
@@ -176,11 +188,18 @@ describe('FundraisingRoundController', () => {
 
       const mockUpdatedRound = {
         _id: 'mongo_123',
+        companyId: 'test-company',
         RoundID: 'FR-001',
         RaisedAmount: 7500000,
         Status: 'Active'
       };
 
+      // Issue #1299/#1323: the by-ID handlers now resolve the round and check
+      // ownership BEFORE writing, so the read has to be stubbed too — mocking
+      // only the write left the handler refusing on a round it could not find.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'mongo_123', companyId: 'test-company', RoundID: 'FR-001'
+      });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedRound);
 
       await fundraisingRoundController.updateFundraisingRound(req, res);
@@ -198,6 +217,7 @@ describe('FundraisingRoundController', () => {
       req.params = { id: 'nonexistent_id' };
       req.body = { Status: 'Completed' };
 
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
 
       await fundraisingRoundController.updateFundraisingRound(req, res);
@@ -211,6 +231,14 @@ describe('FundraisingRoundController', () => {
       req.params = { id: 'mongo_123' };
       req.body = { TargetAmount: 'invalid' }; // Should be number
 
+      // Issue #1323: stubbed explicitly so this reaches the WRITE and tests the
+      // write's error handling. Without it the preceding case's
+      // `findById -> null` leaks through (clearAllMocks does not reset
+      // mockResolvedValue) and this 404s before the write is ever called —
+      // passing for the wrong reason, or failing for one.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'mongo_123', companyId: 'test-company', RoundID: 'FR-001'
+      });
       databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Validation error'));
 
       await fundraisingRoundController.updateFundraisingRound(req, res);
@@ -223,6 +251,12 @@ describe('FundraisingRoundController', () => {
     it('should delete a fundraising round successfully', async () => {
       req.params = { id: 'mongo_123' };
 
+      // Issue #1299/#1323: the by-ID handlers now resolve the round and check
+      // ownership BEFORE writing, so the read has to be stubbed too — mocking
+      // only the write left the handler refusing on a round it could not find.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'mongo_123', companyId: 'test-company', RoundID: 'FR-001'
+      });
       databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'mongo_123' });
 
       await fundraisingRoundController.deleteFundraisingRound(req, res);
@@ -236,6 +270,7 @@ describe('FundraisingRoundController', () => {
     it('should return 404 when round to delete not found', async () => {
       req.params = { id: 'nonexistent_id' };
 
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
 
       await fundraisingRoundController.deleteFundraisingRound(req, res);
@@ -248,6 +283,14 @@ describe('FundraisingRoundController', () => {
     it('should handle database errors during delete', async () => {
       req.params = { id: 'mongo_123' };
 
+      // Issue #1323: stubbed explicitly so this reaches the WRITE and tests the
+      // write's error handling. Without it the preceding case's
+      // `findById -> null` leaks through (clearAllMocks does not reset
+      // mockResolvedValue) and this 404s before the write is ever called —
+      // passing for the wrong reason, or failing for one.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'mongo_123', companyId: 'test-company', RoundID: 'FR-001'
+      });
       databaseAdapter.findByIdAndDelete.mockRejectedValue(new Error('Database error'));
 
       await fundraisingRoundController.deleteFundraisingRound(req, res);
@@ -281,6 +324,7 @@ describe('FundraisingRoundController', () => {
 
       const parallelResult = {
         _id: 'mongo_123',
+        companyId: 'test-company',
         RoundID: 'FR-001',
         RoundName: 'Series A'
       };
@@ -348,6 +392,7 @@ describe('FundraisingRoundController', () => {
 
       const mockRound = {
         _id: 'mongo_123',
+        companyId: 'test-company',
         ...req.body
       };
 
@@ -363,6 +408,7 @@ describe('FundraisingRoundController', () => {
 
       const mockRound = {
         _id: 'mongo_123',
+        companyId: 'test-company',
         RoundID: 'FR-001',
         TargetAmount: 10000000,
         RaisedAmount: 7500000 // 75% raised
@@ -383,10 +429,17 @@ describe('FundraisingRoundController', () => {
 
       const mockUpdatedRound = {
         _id: 'mongo_123',
+        companyId: 'test-company',
         RoundID: 'FR-001',
         Status: 'Completed'
       };
 
+      // Issue #1299/#1323: the by-ID handlers now resolve the round and check
+      // ownership BEFORE writing, so the read has to be stubbed too — mocking
+      // only the write left the handler refusing on a round it could not find.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'mongo_123', companyId: 'test-company', RoundID: 'FR-001'
+      });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedRound);
 
       await fundraisingRoundController.updateFundraisingRound(req, res);
