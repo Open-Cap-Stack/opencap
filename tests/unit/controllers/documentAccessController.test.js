@@ -13,6 +13,18 @@ jest.mock('../../../services/zerodbService');
 // Import controller after mocks are set up
 const documentAccessController = require('../../../controllers/documentAccessController');
 
+/**
+ * Issue #955: every by-ID handler now resolves the grant by `accessId` and
+ * checks it belongs to the caller's company before acting. Tests that are about
+ * the MUTATION (error paths, network failures, sanitisation) must let that
+ * lookup succeed, or they 404 before reaching the code under test.
+ */
+const stubOwnedGrant = (zerodb, accessId, extra = {}) => {
+  zerodb.queryTable = jest.fn().mockResolvedValue({
+    rows: [{ accessId, companyId: 'company-123', ...extra }]
+  });
+};
+
 describe('Document Access Controller - ZeroDB Migration', () => {
   let mockReq;
   let mockRes;
@@ -29,11 +41,15 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       json: mockJson
     };
 
+    // Issue #955: a caller always has a role and a companyId in production —
+    // `user: {}` modelled a request shape that cannot occur, and masked both
+    // the missing ownership check and the unconstrained-read-on-falsy-company
+    // leak. super_admin keeps the cases below exercising the happy path.
     mockReq = {
       body: {},
       params: {},
       query: {},
-      user: {}
+      user: { _id: 'user-123', userId: 'user-123', role: 'super_admin', companyId: 'company-123' }
     };
   });
 
@@ -101,8 +117,8 @@ describe('Document Access Controller - ZeroDB Migration', () => {
   describe('getDocumentAccesses', () => {
     it('should get all document accesses using ZeroDB queryTable', async () => {
       const mockAccesses = [
-        { id: '1', accessId: 'access-001', AccessLevel: 'Read', User: 'user-1' },
-        { id: '2', accessId: 'access-002', AccessLevel: 'Write', User: 'user-2' }
+        { accessId: 'access-001', companyId: 'company-123', AccessLevel: 'Read', User: 'user-1' },
+        { accessId: 'access-002', companyId: 'company-123', AccessLevel: 'Write', User: 'user-2' }
       ];
 
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: mockAccesses });
@@ -138,8 +154,8 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'access-123' };
 
       const mockAccess = {
-        id: 'access-123',
-        accessId: 'access-001',
+        accessId: 'access-123',
+        companyId: 'company-123',
         AccessLevel: 'Read',
         RelatedDocument: 'doc-456',
         User: 'user-789'
@@ -149,8 +165,11 @@ describe('Document Access Controller - ZeroDB Migration', () => {
 
       await documentAccessController.getDocumentAccessById(mockReq, mockRes);
 
+      // Issue #955: resolved by accessId — the field createDocumentAccess
+      // actually writes. The old `{ id: ... }` filter named a field nothing
+      // ever writes, so every by-ID operation matched zero rows.
       expect(zerodbService.queryTable).toHaveBeenCalledWith('document_access', {
-        filter: { id: 'access-123' },
+        filter: { accessId: 'access-123' },
         limit: 1
       });
       expect(mockStatus).toHaveBeenCalledWith(200);
@@ -165,7 +184,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       await documentAccessController.getDocumentAccessById(mockReq, mockRes);
 
       expect(mockStatus).toHaveBeenCalledWith(404);
-      expect(mockJson).toHaveBeenCalledWith({ message: 'Document access not found' });
+      expect(mockJson).toHaveBeenCalledWith({ success: false, error: 'Document access not found' });
     });
 
     it('should handle query errors', async () => {
@@ -186,8 +205,8 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.body = { AccessLevel: 'Write', Permissions: 'view,edit,delete' };
 
       const updatedAccess = {
-        id: 'access-123',
-        accessId: 'access-001',
+        accessId: 'access-123',
+        companyId: 'company-123',
         AccessLevel: 'Write',
         Permissions: 'view,edit,delete',
         updatedAt: expect.any(String)
@@ -200,7 +219,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
 
       // Verify updateRows is called with correct options object structure
       expect(zerodbService.updateRows).toHaveBeenCalledWith('document_access', {
-        filter: { id: 'access-123' },
+        filter: { accessId: 'access-123' },
         update: { $set: expect.objectContaining({ AccessLevel: 'Write', updatedAt: expect.any(String) }) }
       });
       expect(mockStatus).toHaveBeenCalledWith(200);
@@ -231,6 +250,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'access-123' };
       mockReq.body = { AccessLevel: 'Write' };
 
+      stubOwnedGrant(zerodbService, 'access-123');
       zerodbService.updateRows = jest.fn().mockRejectedValue(new Error('Update failed'));
 
       await documentAccessController.updateDocumentAccess(mockReq, mockRes);
@@ -246,6 +266,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'access-123' };
       mockReq.body = { AccessLevel: 'InvalidLevel' };
 
+      stubOwnedGrant(zerodbService, 'access-123');
       zerodbService.updateRows = jest.fn().mockRejectedValue(new Error('Invalid AccessLevel value'));
 
       await documentAccessController.updateDocumentAccess(mockReq, mockRes);
@@ -259,8 +280,8 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'access-123' };
 
       const deletedAccess = {
-        id: 'access-123',
-        accessId: 'access-001',
+        accessId: 'access-123',
+        companyId: 'company-123',
         AccessLevel: 'Read'
       };
 
@@ -271,7 +292,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
 
       // Verify deleteRows is called with correct options object structure
       expect(zerodbService.deleteRows).toHaveBeenCalledWith('document_access', {
-        filter: { id: 'access-123' }
+        filter: { accessId: 'access-123' }
       });
       expect(mockStatus).toHaveBeenCalledWith(200);
       expect(mockJson).toHaveBeenCalledWith({ message: 'Document access deleted' });
@@ -285,13 +306,13 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       await documentAccessController.deleteDocumentAccess(mockReq, mockRes);
 
       expect(mockStatus).toHaveBeenCalledWith(404);
-      expect(mockJson).toHaveBeenCalledWith({ message: 'Document access not found' });
+      expect(mockJson).toHaveBeenCalledWith({ success: false, error: 'Document access not found' });
     });
 
     it('should handle delete errors', async () => {
       mockReq.params = { id: 'access-123' };
 
-      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [{ id: 'access-123' }] });
+      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [{ accessId: 'access-123', companyId: 'company-123' }] });
       zerodbService.deleteRows = jest.fn().mockRejectedValue(new Error('Delete failed'));
 
       await documentAccessController.deleteDocumentAccess(mockReq, mockRes);
@@ -370,8 +391,8 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.body = { Permissions: 'view,edit' }; // Only updating permissions
 
       const updatedAccess = {
-        id: 'access-123',
-        accessId: 'access-001',
+        accessId: 'access-123',
+        companyId: 'company-123',
         AccessLevel: 'Read',
         Permissions: 'view,edit',
         updatedAt: expect.any(String)
@@ -413,6 +434,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       const networkError = new Error('Network timeout');
       networkError.code = 'ETIMEDOUT';
 
+      stubOwnedGrant(zerodbService, 'access-123');
       zerodbService.updateRows = jest.fn().mockRejectedValue(networkError);
 
       await documentAccessController.updateDocumentAccess(mockReq, mockRes);
@@ -429,8 +451,8 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.body = { AccessLevel: 'Admin' };
 
       const updatedAccess = {
-        id: 'access-123',
-        accessId: 'access-001',
+        accessId: 'access-123',
+        companyId: 'company-123',
         AccessLevel: 'Admin',
         RelatedDocument: 'doc-456',
         User: 'user-789',
@@ -458,8 +480,8 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'access-456' };
 
       const existingAccess = {
-        id: 'access-456',
-        accessId: 'access-002',
+        accessId: 'access-456',
+        companyId: 'company-123',
         AccessLevel: 'Write',
         User: 'user-123'
       };
@@ -470,11 +492,11 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       await documentAccessController.deleteDocumentAccess(mockReq, mockRes);
 
       expect(zerodbService.queryTable).toHaveBeenCalledWith('document_access', {
-        filter: { id: 'access-456' },
+        filter: { accessId: 'access-456' },
         limit: 1
       });
       expect(zerodbService.deleteRows).toHaveBeenCalledWith('document_access', {
-        filter: { id: 'access-456' }
+        filter: { accessId: 'access-456' }
       });
       expect(mockStatus).toHaveBeenCalledWith(200);
     });
@@ -482,7 +504,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
     it('should handle deletion when ZeroDB returns zero deleted count', async () => {
       mockReq.params = { id: 'access-123' };
 
-      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [{ id: 'access-123' }] });
+      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [{ accessId: 'access-123', companyId: 'company-123' }] });
       zerodbService.deleteRows = jest.fn().mockResolvedValue({ deleted_count: 0 });
 
       await documentAccessController.deleteDocumentAccess(mockReq, mockRes);
@@ -494,7 +516,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
     it('should handle network errors during deletion', async () => {
       mockReq.params = { id: 'access-123' };
 
-      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [{ id: 'access-123' }] });
+      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [{ accessId: 'access-123', companyId: 'company-123' }] });
 
       const networkError = new Error('Connection refused');
       networkError.code = 'ECONNREFUSED';
@@ -543,7 +565,8 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       };
 
       const updatedAccess = {
-        id: 'access-123',
+        accessId: 'access-123',
+        companyId: 'company-123',
         AccessLevel: 'Write',
         maliciousField: '<script>alert("xss")</script>',
         updatedAt: expect.any(String)
@@ -567,7 +590,11 @@ describe('Document Access Controller - ZeroDB Migration', () => {
 
       await documentAccessController.getDocumentAccessById(mockReq, mockRes);
 
-      expect(mockStatus).toHaveBeenCalledWith(404);
+      // Issue #955: a falsy id is refused before any query is issued. An
+      // undefined/empty filter value is treated by ZeroDB's post-filter as
+      // "match everything", which is how #818 became a data-loss incident.
+      expect(mockStatus).toHaveBeenCalledWith(400);
+      expect(zerodbService.queryTable).not.toHaveBeenCalled();
     });
 
     it('should handle null or undefined body in update', async () => {
@@ -600,9 +627,10 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       await documentAccessController.getDocumentAccessById(mockReq, mockRes);
 
       expect(zerodbService.queryTable).toHaveBeenCalledWith('document_access', {
-        filter: { id: longId },
+        filter: { accessId: longId },
         limit: 1
       });
+      expect(mockStatus).toHaveBeenCalledWith(404);
     });
   });
 
@@ -611,7 +639,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'access-123' };
       mockReq.body = { AccessLevel: 'Write' };
 
-      const updatedAccess = { id: 'access-123', AccessLevel: 'Write', updatedAt: expect.any(String) };
+      const updatedAccess = { accessId: 'access-123', companyId: 'company-123', AccessLevel: 'Write', updatedAt: expect.any(String) };
 
       zerodbService.updateRows = jest.fn().mockResolvedValue({ modified_count: 1 });
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [updatedAccess] });
@@ -631,7 +659,7 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'access-123' };
 
       zerodbService.queryTable = jest.fn()
-        .mockResolvedValueOnce({ rows: [{ id: 'access-123' }] })
+        .mockResolvedValueOnce({ rows: [{ accessId: 'access-123', companyId: 'company-123' }] })
         .mockResolvedValueOnce({ rows: [] }); // Second call returns empty (already deleted)
 
       zerodbService.deleteRows = jest.fn().mockResolvedValue({ deleted_count: 1 });
