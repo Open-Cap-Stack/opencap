@@ -12,6 +12,87 @@
  */
 const databaseAdapter = require('../services/databaseAdapter');
 const investorCommunicationService = require('../services/investorCommunicationService');
+const {
+  assertCompanyOwnership,
+  resolveTargetCompanyId,
+  stripTenancyFields,
+  isPlatformRole,
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #1004: this file had NO company-ownership check anywhere — the route
+ * gate (routes/v1/investorCommunicationRoutes.js) is role-only, and after
+ * #1007/#1008 narrowed the cross-company tier to `super_admin`, every other
+ * role on that allow-list (`admin`, `founder`, `manager`, `service_provider`)
+ * is a per-company role. So the gate proved the caller held a role, never that
+ * they held it AT THE COMPANY THEY WERE NAMING.
+ *
+ * Two distinct gaps lived here and they need different fixes:
+ *
+ *   A. Handlers that read a client-supplied `companyId` (body/query) and
+ *      validated it only for PRESENCE. Fixed by routing tenancy through
+ *      resolveTargetCompanyId, which returns the JWT company for every
+ *      non-platform role and ignores all six alias spellings in the request.
+ *
+ *   B. Handlers that did a plain `findById` on a caller-named id with no
+ *      companyId involvement at all. Fixed by assertCompanyOwnership on the
+ *      fetched row before any read, mutate, send or schedule proceeds.
+ *
+ * A third, narrower variant needed its own handling: the three
+ * /preferences/:investorId/:companyId routes carry the tenancy in the PATH.
+ * resolveTargetCompanyId deliberately reads only body and query
+ * (requestedCompanyId in middleware/companyScope.js), so it cannot see a path
+ * param — a fix that merely called the helper would have silently acted on the
+ * caller's own company while the attacker-named one in the URL went unchecked,
+ * i.e. wrong-but-quiet rather than refused. Those three therefore compare the
+ * param against the resolved scope explicitly, via assertPathCompany below.
+ */
+
+/**
+ * Resolve the caller's company scope, or send a 403 and return null.
+ *
+ * Returning null rather than a bare falsy value matters: the handlers below
+ * previously guarded on `if (!companyId) return 400`, and a fix that dropped
+ * that guard while letting an unresolved scope through would send the query out
+ * with NO company filter — every tenant's rows, the #845/#846/#848/#849
+ * "absent filter means all tenants" shape. Refusing here keeps that impossible.
+ */
+const requireScope = (req, res) => {
+  const companyId = resolveTargetCompanyId(req);
+  if (!companyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return null;
+  }
+  return companyId;
+};
+
+/**
+ * Validate a companyId taken from the URL path against the caller's scope.
+ *
+ * Platform roles may name any company. Everyone else may name only their own,
+ * and naming another is refused rather than silently rewritten — rewriting
+ * would make an unsubscribe aimed at a victim's investor quietly hit the
+ * caller's own investor instead, which is a data-integrity bug wearing a
+ * security fix's clothes.
+ */
+const assertPathCompany = (req, res, pathCompanyId) => {
+  if (isPlatformRole(req.user?.role)) {
+    return !!pathCompanyId;
+  }
+
+  const scope = req.user?.companyId;
+  if (!scope || typeof scope !== 'string') {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+
+  if (pathCompanyId !== scope) {
+    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+    return false;
+  }
+
+  return true;
+};
 
 /**
  * Create a new investor communication
@@ -19,7 +100,6 @@ const investorCommunicationService = require('../services/investorCommunicationS
 exports.createCommunication = async (req, res) => {
   const {
     communicationId,
-    companyId,
     communicationType,
     subject,
     content,
@@ -31,10 +111,19 @@ exports.createCommunication = async (req, res) => {
     createdBy
   } = req.body;
 
-  // Validate required fields
-  if (!companyId || !communicationType || !subject || !content || !createdBy) {
+  // Issue #1004: tenancy comes from the JWT, never the body. A non-platform
+  // caller's `companyId` (under any of the six alias spellings) is now ignored
+  // rather than merely required-to-be-present.
+  const companyId = requireScope(req, res);
+  if (!companyId) return undefined;
+
+  // Validate required fields. companyId is no longer client-supplied, so it is
+  // no longer listed as a required BODY field — a client that sends none now
+  // succeeds against its own company instead of being made to name itself back
+  // to the server.
+  if (!communicationType || !subject || !content || !createdBy) {
     return res.status(400).json({
-      message: 'Missing required fields: companyId, communicationType, subject, content, and createdBy are required'
+      message: 'Missing required fields: communicationType, subject, content, and createdBy are required'
     });
   }
 
@@ -65,11 +154,13 @@ exports.createCommunication = async (req, res) => {
  * Get all communications for a company
  */
 exports.getCommunications = async (req, res) => {
-  const { companyId, communicationType, status, limit, offset } = req.query;
+  const { communicationType, status, limit, offset } = req.query;
 
-  if (!companyId) {
-    return res.status(400).json({ message: 'companyId is required' });
-  }
+  // Issue #1004: was `req.query.companyId`, presence-checked only — so
+  // `?companyId=<victim>` listed the victim's communications for any caller
+  // holding one of the gate's five roles.
+  const companyId = requireScope(req, res);
+  if (!companyId) return undefined;
 
   try {
     const query = { companyId };
@@ -119,6 +210,9 @@ exports.getCommunicationById = async (req, res) => {
       return res.status(404).json({ message: 'Communication not found' });
     }
 
+    // Issue #1004: there was NOTHING here. Naming the id was sufficient.
+    if (!assertCompanyOwnership(req, res, communication)) return undefined;
+
     return res.status(200).json(communication);
   } catch (error) {
     return res.status(500).json({ message: error.message });
@@ -130,7 +224,14 @@ exports.getCommunicationById = async (req, res) => {
  */
 exports.updateCommunication = async (req, res) => {
   const { id } = req.params;
-  const updateData = req.body;
+  // Issue #1004 / #1161 class: the raw body was spread straight into the
+  // update, so even a caller who legitimately owned the row could rewrite its
+  // companyId and MOVE it into their own company. Reassignment is worse than
+  // the read leak and self-legitimising — afterwards every ownership
+  // comparison agrees the attacker owns it, so no later refusal fires for
+  // anyone to notice. stripTenancyFields removes all six alias spellings,
+  // because resourceCompanyId READS all six.
+  const updateData = stripTenancyFields(req.body, req.user);
 
   try {
     // Check if communication exists and is not already sent
@@ -139,6 +240,10 @@ exports.updateCommunication = async (req, res) => {
     if (!existing) {
       return res.status(404).json({ message: 'Communication not found' });
     }
+
+    // Issue #1004: there was NOTHING here — findById then findByIdAndUpdate on
+    // a caller-named id, no companyId involved on either call.
+    if (!assertCompanyOwnership(req, res, existing)) return undefined;
 
     if (existing.status === 'sent' || existing.status === 'delivered') {
       return res.status(400).json({ message: 'Cannot update a communication that has already been sent' });
@@ -171,6 +276,13 @@ exports.deleteCommunication = async (req, res) => {
       return res.status(404).json({ message: 'Communication not found' });
     }
 
+    // Issue #1004: destructive, and previously unguarded. The pre-fetch is a
+    // trustworthy proxy for the delete's own lookup because findById and
+    // findByIdAndDelete both route through databaseAdapter._resolveById — same
+    // input, same resolver — so a null pre-fetch genuinely means the delete
+    // would have found nothing (#1202's miss-then-hit hazard does not apply).
+    if (!assertCompanyOwnership(req, res, existing)) return undefined;
+
     if (existing.status === 'sent' || existing.status === 'delivered') {
       return res.status(400).json({ message: 'Cannot delete a communication that has already been sent' });
     }
@@ -195,6 +307,14 @@ exports.sendCommunication = async (req, res) => {
     if (!communication) {
       return res.status(404).json({ message: 'Communication not found' });
     }
+
+    // Issue #1004: the worst of the six unguarded by-id handlers. The others
+    // leak or corrupt data inside the platform; this one DISPATCHES REAL
+    // INVESTOR-FACING MESSAGES. Chained with the (equally unguarded)
+    // updateCommunication, a cross-tenant caller could rewrite another
+    // company's draft and then have the platform deliver it to that company's
+    // investors under that company's name.
+    if (!assertCompanyOwnership(req, res, communication)) return undefined;
 
     if (communication.status === 'sent' || communication.status === 'delivered') {
       return res.status(400).json({ message: 'Communication has already been sent' });
@@ -274,6 +394,10 @@ exports.scheduleCommunication = async (req, res) => {
       return res.status(404).json({ message: 'Communication not found' });
     }
 
+    // Issue #1004: unguarded. Queueing another company's draft for future
+    // delivery is the same investor-facing dispatch as /send, merely deferred.
+    if (!assertCompanyOwnership(req, res, communication)) return undefined;
+
     if (communication.status === 'sent' || communication.status === 'delivered') {
       return res.status(400).json({ message: 'Cannot schedule a communication that has already been sent' });
     }
@@ -290,11 +414,21 @@ exports.scheduleCommunication = async (req, res) => {
  * Segment investors based on criteria
  */
 exports.segmentInvestors = async (req, res) => {
-  const { companyId, investorTypes, minInvestmentAmount, maxInvestmentAmount, investmentDateFrom, investmentDateTo, investorIds } = req.body;
+  const { investorTypes, minInvestmentAmount, maxInvestmentAmount, investmentDateFrom, investmentDateTo, investorIds } = req.body;
 
-  if (!companyId) {
-    return res.status(400).json({ message: 'companyId is required' });
-  }
+  // Issue #1004: was the body's companyId, presence-checked only.
+  //
+  // NOTE for whoever picks up the service layer: scoping the CONTROLLER is
+  // necessary but not sufficient here. investorCommunicationService
+  // .segmentInvestors receives criteria.companyId and then does
+  // `query.relatedFundraisingRound = { $exists: true }` instead of filtering on
+  // the company at all (services/investorCommunicationService.js:24-26), so the
+  // Investor query it builds is not company-scoped even with a correct
+  // companyId passed in. That is a separate defect from #1004's controller gap
+  // and is filed as #1302 rather than widened into this fix — so the ownership
+  // check above must NOT be read as having scoped the investor set.
+  const companyId = requireScope(req, res);
+  if (!companyId) return undefined;
 
   try {
     const investors = await investorCommunicationService.segmentInvestors({
@@ -329,6 +463,10 @@ exports.getDeliveryStatus = async (req, res) => {
       return res.status(404).json({ message: 'Communication not found' });
     }
 
+    // Issue #1004: unguarded. Delivery tracking names which of another
+    // company's investors were reached and when.
+    if (!assertCompanyOwnership(req, res, communication)) return undefined;
+
     const status = await investorCommunicationService.getDeliveryStatus(id);
 
     return res.status(200).json(status);
@@ -343,7 +481,6 @@ exports.getDeliveryStatus = async (req, res) => {
 exports.createTemplate = async (req, res) => {
   const {
     templateId,
-    companyId,
     name,
     description,
     communicationType,
@@ -354,10 +491,14 @@ exports.createTemplate = async (req, res) => {
     createdBy
   } = req.body;
 
-  // Validate required fields
-  if (!companyId || !name || !communicationType || !subject || !content || !createdBy) {
+  // Issue #1004: tenancy from the JWT, not the body.
+  const companyId = requireScope(req, res);
+  if (!companyId) return undefined;
+
+  // Validate required fields (companyId is no longer a client-supplied field).
+  if (!name || !communicationType || !subject || !content || !createdBy) {
     return res.status(400).json({
-      message: 'Missing required fields: companyId, name, communicationType, subject, content, and createdBy are required'
+      message: 'Missing required fields: name, communicationType, subject, content, and createdBy are required'
     });
   }
 
@@ -387,11 +528,12 @@ exports.createTemplate = async (req, res) => {
  * Get all templates for a company
  */
 exports.getTemplates = async (req, res) => {
-  const { companyId, communicationType, isActive } = req.query;
+  const { communicationType, isActive } = req.query;
 
-  if (!companyId) {
-    return res.status(400).json({ message: 'companyId is required' });
-  }
+  // Issue #1004: was the query's companyId, presence-checked only — templates
+  // carry another company's drafted investor messaging verbatim.
+  const companyId = requireScope(req, res);
+  if (!companyId) return undefined;
 
   try {
     const query = { companyId };
@@ -427,6 +569,12 @@ exports.getPreferences = async (req, res) => {
     return res.status(400).json({ message: 'investorId and companyId are required' });
   }
 
+  // Issue #1004: the companyId here is a PATH param, which
+  // resolveTargetCompanyId cannot see (it reads body and query only). Compared
+  // explicitly, and refused rather than rewritten, so a caller cannot read
+  // another company's investor preferences by naming it in the URL.
+  if (!assertPathCompany(req, res, companyId)) return undefined;
+
   try {
     const preferences = await investorCommunicationService.getInvestorPreferences(investorId, companyId);
     return res.status(200).json(preferences);
@@ -445,6 +593,9 @@ exports.updatePreferences = async (req, res) => {
   if (!investorId || !companyId) {
     return res.status(400).json({ message: 'investorId and companyId are required' });
   }
+
+  // Issue #1004: path-param tenancy, see getPreferences above.
+  if (!assertPathCompany(req, res, companyId)) return undefined;
 
   try {
     const updatedPreferences = await investorCommunicationService.updateInvestorPreferences(
@@ -468,6 +619,12 @@ exports.unsubscribe = async (req, res) => {
   if (!investorId || !companyId) {
     return res.status(400).json({ message: 'investorId and companyId are required' });
   }
+
+  // Issue #1004: path-param tenancy. This one is a WRITE against another
+  // company's investor relationship — forcing an unsubscribe silently cuts
+  // that company off from an investor it is legally obliged to keep informed,
+  // and nothing in the product surfaces who did it.
+  if (!assertPathCompany(req, res, companyId)) return undefined;
 
   try {
     const result = await investorCommunicationService.unsubscribe(investorId, companyId, communicationType);

@@ -34,12 +34,31 @@ const investorCommunicationController = require('../../../controllers/investorCo
 const databaseAdapter = require('../../../services/databaseAdapter');
 const investorCommunicationService = require('../../../services/investorCommunicationService');
 
+// Issue #1004: this suite drove every handler with NO req.user at all, which
+// is why a controller with zero company-ownership checks passed all 70 of its
+// own tests. An unauthenticated request can no longer reach these handlers (the
+// router applies authenticateToken), so the fixture now carries the
+// authenticated, company-scoped caller that production always supplies.
+//
+// TEST_COMPANY is deliberately the same id the old fixtures passed as a body or
+// query `companyId`, so the behavioural assertions below are unchanged in
+// meaning: previously the client NAMED that company, now the JWT IS that
+// company. The cross-tenant cases — a caller at one company naming another —
+// live in tests/security/investorCommunicationScoping.test.js.
+const TEST_COMPANY = '507f1f77bcf86cd799439011';
+
 describe('InvestorCommunication Controller', () => {
   let req, res;
 
   beforeEach(() => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    req.user = {
+      userId: '507f1f77bcf86cd799439012',
+      _id: '507f1f77bcf86cd799439012',
+      role: 'admin',
+      companyId: TEST_COMPANY
+    };
     jest.clearAllMocks();
   });
 
@@ -156,7 +175,7 @@ describe('InvestorCommunication Controller', () => {
   describe('getCommunicationById', () => {
     it('should return communication by ID', async () => {
       req.params = { id: 'comm123' };
-      const mockCommunication = { _id: 'comm123', communicationId: 'INVCOM-001', communicationType: 'quarterly_update' };
+      const mockCommunication = { _id: 'comm123', companyId: TEST_COMPANY, communicationId: 'INVCOM-001', communicationType: 'quarterly_update' };
       databaseAdapter.findById.mockResolvedValue(mockCommunication);
 
       await investorCommunicationController.getCommunicationById(req, res);
@@ -193,7 +212,7 @@ describe('InvestorCommunication Controller', () => {
         subject: 'Updated Q4 Report',
         content: 'Updated content...'
       };
-      const existingCommunication = { _id: 'comm123', status: 'draft' };
+      const existingCommunication = { _id: 'comm123', companyId: TEST_COMPANY, status: 'draft' };
       const mockUpdatedCommunication = { _id: 'comm123', ...req.body, status: 'draft' };
       databaseAdapter.findById.mockResolvedValue(existingCommunication);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedCommunication);
@@ -222,7 +241,7 @@ describe('InvestorCommunication Controller', () => {
     it('should not allow updating sent communications', async () => {
       req.params = { id: 'comm123' };
       req.body = { subject: 'Updated' };
-      const sentCommunication = { _id: 'comm123', status: 'sent' };
+      const sentCommunication = { _id: 'comm123', companyId: TEST_COMPANY, status: 'sent' };
       databaseAdapter.findById.mockResolvedValue(sentCommunication);
 
       await investorCommunicationController.updateCommunication(req, res);
@@ -234,7 +253,7 @@ describe('InvestorCommunication Controller', () => {
     it('should return 500 on database error', async () => {
       req.params = { id: 'comm123' };
       req.body = { subject: 'Updated' };
-      databaseAdapter.findById.mockResolvedValue({ _id: 'comm123', status: 'draft' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'comm123', companyId: TEST_COMPANY, status: 'draft' });
       databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Database error'));
 
       await investorCommunicationController.updateCommunication(req, res);
@@ -246,7 +265,7 @@ describe('InvestorCommunication Controller', () => {
   describe('deleteCommunication', () => {
     it('should delete communication successfully', async () => {
       req.params = { id: 'comm123' };
-      const mockDeletedCommunication = { _id: 'comm123', status: 'draft' };
+      const mockDeletedCommunication = { _id: 'comm123', companyId: TEST_COMPANY, status: 'draft' };
       databaseAdapter.findById.mockResolvedValue(mockDeletedCommunication);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockDeletedCommunication);
 
@@ -268,7 +287,7 @@ describe('InvestorCommunication Controller', () => {
 
     it('should not allow deleting sent communications', async () => {
       req.params = { id: 'comm123' };
-      const sentCommunication = { _id: 'comm123', status: 'sent' };
+      const sentCommunication = { _id: 'comm123', companyId: TEST_COMPANY, status: 'sent' };
       databaseAdapter.findById.mockResolvedValue(sentCommunication);
 
       await investorCommunicationController.deleteCommunication(req, res);
@@ -279,7 +298,7 @@ describe('InvestorCommunication Controller', () => {
 
     it('should return 500 on database error', async () => {
       req.params = { id: 'comm123' };
-      databaseAdapter.findById.mockResolvedValue({ _id: 'comm123', status: 'draft' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'comm123', companyId: TEST_COMPANY, status: 'draft' });
       databaseAdapter.findByIdAndDelete.mockRejectedValue(new Error('Database error'));
 
       await investorCommunicationController.deleteCommunication(req, res);
@@ -291,7 +310,7 @@ describe('InvestorCommunication Controller', () => {
   describe('sendCommunication', () => {
     it('should send communication successfully', async () => {
       req.params = { id: 'comm123' };
-      const mockCommunication = { _id: 'comm123', status: 'draft', segmentation: {} };
+      const mockCommunication = { _id: 'comm123', companyId: TEST_COMPANY, status: 'draft', segmentation: {} };
       databaseAdapter.findById.mockResolvedValue(mockCommunication);
       investorCommunicationService.segmentInvestors.mockResolvedValue([
         { _id: 'inv1', email: 'investor1@example.com' },
@@ -322,7 +341,7 @@ describe('InvestorCommunication Controller', () => {
 
     it('should return 400 for already sent communications', async () => {
       req.params = { id: 'comm123' };
-      const sentCommunication = { _id: 'comm123', status: 'sent' };
+      const sentCommunication = { _id: 'comm123', companyId: TEST_COMPANY, status: 'sent' };
       databaseAdapter.findById.mockResolvedValue(sentCommunication);
 
       await investorCommunicationController.sendCommunication(req, res);
@@ -333,7 +352,7 @@ describe('InvestorCommunication Controller', () => {
 
     it('should return 500 on service error', async () => {
       req.params = { id: 'comm123' };
-      const mockCommunication = { _id: 'comm123', status: 'draft' };
+      const mockCommunication = { _id: 'comm123', companyId: TEST_COMPANY, status: 'draft' };
       databaseAdapter.findById.mockResolvedValue(mockCommunication);
       investorCommunicationService.segmentInvestors.mockRejectedValue(new Error('Service error'));
 
@@ -348,7 +367,7 @@ describe('InvestorCommunication Controller', () => {
       req.params = { id: 'comm123' };
       const futureDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(); // 30 days from now
       req.body = { scheduledFor: futureDate };
-      const mockCommunication = { _id: 'comm123', status: 'draft' };
+      const mockCommunication = { _id: 'comm123', companyId: TEST_COMPANY, status: 'draft' };
       databaseAdapter.findById.mockResolvedValue(mockCommunication);
       investorCommunicationService.scheduleCommunication.mockResolvedValue({
         success: true,
@@ -418,12 +437,30 @@ describe('InvestorCommunication Controller', () => {
       expect(JSON.parse(res._getData()).investors).toHaveLength(2);
     });
 
-    it('should return 400 when companyId is missing', async () => {
+    // Issue #1004: companyId is no longer a body field, so its absence is not
+    // a client error — it is supplied by the JWT. What must still be refused is
+    // a caller who has NO company scope at all, because the old presence check
+    // was the only thing stopping an unscoped segmentation from running.
+    it('segments the JWT company when the body names none', async () => {
+      req.body = { investorTypes: ['Angel'] };
+      investorCommunicationService.segmentInvestors.mockResolvedValue([]);
+
+      await investorCommunicationController.segmentInvestors(req, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(investorCommunicationService.segmentInvestors).toHaveBeenCalledWith(
+        expect.objectContaining({ companyId: TEST_COMPANY })
+      );
+    });
+
+    it('should return 403 when the caller has no company scope', async () => {
+      req.user = { userId: 'u', role: 'manager' };
       req.body = { investorTypes: ['Angel'] };
 
       await investorCommunicationController.segmentInvestors(req, res);
 
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(403);
+      expect(investorCommunicationService.segmentInvestors).not.toHaveBeenCalled();
     });
 
     it('should return 500 on service error', async () => {
@@ -441,6 +478,7 @@ describe('InvestorCommunication Controller', () => {
       req.params = { id: 'comm123' };
       const mockCommunication = {
         _id: 'comm123',
+        companyId: TEST_COMPANY,
         status: 'sent',
         deliveryTracking: [
           { investorId: 'inv1', status: 'delivered', deliveredAt: new Date() },
@@ -526,12 +564,26 @@ describe('InvestorCommunication Controller', () => {
       expect(JSON.parse(res._getData()).templates).toHaveLength(2);
     });
 
-    it('should return 400 when companyId is missing', async () => {
+    // Issue #1004: as above — the query's companyId is gone, so the contract
+    // under test becomes "no scope is refused, not silently unfiltered".
+    it('lists the JWT company when the query names none', async () => {
+      req.query = {};
+      databaseAdapter.find.mockResolvedValue([]);
+
+      await investorCommunicationController.getTemplates(req, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(databaseAdapter.find.mock.calls[0][1].companyId).toBe(TEST_COMPANY);
+    });
+
+    it('should return 403 when the caller has no company scope', async () => {
+      req.user = { userId: 'u', role: 'manager' };
       req.query = {};
 
       await investorCommunicationController.getTemplates(req, res);
 
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(403);
+      expect(databaseAdapter.find).not.toHaveBeenCalled();
     });
 
     it('should filter by communicationType', async () => {
@@ -572,10 +624,10 @@ describe('InvestorCommunication Controller', () => {
 
   describe('getPreferences', () => {
     it('should return investor preferences successfully', async () => {
-      req.params = { investorId: 'inv123', companyId: 'comp123' };
+      req.params = { investorId: 'inv123', companyId: TEST_COMPANY };
       const mockPreferences = {
         investorId: 'inv123',
-        companyId: 'comp123',
+        companyId: TEST_COMPANY,
         communicationPreferences: { email: true, sms: false },
         frequency: 'immediate'
       };
@@ -588,7 +640,7 @@ describe('InvestorCommunication Controller', () => {
     });
 
     it('should return 400 when investorId is missing', async () => {
-      req.params = { companyId: 'comp123' };
+      req.params = { companyId: TEST_COMPANY };
 
       await investorCommunicationController.getPreferences(req, res);
 
@@ -604,7 +656,7 @@ describe('InvestorCommunication Controller', () => {
     });
 
     it('should return 500 on service error', async () => {
-      req.params = { investorId: 'inv123', companyId: 'comp123' };
+      req.params = { investorId: 'inv123', companyId: TEST_COMPANY };
       investorCommunicationService.getInvestorPreferences = jest.fn().mockRejectedValue(new Error('Service error'));
 
       await investorCommunicationController.getPreferences(req, res);
@@ -615,14 +667,14 @@ describe('InvestorCommunication Controller', () => {
 
   describe('updatePreferences', () => {
     it('should update investor preferences successfully', async () => {
-      req.params = { investorId: 'inv123', companyId: 'comp123' };
+      req.params = { investorId: 'inv123', companyId: TEST_COMPANY };
       req.body = {
         communicationPreferences: { email: true, sms: true },
         frequency: 'daily_digest'
       };
       const mockUpdatedPreferences = {
         investorId: 'inv123',
-        companyId: 'comp123',
+        companyId: TEST_COMPANY,
         ...req.body
       };
       investorCommunicationService.updateInvestorPreferences = jest.fn().mockResolvedValue(mockUpdatedPreferences);
@@ -634,7 +686,7 @@ describe('InvestorCommunication Controller', () => {
     });
 
     it('should return 400 when investorId is missing', async () => {
-      req.params = { companyId: 'comp123' };
+      req.params = { companyId: TEST_COMPANY };
       req.body = { frequency: 'daily_digest' };
 
       await investorCommunicationController.updatePreferences(req, res);
@@ -652,7 +704,7 @@ describe('InvestorCommunication Controller', () => {
     });
 
     it('should return 500 on service error', async () => {
-      req.params = { investorId: 'inv123', companyId: 'comp123' };
+      req.params = { investorId: 'inv123', companyId: TEST_COMPANY };
       req.body = { frequency: 'daily_digest' };
       investorCommunicationService.updateInvestorPreferences = jest.fn().mockRejectedValue(new Error('Service error'));
 
@@ -664,11 +716,11 @@ describe('InvestorCommunication Controller', () => {
 
   describe('unsubscribe', () => {
     it('should unsubscribe investor from all communications', async () => {
-      req.params = { investorId: 'inv123', companyId: 'comp123' };
+      req.params = { investorId: 'inv123', companyId: TEST_COMPANY };
       req.body = {};
       const mockResult = {
         investorId: 'inv123',
-        companyId: 'comp123',
+        companyId: TEST_COMPANY,
         unsubscribedAll: true
       };
       investorCommunicationService.unsubscribe = jest.fn().mockResolvedValue(mockResult);
@@ -680,11 +732,11 @@ describe('InvestorCommunication Controller', () => {
     });
 
     it('should unsubscribe investor from specific communication type', async () => {
-      req.params = { investorId: 'inv123', companyId: 'comp123' };
+      req.params = { investorId: 'inv123', companyId: TEST_COMPANY };
       req.body = { communicationType: 'quarterly_update' };
       const mockResult = {
         investorId: 'inv123',
-        companyId: 'comp123',
+        companyId: TEST_COMPANY,
         notificationTypes: { quarterlyUpdates: false }
       };
       investorCommunicationService.unsubscribe = jest.fn().mockResolvedValue(mockResult);
@@ -696,7 +748,7 @@ describe('InvestorCommunication Controller', () => {
     });
 
     it('should return 400 when investorId is missing', async () => {
-      req.params = { companyId: 'comp123' };
+      req.params = { companyId: TEST_COMPANY };
       req.body = {};
 
       await investorCommunicationController.unsubscribe(req, res);
@@ -714,7 +766,7 @@ describe('InvestorCommunication Controller', () => {
     });
 
     it('should return 500 on service error', async () => {
-      req.params = { investorId: 'inv123', companyId: 'comp123' };
+      req.params = { investorId: 'inv123', companyId: TEST_COMPANY };
       req.body = {};
       investorCommunicationService.unsubscribe = jest.fn().mockRejectedValue(new Error('Service error'));
 
