@@ -654,13 +654,30 @@ describe('Document Controller - ZeroDB Migration', () => {
   });
 
   describe('bulkIndexDocuments', () => {
+    // #1310: these assertions encoded #1206's PRE-FIX behaviour as the expected
+    // contract — a bare `role !== 'admin'` string check and an UNFILTERED
+    // `filter: {}` query that fetched every tenant's documents and sent their
+    // content to the embedding service. PR #1307 fixed the handler and left
+    // these behind, so the suite went red while asserting the vulnerability.
+    //
+    // The root cause of all four failures was one omission in the fixtures,
+    // not four separate stale expectations: every mock user here had a role but
+    // NO companyId. Under the corrected handler a token with no resolvable
+    // company is scopeless and refused (#970 — tenancy that cannot be
+    // established is denied, not assumed), so three tests that meant to
+    // exercise the happy path never reached it. Each user below now carries an
+    // explicit companyId, and the documents carry a matching one, because the
+    // handler re-checks exact equality after the fetch (ZeroDB
+    // substring-matches string fields, #875).
+    const COMPANY = 'company-abc';
+
     it('should bulk index documents for admin users', async () => {
-      mockReq.user = { userId: 'admin-123', role: 'admin' };
+      mockReq.user = { userId: 'admin-123', role: 'admin', companyId: COMPANY };
       mockReq.query = { force: 'false' };
 
       const documents = [
-        { id: 'doc-1', title: 'Doc 1', content: 'Content 1', status: 'active' },
-        { id: 'doc-2', title: 'Doc 2', description: 'Description 2', status: 'active' }
+        { id: 'doc-1', companyId: COMPANY, title: 'Doc 1', content: 'Content 1', status: 'active' },
+        { id: 'doc-2', companyId: COMPANY, title: 'Doc 2', description: 'Description 2', status: 'active' }
       ];
 
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: documents });
@@ -681,25 +698,38 @@ describe('Document Controller - ZeroDB Migration', () => {
       }));
     });
 
-    it('should deny access to non-admin users', async () => {
+    it('should deny a scopeless token rather than indexing unscoped', async () => {
+      // Was "should deny access to non-admin users", expecting the old
+      // 'Admin access required' message. That message is gone because the
+      // check it came from was the bug: post-#1007/#1008 `admin` is
+      // COMPANY-scoped, so a bare `role !== 'admin'` admitted every tenant's
+      // own admin and refused super_admin, the one role that may cross
+      // tenants. What is actually worth asserting is the refusal this handler
+      // now makes: no resolvable company scope, no bulk write.
       mockReq.user = { userId: 'user-123', role: 'employee' };
+
+      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [] });
+      vectorService.indexDocument = jest.fn().mockResolvedValue({});
 
       await documentController.bulkIndexDocuments(mockReq, mockRes);
 
       expect(mockStatus).toHaveBeenCalledWith(403);
       expect(mockJson).toHaveBeenCalledWith(expect.objectContaining({
         success: false,
-        error: expect.objectContaining({ message: 'Admin access required' })
+        error: expect.objectContaining({ message: 'Access denied: no company scope' })
       }));
+      // The point of the refusal: nothing was read and nothing was embedded.
+      expect(zerodbService.queryTable).not.toHaveBeenCalled();
+      expect(vectorService.indexDocument).not.toHaveBeenCalled();
     });
 
     it('should handle partial indexing failures', async () => {
-      mockReq.user = { userId: 'admin-123', role: 'admin' };
+      mockReq.user = { userId: 'admin-123', role: 'admin', companyId: COMPANY };
       mockReq.query = {};
 
       const documents = [
-        { id: 'doc-1', title: 'Doc 1', content: 'Content 1', status: 'active' },
-        { id: 'doc-2', title: 'Doc 2', content: 'Content 2', status: 'active' }
+        { id: 'doc-1', companyId: COMPANY, title: 'Doc 1', content: 'Content 1', status: 'active' },
+        { id: 'doc-2', companyId: COMPANY, title: 'Doc 2', content: 'Content 2', status: 'active' }
       ];
 
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: documents });
@@ -720,19 +750,52 @@ describe('Document Controller - ZeroDB Migration', () => {
       }));
     });
 
-    it('should force re-index when force flag is true', async () => {
-      mockReq.user = { userId: 'admin-123', role: 'admin' };
+    it('should force re-index when force flag is true, still scoped to the caller', async () => {
+      mockReq.user = { userId: 'admin-123', role: 'admin', companyId: COMPANY };
       mockReq.query = { force: 'true' };
 
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [] });
 
       await documentController.bulkIndexDocuments(mockReq, mockRes);
 
-      // Controller fetches all docs with {} filter and filters deleted in JS
+      // This assertion previously required `filter: {}` — literally the #1206
+      // vulnerability, written down as the expected contract. `force=true`
+      // means "re-index already-indexed documents", never "ignore tenancy",
+      // and the constraint must be in the QUERY: filtering after the fetch
+      // would still pull other tenants' content into this process, which is
+      // most of the harm.
+      expect(zerodbService.queryTable).toHaveBeenCalledWith('documents', expect.objectContaining({
+        filter: { companyId: COMPANY },
+        limit: 1000
+      }));
+    });
+
+    it('should let a scopeless platform role index across tenants', async () => {
+      // The legitimate platform-wide maintenance job, and the one caller for
+      // whom an absent companyId is an instruction rather than a failure.
+      // Asserted so the fail-closed guard above cannot be "fixed" into
+      // refusing super_admin too — the exact mistake the old bare-string
+      // check made in the other direction.
+      mockReq.user = { userId: 'root-1', role: 'super_admin' };
+      mockReq.query = { force: 'true' };
+
+      const documents = [
+        { id: 'doc-1', companyId: COMPANY, title: 'Ours', content: 'x', status: 'active' },
+        { id: 'doc-2', companyId: 'company-other', title: 'Theirs', content: 'y', status: 'active' }
+      ];
+
+      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: documents });
+      zerodbService.updateRows = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+      vectorService.indexDocument = jest.fn().mockResolvedValue({});
+
+      await documentController.bulkIndexDocuments(mockReq, mockRes);
+
+      expect(mockStatus).toHaveBeenCalledWith(200);
       expect(zerodbService.queryTable).toHaveBeenCalledWith('documents', expect.objectContaining({
         filter: {},
         limit: 1000
       }));
+      expect(vectorService.indexDocument).toHaveBeenCalledTimes(2);
     });
   });
 
