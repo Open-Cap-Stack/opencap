@@ -585,6 +585,18 @@ describe('MessageTriggerController', () => {
       databaseAdapter.findById.mockResolvedValue(mockTrigger);
       databaseAdapter.create.mockResolvedValue({ _id: 'history-001' });
 
+      // Issue #1140: fireManualTrigger now resolves `recipientIds` to User rows
+      // and refuses the dispatch if any of them belongs to another company —
+      // including the case where a named id resolves to NOTHING, since a
+      // partial send reported as success would hide the attempt. The default
+      // `find` stub returns [], so the two ids requested above resolved to zero
+      // rows and the handler correctly refused. Stubbing both, in the trigger's
+      // own company.
+      databaseAdapter.find.mockResolvedValue([
+        { _id: 'user-1', companyId: 'company-001' },
+        { _id: 'user-2', companyId: 'company-001' }
+      ]);
+
       await messageTriggerController.fireManualTrigger(req, res);
 
       expect(res.statusCode).toBe(200);

@@ -552,13 +552,51 @@ exports.fireManualTrigger = async (req, res) => {
     const message = await triggerEngine.generateMessage(trigger, payload);
 
     // Get recipients
+    //
+    // Issue #1140: a gap in my own #1102 fix, and the shape is worth stating.
+    // #1102 guarded WHICH TRIGGER may be fired and not WHO IT IS SENT TO —
+    // `recipientIds` went straight into an unscoped `User` lookup. So a caller
+    // could fire a trigger they legitimately own and have its content
+    // dispatched to arbitrary users at other companies by naming their ids.
+    //
+    // That is the inverse of every other finding in this sweep: not "read a
+    // record you don't own", but "use a record you DO own as a delivery
+    // mechanism aimed at people you don't". Guarding the subject of an action
+    // is not the same as guarding its object — and #1102's own text named this
+    // second vector explicitly. I fixed the one I had reproduced and failed to
+    // carry the other forward, which is the real lesson here: an issue that
+    // names two vectors needs both closed or the remainder re-filed, not left
+    // implicit in a closing comment.
+    //
+    // Recipients are confined to the TRIGGER's company rather than the
+    // caller's. Those are the same thing for a non-platform caller after
+    // resolveOwnedTrigger, but a platform caller legitimately firing another
+    // company's trigger must reach that company's users, not their own.
     let recipients = [];
     if (recipientIds && recipientIds.length > 0) {
-      recipients = await databaseAdapter.find(
+      const requested = await databaseAdapter.find(
         'User',
         { _id: { $in: recipientIds } },
         {}
       );
+
+      // Equality asserted on the way out rather than trusted from a filter:
+      // ZeroDB substring-matches string fields (#875), and tenancy that cannot
+      // be established is denied rather than assumed (#970).
+      const triggerCompanyId = trigger.companyId;
+      recipients = (requested || []).filter(
+        (u) => u && u.companyId && String(u.companyId) === String(triggerCompanyId)
+      );
+
+      // Refuse the whole dispatch if ANY named recipient was foreign, rather
+      // than silently delivering to the subset that passed. A partial send
+      // reported as success hides the attempt, and the caller gets no signal
+      // that their recipient list was altered.
+      if (recipients.length !== (requested || []).length) {
+        return res.status(403).json({
+          message: 'Access denied: one or more recipients belong to another company'
+        });
+      }
     } else if (trigger.recipients) {
       recipients = await triggerEngine.resolveRecipients(trigger.recipients, payload);
     }

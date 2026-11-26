@@ -272,15 +272,41 @@ exports.updateStakeholderById = async (req, res) => {
     }
     if (!assertCompanyOwnership(req, res, existing)) return;
 
+    // Issue #1145: the ownership check above correctly refuses a FOREIGN
+    // stakeholder, but `req.body` then went through raw — so a caller could
+    // take a stakeholder they legitimately own and REASSIGN it to another
+    // company, or claim one into theirs. The guard answers "may you edit this
+    // record", never "may you change which tenant it belongs to", and those are
+    // different questions.
+    //
+    // This is the same shape as #1021's updateTask, #1102's updateTrigger and
+    // #894's updateEquityPlan — four occurrences today, always alongside a
+    // correct ownership check, which is exactly why it survives review: the
+    // visible guard stops the reader.
+    //
+    // Note BOTH update paths needed it. The fallback by stakeholderId is not a
+    // duplicate of the first — it runs when findByIdAndUpdate misses — so
+    // stripping only the first would leave the hole reachable by the same
+    // request. Same two-path trap as #1086's investorId/stakeholderId lookups.
+    //
+    // Stripped rather than validated: there is no legitimate reason for this
+    // endpoint to move a stakeholder between companies, and a field that cannot
+    // be set cannot be set wrongly.
+    const updates = { ...req.body };
+    delete updates.companyId;
+    delete updates._id;
+    delete updates.row_id;
+    delete updates.stakeholderId;
+
     let stakeholder = await Stakeholder.findByIdAndUpdate(
       req.params.id,
-      req.body,
+      updates,
       { new: true }
     );
     if (!stakeholder) {
       stakeholder = await Stakeholder.findOneAndUpdate(
         { stakeholderId: req.params.id },
-        req.body,
+        updates,
         { new: true }
       );
     }
