@@ -2,24 +2,32 @@
  * Issues #1124 and #1207 — four company-scoping gaps in the LIVE financial
  * report controller, `controllers/v1/financialReportController.zerodb.js`.
  *
- * WHICH FILE THIS IS, BECAUSE THERE ARE THREE AND ONLY ONE IS MOUNTED
+ * WHICH FILE THIS IS — AND WHY THE OTHERS NO LONGER EXIST
  *
- * This repo contains `controllers/v1/financialReportController.js` (dead code,
- * issue #1212), `financialReportCrudController.js` /
- * `financialReportBusinessController.js` (dead-code twins, #1151),
- * `financialReportAuthController.js` (dead code with a hardcoded auth-bypass
- * stub, #1154), and this one — the only one actually routed, at
+ * This file is the only financial-report controller in the tree, routed at
  * /api/v1/financial-reports via routes/v1/financialReportingRoutes.js
  * (app.js:285).
  *
- * That matters for test coverage, not just trivia: the pre-existing suite
- * `tests/unit/controllers/v1/financialReportController.test.js` exercises the
- * DEAD file via a Mongoose `FinancialReport.find` mock, so its four
- * searchFinancialReports cases pass whatever the live controller does. The live
- * file's own suite (`financialReportController.zerodb.test.js`) covers regex
- * escaping, numeric coercion and the #835 id/signature fixes — real coverage,
- * with no tenancy assertion anywhere. Four gaps in a well-tested file, because
- * nothing tested this axis.
+ * It used not to be. When this suite was written, five dead twins shadowed it:
+ * `controllers/v1/financialReportController.js` (#1212),
+ * `financialReportCrudController.js` / `financialReportBusinessController.js`
+ * (#1151), `financialReportAuthController.js` (#1154), and
+ * `controllers/backup.js` / `financialReportingController.js` (#1256) — none
+ * mounted, all containing real cross-tenant bugs. All five are now deleted;
+ * tests/security/deadControllerTwinGuard.test.js asserts they cannot return.
+ *
+ * That history mattered for test coverage, not just trivia, and is worth
+ * keeping written down because it is the reason the four gaps below survived a
+ * well-tested file. The pre-existing suite
+ * `tests/unit/controllers/v1/financialReportController.test.js` exercised the
+ * DEAD twin via a Mongoose `FinancialReport.find` mock, so its four
+ * searchFinancialReports cases passed whatever THIS controller did — 84 green
+ * assertions attesting to nothing on the request path. It was deleted with its
+ * subject. This file's own suite
+ * (`financialReportController.zerodb.test.js`) covers regex escaping, numeric
+ * coercion and the #835 id/signature fixes — real coverage, with no tenancy
+ * assertion anywhere. Four gaps in a well-tested file, because nothing tested
+ * this axis and a decoy suite made it look as though something did.
  *
  * THE FOUR GAPS
  *

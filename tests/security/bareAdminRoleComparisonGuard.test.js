@@ -70,8 +70,6 @@ const KNOWN_BARE_ADMIN_COMPARISONS = {
   'controllers/cacheController.js': 3,
   'controllers/clerkyWebhookController.js': 1,
   'controllers/documentController.js': 10,
-  'controllers/financialReportAuthController.js': 2,
-  'controllers/financialReportingController.js': 2,
   'controllers/investorController.js': 1,
   'controllers/settingsController.js': 2,
   'controllers/subscriptionTierController.js': 1,
@@ -84,6 +82,22 @@ const KNOWN_BARE_ADMIN_COMPARISONS = {
   // platform-wide tier definitions every tenant's billing reads, and
   // simultaneously refused a genuine `super_admin`, whose role string is not
   // 'admin'. It now uses the shared isPlatformRole.
+  //
+  // Issues #1151/#1154/#1256: financialReportAuthController.js (2) and
+  // financialReportingController.js (2) removed — both files are DELETED, so
+  // their entries are 0 rather than lowered. Both were unmounted dead-code
+  // twins of controllers/v1/financialReportController.zerodb.js; see
+  // tests/security/deadControllerTwinGuard.test.js, which now asserts they
+  // cannot return.
+  //
+  // Worth stating why this is a real 4-site reduction and not bookkeeping: a
+  // dead file holding debt in this ledger inflates the total against which the
+  // "no new sites" assertion is measured, so the ratchet reads as looser than
+  // the live surface actually is. financialReportAuthController's two
+  // comparisons were in `checkUserPermissions` and `authorizeReportAccess`,
+  // both treating a company-scoped `admin` as an unconditional pass in a file
+  // whose `validateApiKey` sibling was a no-op auth stub — exactly the debt
+  // this ledger exists to make visible, in code that could never run.
 };
 
 const countLiveComparisons = () => {
