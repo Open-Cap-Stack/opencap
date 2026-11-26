@@ -8,7 +8,37 @@ const databaseAdapter = require('../services/databaseAdapter');
 const User = require('../models/User');
 const { getPlanById } = require('../config/stripe');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  assertCompanyOwnership,
+  stripTenancyFields,
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #923: resolve an invite and confirm it belongs to the caller's company.
+ *
+ * getInviteById/updateInvite/deleteInvite had no tenancy check of any kind —
+ * they resolved by `req.params.id` and acted. The route admits
+ * super_admin/admin/founder/manager/service_provider, and all but the first are
+ * ordinary per-company roles (#1007/#1008), so any of them could read, rewrite
+ * or delete another company's invite.
+ *
+ * An invite is an ACCOUNT-CREATION primitive, which makes the write side worse
+ * than the read: rewriting another company's pending invite redirects who gets
+ * an account there, and deleting one silently revokes a stranger's onboarding.
+ *
+ * Returns the invite when access is allowed; otherwise the response has already
+ * been sent (404 absent, 403 cross-company) and the caller must return.
+ */
+const resolveOwnedInvite = async (req, res) => {
+  const invite = await databaseAdapter.findById(MODEL_NAME, req.params.id);
+  if (!invite) {
+    res.status(404).json({ message: 'Invite not found' });
+    return null;
+  }
+  if (!assertCompanyOwnership(req, res, invite)) return null;
+  return invite;
+};
 const MODEL_NAME = 'Invite';
 
 async function getCompanyPlanId(companyId) {
@@ -26,7 +56,19 @@ async function getCompanyPlanId(companyId) {
 
 exports.createInvite = async (req, res) => {
   try {
-    const companyId = req.user?.companyId || req.body.companyId;
+    // Issue #1203: this read `req.user?.companyId || req.body.companyId`, so a
+    // caller whose token carried no company got to NAME one — and an invite is
+    // an account-creation primitive, so that plants a foothold in the named
+    // company AND charges the seat against that company's plan, since the limit
+    // check below is evaluated on whichever companyId won.
+    //
+    // The same expression has been fixed under #894/#1065/#1043/#1138 and the
+    // #950 sweep; resolveTargetCompanyId honours a client-supplied company for
+    // platform tiers only and pins everyone else to their JWT company.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ message: 'Access denied: no company scope' });
+    }
     req.body.companyId = companyId;
 
     // Enforce user seat limit: count existing users + pending invites against the plan cap
@@ -63,10 +105,12 @@ exports.createInvite = async (req, res) => {
 
 exports.getAllInvites = async (req, res) => {
   try {
-    const query = {};
+    // Issue #923/#1033: `if (companyId) query.companyId` skipped itself for a
+    // caller with no company scope, returning every company's invites — and
+    // invite rows carry the invitee's email address.
     const companyId = resolveTargetCompanyId(req);
-    if (companyId) query.companyId = companyId;
-    const invites = await databaseAdapter.find(MODEL_NAME, query);
+    if (!companyId) return res.status(200).json([]);
+    const invites = await databaseAdapter.find(MODEL_NAME, { companyId });
     res.status(200).json(invites);
   } catch (error) {
     console.error('Error fetching invites:', error);
@@ -76,10 +120,8 @@ exports.getAllInvites = async (req, res) => {
 
 exports.getInviteById = async (req, res) => {
   try {
-    const invite = await databaseAdapter.findById(MODEL_NAME, req.params.id);
-    if (!invite) {
-      return res.status(404).json({ message: 'Invite not found' });
-    }
+    const invite = await resolveOwnedInvite(req, res);
+    if (!invite) return undefined;
     res.status(200).json(invite);
   } catch (error) {
     console.error('Error fetching invite by ID:', error);
@@ -89,7 +131,16 @@ exports.getInviteById = async (req, res) => {
 
 exports.updateInvite = async (req, res) => {
   try {
-    const updatedInvite = await databaseAdapter.findByIdAndUpdate(MODEL_NAME, req.params.id, req.body, { new: true });
+    // Issue #923: authorize before writing.
+    if (!(await resolveOwnedInvite(req, res))) return undefined;
+
+    // #1170's shape: the ownership check answers "may this caller edit this
+    // invite?", not "may they change which company it belongs to?". Without the
+    // strip, a caller could reassign a pending invite into their own company
+    // and then legitimately administer it.
+    const updates = stripTenancyFields(req.body, req.user);
+
+    const updatedInvite = await databaseAdapter.findByIdAndUpdate(MODEL_NAME, req.params.id, updates, { new: true });
     if (!updatedInvite) {
       return res.status(404).json({ message: 'Invite not found' });
     }
@@ -102,6 +153,9 @@ exports.updateInvite = async (req, res) => {
 
 exports.deleteInvite = async (req, res) => {
   try {
+    // Issue #923: authorize before an irreversible delete.
+    if (!(await resolveOwnedInvite(req, res))) return undefined;
+
     const result = await databaseAdapter.findByIdAndDelete(MODEL_NAME, req.params.id);
     if (!result) {
       return res.status(404).json({ message: 'Invite not found' });

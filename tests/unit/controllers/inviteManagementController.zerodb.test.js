@@ -128,6 +128,7 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
     it('should return an invite by ID', async () => {
       const mockInvite = {
         _id: 'invite123',
+        companyId: 'company_123',
         email: 'test@example.com',
         role: 'Stakeholder',
       };
@@ -171,11 +172,19 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
 
       const mockUpdatedInvite = {
         _id: 'invite123',
+        companyId: 'company_123',
         email: 'test@example.com',
         role: 'Stakeholder',
         status: 'accepted',
       };
 
+      // Issue #923: the by-ID handlers now resolve-then-authorize, so the
+      // resolution read has to be stubbed and the fixture needs the companyId a
+      // real row carries. These records previously had no company at all — a
+      // shape production never produces, since createInvite writes one.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'invite123', companyId: 'company_123', email: 'test@example.com',
+      });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedInvite);
 
       await updateInvite(req, res);
@@ -193,6 +202,8 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
     it('should return 404 when invite not found', async () => {
       req.params.id = 'nonexistent';
       req.body = { status: 'accepted' };
+      // The 404 now comes from the resolve step, before any write is attempted.
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
 
       await updateInvite(req, res);
@@ -204,6 +215,11 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
     it('should return 500 on database error', async () => {
       req.params.id = 'invite123';
       req.body = { status: 'accepted' };
+      // The handler resolves and authorizes first now, so an owned record has
+      // to exist for the write — and its failure — to be reached at all.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'invite123', companyId: 'company_123', email: 'test@example.com',
+      });
       databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Database error'));
 
       await updateInvite(req, res);
@@ -216,8 +232,17 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
   describe('deleteInvite', () => {
     it('should delete an invite successfully', async () => {
       req.params.id = 'invite123';
-      const mockDeletedInvite = { _id: 'invite123', email: 'test@example.com' };
+      const mockDeletedInvite = {
+        _id: 'invite123', companyId: 'company_123', email: 'test@example.com',
+      };
 
+      // Issue #923: the by-ID handlers now resolve-then-authorize, so the
+      // resolution read has to be stubbed and the fixture needs the companyId a
+      // real row carries. These records previously had no company at all — a
+      // shape production never produces, since createInvite writes one.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'invite123', companyId: 'company_123', email: 'test@example.com',
+      });
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockDeletedInvite);
 
       await deleteInvite(req, res);
@@ -229,6 +254,7 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
 
     it('should return 404 when invite not found', async () => {
       req.params.id = 'nonexistent';
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
 
       await deleteInvite(req, res);
@@ -239,6 +265,11 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
 
     it('should return 500 on database error', async () => {
       req.params.id = 'invite123';
+      // The handler resolves and authorizes first now, so an owned record has
+      // to exist for the write — and its failure — to be reached at all.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'invite123', companyId: 'company_123', email: 'test@example.com',
+      });
       databaseAdapter.findByIdAndDelete.mockRejectedValue(new Error('Database error'));
 
       await deleteInvite(req, res);

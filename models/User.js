@@ -6,6 +6,7 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+const { sanitizeUser } = require('../utils/sanitizeUser');
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcrypt');
 
@@ -268,11 +269,16 @@ const User = {
      */
     toJSON(user) {
         if (!user) return null;
-        const sanitized = { ...user };
-        delete sanitized.password;
-        delete sanitized.passwordResetToken;
-        delete sanitized.passwordResetExpires;
-        return sanitized;
+        // Issue #922/#937: this carried its own three-field list and so missed
+        // `inviteToken` — an unauthenticated account-takeover credential (see
+        // utils/sanitizeUser.js). THREE separate sanitisers existed in this
+        // codebase and none stripped it; delegating here means one list to
+        // correct rather than three to keep in step (#984).
+        //
+        // listEmployees is why this matters beyond the filed handler: it was
+        // correctly company-scoped by #928 and still returned every pending
+        // colleague's live token, through this function.
+        return sanitizeUser(user);
     },
 
     /**

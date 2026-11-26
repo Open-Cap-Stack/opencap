@@ -16,6 +16,8 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { sendEmployeeInvite } = require('../services/inviteEmailService');
+const { sanitizeUser } = require('../utils/sanitizeUser');
+const { assertCompanyOwnership, isPlatformRole } = require('../middleware/companyScope');
 
 const INVITE_TOKEN_TTL_HOURS = 72;
 
@@ -203,20 +205,48 @@ exports.getEmployee = async (req, res) => {
       return res.status(404).json({ error: 'Employee not found' });
     }
 
-    // Employees may only view their own record; admins/founders/managers can view any
-    const PRIVILEGED_ROLES = ['super_admin', 'admin', 'founder', 'manager'];
-    if (
-      !PRIVILEGED_ROLES.includes(requestingUser.role) &&
-      employee.userId !== requestingUser.userId
-    ) {
-      return res.status(403).json({ error: 'Access denied: you may only view your own record' });
+    // Issue #922/#937: "admins/founders/managers can view any" meant ANY
+    // company's. `founder`, `admin` and `manager` are ordinary per-company
+    // roles (#1007/#1008), so the privileged branch carried no company term and
+    // a manager at one company could read an employee record at another.
+    //
+    // Compounded by the sanitisation gap below, that was not a read leak but a
+    // cross-tenant ACCOUNT TAKEOVER: the response carried the employee's live
+    // `inviteToken`, and `POST /employees/accept-invite` is unauthenticated and
+    // accepts only `{ inviteToken, password }`.
+    //
+    // #928 fixed `listEmployees` and left this handler untouched, which is what
+    // #937 caught by reading the file rather than trusting the closing comment.
+    // Tenancy is a PRECONDITION now: establish the company first, then apply
+    // the per-record role rule inside it.
+    //
+    // A caller may always read their OWN record regardless of company — the
+    // employee self-service case, which cannot cross a tenant boundary because
+    // it compares userId to the caller's own.
+    const isSelf =
+      !!requestingUser?.userId && employee.userId === requestingUser.userId;
+
+    if (!isSelf && !isPlatformRole(requestingUser?.role)) {
+      // Only platform roles cross companies (#1007/#1008). Everyone else needs
+      // the record to belong to their own company, and a record whose tenancy
+      // cannot be established is denied rather than assumed (#970).
+      if (!assertCompanyOwnership(req, res, employee)) return undefined;
+
+      // Within the caller's own company the original role rule still applies:
+      // a plain `employee` may read only their own record.
+      const PRIVILEGED_ROLES = ['super_admin', 'admin', 'founder', 'manager'];
+      if (!PRIVILEGED_ROLES.includes(requestingUser.role)) {
+        return res.status(403).json({ error: 'Access denied: you may only view your own record' });
+      }
     }
 
-    const safeEmployee = { ...employee };
-    delete safeEmployee.password;
-    delete safeEmployee.passwordResetToken;
-    delete safeEmployee.passwordResetExpires;
-    return res.status(200).json(safeEmployee);
+    // Issue #922/#937: this deleted three fields and NOT `inviteToken` /
+    // `inviteTokenExpires`. Delegated to the shared sanitiser, where those are
+    // now listed — the central list's omission was the root cause rather than
+    // this handler's. Note the token is withheld even on a legitimate
+    // SAME-company read: a manager viewing their own company's pending hire
+    // still must not receive a credential that would let them claim it.
+    return res.status(200).json(sanitizeUser(employee));
   } catch (error) {
     console.error('[employeeInviteController.getEmployee]', error.message);
     return res.status(500).json({ error: error.message });
