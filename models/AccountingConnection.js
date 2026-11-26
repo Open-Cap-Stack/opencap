@@ -148,6 +148,23 @@ const AccountingConnection = {
   },
 
   /**
+   * Encrypt a single token for storage.
+   *
+   * Issue #762: the API client writes a rotated token back on every refresh —
+   * Intuit invalidates the refresh token it was just given — so something
+   * outside `create` has to produce ciphertext. Exposing it here keeps every
+   * encrypt/decrypt decision for this model in one file; the service importing
+   * `utils/tokenEncryption` directly would be a second place obliged to stay
+   * in step with the storage format.
+   *
+   * @param {string} token - plaintext token
+   * @returns {string} AES-256-GCM ciphertext
+   */
+  encryptToken(token) {
+    return encrypt(token);
+  },
+
+  /**
    * Strip encrypted tokens before a connection is returned to a client.
    * The ciphertext is not a secret on its own, but there is no reason for it
    * to leave the server and every reason not to normalise sending it.
