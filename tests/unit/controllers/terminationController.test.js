@@ -43,6 +43,29 @@ describe('Termination Controller', () => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
     jest.clearAllMocks();
+
+    // Issue #940: every by-ID handler now resolves the termination and checks
+    // it belongs to the caller's company before acting, and the list endpoints
+    // check the companyId they are given. createRequest() has no `user` — a
+    // shape that cannot occur behind authenticateToken, and whose absence is
+    // exactly what let an unchecked companyId through unnoticed. The fixtures
+    // below all use 'comp456', so the caller belongs to it.
+    req.user = {
+      _id: 'user-123',
+      userId: 'user-123',
+      role: 'founder',
+      companyId: 'comp456'
+    };
+
+    // Default the ownership lookup to a record owned by the caller's company,
+    // so the behavioural assertions exercise the post-authorization path.
+    // Tests about the authorization decision itself override this.
+    databaseAdapter.findById.mockResolvedValue({
+      _id: 'term123',
+      terminationId: 'TERM-123',
+      companyId: 'comp456',
+      status: 'exercise_window_open'
+    });
   });
 
   describe('createTermination', () => {
@@ -177,6 +200,9 @@ describe('Termination Controller', () => {
         _id: 'term123',
         terminationId: 'TERM-2024-001',
         employeeId: 'emp123',
+        // Issue #940: the record must carry a tenant for the ownership check,
+        // and #970 denies when tenancy is indeterminable.
+        companyId: 'comp456',
         status: 'exercise_window_open'
       };
 
@@ -216,11 +242,19 @@ describe('Termination Controller', () => {
       req.body = { notes: 'Updated notes', status: 'completed' };
       const mockUpdatedTermination = {
         _id: 'term123',
+        companyId: 'comp456',
         notes: 'Updated notes',
         status: 'completed'
       };
 
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedTermination);
+      // Issue #940/#961: the handler resolves the record for the ownership
+      // check, writes, then re-reads — findByIdAndUpdate returns a
+      // modified-count object, never the row. First findById is the ownership
+      // lookup, second is the re-read.
+      databaseAdapter.findById
+        .mockResolvedValueOnce({ _id: 'term123', companyId: 'comp456' })
+        .mockResolvedValueOnce(mockUpdatedTermination);
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1 });
 
       await terminationController.updateTermination(req, res);
 
@@ -237,6 +271,8 @@ describe('Termination Controller', () => {
     it('should return 404 if termination not found', async () => {
       req.params = { id: 'nonexistent' };
       req.body = { notes: 'Updated notes' };
+      // The 404 now comes from the ownership lookup, before any write.
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
 
       await terminationController.updateTermination(req, res);
@@ -262,6 +298,10 @@ describe('Termination Controller', () => {
 
     it('should return 404 if termination not found', async () => {
       req.params = { id: 'nonexistent' };
+      // The 404 now comes from the ownership lookup. The old guard checked
+      // findByIdAndDelete's return value, which is an always-truthy
+      // deleted-count object, so it could never have fired.
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
 
       await terminationController.deleteTermination(req, res);

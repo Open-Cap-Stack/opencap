@@ -8,6 +8,76 @@
 
 const databaseAdapter = require('../services/databaseAdapter');
 const terminationService = require('../services/terminationService');
+const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
+
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Confirm the caller may act for a companyId taken from the request (issue
+ * #940). Every route in routes/v1/terminationRoutes.js is gated by
+ * hasRole(['super_admin','admin','founder','manager']), which only proves the
+ * caller holds one of those roles at SOME company — the list endpoints then
+ * read `companyId` straight out of the query string.
+ *
+ * @returns {boolean} true if allowed; false once a 403 was sent
+ */
+const assertCompanyParam = (req, res, companyId) => {
+  if (isAdminCaller(req)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+  if (companyId !== callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Resolve the termination named by :id and confirm the caller's company owns
+ * it, before any read or mutation (issue #940).
+ *
+ * A termination record governs an ex-employee's option exercise window, so a
+ * cross-tenant write here can extend or shrink another company's exercise
+ * deadlines and record share exercises against their cap table.
+ *
+ * Returns the record, or null once a 404/403 has been sent — callers must bail
+ * out immediately on null. Delegates the comparison to the SHARED
+ * assertCompanyOwnership() rather than reimplementing it, so this file cannot
+ * drift out of sync with the helper the way the six local copies in #984 did.
+ */
+const resolveOwnedTermination = async (req, res) => {
+  const termination = await databaseAdapter.findById('Termination', req.params.id);
+  if (!termination) {
+    res.status(404).json({ message: 'Termination not found' });
+    return null;
+  }
+  if (!assertCompanyOwnership(req, res, termination)) return null;
+  return termination;
+};
+
+/**
+ * Validate that a client-supplied quantity is a positive finite number
+ * (issue #975).
+ *
+ * The previous guards were `if (!additionalDays)` and `if (!shares || !exercisePrice)`,
+ * which reject only undefined, null, 0, '' and NaN — every NEGATIVE value passed
+ * straight through. A negative additionalDays SHRINKS an exercise window (and
+ * can retroactively close one, destroying an ex-employee's right to exercise);
+ * a negative shares count corrupts sharesExercised and can inflate the
+ * remaining balance rather than draw it down.
+ *
+ * @param {*} value - The value to check
+ * @returns {boolean} true when value is a finite number greater than zero
+ */
+const isPositiveNumber = (value) => {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) && n > 0;
+};
 
 /**
  * Create a new termination record
@@ -30,7 +100,15 @@ exports.createTermination = async (req, res) => {
       });
     }
 
-    req.body.companyId = req.user?.companyId || req.body.companyId;
+    // Issue #940: the JWT already won here, but a caller with no company
+    // scope could still inject one and create a termination under another
+    // tenant. resolveTargetCompanyId honours a body override only for
+    // admin/super_admin (#795 shape).
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+    if (!resolvedCompanyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+    req.body.companyId = resolvedCompanyId;
 
     const termination = await terminationService.processTermination(req.body);
     res.status(201).json(termination);
@@ -54,6 +132,9 @@ exports.getTerminations = async (req, res) => {
       return res.status(400).json({ error: 'companyId is required' });
     }
 
+    // Issue #940: the query companyId was passed to the service unchecked.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const filters = {};
     if (status) filters.status = status;
     if (terminationType) filters.terminationType = terminationType;
@@ -74,11 +155,8 @@ exports.getTerminations = async (req, res) => {
  */
 exports.getTerminationById = async (req, res) => {
   try {
-    const termination = await databaseAdapter.findById('Termination', req.params.id);
-
-    if (!termination) {
-      return res.status(404).json({ message: 'Termination not found' });
-    }
+    const termination = await resolveOwnedTermination(req, res);
+    if (!termination) return;
 
     res.status(200).json(termination);
   } catch (error) {
@@ -92,17 +170,26 @@ exports.getTerminationById = async (req, res) => {
  */
 exports.updateTermination = async (req, res) => {
   try {
-    const termination = await databaseAdapter.findByIdAndUpdate(
+    // Issue #940: authorize BEFORE the write. The previous code updated first
+    // and inspected the result afterwards, so a cross-tenant write had already
+    // landed by the time anything was checked.
+    if (!(await resolveOwnedTermination(req, res))) return;
+
+    // companyId is not client-assignable: allowing it through would let a
+    // caller move a termination record into or out of their own company.
+    const updateData = { ...req.body };
+    delete updateData.companyId;
+
+    await databaseAdapter.findByIdAndUpdate(
       'Termination',
       req.params.id,
-      req.body,
+      updateData,
       { new: true }
     );
 
-    if (!termination) {
-      return res.status(404).json({ message: 'Termination not found' });
-    }
-
+    // findByIdAndUpdate returns a modified-count object rather than the row,
+    // so re-read to answer with the updated record (the #961 shape).
+    const termination = await databaseAdapter.findById('Termination', req.params.id);
     res.status(200).json(termination);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -115,11 +202,13 @@ exports.updateTermination = async (req, res) => {
  */
 exports.deleteTermination = async (req, res) => {
   try {
-    const termination = await databaseAdapter.findByIdAndDelete('Termination', req.params.id);
+    // Issue #940: authorize before destroying the record. The old
+    // `if (!termination)` guard could never fire anyway — findByIdAndDelete
+    // returns an always-truthy deleted-count object — so a missing record
+    // reported success exactly as a cross-tenant delete did.
+    if (!(await resolveOwnedTermination(req, res))) return;
 
-    if (!termination) {
-      return res.status(404).json({ message: 'Termination not found' });
-    }
+    await databaseAdapter.findByIdAndDelete('Termination', req.params.id);
 
     res.status(200).json({ message: 'Termination deleted' });
   } catch (error) {
@@ -133,6 +222,8 @@ exports.deleteTermination = async (req, res) => {
  */
 exports.getExerciseWindowStatus = async (req, res) => {
   try {
+    if (!(await resolveOwnedTermination(req, res))) return;
+
     const status = await terminationService.getExerciseWindowStatus(req.params.id);
     res.status(200).json(status);
   } catch (error) {
@@ -151,9 +242,21 @@ exports.extendExerciseWindow = async (req, res) => {
   try {
     const { additionalDays, reason, approvedBy } = req.body;
 
-    if (!additionalDays) {
+    if (additionalDays === undefined || additionalDays === null || additionalDays === '') {
       return res.status(400).json({ error: 'additionalDays is required' });
     }
+
+    // Issue #975: `if (!additionalDays)` rejected only undefined/null/0/''/NaN,
+    // so a NEGATIVE value passed through and SHRANK the window — enough to
+    // retroactively close one and destroy an ex-employee's right to exercise.
+    if (!isPositiveNumber(additionalDays)) {
+      return res.status(400).json({
+        error: 'additionalDays must be a positive number'
+      });
+    }
+
+    // Issue #940: extending (or shrinking) another company's exercise window.
+    if (!(await resolveOwnedTermination(req, res))) return;
 
     const termination = await terminationService.extendExerciseWindow(req.params.id, {
       additionalDays,
@@ -185,6 +288,23 @@ exports.recordExercise = async (req, res) => {
       return res.status(400).json({ error: 'shares and exercisePrice are required' });
     }
 
+    // Issue #975: the guard above rejects only falsy values, so a negative
+    // share count passed through and corrupted sharesExercised — subtracting a
+    // negative INFLATES the remaining balance instead of drawing it down,
+    // manufacturing exercisable shares that were never granted.
+    if (!isPositiveNumber(shares)) {
+      return res.status(400).json({ error: 'shares must be a positive number' });
+    }
+    if (!isPositiveNumber(exercisePrice)) {
+      return res.status(400).json({ error: 'exercisePrice must be a positive number' });
+    }
+    if (fmvAtExercise !== undefined && fmvAtExercise !== null && !isPositiveNumber(fmvAtExercise)) {
+      return res.status(400).json({ error: 'fmvAtExercise must be a positive number' });
+    }
+
+    // Issue #940: recording an exercise against another company's cap table.
+    if (!(await resolveOwnedTermination(req, res))) return;
+
     const termination = await terminationService.recordExercise(req.params.id, {
       shares,
       exercisePrice,
@@ -210,6 +330,8 @@ exports.recordExercise = async (req, res) => {
  */
 exports.generateDocuments = async (req, res) => {
   try {
+    if (!(await resolveOwnedTermination(req, res))) return;
+
     const result = await terminationService.generateTerminationDocuments(req.params.id);
     res.status(200).json(result);
   } catch (error) {
@@ -231,6 +353,17 @@ exports.calculateVesting = async (req, res) => {
     if (!grantDate || !terminationDate || !totalGrantedShares || !vestingSchedule) {
       return res.status(400).json({
         error: 'Missing required fields: grantDate, terminationDate, totalGrantedShares, vestingSchedule'
+      });
+    }
+
+    // Issue #975: reject a negative grant size here too. No company scoping is
+    // needed on this endpoint — it is a stateless calculator over numbers from
+    // the body and reads no stored record, so there is no tenant to compare
+    // against. Stating that explicitly so a later sweep does not read the
+    // absence of a check here as the same bug as #940.
+    if (!isPositiveNumber(totalGrantedShares)) {
+      return res.status(400).json({
+        error: 'totalGrantedShares must be a positive number'
       });
     }
 
@@ -258,6 +391,9 @@ exports.getExpiringExerciseWindows = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'companyId is required' });
     }
+
+    // Issue #940: unchecked query companyId.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const days = parseInt(daysUntilExpiry, 10);
     const now = new Date();
@@ -292,6 +428,8 @@ exports.getExpiringExerciseWindows = async (req, res) => {
  */
 exports.updateStatus = async (req, res) => {
   try {
+    if (!(await resolveOwnedTermination(req, res))) return;
+
     const termination = await terminationService.updateTerminationStatus(req.params.id);
     res.status(200).json(termination);
   } catch (error) {
