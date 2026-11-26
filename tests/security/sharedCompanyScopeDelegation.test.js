@@ -253,5 +253,97 @@ describe('Issue #984 — the shared decision cannot be bypassed by a local copy'
       expect(res.statusCode).toBe(403);
       expect(JSON.stringify(res.body)).not.toContain('VICTIM_MODEL');
     });
+
+    /**
+     * Issue #1014: the OTHER half of the same local reimplementation.
+     *
+     * The old isDeniedAccess condition was
+     *
+     *     model.companyId && req.user?.companyId && model.companyId !== ...
+     *
+     * which failed open on BOTH operands. #984 deleted the local copy, and the
+     * case above locks in the `req.user?.companyId` half — but nothing
+     * asserted the `model.companyId` half, i.e. #970's bug: a model with no
+     * tenancy was readable, writable and deletable by any authenticated
+     * caller.
+     *
+     * That half is already correct today, via isCompanyScopeSatisfied. These
+     * cases exist so that a future local reimplementation — the drift #984
+     * exists to prevent, and which already recurred once in this very file —
+     * cannot reintroduce it silently. Every caller below HAS a company, so the
+     * scopeless-caller case cannot account for the denial.
+     *
+     * Deliberately covers the MUTATING handlers, not just the read: a refused
+     * read is a disclosure, a refused write/delete is an integrity loss, and
+     * this codebase has repeatedly fixed the two halves under separate issues.
+     */
+    it('refuses an UNTENANTED model rather than treating it as public (#1014/#970)', async () => {
+      Model.findOne.mockResolvedValue({ modelId: 'M1', name: 'GHOST_MODEL' });
+      const res = mkRes();
+
+      await controller.getModel({ params: { id: 'M1' }, query: {}, user: ATTACKER }, res);
+
+      expect(res.statusCode).toBe(403);
+      expect(JSON.stringify(res.body)).not.toContain('GHOST_MODEL');
+    });
+
+    it('WRITES NOTHING when an untenanted model is refused (#1014)', async () => {
+      Model.findOne.mockResolvedValue({ modelId: 'M1', name: 'GHOST_MODEL', status: 'draft' });
+      Model.updateOne = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+      const res = mkRes();
+
+      await controller.updateModel(
+        { params: { id: 'M1' }, query: {}, body: { name: 'hijacked' }, user: ATTACKER },
+        res
+      );
+
+      expect(res.statusCode).toBe(403);
+      expect(Model.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('DESTROYS NOTHING when an untenanted model is refused (#1014)', async () => {
+      const Scenario = require('../../models/ModelScenario');
+      Model.findOne.mockResolvedValue({ modelId: 'M1', name: 'GHOST_MODEL', status: 'draft' });
+      Model.deleteOne = jest.fn().mockResolvedValue({ deletedCount: 1 });
+      Scenario.deleteMany = jest.fn().mockResolvedValue({ deletedCount: 0 });
+      const res = mkRes();
+
+      await controller.deleteModel({ params: { id: 'M1' }, query: {}, user: ATTACKER }, res);
+
+      expect(res.statusCode).toBe(403);
+      expect(Model.deleteOne).not.toHaveBeenCalled();
+      // The cascade runs BEFORE the model delete in this handler, so a guard
+      // that only protected deleteOne would still have destroyed the
+      // scenarios. Assert the cascade is behind the check too.
+      expect(Scenario.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses an UNTENANTED scenario on the second, inline copy of the check (#1014)', async () => {
+      // getScenario carried its own inline duplicate of the same condition
+      // rather than calling isDeniedAccess, and it resolves the scenario
+      // directly without loading the parent model — so it is a genuinely
+      // separate decision point, not a path through the one above.
+      const Scenario = require('../../models/ModelScenario');
+      Scenario.findOne.mockResolvedValue({ scenarioId: 'S1', name: 'GHOST_SCENARIO' });
+      const res = mkRes();
+
+      await controller.getScenario(
+        { params: { id: 'M1', scenarioId: 'S1' }, query: {}, user: ATTACKER },
+        res
+      );
+
+      expect(res.statusCode).toBe(403);
+      expect(JSON.stringify(res.body)).not.toContain('GHOST_SCENARIO');
+    });
+
+    it('still serves the legitimate owner, so none of the above is a blanket denial', async () => {
+      Model.findOne.mockResolvedValue({ modelId: 'M1', companyId: ATTACKER_CO, name: 'OWN_MODEL' });
+      const res = mkRes();
+
+      await controller.getModel({ params: { id: 'M1' }, query: {}, user: ATTACKER }, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(JSON.stringify(res.body)).toContain('OWN_MODEL');
+    });
   });
 });
