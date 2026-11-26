@@ -49,9 +49,14 @@ exports.getTasks = async (req, res) => {
       filter.assigneeId = req.query.assigneeId;
     }
 
-    if (req.query.companyId) {
-      filter.companyId = req.query.companyId;
+    // A falsy companyId must mean "return nothing" — applying it only when the
+    // caller supplied it left an unconstrained filter that returned every
+    // company's tasks (#856).
+    const companyId = req.query.companyId || req.user?.companyId;
+    if (!companyId) {
+      return res.status(200).json({ tasks: [] });
     }
+    filter.companyId = companyId;
 
     const tasks = await Task.find(filter);
 

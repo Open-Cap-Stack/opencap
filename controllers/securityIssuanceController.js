@@ -257,8 +257,15 @@ const getAllSecurityIssuances = async (req, res) => {
   try {
     const { companyId, securityType, exemptionType, status } = req.query;
 
+    // A falsy companyId must mean "return nothing" — applying it only when the
+    // caller supplied it left an unconstrained filter returning every
+    // company's security issuances (#858).
     const filter = {};
-    if (companyId) filter.companyId = companyId;
+    const scopedCompanyId = companyId || req.user?.companyId;
+    if (!scopedCompanyId) {
+      return res.status(200).json({ success: true, data: [] });
+    }
+    filter.companyId = scopedCompanyId;
     if (securityType) filter.securityType = securityType;
     if (exemptionType) filter.exemptionType = exemptionType;
     if (status) filter.status = status;

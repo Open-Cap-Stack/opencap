@@ -61,15 +61,21 @@ exports.getPartners = async (req, res) => {
     if (type) query.type = type;
     if (status) query.status = status;
 
-    let allPartners;
-    if (companyId) {
-      // ZeroDB doesn't support $or; fetch both and merge
-      const companyPartners = await ValuationPartner.find({ ...query, companyId });
-      const globalPartners = await ValuationPartner.find({ ...query, companyId: null });
-      allPartners = [...companyPartners, ...globalPartners];
-    } else {
-      allPartners = await ValuationPartner.find(query);
-    }
+    // Scope to the caller's own company plus genuinely global partners.
+    //
+    // The no-companyId branch previously ran an unconstrained find, returning
+    // every other company's own partner engagement records (#857). Unlike the
+    // other leaks in this family, `companyId: null` IS legitimate here — those
+    // are platform-wide partners available to everyone — so the fix keeps them
+    // and drops only the unscoped fallback.
+    const scopedCompanyId = companyId || req.user?.companyId;
+
+    // ZeroDB doesn't support $or; fetch both and merge.
+    const globalPartners = await ValuationPartner.find({ ...query, companyId: null });
+    const companyPartners = scopedCompanyId
+      ? await ValuationPartner.find({ ...query, companyId: scopedCompanyId })
+      : [];
+    const allPartners = [...companyPartners, ...globalPartners];
 
     // Sort by rating descending, then name ascending
     allPartners.sort((a, b) => {

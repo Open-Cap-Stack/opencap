@@ -137,6 +137,12 @@ describe('TaskController', () => {
   });
 
   describe('getTasks', () => {
+    beforeEach(() => {
+      // getTasks is company-scoped: without a companyId it now correctly
+      // returns nothing rather than every company's tasks (#856).
+      req.user = { userId: 'test-user', role: 'admin', companyId: 'test-company' };
+    });
+
     it('should return all tasks', async () => {
       const mockTasks = [
         { _id: 'task_1', title: 'Task 1', status: 'pending' },
@@ -148,7 +154,7 @@ describe('TaskController', () => {
       await taskController.getTasks(req, res);
 
       expect(res.statusCode).toBe(200);
-      expect(Task.find).toHaveBeenCalledWith({});
+      expect(Task.find).toHaveBeenCalledWith({ companyId: 'test-company' });
     });
 
     it('should return empty array when no tasks exist', async () => {

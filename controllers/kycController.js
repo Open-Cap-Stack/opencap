@@ -150,9 +150,14 @@ exports.reviewVerification = async (req, res) => {
  */
 exports.listPendingVerifications = async (req, res) => {
   try {
-    const { companyId } = req.query;
-    const filter = {};
-    if (companyId) filter.companyId = companyId;
+    // A falsy companyId must mean "return nothing" — applying it only when the
+    // caller supplied it returned every company's KYC verifications, which
+    // carry identity-document review data (#850).
+    const companyId = req.query.companyId || req.user?.companyId;
+    if (!companyId) {
+      return res.status(200).json({ success: true, data: [] });
+    }
+    const filter = { companyId };
 
     const all = await KYCVerification.find(filter);
     const pending = all.filter(v => ['submitted', 'under_review'].includes(v.status));

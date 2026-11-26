@@ -114,7 +114,11 @@ exports.getModels = async (req, res) => {
         const { companyId, status, modelType } = req.query;
         const query = {};
 
-        if (companyId) query.companyId = companyId;
+        // A falsy companyId must mean "return nothing" — leaving it off the
+        // query returned every company's fundraise models (#854).
+        const scopedCompanyId = companyId || req.user?.companyId;
+        if (!scopedCompanyId) return res.status(200).json([]);
+        query.companyId = scopedCompanyId;
         if (status) query.status = status;
         if (modelType) query.modelType = modelType;
 

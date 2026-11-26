@@ -75,6 +75,13 @@ describe('UserController', () => {
   });
 
   describe('getAllUsers', () => {
+    beforeEach(() => {
+      // getAllUsers is company-scoped: without a companyId it now correctly
+      // returns nothing rather than the entire platform directory (#849), so
+      // these tests must model a real authenticated caller.
+      req.user = { userId: 'test-user', role: 'admin', companyId: 'test-company' };
+    });
+
     it('should return all users successfully', async () => {
       const mockUsers = [{ _id: 'id-1', userId: 'user-1', email: 'user1@example.com' }, { _id: 'id-2', userId: 'user-2', email: 'user2@example.com' }];
       User.find.mockResolvedValue(mockUsers);

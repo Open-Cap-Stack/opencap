@@ -88,7 +88,21 @@ exports.listInvestors = async (req, res) => {
 
     // Investor directory rows are in the stakeholders table. Query by companyId
     // and role (lowercase — ZeroDB query is case-sensitive).
-    const queryOptions = { filter: { companyId: 'ainative-studio', role: 'investor' }, limit, skip };
+    //
+    // companyId was hardcoded to 'ainative-studio', so every authenticated user
+    // on the platform — including a brand-new self-registered account with no
+    // company — read that one company's entire investor-relations contact list
+    // (#852). The route has no role gate either, by explicit design, which is
+    // defensible for a directory scoped to the caller but not for one pinned to
+    // somebody else's company.
+    //
+    // Scope to the caller's own company, and return nothing when they have no
+    // company rather than falling back to a hardcoded tenant.
+    const companyId = req.user?.companyId;
+    if (!companyId) {
+      return res.status(200).json({ data: [], total: 0, skip, limit });
+    }
+    const queryOptions = { filter: { companyId, role: 'investor' }, limit, skip };
 
     const result = await zerodbService.queryTable('stakeholders', queryOptions);
     let rows = Array.isArray(result) ? result : (result.data || []);
@@ -155,7 +169,13 @@ exports.listInvestors = async (req, res) => {
  */
 exports.countInvestors = async (req, res) => {
   try {
-    const result = await zerodbService.queryTable('stakeholders', { filter: { companyId: 'ainative-studio', role: 'investor' }, limit: 1 });
+    // Same hardcoded-company bug as listInvestors (#852): this leaked one
+    // tenant's investor count to every caller. Scope to the caller's company.
+    const companyId = req.user?.companyId;
+    if (!companyId) {
+      return res.status(200).json({ count: 0 });
+    }
+    const result = await zerodbService.queryTable('stakeholders', { filter: { companyId, role: 'investor' }, limit: 1 });
     const total = result.total ?? (Array.isArray(result) ? result.length : (result.data?.length ?? 0));
     return res.status(200).json({ count: total });
   } catch (error) {

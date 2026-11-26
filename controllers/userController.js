@@ -9,6 +9,7 @@
  */
 
 const User = require('../models/User');
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const ApiKey = require('../models/ApiKey');
 const StripeCustomer = require('../models/StripeCustomer');
 const bcrypt = require('bcrypt');
@@ -121,11 +122,22 @@ const createUser = async (req, res) => {
  */
 const getAllUsers = async (req, res) => {
   try {
-    // Build filter from query params
-    const filter = {};
-    if (req.query.companyId) {
-      filter.companyId = req.query.companyId;
+    // Build filter from query params.
+    //
+    // companyId was applied only when the CALLER supplied it, with no fallback
+    // to req.user.companyId and no rejection when absent — so omitting the
+    // param returned the entire platform's user directory, every real account
+    // on every tenant, to any authenticated caller (#849). The route's role
+    // gate covers effectively every role including the self-registration
+    // default, so this was reachable by a brand-new account.
+    //
+    // resolveTargetCompanyId honours a cross-company override for admin tiers
+    // only and otherwise pins to the caller's own company.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(200).json({ users: [] });
     }
+    const filter = { companyId };
     if (req.query.role) {
       filter.role = req.query.role;
     }

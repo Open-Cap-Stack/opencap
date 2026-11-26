@@ -24,10 +24,14 @@ describe('SecurityIssuance Controller', () => {
   beforeEach(() => {
     jest.clearAllMocks();
 
+    // Requests reaching this controller are always authenticated and
+    // company-scoped. Without a companyId the list handler now correctly
+    // returns nothing rather than querying every company (#858).
     mockReq = {
       body: {},
       params: {},
-      query: {}
+      query: {},
+      user: { userId: 'test-user', role: 'admin', companyId: 'COMP-001' }
     };
 
     mockRes = {
@@ -252,7 +256,7 @@ describe('SecurityIssuance Controller', () => {
 
       await securityIssuanceController.getAllSecurityIssuances(mockReq, mockRes);
 
-      expect(zerodbService.queryTable).toHaveBeenCalledWith('security_issuances', {});
+      expect(zerodbService.queryTable).toHaveBeenCalledWith('security_issuances', { filter: { companyId: 'COMP-001' } });
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
         success: true,
@@ -292,7 +296,7 @@ describe('SecurityIssuance Controller', () => {
       await securityIssuanceController.getAllSecurityIssuances(mockReq, mockRes);
 
       expect(zerodbService.queryTable).toHaveBeenCalledWith('security_issuances', {
-        filter: { securityType: 'common_stock' }
+        filter: { companyId: 'COMP-001', securityType: 'common_stock' }
       });
     });
 
@@ -303,7 +307,7 @@ describe('SecurityIssuance Controller', () => {
       await securityIssuanceController.getAllSecurityIssuances(mockReq, mockRes);
 
       expect(zerodbService.queryTable).toHaveBeenCalledWith('security_issuances', {
-        filter: { exemptionType: 'rule_701' }
+        filter: { companyId: 'COMP-001', exemptionType: 'rule_701' }
       });
     });
 
