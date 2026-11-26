@@ -22,13 +22,68 @@ router.use(authenticateToken);
 
 const ALLOWED_ROLES = ['super_admin', 'admin', 'founder', 'manager', 'service_provider'];
 
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
+
+/**
+ * Issue #900: all three 83(b) endpoints trusted a caller-supplied id with no
+ * ownership check. /83b-status took companyId straight from the query, and the
+ * two POSTs took a grantId straight from the body — the service then looked the
+ * grant up by id alone, with no companyId constraint anywhere in the chain.
+ *
+ * The role gate admits founder, manager and service_provider, so any of them at
+ * Company A could read Company B's full 83(b) deadline status (every grant,
+ * every stakeholder, filing state), mark another company's election as filed —
+ * a compliance-record write with real tax consequences — or trigger a reminder
+ * EMAIL to another company's stakeholder, which is an externally-visible side
+ * effect, not just a data read.
+ *
+ * resolveCompanyScope pins a non-admin to their own company regardless of what
+ * they asked for. assertGrantCompany resolves the grant and confirms it belongs
+ * to the caller, answering 404 so grant ids cannot be probed.
+ */
+function resolveCompanyScope(req, requestedCompanyId) {
+  if (isAdminRole(req.user?.role)) {
+    return requestedCompanyId || req.user?.companyId || null;
+  }
+  return req.user?.companyId || null;
+}
+
+async function assertGrantCompany(req, res, grantId) {
+  if (isAdminRole(req.user?.role)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ success: false, message: 'Access denied: no company scope' });
+    return false;
+  }
+
+  const databaseAdapter = require('../../services/databaseAdapter');
+  let grant = await databaseAdapter.findOne('EquityGrant', { _id: grantId });
+  if (!grant) grant = await databaseAdapter.findOne('EquityGrant', { row_id: grantId });
+  if (!grant) {
+    res.status(404).json({ success: false, message: 'Equity grant not found' });
+    return false;
+  }
+
+  if (grant.companyId && grant.companyId !== callerCompanyId) {
+    res.status(404).json({ success: false, message: 'Equity grant not found' });
+    return false;
+  }
+
+  return true;
+}
+
 /**
  * GET /83b-status?companyId=xxx
  * Returns all equity grants with their 83(b) deadline status.
  */
 router.get('/83b-status', hasRole(ALLOWED_ROLES), async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #900: a non-admin is pinned to their own company regardless of the
+    // companyId they asked for; previously the query param was used verbatim.
+    const companyId = resolveCompanyScope(req, req.query.companyId);
 
     if (!companyId) {
       return res.status(400).json({
@@ -71,6 +126,10 @@ router.post('/83b-filed', hasRole(ALLOWED_ROLES), async (req, res) => {
       });
     }
 
+    // Issue #900: a compliance-record WRITE — confirm the grant is the caller's
+    // before marking another company's 83(b) election as filed.
+    if (!await assertGrantCompany(req, res, grantId)) return undefined;
+
     const result = await eightythreeBService.mark83bFiled(grantId);
 
     return res.status(200).json({
@@ -111,6 +170,10 @@ router.post('/83b-remind', hasRole(ALLOWED_ROLES), async (req, res) => {
         message: 'stakeholderId and grantId are required in request body',
       });
     }
+
+    // Issue #900: this SENDS AN EMAIL to the stakeholder — an externally
+    // visible side effect on another company's person if left unchecked.
+    if (!await assertGrantCompany(req, res, grantId)) return undefined;
 
     const result = await eightythreeBService.sendManualReminder(stakeholderId, grantId);
 

@@ -22,9 +22,19 @@ jest.mock('../../../services/documentVersionService', () => ({
   downloadVersionContent: jest.fn()
 }));
 
+// Issue #899: the controller now resolves the parent document to authorize,
+// since DocumentVersion rows carry no companyId of their own.
+jest.mock('../../../models/Document', () => ({
+  findOne: jest.fn(),
+  findById: jest.fn()
+}));
+
 const httpMocks = require('node-mocks-http');
 const documentVersionController = require('../../../controllers/documentVersionController');
 const documentVersionService = require('../../../services/documentVersionService');
+const Document = require('../../../models/Document');
+
+const TEST_COMPANY = 'COMP-001';
 
 describe('DocumentVersion Controller', () => {
   let req, res;
@@ -32,7 +42,17 @@ describe('DocumentVersion Controller', () => {
   beforeEach(() => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    // Issue #899: these routes are authenticated and now company-scoped, so a
+    // caller always arrives with a role and companyId in production. Omitting
+    // them stopped reflecting reality once ownership was enforced.
+    req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: TEST_COMPANY };
     jest.clearAllMocks();
+    // Parent document resolves to the caller's own company by default.
+    Document.findOne.mockResolvedValue({ documentId: 'doc-1', companyId: TEST_COMPANY });
+    // Version lookups used by the versionId-keyed authorization path.
+    documentVersionService.getVersionById.mockResolvedValue({
+      versionId: 'v1', documentId: 'doc-1'
+    });
   });
 
   describe('createVersion', () => {

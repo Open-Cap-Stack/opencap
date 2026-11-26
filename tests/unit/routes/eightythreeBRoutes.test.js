@@ -55,11 +55,17 @@ describe('83(b) Election Routes', () => {
   // ── GET /83b-status ───────────────────────────────────────────────────────
 
   describe('GET /api/v1/compliance/83b-status', () => {
-    it('should return 400 when companyId is missing', async () => {
+    // Issue #900: omitting the query param no longer leaves the company
+    // unresolved — a caller now falls back to their OWN company, which is the
+    // safe behaviour. The 400 is reachable only when there is genuinely no
+    // company scope at all, which this mock user has.
+    it('falls back to the caller own company when companyId is omitted', async () => {
+      eightythreeBService.get83bStatus.mockResolvedValue([]);
+
       const res = await request(app).get('/api/v1/compliance/83b-status');
-      expect(res.status).toBe(400);
-      expect(res.body.success).toBe(false);
-      expect(res.body.message).toContain('companyId');
+
+      expect(res.status).toBe(200);
+      expect(eightythreeBService.get83bStatus).toHaveBeenCalledWith('company-1');
     });
 
     it('should return 200 with grant statuses', async () => {

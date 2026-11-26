@@ -9,6 +9,81 @@
  */
 
 const documentVersionService = require('../services/documentVersionService');
+const Document = require('../models/Document');
+
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
+
+/**
+ * Issue #899: this module had no companyId reference anywhere — not in the
+ * controller and not in the service — across all 13 handlers, including
+ * downloadVersion, which streams the raw stored file. The route gates only
+ * establish a role, so any caller who knew or guessed a documentId or versionId
+ * could read, restore, publish, archive or delete another company's document
+ * versions, and download the file bytes.
+ *
+ * DocumentVersion rows carry a documentId but no companyId of their own, so
+ * ownership resolves through the parent document — documents rows do carry
+ * companyId (verified against production: 50/50 sampled rows have it).
+ *
+ * Answers 404 rather than 403 on a cross-company document, so these endpoints
+ * cannot be used to probe which documentIds or versionIds exist elsewhere. A
+ * document with no companyId belongs to no tenant and is allowed through,
+ * matching assertCompanyOwnership's rule of rejecting only on a positive
+ * mismatch.
+ */
+async function resolveDocument(documentId) {
+  if (!documentId) return null;
+  let doc = await Document.findOne({ documentId });
+  if (!doc) doc = await Document.findOne({ _id: documentId });
+  if (!doc) doc = await Document.findOne({ row_id: documentId });
+  return doc;
+}
+
+async function assertDocumentAccess(req, res, documentId) {
+  if (isAdminRole(req.user?.role)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+
+  const doc = await resolveDocument(documentId);
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found' });
+    return false;
+  }
+
+  if (doc.companyId && doc.companyId !== callerCompanyId) {
+    res.status(404).json({ error: 'Document not found' });
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Same check for the handlers keyed by versionId: resolve the version, then
+ * authorize through its parent document.
+ */
+async function assertVersionAccess(req, res, versionId) {
+  if (isAdminRole(req.user?.role)) return true;
+
+  if (!req.user?.companyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+
+  const version = await documentVersionService.getVersionById(versionId);
+  if (!version) {
+    res.status(404).json({ message: 'Version not found' });
+    return false;
+  }
+
+  return assertDocumentAccess(req, res, version.documentId);
+}
 
 /**
  * Create a new version of a document
@@ -25,6 +100,12 @@ exports.createVersion = async (req, res) => {
     if (!documentId) {
       return res.status(400).json({ error: 'documentId is required' });
     }
+
+    // Issue #899: this is a WRITE that attaches a new version — and an uploaded
+    // file — to the named document. Unchecked, a caller could inject a version
+    // into another company's document. documentId comes from the body here
+    // rather than the params, so it needs the same check.
+    if (!await assertDocumentAccess(req, res, documentId)) return undefined;
 
     const versionData = {
       changeSummary: changeSummary || 'New version',
@@ -54,6 +135,9 @@ exports.createVersion = async (req, res) => {
 exports.getVersionHistory = async (req, res) => {
   try {
     const { documentId } = req.params;
+
+    // Issue #899: authorize via the parent document before proceeding.
+    if (!await assertDocumentAccess(req, res, documentId)) return undefined;
     const options = {
       skip: req.query.skip ? parseInt(req.query.skip, 10) : 0,
       limit: req.query.limit ? parseInt(req.query.limit, 10) : 100,
@@ -74,6 +158,9 @@ exports.getVersionHistory = async (req, res) => {
 exports.getVersionById = async (req, res) => {
   try {
     const { versionId } = req.params;
+
+    // Issue #899: authorize via the version's parent document before proceeding.
+    if (!await assertVersionAccess(req, res, versionId)) return undefined;
     const version = await documentVersionService.getVersionById(versionId);
 
     if (!version) {
@@ -92,6 +179,9 @@ exports.getVersionById = async (req, res) => {
 exports.getLatestVersion = async (req, res) => {
   try {
     const { documentId } = req.params;
+
+    // Issue #899: authorize via the parent document before proceeding.
+    if (!await assertDocumentAccess(req, res, documentId)) return undefined;
     const options = {
       status: req.query.status
     };
@@ -114,6 +204,9 @@ exports.getLatestVersion = async (req, res) => {
 exports.getVersionByNumber = async (req, res) => {
   try {
     const { documentId, versionNumber } = req.params;
+
+    // Issue #899: authorize via the parent document before proceeding.
+    if (!await assertDocumentAccess(req, res, documentId)) return undefined;
     const version = await documentVersionService.getVersionByNumber(
       documentId,
       parseInt(versionNumber, 10)
@@ -135,6 +228,13 @@ exports.getVersionByNumber = async (req, res) => {
 exports.compareVersions = async (req, res) => {
   try {
     const { versionId1, versionId2 } = req.params;
+
+    // Issue #899: BOTH sides must be authorized. Checking only one would let a
+    // caller diff their own version against another company's and read the
+    // foreign content out of the comparison result.
+    if (!await assertVersionAccess(req, res, versionId1)) return undefined;
+    if (!await assertVersionAccess(req, res, versionId2)) return undefined;
+
     const comparison = await documentVersionService.compareVersions(versionId1, versionId2);
 
     res.status(200).json(comparison);
@@ -152,6 +252,9 @@ exports.compareVersions = async (req, res) => {
 exports.restoreVersion = async (req, res) => {
   try {
     const { versionId } = req.params;
+
+    // Issue #899: authorize via the version's parent document before proceeding.
+    if (!await assertVersionAccess(req, res, versionId)) return undefined;
     const { author, changeSummary } = req.body;
 
     if (!author) {
@@ -178,6 +281,9 @@ exports.restoreVersion = async (req, res) => {
 exports.archiveVersion = async (req, res) => {
   try {
     const { versionId } = req.params;
+
+    // Issue #899: authorize via the version's parent document before proceeding.
+    if (!await assertVersionAccess(req, res, versionId)) return undefined;
     const archivedVersion = await documentVersionService.archiveVersion(versionId);
 
     res.status(200).json(archivedVersion);
@@ -195,6 +301,9 @@ exports.archiveVersion = async (req, res) => {
 exports.archiveOldVersions = async (req, res) => {
   try {
     const { documentId } = req.params;
+
+    // Issue #899: authorize via the parent document before proceeding.
+    if (!await assertDocumentAccess(req, res, documentId)) return undefined;
     const keepLatest = req.body.keepLatest ? parseInt(req.body.keepLatest, 10) : 5;
 
     const result = await documentVersionService.archiveOldVersions(documentId, {
@@ -213,6 +322,9 @@ exports.archiveOldVersions = async (req, res) => {
 exports.deleteVersion = async (req, res) => {
   try {
     const { versionId } = req.params;
+
+    // Issue #899: authorize via the version's parent document before proceeding.
+    if (!await assertVersionAccess(req, res, versionId)) return undefined;
     const hard = req.query.hard === 'true';
 
     const result = await documentVersionService.deleteVersion(versionId, { hard });
@@ -235,6 +347,9 @@ exports.deleteVersion = async (req, res) => {
 exports.publishVersion = async (req, res) => {
   try {
     const { versionId } = req.params;
+
+    // Issue #899: authorize via the version's parent document before proceeding.
+    if (!await assertVersionAccess(req, res, versionId)) return undefined;
     const publishedVersion = await documentVersionService.publishVersion(versionId);
 
     res.status(200).json(publishedVersion);
@@ -252,6 +367,9 @@ exports.publishVersion = async (req, res) => {
 exports.updateVersionMetadata = async (req, res) => {
   try {
     const { versionId } = req.params;
+
+    // Issue #899: authorize via the version's parent document before proceeding.
+    if (!await assertVersionAccess(req, res, versionId)) return undefined;
     const { metadata, merge } = req.body;
 
     if (!metadata) {
@@ -279,6 +397,9 @@ exports.updateVersionMetadata = async (req, res) => {
 exports.downloadVersion = async (req, res) => {
   try {
     const { versionId } = req.params;
+
+    // Issue #899: authorize via the version's parent document before proceeding.
+    if (!await assertVersionAccess(req, res, versionId)) return undefined;
     const downloadResult = await documentVersionService.downloadVersionContent(versionId);
 
     res.setHeader('Content-Type', downloadResult.contentType);
