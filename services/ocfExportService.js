@@ -112,8 +112,40 @@ function mapShareClass(sc) {
       amount: String(sc.pricePerShare != null ? sc.pricePerShare : 0),
       currency: 'USD',
     },
-    votes_per_share: sc.votesPerShare != null ? sc.votesPerShare : 1,
   };
+
+  // Issue #1533: votes_per_share is OMITTED when the source field is absent,
+  // rather than defaulted to 1.
+  //
+  // This read `sc.votesPerShare != null ? sc.votesPerShare : 1`. Found during
+  // #798's live QA read: ainative-studio's `Class B Common (Founder
+  // Super-Voting)` carries NO votesPerShare field, so the export reported it as
+  // 1 vote per share — identical to Class A Common, for the one class whose
+  // entire purpose is a voting multiplier.
+  //
+  // A confident, plausible, wrong number in a standards-format export is worse
+  // than a missing one: an absent value gets questioned, an invented one gets
+  // trusted. With 8,000,000 Class B shares against 500,000 Class A, 1x versus
+  // 10x is the difference between a modest voting majority and overwhelming
+  // control, and nothing in the document would indicate which it was.
+  //
+  // Omission rather than a better default, because there is no default that is
+  // right for both cases — the model declares `default: 1`, correct for common
+  // stock and actively wrong for a super-voting class. The value is a fact
+  // about the company's charter, not a property of the schema, so an export
+  // that declines to assert it beats one that guesses.
+  //
+  // `!= null` rather than a truthiness check: 0 is a legitimate value for a
+  // non-voting class, and `||` would silently promote it to 1 — the same bug in
+  // the other direction.
+  //
+  // The sibling defaults above (par_value 0, price_per_share 0) are left
+  // deliberately: par value genuinely is 0 for most modern common stock, and an
+  // unpriced class has no price per share, so 0 reads as a fair interpretation
+  // of absence. A voting multiplier has no such natural zero.
+  if (sc.votesPerShare != null) {
+    ocf.votes_per_share = sc.votesPerShare;
+  }
 
   // Preferred-specific terms
   if (sc.classType === 'preferred') {
