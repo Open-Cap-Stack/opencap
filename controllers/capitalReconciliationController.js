@@ -28,11 +28,31 @@
  */
 
 const CapitalReconciliation = require('../models/CapitalReconciliation');
+const AccountingTransaction = require('../models/AccountingTransaction');
 const SAFE = require('../models/SAFE');
 const ConvertibleNote = require('../models/ConvertibleNote');
 const { resolveTargetCompanyId } = require('../middleware/companyScope');
 
 const { VALID_CAPITAL_RECORD_TYPES } = CapitalReconciliation;
+
+/**
+ * Issue #765: parse an amount that may have arrived as a string.
+ *
+ * `row_data` is JSON text and numerics reach us as strings through several
+ * paths — the same reason zerodbService's exact-match post-filter compares with
+ * String() on both sides. Summing those naively concatenates
+ * ('100000' + '50000' === '10000050000').
+ *
+ * An unparseable value contributes 0 rather than NaN. One bad row must not turn
+ * every figure on the page into "$NaN", which is indistinguishable from a
+ * backend outage and strictly less useful than a slightly-low total next to a
+ * visible row count.
+ */
+const toAmount = (value) => {
+  if (value === null || value === undefined || value === '') return 0;
+  const n = typeof value === 'number' ? value : Number(String(value).replace(/[$,\s]/g, ''));
+  return Number.isFinite(n) ? n : 0;
+};
 
 /**
  * Which model backs each capital record type, for verifying a manual link.
@@ -125,30 +145,171 @@ exports.listReconciliations = async (req, res) => {
 /**
  * GET /api/v1/capital-reconciliation/summary
  *
- * Counts by status, for the dashboard's header. REVIEW_REQUIRED is the number
- * that matters: it is the queue a human has to work through, and #764 routes
- * every sub-HIGH match into it.
+ * Status counts AND monetary totals.
+ *
+ * ISSUE #765: WHY THE AMOUNTS WERE ADDED
+ *
+ * This returned counts only, which is correct for the queue-depth header it was
+ * written for. But #765's acceptance criterion is "Summary numbers match
+ * backend GET /api/capital-reconciliation/summary", and its widget is five
+ * MONETARY rows — Capital in QuickBooks / recorded in OpenCap / Reconciled /
+ * Unreconciled / Difference. Counts cannot populate one of them, so the
+ * frontend would have had to invent its own aggregation client-side over a
+ * paginated list, which silently goes wrong as soon as the list exceeds a page.
+ *
+ * The counts are KEPT alongside. #766's header and #764's REVIEW_REQUIRED
+ * queue depth already read them, so reshaping would break shipped consumers.
+ *
+ * WHY THIS NEEDS TWO READS
+ *
+ * `capital_reconciliations` rows carry no amount — they are a join between an
+ * `accounting_transactions` row and a capital record. So the totals require
+ * resolving each reconciliation's transaction, and the transaction set is also
+ * what makes "synced but never matched" countable.
+ *
+ * THE DEFINITIONS, STATED SO THEY CANNOT DRIFT
+ *
+ * - quickbooksTotal   every synced transaction, whatever its match state
+ * - reconciledTotal   RECONCILED only. A MATCHED row is a SUGGESTION from
+ *                     #764's matcher; counting it as reconciled would overstate
+ *                     confirmed capital, which is the one figure here a user
+ *                     acts on.
+ * - ignoredTotal      IGNORED — the user said this is not capital. Excluded
+ *                     from unreconciled, or the page keeps a permanent non-zero
+ *                     balance no action can clear, which teaches people to
+ *                     ignore the number.
+ * - unreconciledTotal everything else, INCLUDING transactions with no
+ *                     reconciliation row at all (the most common state right
+ *                     after a sync).
+ * - openCapTotal      capital confirmed against an OpenCap record, i.e. the
+ *                     reconciled set.
+ * - difference         quickbooksTotal − openCapTotal. NOT reconciled minus
+ *                     unreconciled. It is signed on purpose: a negative value
+ *                     means OpenCap records capital the books do not show (an
+ *                     unfunded SAFE, or a deposit never synced), which is a
+ *                     real and material state that clamping would hide.
  */
 exports.getSummary = async (req, res) => {
   try {
     const companyId = resolveTargetCompanyId(req);
+
+    const empty = { total: 0 };
+    for (const status of CapitalReconciliation.VALID_STATUSES || []) empty[status] = 0;
+    Object.assign(empty, {
+      reviewRequired: 0,
+      quickbooksTotal: 0,
+      openCapTotal: 0,
+      reconciledTotal: 0,
+      unreconciledTotal: 0,
+      ignoredTotal: 0,
+      difference: 0,
+      currency: 'USD',
+    });
+
     if (!companyId) {
-      return res.json({ success: true, data: { total: 0 } });
+      // #970: no resolvable company denies rather than totalling platform-wide.
+      // Zeros rather than nulls because #765 lists "No transactions" as a
+      // required UI state, and a null renders as a blank or "$null".
+      return res.json({ success: true, data: empty });
     }
 
-    const rows = await CapitalReconciliation.findByCompany(companyId, {});
-    const scoped = (Array.isArray(rows) ? rows : [])
-      .filter((r) => String(r?.companyId ?? '') === String(companyId));
+    const recRows = await CapitalReconciliation.findByCompany(companyId, {});
 
-    const counts = { total: scoped.length };
+    // The transaction read is DEGRADABLE, and deliberately not inside the same
+    // Promise.all as the reconciliation read.
+    //
+    // The status counts are the older contract — #766's header and #764's queue
+    // depth both read them — so a failure while computing the NEW monetary
+    // totals must not take the counts down with it. Returning 500 for the whole
+    // endpoint because an amount could not be summed would turn an additive
+    // change into a regression for two shipped consumers.
+    //
+    // Caught here rather than relying on the outer catch so the amounts come
+    // back as zeros with the counts intact, and `amountsAvailable: false` says
+    // so explicitly — a dashboard can then show the queue and suppress the
+    // money row instead of rendering a confident "$0" that looks reconciled.
+    let txnRows = [];
+    let amountsAvailable = true;
+    try {
+      if (typeof AccountingTransaction.findByCompany !== 'function') {
+        // Guarded rather than assumed: this is how the flaw surfaced, against
+        // #766's test double which defines only find/findOne. A bare call
+        // raises TypeError, which the outer catch would turn into a 500 and
+        // lose the counts.
+        throw new Error('AccountingTransaction.findByCompany unavailable');
+      }
+      txnRows = await AccountingTransaction.findByCompany(companyId, {});
+    } catch (err) {
+      amountsAvailable = false;
+      console.warn(
+        `Capital reconciliation summary: transaction totals unavailable for ${companyId}: ${err.message}`
+      );
+    }
+
+    // #979: ZeroDB read filters substring-match, so 'ainative-studio' can pull
+    // 'ainative-studio-team' — both real tenants here. Exact-match both sets.
+    const sameCompany = (r) => String(r?.companyId ?? '') === String(companyId);
+    const reconciliations = (Array.isArray(recRows) ? recRows : []).filter(sameCompany);
+    const transactions = (Array.isArray(txnRows) ? txnRows : []).filter(sameCompany);
+
+    const counts = { total: reconciliations.length };
     for (const status of CapitalReconciliation.VALID_STATUSES || []) counts[status] = 0;
-    for (const r of scoped) {
+    for (const r of reconciliations) {
       if (r?.status) counts[r.status] = (counts[r.status] || 0) + 1;
     }
     // Camel alias so a dashboard does not have to shout.
     counts.reviewRequired = counts.REVIEW_REQUIRED || 0;
 
-    return res.json({ success: true, data: counts });
+    // Best status per transaction. A transaction can in principle carry more
+    // than one reconciliation row (a rejected suggestion followed by a manual
+    // link), so RECONCILED wins over IGNORED, which wins over anything
+    // provisional — otherwise a stale rejected row could mask a confirmed one.
+    const RANK = { RECONCILED: 3, IGNORED: 2 };
+    const statusByTxn = new Map();
+    for (const r of reconciliations) {
+      const key = r?.accountingTransactionId;
+      if (!key) continue;
+      const incoming = r.status;
+      const current = statusByTxn.get(key);
+      if (!current || (RANK[incoming] || 1) > (RANK[current] || 1)) {
+        statusByTxn.set(key, incoming);
+      }
+    }
+
+    let quickbooksTotal = 0;
+    let reconciledTotal = 0;
+    let ignoredTotal = 0;
+    let unreconciledTotal = 0;
+    let currency = 'USD';
+
+    for (const t of transactions) {
+      const amount = toAmount(t?.amount);
+      quickbooksTotal += amount;
+      if (t?.currency) currency = t.currency;
+
+      const status = statusByTxn.get(t?.transactionId);
+      if (status === 'RECONCILED') reconciledTotal += amount;
+      else if (status === 'IGNORED') ignoredTotal += amount;
+      // No reconciliation row at all also lands here, deliberately.
+      else unreconciledTotal += amount;
+    }
+
+    const openCapTotal = reconciledTotal;
+
+    return res.json({
+      success: true,
+      data: {
+        ...counts,
+        quickbooksTotal,
+        openCapTotal,
+        reconciledTotal,
+        unreconciledTotal,
+        ignoredTotal,
+        difference: quickbooksTotal - openCapTotal,
+        currency,
+        amountsAvailable,
+      },
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }

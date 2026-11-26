@@ -229,7 +229,26 @@ describe('#769 validation branches that no test reached', () => {
 
     await controller.getSummary(req, res);
 
-    expect(bodyOf(res)).toEqual({ success: true, data: { total: 0 } });
+    // Issue #765 widened this payload: the summary now also carries the five
+    // monetary totals its dashboard widget needs, so the scopeless response is
+    // zeros across ALL of them rather than the bare `{ total: 0 }` this test
+    // was written against.
+    //
+    // Asserting the INTENT rather than the literal object, because the shape is
+    // now additive — a deep-equality assertion would fail on every future
+    // field for no behavioural reason. The intent is unchanged: a 200, every
+    // figure ZERO rather than null (#765 lists "No transactions" as a required
+    // UI state, and a null renders as a blank or "$null"), and no unscoped read.
+    const body = bodyOf(res);
+    expect(body.success).toBe(true);
+    expect(body.data.total).toBe(0);
+    for (const field of [
+      'quickbooksTotal', 'openCapTotal', 'reconciledTotal',
+      'unreconciledTotal', 'difference',
+    ]) {
+      expect(body.data[field]).toBe(0);
+    }
+
     // And critically: no unscoped read.
     expect(CapitalReconciliation.findByCompany).not.toHaveBeenCalled();
   });
