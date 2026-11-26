@@ -13,6 +13,13 @@ const DigitalSignatureService = require('../services/digitalSignatureService');
 
 const { resolveTargetCompanyId, assertCompanyOwnership,
   PLATFORM_ROLES,
+  // Issue #1322: the shared alias list, so "did this caller name a company?"
+  // recognises every spelling resolveTargetCompanyId itself honours. A literal
+  // `req.body.companyId` check would have missed the other five, and on a
+  // DESTRUCTIVE sweep that mistake over-reaches rather than refusing: a
+  // platform caller asking to expire one company's requests would have swept
+  // every company's instead.
+  COMPANY_ID_ALIASES,
 } = require('../middleware/companyScope');
 
 // Roles with legitimate platform-wide access. Matches the set
@@ -495,7 +502,45 @@ exports.getExpiringRequests = async (req, res) => {
  */
 exports.processExpiredRequests = async (req, res) => {
   try {
-    const result = await DigitalSignatureService.expireSignatureRequests();
+    // Issue #1322: this called the service with NO arguments, and the service
+    // swept every company. The route admits admin, founder, manager and
+    // service_provider — all per-company roles (#1007/#1008) — so any tenant
+    // could mass-expire every other tenant's in-progress signature workflows.
+    //
+    // SCOPED rather than platform-gated, and that choice was checked rather
+    // than assumed. Expiring overdue requests reads like scheduled
+    // maintenance, which would argue for the platform-only treatment
+    // #1118/#1181/#1191 received. But nothing schedules it: the only callers
+    // of expireSignatureRequests are this handler and tests — no job, cron or
+    // worker. The endpoint IS the mechanism, so platform-gating it would have
+    // removed a tenant's only way to clear their own overdue requests.
+    //
+    // So a tenant sweeps their own company, and a platform role keeps the
+    // cross-company sweep that a maintenance caller actually needs.
+    const companyId = resolveTargetCompanyId(req);
+    const isPlatform = ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+    if (!isPlatform && !companyId) {
+      // An undefined companyId in a filter serialises away and matches every
+      // tenant (#1033). On a destructive sweep that is the entire bug, so a
+      // caller with no resolvable scope is refused rather than passed through.
+      return res.status(403).json({
+        error: 'Access denied: no company scope for this request',
+      });
+    }
+
+    // A platform caller who named no company sweeps everything; one who named
+    // a company sweeps that company. resolveTargetCompanyId already resolves
+    // WHICH company (including aliases, #999/#1001) — this only has to decide
+    // whether one was named at all, and it must use the same alias list for
+    // that question, or a platform caller naming `ownerCompanyId` silently
+    // gets the platform-wide sweep.
+    const namedACompany = COMPANY_ID_ALIASES.some(
+      (alias) => req.body?.[alias] || req.query?.[alias]
+    );
+    const scope = isPlatform ? (namedACompany ? companyId : null) : companyId;
+
+    const result = await DigitalSignatureService.expireSignatureRequests(scope);
     res.status(200).json(result);
   } catch (error) {
     res.status(500).json({ error: error.message });

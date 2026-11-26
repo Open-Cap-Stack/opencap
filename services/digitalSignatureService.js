@@ -428,14 +428,51 @@ class DigitalSignatureService {
    * Expire signature requests that have passed their expiration date
    * @returns {Object} Result with count of expired requests
    */
-  static async expireSignatureRequests() {
+  /**
+   * Issue #1322: expire overdue signature requests, confined to one company.
+   *
+   * The filter carried NO companyId term, so this swept every tenant's
+   * overdue `sent`/`in_progress` requests — flipping each to `expired`,
+   * marking every pending/sent/viewed signer `expired`, and appending an
+   * audit event. The route admits four per-company roles (#1007/#1008), so
+   * any company's manager could terminate every other tenant's in-progress
+   * legal signature workflows — offer letters, SAFEs, board resolutions — in
+   * a single call.
+   *
+   * Worse than a plain cross-tenant write, it is self-concealing: the forged
+   * expiry appends a legitimate-looking `expired` audit entry, so the victim's
+   * trail reads as the workflow lapsing on schedule rather than being
+   * terminated by an outsider.
+   *
+   * Scoped at the QUERY rather than by filtering the result, so the victim's
+   * rows are never read — on a sweep, read-then-skip is one refactor away from
+   * read-then-write. The per-row re-check below is not redundant either:
+   * ZeroDB filters are substring-style rather than exact (#979), so a filtered
+   * read can still surface a neighbouring tenant's rows.
+   *
+   * @param {string|null} [companyId] - confine the sweep to this company;
+   *   null/undefined keeps the platform-wide sweep, for platform callers.
+   * @returns {Object} { expiredCount }
+   */
+  static async expireSignatureRequests(companyId = null) {
     const now = new Date();
 
-    // Find all expired requests
-    const expiredRequests = await databaseAdapter.find('DigitalSignature', {
+    // Find expired requests
+    const filter = {
       status: { $in: ['sent', 'in_progress'] },
       expiresAt: { $lt: now }
-    });
+    };
+    if (companyId) filter.companyId = companyId;
+
+    const found = await databaseAdapter.find('DigitalSignature', filter);
+
+    // Exact-match post-filter (#979). A row with NO companyId is also withheld
+    // from a scoped caller: DigitalSignature declares companyId as required, so
+    // an untenanted row is corrupt data rather than a deliberate global
+    // (#970). A platform caller still reaches it — that is the recovery path.
+    const expiredRequests = companyId
+      ? (found || []).filter((r) => r.companyId && String(r.companyId) === String(companyId))
+      : (found || []);
 
     let expiredCount = 0;
 
