@@ -11,6 +11,35 @@
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #981: request statuses from which no further signer activity is allowed.
+ *
+ * Once a request is completed, declined by any party, cancelled or voided by an
+ * admin, or swept to expired, the signing window is closed for everyone — not
+ * just for the signer who caused the transition. Without this guard the signing
+ * path only looked at the individual signer's own status, so remaining signers
+ * could append a 'signed' event after a terminal event and even flip a dead
+ * request to 'completed'.
+ *
+ * Deliberately a deny-list of terminal states rather than an allow-list of
+ * signable ones: rows written before `status` was consistently populated (and
+ * callers that drive the service with partial fixtures) must keep working, and
+ * any status the enum gains later is open-by-default rather than silently
+ * blocking a live signature.
+ */
+const TERMINAL_REQUEST_STATUSES = ['completed', 'declined', 'cancelled', 'voided', 'expired'];
+
+/**
+ * Throw if the request is in a status that forbids further signer activity.
+ * @param {Object} request - The signature request row
+ * @param {string} action - Human-readable action for the error message
+ */
+function assertRequestActionable(request, action) {
+  if (TERMINAL_REQUEST_STATUSES.includes(request.status)) {
+    throw new Error(`Cannot ${action} a signature request in ${request.status} status`);
+  }
+}
+
 class DigitalSignatureService {
   /**
    * Create a new signature request
@@ -217,6 +246,9 @@ class DigitalSignatureService {
       throw new Error('Signature request not found');
     }
 
+    // Issue #981: the whole request must still be open, not just this signer.
+    assertRequestActionable(request, 'sign');
+
     const signerIndex = request.signers.findIndex(s => s.email === signerEmail);
     if (signerIndex === -1) {
       throw new Error('Signer not found');
@@ -293,6 +325,10 @@ class DigitalSignatureService {
     if (!request) {
       throw new Error('Signature request not found');
     }
+
+    // Issue #981: a late decline must not rewrite a request that already
+    // completed, or that an admin cancelled/voided, back to 'declined'.
+    assertRequestActionable(request, 'decline');
 
     const signerIndex = request.signers.findIndex(s => s.email === signerEmail);
     if (signerIndex === -1) {
@@ -429,6 +465,9 @@ class DigitalSignatureService {
     if (signer.status === 'signed') {
       throw new Error('Signer has already signed');
     }
+
+    // Issue #981: never nag a signer to sign a request that is already dead.
+    assertRequestActionable(request, 'send a reminder for');
 
     const maxReminders = request.settings?.maxReminders || 3;
     if ((signer.remindersSent || 0) >= maxReminders) {
