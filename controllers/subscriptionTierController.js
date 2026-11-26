@@ -354,11 +354,13 @@ exports.updateTier = async (req, res) => {
 
     const result = await zerodbService.updateRows(
       TABLE_NAME,
-      { tierId },
-      { $set: updates }
+      { filter: { tierId }, update: { $set: updates } }
     );
 
-    if (!result || result.modifiedCount === 0) {
+    // zerodbService returns snake_case counts (modified_count); the camelCase
+    // check alone was always undefined, so a successful write still 404'd.
+    const modified = result?.modified_count ?? result?.modifiedCount;
+    if (!modified) {
       return res.status(404).json({
         success: false,
         error: 'Subscription tier not found'

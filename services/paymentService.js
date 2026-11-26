@@ -170,10 +170,13 @@ class PaymentService {
     }
 
     // Update status to processing (simulating Stripe confirmation)
-    await zerodbService.updateRows('payments', { paymentId }, {
-      $set: {
-        status: 'processing',
-        updatedAt: new Date().toISOString()
+    await zerodbService.updateRows('payments', {
+      filter: { paymentId },
+      update: {
+        $set: {
+          status: 'processing',
+          updatedAt: new Date().toISOString()
+        }
       }
     });
 
@@ -211,12 +214,15 @@ class PaymentService {
       // For testing, we'll simulate success
       const receiptUrl = `https://receipts.opencap.io/${paymentId}`;
 
-      await zerodbService.updateRows('payments', { paymentId }, {
-        $set: {
-          status: 'succeeded',
-          receiptUrl,
-          processedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
+      await zerodbService.updateRows('payments', {
+        filter: { paymentId },
+        update: {
+          $set: {
+            status: 'succeeded',
+            receiptUrl,
+            processedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
         }
       });
 
@@ -276,11 +282,14 @@ class PaymentService {
     const newStatus = newRefundedAmount >= payment.amount ? 'refunded' : payment.status;
 
     // Update payment
-    await zerodbService.updateRows('payments', { paymentId }, {
-      $set: {
-        status: newStatus,
-        refundedAmount: newRefundedAmount,
-        updatedAt: new Date().toISOString()
+    await zerodbService.updateRows('payments', {
+      filter: { paymentId },
+      update: {
+        $set: {
+          status: newStatus,
+          refundedAmount: newRefundedAmount,
+          updatedAt: new Date().toISOString()
+        }
       }
     });
 
@@ -390,7 +399,7 @@ class PaymentService {
     const wasDefault = method.isDefault;
 
     // Delete the method
-    await zerodbService.deleteRows('payment_methods', { methodId, customerId });
+    await zerodbService.deleteRows('payment_methods', { filter: { methodId, customerId } });
 
     // If it was the default, set another method as default
     if (wasDefault) {
@@ -400,10 +409,10 @@ class PaymentService {
       });
 
       if (remainingMethods && remainingMethods.length > 0) {
-        await zerodbService.updateRows('payment_methods',
-          { methodId: remainingMethods[0].methodId },
-          { $set: { isDefault: true, updatedAt: new Date().toISOString() } }
-        );
+        await zerodbService.updateRows('payment_methods', {
+          filter: { methodId: remainingMethods[0].methodId },
+          update: { $set: { isDefault: true, updatedAt: new Date().toISOString() } }
+        });
       }
     }
 
@@ -496,31 +505,31 @@ class PaymentService {
 
     switch (type) {
       case 'payment_intent.succeeded': {
-        await zerodbService.updateRows('payments',
-          { stripePaymentIntentId: paymentIntentId },
-          {
+        await zerodbService.updateRows('payments', {
+          filter: { stripePaymentIntentId: paymentIntentId },
+          update: {
             $set: {
               status: 'succeeded',
               processedAt: new Date().toISOString(),
               updatedAt: new Date().toISOString()
             }
           }
-        );
+        });
         return { handled: true, paymentId: payment.paymentId, status: 'succeeded' };
       }
 
       case 'payment_intent.payment_failed': {
         const failureReason = data.object.last_payment_error?.message || 'Payment failed';
-        await zerodbService.updateRows('payments',
-          { stripePaymentIntentId: paymentIntentId },
-          {
+        await zerodbService.updateRows('payments', {
+          filter: { stripePaymentIntentId: paymentIntentId },
+          update: {
             $set: {
               status: 'failed',
               failureReason,
               updatedAt: new Date().toISOString()
             }
           }
-        );
+        });
         return { handled: true, paymentId: payment.paymentId, status: 'failed' };
       }
 
@@ -529,16 +538,16 @@ class PaymentService {
         const amountRefunded = data.object.amount_refunded;
         const newStatus = amountRefunded >= payment.amount ? 'refunded' : payment.status;
 
-        await zerodbService.updateRows('payments',
-          { stripePaymentIntentId: paymentIntentId },
-          {
+        await zerodbService.updateRows('payments', {
+          filter: { stripePaymentIntentId: paymentIntentId },
+          update: {
             $set: {
               refundedAmount: amountRefunded,
               status: newStatus,
               updatedAt: new Date().toISOString()
             }
           }
-        );
+        });
         return { handled: true, paymentId: payment.paymentId, refundedAmount: amountRefunded };
       }
 
@@ -600,16 +609,16 @@ class PaymentService {
     }
 
     // Unset all current defaults
-    await zerodbService.updateRows('payment_methods',
-      { customerId, isDefault: true },
-      { $set: { isDefault: false, updatedAt: new Date().toISOString() } }
-    );
+    await zerodbService.updateRows('payment_methods', {
+      filter: { customerId, isDefault: true },
+      update: { $set: { isDefault: false, updatedAt: new Date().toISOString() } }
+    });
 
     // Set new default
-    await zerodbService.updateRows('payment_methods',
-      { methodId },
-      { $set: { isDefault: true, updatedAt: new Date().toISOString() } }
-    );
+    await zerodbService.updateRows('payment_methods', {
+      filter: { methodId },
+      update: { $set: { isDefault: true, updatedAt: new Date().toISOString() } }
+    });
 
     return { methodId, isDefault: true };
   }

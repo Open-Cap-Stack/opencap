@@ -362,8 +362,7 @@ const DocumentFolder = {
         updateData.updatedAt = new Date().toISOString();
 
         await zerodbService.updateRows(this.tableName,
-            { folderId },
-            { $set: updateData }
+            { filter: { folderId }, update: { $set: updateData } }
         );
 
         // If path changed, update all child folder paths recursively
@@ -386,8 +385,7 @@ const DocumentFolder = {
         for (const child of children) {
             const childNewPath = child.path.replace(oldPath, newPath);
             await zerodbService.updateRows(this.tableName,
-                { folderId: child.folderId },
-                { $set: { path: childNewPath } }
+                { filter: { folderId: child.folderId }, update: { $set: { path: childNewPath } } }
             );
 
             // Recursively update grandchildren

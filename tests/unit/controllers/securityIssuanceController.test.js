@@ -620,39 +620,36 @@ describe('SecurityIssuance Controller', () => {
         exemptionClaimed: 'Section 25102(f)'
       };
 
-      const existingIssuance = {
-        id: issuanceId,
-        stateFilings: []
-      };
-
       const mockUpdatedIssuance = {
         id: issuanceId,
         stateFilings: [mockReq.body]
       };
 
-      // First call: queryTable to get current issuance (read-modify-write pattern)
-      zerodbService.queryTable.mockResolvedValue([existingIssuance]);
+      // Real ZeroDB rows carry row_id, which is the key the write must use
+      // (#829) — the handler resolves it before updating.
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: issuanceId, row_data: { issuanceId: 'ISS-1', stateFilings: [] } }]
+      });
 
       zerodbService.updateRows.mockResolvedValue({
-        modifiedCount: 1,
+        modified_count: 1,
         rows: [mockUpdatedIssuance]
       });
 
       await securityIssuanceController.addStateFiling(mockReq, mockRes);
 
-      // Controller uses read-modify-write: queries first, then updates with full array
-      expect(zerodbService.queryTable).toHaveBeenCalledWith(
-        'security_issuances',
-        { filter: { id: issuanceId } }
-      );
+      // Read-modify-write, but keyed on row_id and passed as one options
+      // object — three positional args left options.filter undefined (#844).
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'security_issuances',
-        { id: issuanceId },
-        expect.objectContaining({
-          stateFilings: expect.arrayContaining([
-            expect.objectContaining({ stateCode: 'CA' })
-          ])
-        })
+        {
+          filter: { row_id: issuanceId },
+          update: expect.objectContaining({
+            stateFilings: expect.arrayContaining([
+              expect.objectContaining({ stateCode: 'CA' })
+            ])
+          })
+        }
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -703,15 +700,6 @@ describe('SecurityIssuance Controller', () => {
         filingDate: '2024-02-01'
       };
 
-      // Mock the initial query to find the issuance
-      const existingIssuance = {
-        id: issuanceId,
-        stateFilings: [{
-          stateCode: 'CA',
-          filingStatus: 'pending'
-        }]
-      };
-
       const mockUpdatedIssuance = {
         id: issuanceId,
         stateFilings: [{
@@ -721,17 +709,36 @@ describe('SecurityIssuance Controller', () => {
         }]
       };
 
-      // First call to queryTable to find the issuance
-      zerodbService.queryTable.mockResolvedValue([existingIssuance]);
+      // Real ZeroDB rows carry row_id, which the write must key on (#829).
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{
+          row_id: issuanceId,
+          row_data: {
+            issuanceId: 'ISS-1',
+            stateFilings: [{ stateCode: 'CA', filingStatus: 'pending' }]
+          }
+        }]
+      });
 
-      // Then update
       zerodbService.updateRows.mockResolvedValue({
-        modifiedCount: 1,
+        modified_count: 1,
         rows: [mockUpdatedIssuance]
       });
 
       await securityIssuanceController.updateStateFiling(mockReq, mockRes);
 
+      // One options object keyed on row_id (#844).
+      expect(zerodbService.updateRows).toHaveBeenCalledWith(
+        'security_issuances',
+        {
+          filter: { row_id: issuanceId },
+          update: expect.objectContaining({
+            stateFilings: expect.arrayContaining([
+              expect.objectContaining({ stateCode: 'CA', filingStatus: 'filed' })
+            ])
+          })
+        }
+      );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
         success: true,

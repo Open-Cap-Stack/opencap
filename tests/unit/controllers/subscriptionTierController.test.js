@@ -532,14 +532,21 @@ describe('Subscription Tier Controller', () => {
         annualPrice: 566
       };
 
+      // zerodbService returns snake_case counts (#844).
       zerodbService.updateRows.mockResolvedValue({
-        modifiedCount: 1,
+        modified_count: 1,
         rows: [mockUpdatedTier]
       });
 
       await subscriptionTierController.updateTier(mockReq, mockRes);
 
-      expect(zerodbService.updateRows).toHaveBeenCalled();
+      // updateRows takes (tableName, { filter, update }) — passing the filter
+      // and update as positional args left options.filter undefined, which the
+      // #818 no-constraint guard refused, so every update 500'd (#844).
+      expect(zerodbService.updateRows).toHaveBeenCalledWith('subscription_tiers', {
+        filter: { tierId: 'tier-starter' },
+        update: { $set: mockReq.body }
+      });
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
         success: true,
@@ -552,7 +559,7 @@ describe('Subscription Tier Controller', () => {
       mockReq.body = { monthlyPrice: 59 };
 
       zerodbService.updateRows.mockResolvedValue({
-        modifiedCount: 0,
+        modified_count: 0,
         rows: []
       });
 
@@ -582,7 +589,7 @@ describe('Subscription Tier Controller', () => {
       mockReq.params.tierId = 'tier-custom';
 
       zerodbService.deleteRows.mockResolvedValue({
-        deletedCount: 1
+        deleted_count: 1
       });
 
       await subscriptionTierController.deleteTier(mockReq, mockRes);
@@ -599,7 +606,7 @@ describe('Subscription Tier Controller', () => {
       mockReq.params.tierId = 'non-existent';
 
       zerodbService.deleteRows.mockResolvedValue({
-        deletedCount: 0
+        deleted_count: 0
       });
 
       await subscriptionTierController.deleteTier(mockReq, mockRes);

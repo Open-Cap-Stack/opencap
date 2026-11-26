@@ -204,14 +204,16 @@ class CustomReportController {
       // Update in ZeroDB
       try {
         await zeroDbService.updateRows('custom_reports',
-          { report_id: report.reportId },
           {
-            $set: {
-              name: report.name,
-              data_sources: report.dataSources,
-              fields: report.fields,
-              status: report.status,
-              updated_at: new Date()
+            filter: { report_id: report.reportId },
+            update: {
+              $set: {
+                name: report.name,
+                data_sources: report.dataSources,
+                fields: report.fields,
+                status: report.status,
+                updated_at: new Date()
+              }
             }
           }
         );
@@ -251,7 +253,7 @@ class CustomReportController {
 
       // Delete from ZeroDB
       try {
-        await zeroDbService.deleteRows('custom_reports', { report_id: report.reportId });
+        await zeroDbService.deleteRows('custom_reports', { filter: { report_id: report.reportId } });
       } catch (zeroDbError) {
         console.error('Failed to delete from ZeroDB:', zeroDbError);
       }

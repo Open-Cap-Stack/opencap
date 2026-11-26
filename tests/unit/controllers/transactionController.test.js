@@ -430,13 +430,15 @@ describe('Transaction Controller (ZeroDB)', () => {
       mockReq.params.id = 'txn-001';
 
       zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001' }]);
-      zerodbService.deleteRows.mockResolvedValue({ deletedCount: 1 });
+      zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
 
       await transactionController.deleteTransaction(mockReq, mockRes, mockNext);
 
+      // deleteRows takes (tableName, { filter }) — passing the filter directly
+      // as the second argument left options.filter undefined (#844).
       expect(zerodbService.deleteRows).toHaveBeenCalledWith(
         'transactions',
-        { transactionId: 'txn-001' }
+        { filter: { transactionId: 'txn-001' } }
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(

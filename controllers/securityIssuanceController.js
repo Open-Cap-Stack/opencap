@@ -580,27 +580,27 @@ const addStateFiling = async (req, res) => {
     // Normalize state code
     stateFilingData.stateCode = stateFilingData.stateCode.toUpperCase();
 
-    // ZeroDB: Use read-modify-write pattern instead of MongoDB $push operator
-    const rawResults = await zerodbService.queryTable(TABLE_NAME, {
-      filter: { id }
-    });
-    const currentResults = unwrapRows(rawResults);
+    // ZeroDB: Use read-modify-write pattern instead of MongoDB $push operator.
+    // Resolve to the real row_id first — these rows have no top-level `id`,
+    // so writing by `{ id }` matched nothing (#829).
+    const resolved = await resolveIssuanceRowId(id);
 
-    if (!currentResults || currentResults.length === 0) {
+    if (!resolved) {
       return res.status(404).json({
         success: false,
         error: 'Security issuance not found'
       });
     }
 
-    const currentIssuance = currentResults[0];
-    const currentFilings = currentIssuance.stateFilings || [];
+    const currentFilings = resolved.record.stateFilings || [];
     const updatedFilings = [...currentFilings, stateFilingData];
 
     const result = await zerodbService.updateRows(
       TABLE_NAME,
-      { id },
-      { stateFilings: updatedFilings, updatedAt: new Date().toISOString() }
+      {
+        filter: { row_id: resolved.row_id },
+        update: { stateFilings: updatedFilings, updatedAt: new Date().toISOString() }
+      }
     );
 
     const updatedIssuance = result.rows ? result.rows[0] : result;
@@ -626,20 +626,18 @@ const updateStateFiling = async (req, res) => {
     const { id, stateCode } = req.params;
     const updateData = req.body;
 
-    // Get current issuance
-    const rawResults = await zerodbService.queryTable(TABLE_NAME, {
-      filter: { id }
-    });
-    const results = unwrapRows(rawResults);
+    // Get current issuance. Resolve to the real row_id first — these rows have
+    // no top-level `id`, so writing by `{ id }` matched nothing (#829).
+    const resolved = await resolveIssuanceRowId(id);
 
-    if (!results || results.length === 0) {
+    if (!resolved) {
       return res.status(404).json({
         success: false,
         error: 'Security issuance not found'
       });
     }
 
-    const issuance = results[0];
+    const issuance = resolved.record;
 
     // Find and update the state filing
     const stateFilings = issuance.stateFilings || [];
@@ -664,8 +662,10 @@ const updateStateFiling = async (req, res) => {
     // ZeroDB: Use direct update without MongoDB $set operator
     const result = await zerodbService.updateRows(
       TABLE_NAME,
-      { id },
-      { stateFilings, updatedAt: new Date().toISOString() }
+      {
+        filter: { row_id: resolved.row_id },
+        update: { stateFilings, updatedAt: new Date().toISOString() }
+      }
     );
 
     const updatedIssuance = result.rows ? result.rows[0] : result;

@@ -367,4 +367,85 @@ describe('DocumentFolder Model', () => {
       await expect(DocumentFolder.validateDelete('folder-123')).resolves.toBeUndefined();
     });
   });
+
+  // -------------------------------------------------------------------------
+  // Issue #844 — delete() always 500'd because of the call signature
+  // -------------------------------------------------------------------------
+
+  /**
+   * `deleteRows` takes `(tableName, options)` and reads the filter off
+   * `options.filter`. Passing the filter straight through as the second
+   * argument left `options.filter` undefined, which the #818 no-constraint
+   * guard refuses — so deleting a folder threw instead of removing the row.
+   *
+   * The suite above only covered validateDelete, so the write itself was
+   * never asserted and the broken signature went unnoticed.
+   */
+  describe('delete (#844)', () => {
+    beforeEach(() => {
+      zerodbService.countRows = jest.fn().mockResolvedValue(0); // empty folder
+      zerodbService.deleteRows = jest.fn().mockResolvedValue({ deleted_count: 1 });
+    });
+
+    it('passes the filter inside an options object, not positionally', async () => {
+      await DocumentFolder.delete('folder-123');
+
+      expect(zerodbService.deleteRows).toHaveBeenCalledWith('document_folders', {
+        filter: { folderId: 'folder-123' }
+      });
+    });
+
+    it('supplies a non-empty filter, so the no-constraint guard cannot trip', async () => {
+      await DocumentFolder.delete('folder-123');
+
+      const [, options] = zerodbService.deleteRows.mock.calls[0];
+      expect(options).toHaveProperty('filter');
+      const constraints = Object.values(options.filter);
+      expect(constraints.length).toBeGreaterThan(0);
+      expect(constraints.every((v) => v !== null && v !== undefined)).toBe(true);
+    });
+
+    it('does not delete when validation rejects the folder', async () => {
+      zerodbService.countRows = jest.fn()
+        .mockResolvedValueOnce(2)  // has children
+        .mockResolvedValueOnce(0);
+
+      await expect(DocumentFolder.delete('folder-123')).rejects.toThrow(
+        'Cannot delete folder with subfolders'
+      );
+      expect(zerodbService.deleteRows).not.toHaveBeenCalled();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #844 — update() had the same defect on the write path
+  // -------------------------------------------------------------------------
+
+  describe('update (#844)', () => {
+    it('passes filter and update inside one options object', async () => {
+      // Renaming changes `path`, which makes update() walk children via
+      // findByParentId. Return the folder for its own lookups and an empty
+      // list for the child walk, so the recursion terminates.
+      zerodbService.queryTable = jest.fn().mockImplementation((table, opts) => {
+        const filter = opts?.filter || {};
+        if (filter.parentId !== undefined) return Promise.resolve({ data: [] });
+        return Promise.resolve({
+          data: [{
+            row_id: 'r1',
+            row_data: { folderId: 'folder-123', name: 'Old', path: '/Old', level: 0, parentId: null }
+          }]
+        });
+      });
+      zerodbService.updateRows = jest.fn().mockResolvedValue({ modified_count: 1 });
+
+      await DocumentFolder.update('folder-123', { name: 'New' });
+
+      const [table, options] = zerodbService.updateRows.mock.calls[0];
+      expect(table).toBe('document_folders');
+      expect(options.filter).toEqual({ folderId: 'folder-123' });
+      expect(options.update).toBeDefined();
+      // Three positional args would have left both of these undefined (#844).
+      expect(zerodbService.updateRows.mock.calls[0]).toHaveLength(2);
+    });
+  });
 });

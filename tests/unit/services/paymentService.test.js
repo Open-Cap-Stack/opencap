@@ -119,18 +119,20 @@ describe('PaymentService', () => {
       zerodbService.queryTable
         .mockResolvedValueOnce([pendingPayment])
         .mockResolvedValueOnce([processingPayment]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       const result = await paymentService.confirmPayment('pay-123');
 
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'payments',
-        { paymentId: 'pay-123' },
-        expect.objectContaining({
-          $set: expect.objectContaining({
-            status: 'processing'
+        {
+          filter: { paymentId: 'pay-123' },
+          update: expect.objectContaining({
+            $set: expect.objectContaining({
+              status: 'processing'
+            })
           })
-        })
+        }
       );
       expect(result.status).toBe('processing');
     });
@@ -164,7 +166,7 @@ describe('PaymentService', () => {
       zerodbService.queryTable
         .mockResolvedValueOnce([pendingPayment])
         .mockResolvedValueOnce([{ ...pendingPayment, status: 'processing' }]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       const result = await paymentService.confirmPayment('pay-123');
 
@@ -185,27 +187,29 @@ describe('PaymentService', () => {
 
     it('should process full refund successfully', async () => {
       zerodbService.queryTable.mockResolvedValue([succeededPayment]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
       zerodbService.insertRow.mockResolvedValue({ rows: [{}] });
 
       const result = await paymentService.refundPayment('pay-123');
 
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'payments',
-        { paymentId: 'pay-123' },
-        expect.objectContaining({
-          $set: expect.objectContaining({
-            status: 'refunded',
-            refundedAmount: 10000
+        {
+          filter: { paymentId: 'pay-123' },
+          update: expect.objectContaining({
+            $set: expect.objectContaining({
+              status: 'refunded',
+              refundedAmount: 10000
+            })
           })
-        })
+        }
       );
       expect(result.refundAmount).toBe(10000);
     });
 
     it('should process partial refund successfully', async () => {
       zerodbService.queryTable.mockResolvedValue([succeededPayment]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
       zerodbService.insertRow.mockResolvedValue({ rows: [{}] });
 
       const result = await paymentService.refundPayment('pay-123', { amount: 5000 });
@@ -242,7 +246,7 @@ describe('PaymentService', () => {
 
     it('should create refund record', async () => {
       zerodbService.queryTable.mockResolvedValue([succeededPayment]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
       zerodbService.insertRow.mockResolvedValue({ rows: [{}] });
 
       await paymentService.refundPayment('pay-123', { reason: 'Customer request' });
@@ -348,13 +352,13 @@ describe('PaymentService', () => {
       };
 
       zerodbService.queryTable.mockResolvedValue([existingMethod]);
-      zerodbService.deleteRows.mockResolvedValue({ deletedCount: 1 });
+      zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
 
       const result = await paymentService.removePaymentMethod('pm-123', 'customer-456');
 
       expect(zerodbService.deleteRows).toHaveBeenCalledWith(
         'payment_methods',
-        { methodId: 'pm-123', customerId: 'customer-456' }
+        { filter: { methodId: 'pm-123', customerId: 'customer-456' } }
       );
       expect(result.success).toBe(true);
     });
@@ -381,17 +385,19 @@ describe('PaymentService', () => {
       zerodbService.queryTable
         .mockResolvedValueOnce([defaultMethod])
         .mockResolvedValueOnce([otherMethod]);
-      zerodbService.deleteRows.mockResolvedValue({ deletedCount: 1 });
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       await paymentService.removePaymentMethod('pm-123', 'customer-456');
 
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'payment_methods',
-        { methodId: 'pm-456' },
-        expect.objectContaining({
-          $set: expect.objectContaining({ isDefault: true })
-        })
+        {
+          filter: { methodId: 'pm-456' },
+          update: expect.objectContaining({
+            $set: expect.objectContaining({ isDefault: true })
+          })
+        }
       );
     });
   });
@@ -517,18 +523,20 @@ describe('PaymentService', () => {
       };
 
       zerodbService.queryTable.mockResolvedValue([existingPayment]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       const result = await paymentService.handleWebhook(webhookEvent);
 
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'payments',
-        { stripePaymentIntentId: 'pi_test_123' },
-        expect.objectContaining({
-          $set: expect.objectContaining({
-            status: 'succeeded'
+        {
+          filter: { stripePaymentIntentId: 'pi_test_123' },
+          update: expect.objectContaining({
+            $set: expect.objectContaining({
+              status: 'succeeded'
+            })
           })
-        })
+        }
       );
       expect(result.handled).toBe(true);
     });
@@ -554,19 +562,21 @@ describe('PaymentService', () => {
       };
 
       zerodbService.queryTable.mockResolvedValue([existingPayment]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       const result = await paymentService.handleWebhook(webhookEvent);
 
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'payments',
-        { stripePaymentIntentId: 'pi_test_123' },
-        expect.objectContaining({
-          $set: expect.objectContaining({
-            status: 'failed',
-            failureReason: 'Card declined'
+        {
+          filter: { stripePaymentIntentId: 'pi_test_123' },
+          update: expect.objectContaining({
+            $set: expect.objectContaining({
+              status: 'failed',
+              failureReason: 'Card declined'
+            })
           })
-        })
+        }
       );
     });
 
@@ -590,7 +600,7 @@ describe('PaymentService', () => {
       };
 
       zerodbService.queryTable.mockResolvedValue([existingPayment]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       const result = await paymentService.handleWebhook(webhookEvent);
 
@@ -700,26 +710,30 @@ describe('PaymentService', () => {
       };
 
       zerodbService.queryTable.mockResolvedValue([method]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       const result = await paymentService.setDefaultPaymentMethod('pm-123', 'customer-456');
 
       // Should unset all other defaults first
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'payment_methods',
-        { customerId: 'customer-456', isDefault: true },
-        expect.objectContaining({
-          $set: expect.objectContaining({ isDefault: false })
-        })
+        {
+          filter: { customerId: 'customer-456', isDefault: true },
+          update: expect.objectContaining({
+            $set: expect.objectContaining({ isDefault: false })
+          })
+        }
       );
 
       // Should set the new default
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'payment_methods',
-        { methodId: 'pm-123' },
-        expect.objectContaining({
-          $set: expect.objectContaining({ isDefault: true })
-        })
+        {
+          filter: { methodId: 'pm-123' },
+          update: expect.objectContaining({
+            $set: expect.objectContaining({ isDefault: true })
+          })
+        }
       );
 
       expect(result.isDefault).toBe(true);
@@ -744,7 +758,7 @@ describe('PaymentService', () => {
       zerodbService.queryTable
         .mockResolvedValueOnce([processingPayment])
         .mockResolvedValueOnce([{ ...processingPayment, status: 'succeeded' }]);
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       const result = await paymentService.processPayment('pay-123');
 

@@ -136,9 +136,9 @@ const extractDocumentText = async (req, res) => {
     // Store extracted text using upsert logic
     let embedding;
     if (existingExtraction) {
-      await zerodbService.updateRows(EMBEDDINGS_TABLE,
-        { documentId },
-        {
+      await zerodbService.updateRows(EMBEDDINGS_TABLE, {
+        filter: { documentId },
+        update: {
           $set: {
             extractedText,
             extractionMethod,
@@ -148,7 +148,7 @@ const extractDocumentText = async (req, res) => {
             updatedAt: now
           }
         }
-      );
+      });
       const updated = await zerodbService.queryTable(EMBEDDINGS_TABLE, {
         filter: { documentId },
         limit: 1
@@ -248,9 +248,9 @@ const performOCR = async (req, res) => {
 
     let embedding;
     if (existingEmbedding) {
-      await zerodbService.updateRows(EMBEDDINGS_TABLE,
-        { documentId },
-        {
+      await zerodbService.updateRows(EMBEDDINGS_TABLE, {
+        filter: { documentId },
+        update: {
           $set: {
             extractedText: text,
             extractionMethod: 'ocr',
@@ -262,7 +262,7 @@ const performOCR = async (req, res) => {
             updatedAt: now
           }
         }
-      );
+      });
       const updated = await zerodbService.queryTable(EMBEDDINGS_TABLE, {
         filter: { documentId },
         limit: 1
@@ -367,9 +367,9 @@ const classifyDocument = async (req, res) => {
     const now = new Date().toISOString();
 
     // Update embedding with classification
-    await zerodbService.updateRows(EMBEDDINGS_TABLE,
-      { documentId },
-      {
+    await zerodbService.updateRows(EMBEDDINGS_TABLE, {
+      filter: { documentId },
+      update: {
         $set: {
           classification: classification.category,
           classificationConfidence: classification.confidence,
@@ -378,7 +378,7 @@ const classifyDocument = async (req, res) => {
           updatedAt: now
         }
       }
-    );
+    });
 
     const updated = await zerodbService.queryTable(EMBEDDINGS_TABLE, {
       filter: { documentId },
@@ -387,16 +387,16 @@ const classifyDocument = async (req, res) => {
     embedding = (updated.rows || updated)[0];
 
     // Update document with classification
-    await zerodbService.updateRows(DOCUMENTS_TABLE,
-      { id: documentId },
-      {
+    await zerodbService.updateRows(DOCUMENTS_TABLE, {
+      filter: { id: documentId },
+      update: {
         $set: {
           documentType: classification.category,
           tags: classification.tags,
           updatedAt: now
         }
       }
-    );
+    });
 
     // Publish classification event
     await streamingService.publishEvent('document.classified', {
@@ -474,9 +474,9 @@ const generateDocumentSummary = async (req, res) => {
     const now = new Date().toISOString();
 
     // Update embedding with summary
-    await zerodbService.updateRows(EMBEDDINGS_TABLE,
-      { documentId },
-      {
+    await zerodbService.updateRows(EMBEDDINGS_TABLE, {
+      filter: { documentId },
+      update: {
         $set: {
           summary,
           summaryType,
@@ -484,7 +484,7 @@ const generateDocumentSummary = async (req, res) => {
           updatedAt: now
         }
       }
-    );
+    });
 
     // Publish summarization event
     await streamingService.publishEvent('document.summarized', {
@@ -796,9 +796,9 @@ async function extractDocumentTextInternal(documentId) {
   const existingEmbedding = (embResult.rows || embResult)[0];
 
   if (existingEmbedding) {
-    await zerodbService.updateRows(EMBEDDINGS_TABLE,
-      { documentId },
-      {
+    await zerodbService.updateRows(EMBEDDINGS_TABLE, {
+      filter: { documentId },
+      update: {
         $set: {
           extractedText,
           extractionMethod: 'auto',
@@ -806,7 +806,7 @@ async function extractDocumentTextInternal(documentId) {
           updatedAt: now
         }
       }
-    );
+    });
   } else {
     await zerodbService.insertRow(EMBEDDINGS_TABLE, {
       documentId,
@@ -842,9 +842,9 @@ async function classifyDocumentInternal(documentId) {
 
   const now = new Date().toISOString();
 
-  await zerodbService.updateRows(EMBEDDINGS_TABLE,
-    { documentId },
-    {
+  await zerodbService.updateRows(EMBEDDINGS_TABLE, {
+    filter: { documentId },
+    update: {
       $set: {
         classification: classification.category,
         classificationConfidence: classification.confidence,
@@ -853,7 +853,7 @@ async function classifyDocumentInternal(documentId) {
         updatedAt: now
       }
     }
-  );
+  });
 
   return { success: true, classification: classification.category };
 }
@@ -873,9 +873,9 @@ async function generateDocumentSummaryInternal(documentId) {
 
   const now = new Date().toISOString();
 
-  await zerodbService.updateRows(EMBEDDINGS_TABLE,
-    { documentId },
-    {
+  await zerodbService.updateRows(EMBEDDINGS_TABLE, {
+    filter: { documentId },
+    update: {
       $set: {
         summary,
         summaryType: 'extractive',
@@ -883,7 +883,7 @@ async function generateDocumentSummaryInternal(documentId) {
         updatedAt: now
       }
     }
-  );
+  });
 
   return { success: true, summaryLength: summary.length };
 }

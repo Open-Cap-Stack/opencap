@@ -292,7 +292,7 @@ const deleteTransaction = async (req, res, next) => {
       return res.status(404).json({ error: 'Transaction not found' });
     }
 
-    await zerodbService.deleteRows('transactions', { transactionId: id });
+    await zerodbService.deleteRows('transactions', { filter: { transactionId: id } });
 
     return res.status(200).json({
       message: 'Transaction deleted successfully',
