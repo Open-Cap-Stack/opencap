@@ -17,6 +17,15 @@ const { v4: uuidv4 } = require('uuid');
 const TABLE_NOT_FOUND = 'TABLE_NOT_FOUND';
 
 /**
+ * Issue #1409: reads served from the in-memory fallback are not evidence about
+ * production. The fallback engages when the ZeroDB credential fails (a 401
+ * sets `useLocalFallback`), after which every read answers from an empty local
+ * store — indistinguishable, without this marker, from a genuinely empty
+ * production table. See the note in queryTable.
+ */
+const LOCAL_FALLBACK = 'LOCAL_FALLBACK';
+
+/**
  * Issue #979: over-fetch parameters for the read post-filter.
  *
  * The remote truncates to `limit` before we can drop its substring matches, so
@@ -92,6 +101,45 @@ const markQueryFailed = (rows, errorCode, tableName) => {
   hidden('error', errorCode);
   hidden('tableName', tableName);
   return marked;
+};
+
+/**
+ * Issue #1409: the same marker, attached to whatever shape the caller already
+ * returns.
+ *
+ * markQueryFailed above coerces to an array, which is right for the paths that
+ * return arrays. `_localQuery` returns `{ data, total }`, and some callers read
+ * those keys directly (tests/security/dottedFilterKeyResolution.test.js for
+ * #1260 does). Coercing there silently drops `.total`/`.data` — the exact
+ * return-TYPE breakage markQueryFailed's own comment rejects for the remote
+ * path, so it must be rejected here too.
+ *
+ * Marks in place, non-enumerably, so JSON output and `Object.keys` are
+ * unchanged and no consumer can trip over it accidentally.
+ *
+ * @param {*} result - whatever the local store returned (array or {data,total})
+ * @param {string} errorCode
+ * @param {string} tableName
+ * @returns {*} the same value, marked
+ */
+const markQueryFailedPreservingShape = (result, errorCode, tableName) => {
+  if (Array.isArray(result)) return markQueryFailed(result, errorCode, tableName);
+  if (!result || typeof result !== 'object') {
+    return markQueryFailed([], errorCode, tableName);
+  }
+  for (const [key, value] of [
+    ['queryFailed', true],
+    ['error', errorCode],
+    ['tableName', tableName],
+  ]) {
+    Object.defineProperty(result, key, {
+      value,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return result;
 };
 
 /**
@@ -484,7 +532,45 @@ class ZeroDBService {
    */
   async queryTable(tableName, options = {}) {
     if (this.useLocalFallback) {
-      return this._localQuery(tableName, options);
+      // Issue #1409: mark fallback reads as NOT REAL.
+      //
+      // #1082 gave `assertRealQuery` the job of refusing to let a swallowed
+      // query masquerade as a real result, and #1409's whole premise is that
+      // the table-rename decisions in #1023/#1026/#1020/#1365 rest entirely on
+      // telling "this table is empty" from "I could not read this table".
+      //
+      // But the fallback path bypassed the marker completely. When the ZeroDB
+      // credential 401s, `initialize()` sets useLocalFallback and every
+      // subsequent read answers from an EMPTY in-memory store with a clean
+      // `{ data: [], total: 0 }` — no `queryFailed`, so `assertRealQuery`
+      // passes. Verified directly against the expired credential: both halves
+      // of every pair, AND a deliberately impossible table name, all returned
+      // `rows=0` and all passed assertRealQuery.
+      //
+      // That is the exact false clean zero #1082 exists to prevent, on the
+      // exact decision #1409 was filed to protect — a counting harness would
+      // have printed "0 / 0 — both empty, safe to fix map" for all 76 pairs.
+      //
+      // Marked rather than thrown, for the reason markQueryFailed documents:
+      // ~150 call sites consume the return value, and local development
+      // legitimately runs on this fallback. The marker is passive — it changes
+      // nothing for request-serving code and makes assertRealQuery do its job
+      // for any audit, count or migration path.
+      //
+      // The marker is attached to the SHAPE _localQuery already returns, not
+      // to a bare array. A first version returned
+      // `markQueryFailed([], ...)` here and broke
+      // tests/security/dottedFilterKeyResolution.test.js (#1260), whose
+      // callers read `result.total` and `result.data` — exactly the
+      // "changes the return TYPE and silently breaks call sites" hazard
+      // markQueryFailed's own comment warns about. The guard caught it;
+      // preserving the shape is the fix.
+      const local = this._localQuery(tableName, options);
+      const rows = Array.isArray(local) ? local : (local?.data || []);
+      if (rows.length === 0) {
+        return markQueryFailedPreservingShape(local, LOCAL_FALLBACK, tableName);
+      }
+      return local;
     }
     try {
       const { filter = {}, skip = 0, limit = 100, sort = {}, projection = {} } = options;
@@ -1843,6 +1929,10 @@ instance.markQueryFailed = markQueryFailed;
 instance.unwrapRows = unwrapRows;
 instance.queryDidFail = queryDidFail;
 instance.TABLE_NOT_FOUND = TABLE_NOT_FOUND;
+// Issue #1409: exported so a count/audit harness can distinguish "the table is
+// empty" from "I was reading an in-memory fallback because the credential
+// failed" without hardcoding the string.
+instance.LOCAL_FALLBACK = LOCAL_FALLBACK;
 instance.normalizeBaseURL = normalizeBaseURL;
 // Issue #1260: exported so any future caller resolves a dotted filter key the
 // same single way, rather than re-deriving a flat lookup that silently matches
