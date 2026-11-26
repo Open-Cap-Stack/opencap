@@ -70,6 +70,41 @@ function validateEnvironment() {
     warnings.push('NODE_ENV is not explicitly set (defaulting to development behavior)');
   }
 
+  // Issue #1488: #851's email-verification gate fails OPEN, and silently.
+  //
+  // controllers/authController.js:277-278 computes
+  //
+  //     const canSendEmail = Boolean(process.env.EMAIL_PASS || process.env.RESEND_API_KEY);
+  //     const requireVerification = canSendEmail && !isDevelopment;
+  //
+  // and then sets `status: requireVerification ? 'pending' : 'active'` with
+  // `emailVerified: !requireVerification`. So with no email provider
+  // configured, EVERY registration auto-activates and gets a usable token —
+  // confirmed live against production, which returned
+  // `emailVerificationRequired: false` for a real unauthenticated signup.
+  //
+  // The dev/test fallback is deliberate and correct (creating accounts nobody
+  // can activate is worse than not gating), and that is why this is not an
+  // error. The defect is that PRODUCTION was indistinguishable from a
+  // misconfigured environment, with nothing logged — the #1062/#947 shape,
+  // where a guard's precondition is an env var and its absence fails open
+  // quietly.
+  //
+  // A WARNING, NOT AN ERROR, DELIBERATELY. validateEnvironment throws on
+  // production errors, and an unconfigured email provider is not a reason to
+  // refuse to boot a running revenue system — that converts a
+  // signup-hardening gap into a total outage. Whether verification is
+  // mandatory is a decision for whoever owns the environment; this only makes
+  // it impossible for that decision to go unnoticed.
+  if (isProd && !process.env.EMAIL_PASS && !process.env.RESEND_API_KEY) {
+    warnings.push(
+      'No email provider configured (RESEND_API_KEY or EMAIL_PASS) — '
+      + 'email verification FAILS OPEN: registrations auto-activate as already '
+      + 'verified and receive a usable token, so email ownership is never proven '
+      + '(see #851, #1488). Set RESEND_API_KEY to enable the gate.'
+    );
+  }
+
   // At least one ZeroDB credential must be present
   const hasZeroDBKey = !!process.env.ZERODB_API_KEY;
   const hasAINativeToken = !!process.env.AINATIVE_API_TOKEN;

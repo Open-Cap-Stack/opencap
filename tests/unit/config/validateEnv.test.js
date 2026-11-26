@@ -101,6 +101,12 @@ describe('validateEnvironment', () => {
       process.env.PLUGIN_REDIRECT_URI = 'https://example.com/callback';
       process.env.ENCRYPTION_KEY = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2';
 
+      // Issue #1488: an email provider is now part of "properly set" in
+      // production. Without one, #851's verification gate fails open —
+      // registrations auto-activate as already verified and receive a usable
+      // token — so a production env missing it is genuinely not fully
+      // configured, and the new warning is correct rather than noise.
+      process.env.RESEND_API_KEY = 're_test_valid_key';
       const result = validateEnvironment();
       expect(result.errors).toHaveLength(0);
       expect(result.warnings).toHaveLength(0);
@@ -118,6 +124,12 @@ describe('validateEnvironment', () => {
       process.env.ENCRYPTION_KEY = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2';
       delete process.env.ZERODB_API_KEY;
 
+      // Issue #1488: an email provider is now part of "properly set" in
+      // production. Without one, #851's verification gate fails open —
+      // registrations auto-activate as already verified and receive a usable
+      // token — so a production env missing it is genuinely not fully
+      // configured, and the new warning is correct rather than noise.
+      process.env.RESEND_API_KEY = 're_test_valid_key';
       const result = validateEnvironment();
       expect(result.errors).toHaveLength(0);
       expect(result.warnings).toHaveLength(0);
