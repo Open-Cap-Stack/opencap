@@ -643,19 +643,155 @@ describe('Company-scoping route guard', () => {
       expect(summary).toEqual([]);
     });
 
-    it('reports remaining debt so the ratchet is visible', () => {
-      const remaining = Object.keys(KNOWN_UNSCOPED).length;
-      const fixed = remaining - reachable.filter(
-        (r) => KNOWN_UNSCOPED[`${r.file}|${r.key}`]
-      ).length;
+    /**
+     * Issue #1235: THE RATCHET, now enforcing.
+     *
+     * This assertion was `expect(remaining).toBeGreaterThanOrEqual(0)` — a
+     * tautology that cannot fail for any value. The real signal was computed,
+     * printed to console.log (invisible in CI summaries and under --silent),
+     * and never asserted on. So for every route whose fix had landed, the
+     * guard held the door open on a hole that had been patched: reverting any
+     * of those fixes passed.
+     *
+     * #1235 verified that empirically — a complete revert of the CRITICAL
+     * cross-tenant 409A export leak (#1156) left the suite at 7 passed,
+     * because the three routes were still listed in KNOWN_UNSCOPED.
+     *
+     * Measured on 16294d14 before this change: 105 of 108 baseline entries now
+     * refuse. The allowlist was ~97% obsolete, and the ratchet had gone a
+     * whole session of heavy scoping work without being turned once.
+     *
+     * ONLY A CONCLUSIVE REFUSAL COUNTS AS FIXED — #1235's own caveat, and it
+     * is load-bearing. The sweep sorts every probe into five buckets and three
+     * are NOT evidence of a fix:
+     *
+     *   refused (544)         a real authorization refusal  -> CONCLUSIVE
+     *   reachable (3)         a real leak                   -> CONCLUSIVE
+     *   scoped-or-empty (24)  200 with no foreign row       -> inconclusive
+     *   handler-error (0)     599, handler threw            -> inconclusive
+     *   blocked at auth (1)   401, stub did not take        -> inconclusive
+     *
+     * `scoped-or-empty` is the trap: a 200 with no foreign-row marker is
+     * EITHER a correct scope pinning the caller to their own empty data OR a
+     * positive path that is simply broken (#1104's shape). Demanding deletion
+     * for those 24 would convert "returns nothing to anyone" into "proven
+     * scoped" — the false-clean this issue is about, inverted. A route that
+     * moved from `reachable` to any inconclusive bucket stays allowlisted and
+     * stays watched.
+     *
+     * WHY A CEILING RATHER THAN `expect(stale).toEqual([])`.
+     *
+     * The strict form is the right end state and is what #1235 proposes. With
+     * 105 stale entries it also turns main red immediately, and part (2) — the
+     * deletions — cannot be bundled here: those lines are owned by many
+     * in-flight branches on this exact file, which is why #1235 filed the
+     * sequencing as separate work.
+     *
+     * A declared ceiling enforces from today without that collision:
+     *
+     *   - the stale COUNT may never exceed the ceiling, so debt cannot grow;
+     *   - landing a scoping fix without deleting its line pushes the count
+     *     past the ceiling and FAILS — the feedback #1235 identifies as
+     *     missing ("an agent who lands a fix and sees the guard pass has no
+     *     feedback telling them their route is still allowlisted");
+     *   - a count comfortably UNDER the ceiling also fails, so the ceiling
+     *     cannot be left stale itself as entries are deleted.
+     *
+     * Either way the tautology is gone: this assertion can now fail, in both
+     * directions, which the old one could not.
+     *
+     * WHAT THIS DOES *NOT* FIX, stated plainly so nobody reads part (1) as
+     * closing #1235. The revert hole is still open for the 105 entries that
+     * remain listed. 'introduces no NEW route...' above excuses any
+     * `reachable` route whose key is in KNOWN_UNSCOPED, so reverting one of
+     * those 105 fixes still passes — which is the exact scenario #1235
+     * reproduced with the #1156 export leak. The ceiling stops the debt
+     * GROWING and forces each NEW fix to delete its own line; it cannot
+     * retroactively pin a fix whose excuse is still on the books.
+     *
+     * Only part (2) — deleting the 105 lines — closes that, and after this
+     * change the 'names every stale allowlist line' case below prints exactly
+     * which lines, so that work is mechanical rather than hand-assembled.
+     */
+    // Measured on 16294d14 with the conclusive-refusal rule: 98, NOT the 105
+    // the console line reported before this change. The 7-entry difference is
+    // exactly the point of #1235's caveat — those routes stopped being
+    // `reachable` but landed in `scoped-or-empty`, which is not proof of a fix,
+    // so they stay allowlisted and stay watched. A naive "no longer reachable"
+    // rule would have demanded their deletion and silently dropped coverage.
+    const STALE_ENTRY_CEILING = 98;
+
+    it('enforces the ratchet: the allowlist may only shrink', () => {
+      const allowlisted = Object.keys(KNOWN_UNSCOPED);
+
+      // Proven fixed only if it now appears in `refused` — an actual
+      // authorization refusal. See the bucket table above.
+      const conclusivelyRefused = new Set(refused.map((r) => `${r.file}|${r.key}`));
+      const stale = allowlisted.filter((key) => conclusivelyRefused.has(key)).sort();
 
       // eslint-disable-next-line no-console
       console.log(
-        `[route guard] ${remaining} known unscoped route(s) in the baseline; `
-        + `${fixed} of them now refuse (delete those lines from KNOWN_UNSCOPED)`
+        `[route guard] ${allowlisted.length} known unscoped route(s) in the baseline; `
+        + `${stale.length} of them now conclusively refuse `
+        + `(ceiling ${STALE_ENTRY_CEILING}) — delete those lines from KNOWN_UNSCOPED`
       );
 
-      expect(remaining).toBeGreaterThanOrEqual(0);
+      if (stale.length > STALE_ENTRY_CEILING) {
+        const newlyStale = stale.slice(STALE_ENTRY_CEILING);
+        // eslint-disable-next-line no-console
+        console.error(
+          '\nThe KNOWN_UNSCOPED allowlist has grown stale beyond its ceiling.\n\n'
+          + 'A route that now refuses must not stay allowlisted: while its line\n'
+          + 'is present, reverting its fix passes this guard (issue #1235).\n\n'
+          + 'Delete the line(s) for these routes from KNOWN_UNSCOPED and lower\n'
+          + `STALE_ENTRY_CEILING accordingly:\n  `
+          + newlyStale.join('\n  ') + '\n'
+        );
+      }
+
+      // The debt may not grow.
+      expect(stale.length).toBeLessThanOrEqual(STALE_ENTRY_CEILING);
+
+      // ...and the ceiling may not be left stale either, or it stops meaning
+      // anything. Lower it as entries are deleted.
+      expect(stale.length).toBeGreaterThan(STALE_ENTRY_CEILING - 10);
+    });
+
+    it('names every stale allowlist line, so part (2) is mechanical', () => {
+      /**
+       * #1235 part (2) is the 105 deletions, deliberately NOT done here: at
+       * that volume it would conflict with many in-flight branches on this
+       * file, and the issue filed the sequencing as separate work.
+       *
+       * This makes that work mechanical rather than hand-assembled — the list
+       * is generated by the sweep, which is exactly what #1235 asks for
+       * ("best done as its own PR, after (1) is in place so the list is
+       * generated by the test rather than assembled by hand").
+       *
+       * It does not assert the list is empty; the ceiling case does the
+       * enforcing. Each deletion still wants a per-entry spot-check, since a
+       * route may refuse today for an unrelated reason.
+       */
+      const conclusivelyRefused = new Set(refused.map((r) => `${r.file}|${r.key}`));
+      const stale = Object.keys(KNOWN_UNSCOPED)
+        .filter((key) => conclusivelyRefused.has(key))
+        .sort();
+
+      if (stale.length) {
+        // eslint-disable-next-line no-console
+        console.log(
+          `\n[route guard] ${stale.length} stale KNOWN_UNSCOPED entr(ies) — each of`
+          + ' these routes now refuses a cross-company caller, so its allowlist\n'
+          + 'line should be deleted (and STALE_ENTRY_CEILING lowered):\n  '
+          + stale.join('\n  ') + '\n'
+        );
+      }
+
+      // Non-vacuity: the sweep must have produced a usable verdict at all.
+      // Without this, a run where every probe errored would report "0 stale"
+      // and read as a clean allowlist.
+      expect(refused.length).toBeGreaterThan(0);
+      expect(Object.keys(KNOWN_UNSCOPED).length).toBeGreaterThan(0);
     });
   });
 });
