@@ -143,6 +143,77 @@ class DatabaseAdapter {
   }
 
   /**
+   * Issue #964: the business-id field for models whose API-facing identifier is
+   * NOT the internal row id.
+   *
+   * These services generate a human-readable, prefixed id (TERM-2026-1234,
+   * WF-XXXXXXXX, SIG-XXXXXXXX…), return it to the client as the record's
+   * primary identifier, document it as such, and then pass it straight back
+   * into findById — which only ever matched `_id` or `row_id`. Neither column
+   * holds the business id, so every single-record read/write through the
+   * documented identifier 404'd for EVERY caller, regardless of role or
+   * company. Functional break, not a security gap. Recurred independently at
+   * least 5 times (#469, #829, #844, #961, #963).
+   *
+   * Resolving it here fixes the whole family at once, rather than adding a
+   * bespoke resolver to each of the ~12 affected callers — and it leaves the
+   * callers that ALREADY resolve correctly (equityGrantController's
+   * resolveGrantId, safeController's updateOne({ safeId })) working unchanged,
+   * because this is only consulted after `_id` and `row_id` both miss.
+   */
+  _businessIdField(modelName) {
+    const map = {
+      Termination: 'terminationId',
+      WaterfallAnalysis: 'analysisId',
+      DigitalSignature: 'signatureId',
+      InvestorRights: 'rightId',
+      TenderOffer: 'offerId',
+      TenderSubmission: 'submissionId',
+      Subscription: 'subscriptionId',
+      SubscriptionPlan: 'planId',
+      VestingSchedule: 'scheduleId',
+      TaxDocument: 'documentId',
+      Activity: 'activityId',
+      Notification: 'notificationId',
+      InvestorCommunication: 'communicationId',
+      BulkMessage: 'messageId',
+      EmailTracking: 'trackingId',
+      ReportTemplate: 'templateId',
+      ReportCategory: 'categoryId',
+      EquityGrant: 'grantId',
+      SAFE: 'safeId',
+    };
+    return map[modelName] || null;
+  }
+
+  /**
+   * Issue #964: resolve a caller-supplied id to the row's real internal id.
+   * Tries `_id`, then `row_id`, then the model's business-id field. Returns the
+   * found row, or null.
+   */
+  async _resolveById(modelName, id, options = {}) {
+    const tableName = this._modelToTableName(modelName);
+
+    let results = await this._findInZeroDB(tableName, { _id: id }, { limit: 1, ...options });
+    if (results && results.length > 0) return results[0];
+
+    results = await this._findInZeroDB(tableName, { row_id: id }, { limit: 1, ...options });
+    if (results && results.length > 0) return results[0];
+
+    const field = this._businessIdField(modelName);
+    if (!field) return null;
+
+    results = await this._findInZeroDB(tableName, { [field]: id }, { limit: 1, ...options });
+    if (!results || results.length === 0) return null;
+
+    // ZeroDB substring-matches string fields, so confirm an exact match rather
+    // than trusting the filter — a prefixed business id is exactly the shape
+    // that collides (TERM-2026-1 would match TERM-2026-12).
+    const row = results[0];
+    return String(row?.[field]) === String(id) ? row : null;
+  }
+
+  /**
    * Find document by ID
    * @param {string} modelName - Name of the model
    * @param {string} id - Document ID
@@ -154,14 +225,11 @@ class DatabaseAdapter {
 
     try {
       const startTime = Date.now();
-      const tableName = this._modelToTableName(modelName);
-      // Query by _id field
-      let results = await this._findInZeroDB(tableName, { _id: id }, { limit: 1, ...options });
-      if (!results || results.length === 0) {
-        results = await this._findInZeroDB(tableName, { row_id: id }, { limit: 1, ...options });
-      }
+      // Issue #964: also resolves the model's business-id field, so a caller
+      // passing the id the API returned to them no longer 404s.
+      const row = await this._resolveById(modelName, id, options);
       this._recordMetric(Date.now() - startTime, true);
-      return results && results.length > 0 ? results[0] : null;
+      return row;
     } catch (error) {
       this._recordMetric(0, false);
       console.error(`ZeroDB findById error for ${modelName}:`, error);
@@ -218,6 +286,23 @@ class DatabaseAdapter {
       if ((!result || result.modified_count === 0) && id) {
         result = await this._updateInZeroDB(tableName, { row_id: id }, update);
       }
+
+      // Issue #964: if neither internal column matched, the caller may have
+      // passed the BUSINESS id — the one the API returned to them. Resolve it
+      // to the real row and write by that row's internal key, so the update
+      // targets exactly one record rather than re-filtering on a prefixed
+      // string that ZeroDB would substring-match.
+      if (!result || result.modified_count === 0) {
+        const row = await this._resolveById(modelName, id);
+        const internalId = row?.row_id || row?._id;
+        if (internalId && internalId !== id) {
+          result = await this._updateInZeroDB(tableName, { row_id: internalId }, update);
+          if (!result || result.modified_count === 0) {
+            result = await this._updateInZeroDB(tableName, { _id: internalId }, update);
+          }
+        }
+      }
+
       this._recordMetric(Date.now() - startTime, true);
       return result;
     } catch (error) {
@@ -274,6 +359,22 @@ class DatabaseAdapter {
       if (!result || result.deleted_count === 0) {
         result = await this._deleteInZeroDB(tableName, { row_id: id });
       }
+
+      // Issue #964: same business-id resolution as findByIdAndUpdate. Resolving
+      // to the row's internal key first matters even more for a delete: the
+      // business ids are prefixed strings and ZeroDB substring-matches, so
+      // deleting by the raw business id could match more than one row.
+      if (!result || result.deleted_count === 0) {
+        const row = await this._resolveById(modelName, id);
+        const internalId = row?.row_id || row?._id;
+        if (internalId && internalId !== id) {
+          result = await this._deleteInZeroDB(tableName, { row_id: internalId });
+          if (!result || result.deleted_count === 0) {
+            result = await this._deleteInZeroDB(tableName, { _id: internalId });
+          }
+        }
+      }
+
       this._recordMetric(Date.now() - startTime, true);
       return result;
     } catch (error) {
