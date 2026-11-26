@@ -8,6 +8,13 @@
  * CRITICAL: Run these tests AFTER MongoDB removal to ensure system works without MongoDB
  */
 
+// Issue #1512: tests/setup.js globally mocks services/zerodbService, so the
+// relative require below gets the MOCK, whose `baseURL` is undefined — the
+// assertions at :54/:58 would compare against undefined. Latent rather than
+// failing today only because this path is outside config/jest.config.js's
+// testMatch, so the suite never runs; it would break the moment it is included.
+jest.unmock('../../../services/zerodbService');
+
 const databaseAdapter = require('../../../services/databaseAdapter');
 const zerodbService = require('../../../services/zerodbService');
 
