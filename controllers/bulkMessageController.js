@@ -451,7 +451,15 @@ exports.previewRecipients = async (req, res) => {
     const message = await resolveOwnedMessage(req, res);
     if (!message) return undefined;
 
-    const recipients = await bulkMessageService.getRecipientsByFilter(message.recipientFilter);
+    // Issue #1110: #1022's resolveOwnedMessage above proves the MESSAGE belongs
+    // to the caller's company; it says nothing about who the message's
+    // caller-supplied recipientFilter reaches. Without the company argument
+    // this preview returned other tenants' stakeholder names, emails and roles
+    // for a filter of `{ filterType: 'all' }`.
+    const recipients = await bulkMessageService.getRecipientsByFilter(
+      message.recipientFilter,
+      message.companyId
+    );
 
     res.status(200).json({
       recipients,

@@ -473,7 +473,15 @@ describe('BulkMessage Controller', () => {
 
       await bulkMessageController.previewRecipients(req, res);
 
-      expect(bulkMessageService.getRecipientsByFilter).toHaveBeenCalledWith(mockMessage.recipientFilter);
+      // Issue #1110: the owning message's company must travel with the filter.
+      // Without it, a recipientFilter of `{ filterType: 'all' }` made this
+      // preview return every tenant's stakeholder names, emails and roles —
+      // #1022's ownership check on the message record constrained the record,
+      // not who its filter reaches.
+      expect(bulkMessageService.getRecipientsByFilter).toHaveBeenCalledWith(
+        mockMessage.recipientFilter,
+        mockMessage.companyId
+      );
       expect(res.statusCode).toBe(200);
       const data = JSON.parse(res._getData());
       expect(data.recipients).toEqual(mockRecipients);

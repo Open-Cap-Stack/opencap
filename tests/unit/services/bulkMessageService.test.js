@@ -20,6 +20,15 @@ jest.mock('../../../services/databaseAdapter', () => ({
 const databaseAdapter = require('../../../services/databaseAdapter');
 const bulkMessageService = require('../../../services/bulkMessageService');
 
+// Issue #1110: getRecipientsByFilter now REQUIRES the owning message's
+// server-resolved companyId and confines every filter branch to it. The
+// fixtures below therefore belong to OWN_COMPANY and the assertions expect
+// `companyId` on the query. The previous assertions encoded the unscoped
+// contract — including `projectId` for the 'company' branch, which queried the
+// wrong column entirely: stakeholder tenancy is `companyId` (required in
+// models/Stakeholder.js), while `projectId` is a separate optional field.
+const OWN_COMPANY = 'COMP-001';
+
 describe('BulkMessage Service', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -31,56 +40,60 @@ describe('BulkMessage Service', () => {
   });
 
   describe('getRecipientsByFilter', () => {
-    it('should return all stakeholders when filterType is "all"', async () => {
+    it('should return all stakeholders of the owning company when filterType is "all"', async () => {
       const mockStakeholders = [
-        { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com', role: 'investor' },
-        { stakeholderId: 'STK-002', name: 'Jane Smith', email: 'jane@example.com', role: 'employee' }
+        { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com', role: 'investor', companyId: OWN_COMPANY },
+        { stakeholderId: 'STK-002', name: 'Jane Smith', email: 'jane@example.com', role: 'employee', companyId: OWN_COMPANY }
       ];
       databaseAdapter.find.mockResolvedValue(mockStakeholders);
 
       const filter = { filterType: 'all' };
-      const result = await bulkMessageService.getRecipientsByFilter(filter);
+      const result = await bulkMessageService.getRecipientsByFilter(filter, OWN_COMPANY);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith('Stakeholder', {}, expect.any(Object));
+      expect(databaseAdapter.find).toHaveBeenCalledWith(
+        'Stakeholder',
+        { companyId: OWN_COMPANY },
+        expect.any(Object)
+      );
       expect(result).toHaveLength(2);
     });
 
-    it('should filter stakeholders by role', async () => {
+    it('should filter stakeholders by role within the owning company', async () => {
       const mockStakeholders = [
-        { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com', role: 'investor' }
+        { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com', role: 'investor', companyId: OWN_COMPANY }
       ];
       databaseAdapter.find.mockResolvedValue(mockStakeholders);
 
       const filter = { filterType: 'role', roles: ['investor'] };
-      const result = await bulkMessageService.getRecipientsByFilter(filter);
+      const result = await bulkMessageService.getRecipientsByFilter(filter, OWN_COMPANY);
 
       expect(databaseAdapter.find).toHaveBeenCalledWith('Stakeholder',
-        expect.objectContaining({ role: { $in: ['investor'] } }),
+        expect.objectContaining({ role: { $in: ['investor'] }, companyId: OWN_COMPANY }),
         expect.any(Object)
       );
       expect(result).toHaveLength(1);
     });
 
-    it('should filter stakeholders by company', async () => {
+    it('should filter stakeholders by company, scoped to the owning company', async () => {
       const mockStakeholders = [
-        { stakeholderId: 'STK-001', name: 'John Doe', companyId: 'COMP-001' }
+        { stakeholderId: 'STK-001', name: 'John Doe', companyId: OWN_COMPANY }
       ];
       databaseAdapter.find.mockResolvedValue(mockStakeholders);
 
-      const filter = { filterType: 'company', companyIds: ['COMP-001'] };
-      const result = await bulkMessageService.getRecipientsByFilter(filter);
+      const filter = { filterType: 'company', companyIds: [OWN_COMPANY] };
+      const result = await bulkMessageService.getRecipientsByFilter(filter, OWN_COMPANY);
 
       expect(databaseAdapter.find).toHaveBeenCalledWith('Stakeholder',
-        expect.objectContaining({ projectId: { $in: ['COMP-001'] } }),
+        expect.objectContaining({ companyId: OWN_COMPANY }),
         expect.any(Object)
       );
       expect(result).toHaveLength(1);
     });
 
-    it('should handle custom recipient list', async () => {
+    it('should handle custom recipient list within the owning company', async () => {
       const mockStakeholders = [
-        { stakeholderId: 'STK-001', name: 'John Doe' },
-        { stakeholderId: 'STK-003', name: 'Bob Wilson' }
+        { stakeholderId: 'STK-001', name: 'John Doe', companyId: OWN_COMPANY },
+        { stakeholderId: 'STK-003', name: 'Bob Wilson', companyId: OWN_COMPANY }
       ];
       databaseAdapter.find.mockResolvedValue(mockStakeholders);
 
@@ -88,10 +101,10 @@ describe('BulkMessage Service', () => {
         filterType: 'custom',
         stakeholderIds: ['STK-001', 'STK-003']
       };
-      const result = await bulkMessageService.getRecipientsByFilter(filter);
+      const result = await bulkMessageService.getRecipientsByFilter(filter, OWN_COMPANY);
 
       expect(databaseAdapter.find).toHaveBeenCalledWith('Stakeholder',
-        expect.objectContaining({ stakeholderId: { $in: ['STK-001', 'STK-003'] } }),
+        expect.objectContaining({ stakeholderId: { $in: ['STK-001', 'STK-003'] }, companyId: OWN_COMPANY }),
         expect.any(Object)
       );
       expect(result).toHaveLength(2);
@@ -99,7 +112,7 @@ describe('BulkMessage Service', () => {
 
     it('should return empty array for invalid filterType', async () => {
       const filter = { filterType: 'invalid' };
-      const result = await bulkMessageService.getRecipientsByFilter(filter);
+      const result = await bulkMessageService.getRecipientsByFilter(filter, OWN_COMPANY);
 
       expect(result).toEqual([]);
     });
@@ -108,6 +121,7 @@ describe('BulkMessage Service', () => {
   describe('sendBulkMessage', () => {
     const mockMessage = {
       _id: 'msg123',
+      companyId: OWN_COMPANY,
       bulkMessageId: 'BM-001',
       subject: 'Test Subject',
       content: 'Hello {{name}}, this is a test.',
@@ -117,9 +131,9 @@ describe('BulkMessage Service', () => {
     };
 
     const mockRecipients = [
-      { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com' },
-      { stakeholderId: 'STK-002', name: 'Jane Smith', email: 'jane@example.com' },
-      { stakeholderId: 'STK-003', name: 'Bob Wilson', email: 'bob@example.com' }
+      { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com' , companyId: OWN_COMPANY },
+      { stakeholderId: 'STK-002', name: 'Jane Smith', email: 'jane@example.com' , companyId: OWN_COMPANY },
+      { stakeholderId: 'STK-003', name: 'Bob Wilson', email: 'bob@example.com' , companyId: OWN_COMPANY }
     ];
 
     it('should send messages in batches with rate limiting', async () => {
@@ -136,7 +150,7 @@ describe('BulkMessage Service', () => {
 
     it('should apply template variables to content', async () => {
       databaseAdapter.find.mockResolvedValue([
-        { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com' }
+        { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com' , companyId: OWN_COMPANY }
       ]);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
@@ -206,8 +220,10 @@ describe('BulkMessage Service', () => {
     it('should find and process messages scheduled for now or earlier', async () => {
       const now = new Date();
       const scheduledMessages = [
-        { _id: 'msg1', scheduledAt: new Date(now.getTime() - 1000), status: 'scheduled' },
-        { _id: 'msg2', scheduledAt: now, status: 'scheduled' }
+        { _id: 'msg1',
+      companyId: OWN_COMPANY, scheduledAt: new Date(now.getTime() - 1000), status: 'scheduled' },
+        { _id: 'msg2',
+      companyId: OWN_COMPANY, scheduledAt: now, status: 'scheduled' }
       ];
       databaseAdapter.find.mockResolvedValue(scheduledMessages);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
@@ -235,6 +251,7 @@ describe('BulkMessage Service', () => {
     it('should update status to processing before sending', async () => {
       const scheduledMessage = {
         _id: 'msg1',
+      companyId: OWN_COMPANY,
         scheduledAt: new Date(Date.now() - 1000),
         status: 'scheduled',
         recipientFilter: { filterType: 'all' },
@@ -257,7 +274,8 @@ describe('BulkMessage Service', () => {
 
   describe('cancelScheduledMessage', () => {
     it('should cancel a scheduled message', async () => {
-      const mockMessage = { _id: 'msg123', status: 'scheduled' };
+      const mockMessage = { _id: 'msg123',
+      companyId: OWN_COMPANY, status: 'scheduled' };
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
         ...mockMessage,
         status: 'cancelled'
@@ -279,17 +297,27 @@ describe('BulkMessage Service', () => {
     it('should retry sending to failed recipients only', async () => {
       const mockMessage = {
         _id: 'msg123',
+      companyId: OWN_COMPANY,
         messageType: 'email',
         subject: 'Test',
         content: 'Test content',
         recipients: [
-          { stakeholderId: 'STK-001', status: 'delivered' },
-          { stakeholderId: 'STK-002', status: 'failed', email: 'test@example.com' },
-          { stakeholderId: 'STK-003', status: 'failed', email: 'test2@example.com' }
+          { stakeholderId: 'STK-001', status: 'delivered' , companyId: OWN_COMPANY },
+          { stakeholderId: 'STK-002', status: 'failed', email: 'test@example.com' , companyId: OWN_COMPANY },
+          { stakeholderId: 'STK-003', status: 'failed', email: 'test2@example.com' , companyId: OWN_COMPANY }
         ],
         deliveryStats: { sent: 1, failed: 2 },
         rateLimiting: { batchSize: 100, delayBetweenBatches: 500 }
       };
+      // Issue #1110: retryFailedRecipients re-sends from the recipient list
+      // STORED on the message, which carries no company field — so a list
+      // captured by the old unscoped resolution would keep being re-dispatched
+      // cross-tenant even after resolution itself was fixed. The stored entries
+      // are now re-validated against the owning company, so this lookup must be
+      // stubbed; an unstubbed one fails CLOSED and retries nobody.
+      databaseAdapter.find.mockResolvedValue(
+        mockMessage.recipients.map(r => ({ stakeholderId: r.stakeholderId, companyId: OWN_COMPANY }))
+      );
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
       jest.useRealTimers();
@@ -301,8 +329,9 @@ describe('BulkMessage Service', () => {
     it('should not retry if no failed recipients', async () => {
       const mockMessage = {
         _id: 'msg123',
+      companyId: OWN_COMPANY,
         recipients: [
-          { stakeholderId: 'STK-001', status: 'delivered' }
+          { stakeholderId: 'STK-001', status: 'delivered' , companyId: OWN_COMPANY }
         ]
       };
 
@@ -314,15 +343,25 @@ describe('BulkMessage Service', () => {
     it('should update recipient status after retry', async () => {
       const mockMessage = {
         _id: 'msg123',
+      companyId: OWN_COMPANY,
         messageType: 'email',
         subject: 'Test',
         content: 'Test content',
         recipients: [
-          { stakeholderId: 'STK-002', status: 'failed', email: 'test@example.com' }
+          { stakeholderId: 'STK-002', status: 'failed', email: 'test@example.com' , companyId: OWN_COMPANY }
         ],
         deliveryStats: { sent: 0, failed: 1 },
         rateLimiting: { batchSize: 100, delayBetweenBatches: 500 }
       };
+      // Issue #1110: retryFailedRecipients re-sends from the recipient list
+      // STORED on the message, which carries no company field — so a list
+      // captured by the old unscoped resolution would keep being re-dispatched
+      // cross-tenant even after resolution itself was fixed. The stored entries
+      // are now re-validated against the owning company, so this lookup must be
+      // stubbed; an unstubbed one fails CLOSED and retries nobody.
+      databaseAdapter.find.mockResolvedValue(
+        mockMessage.recipients.map(r => ({ stakeholderId: r.stakeholderId, companyId: OWN_COMPANY }))
+      );
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
       jest.useRealTimers();
@@ -478,7 +517,7 @@ describe('BulkMessage Service', () => {
 
     it('should use customQuery when provided in custom filter', async () => {
       const mockStakeholders = [
-        { stakeholderId: 'STK-001', name: 'John Doe', shares: 5000 }
+        { stakeholderId: 'STK-001', name: 'John Doe', shares: 5000 , companyId: OWN_COMPANY }
       ];
       databaseAdapter.find.mockResolvedValue(mockStakeholders);
 
@@ -486,10 +525,14 @@ describe('BulkMessage Service', () => {
         filterType: 'custom',
         customQuery: { shares: { $gte: 1000 } }
       };
-      const result = await bulkMessageService.getRecipientsByFilter(filter);
+      const result = await bulkMessageService.getRecipientsByFilter(filter, OWN_COMPANY);
 
+      // Issue #1110: a caller-supplied customQuery is still honoured, but the
+      // tenant filter is applied AFTER it is spread in, so the query cannot
+      // escape the owning company (and a customQuery naming another
+      // `companyId` is overridden rather than obeyed).
       expect(databaseAdapter.find).toHaveBeenCalledWith('Stakeholder',
-        { shares: { $gte: 1000 } },
+        { shares: { $gte: 1000 }, companyId: OWN_COMPANY },
         expect.any(Object)
       );
       expect(result).toHaveLength(1);
@@ -560,6 +603,7 @@ describe('BulkMessage Service', () => {
     it('should handle processing errors gracefully', async () => {
       const scheduledMessage = {
         _id: 'msg1',
+      companyId: OWN_COMPANY,
         scheduledAt: new Date(Date.now() - 1000),
         status: 'scheduled',
         recipientFilter: { filterType: 'all' }
@@ -579,6 +623,7 @@ describe('BulkMessage Service', () => {
     it('should handle empty message.recipients array', async () => {
       const mockMessage = {
         _id: 'msg123',
+      companyId: OWN_COMPANY,
         recipients: []
       };
 
@@ -592,15 +637,21 @@ describe('BulkMessage Service', () => {
     it('should handle missing deliveryStats', async () => {
       const mockMessage = {
         _id: 'msg123',
+      companyId: OWN_COMPANY,
         messageType: 'email',
         subject: 'Test',
         content: 'Test content',
         recipients: [
-          { stakeholderId: 'STK-001', status: 'failed', email: 'test@example.com' }
+          { stakeholderId: 'STK-001', status: 'failed', email: 'test@example.com' , companyId: OWN_COMPANY }
         ],
         rateLimiting: { batchSize: 100, delayBetweenBatches: 0 }
         // No deliveryStats
       };
+      // Issue #1110: stored recipients are re-validated against the owning
+      // company before any re-send, so this lookup must be stubbed.
+      databaseAdapter.find.mockResolvedValue([
+        { stakeholderId: 'STK-001', companyId: OWN_COMPANY }
+      ]);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
       jest.useRealTimers();
@@ -614,6 +665,7 @@ describe('BulkMessage Service', () => {
     it('should use default rateLimiting when not provided', async () => {
       const mockMessage = {
         _id: 'msg123',
+      companyId: OWN_COMPANY,
         bulkMessageId: 'BM-001',
         subject: 'Test',
         content: 'Hello {{name}}',
@@ -623,7 +675,7 @@ describe('BulkMessage Service', () => {
       };
 
       const mockRecipients = [
-        { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com' }
+        { stakeholderId: 'STK-001', name: 'John Doe', email: 'john@example.com' , companyId: OWN_COMPANY }
       ];
 
       databaseAdapter.find.mockResolvedValue(mockRecipients);

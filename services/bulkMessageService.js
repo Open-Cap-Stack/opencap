@@ -8,12 +8,54 @@
 const databaseAdapter = require('./databaseAdapter');
 
 /**
- * Get recipients based on filter criteria
- * @param {Object} filter - Recipient filter configuration
- * @returns {Promise<Array>} List of recipients
+ * Get recipients based on filter criteria, confined to one company.
+ *
+ * Issue #1110: `recipientFilter` is a caller-supplied object stored verbatim at
+ * creation time and handed straight to this function, whose query respected
+ * nothing about the owning message. #1022 pinned the message's own `companyId`
+ * server-side and added an ownership check on the message RECORD, but the
+ * record's own filter field still steered this query freely, so:
+ *
+ *   filterType 'all'                       -> query {}            -> every stakeholder, every tenant
+ *   filterType 'role'                      -> role filter only    -> that role at every tenant
+ *   filterType 'company', companyIds [B]   -> caller names tenant B
+ *   filterType 'custom', customQuery {...} -> an arbitrary caller-controlled query object
+ *
+ * Reachable through previewRecipients (a read leak of other tenants'
+ * stakeholder names/emails/roles) and sendBulkMessage (an actual cross-tenant
+ * dispatch under the caller's sender identity — spam/phishing across the tenant
+ * boundary), both of which sit AFTER #1022's check and were unconstrained by it.
+ * That is the controller-vs-service split of #1068: the controller proved the
+ * message belongs to the caller, which says nothing about who it reaches.
+ *
+ * `companyId` is now REQUIRED and is applied as the last word on every branch,
+ * after the caller's filter is built, so no branch can opt out of it and a new
+ * branch added later cannot forget it. A missing company yields [] rather than
+ * an unscoped read — the #834/#970 falsy-fallback rule: a caller with no
+ * resolvable company gets nothing, never everything.
+ *
+ * On the FIELD NAME: stakeholder tenancy is `companyId`, declared
+ * `required: true` in models/Stakeholder.js. `projectId` is a separate,
+ * optional field on the same model. So the 'company' branch's
+ * `{ projectId: { $in: filter.companyIds } }` was not merely unscoped, it
+ * queried the wrong column — which is why that branch is rewritten to filter
+ * `companyId` and to INTERSECT the caller's list with the owning company
+ * rather than trust it.
+ *
+ * @param {Object} filter - Recipient filter configuration (caller-supplied)
+ * @param {string} companyId - The owning message's server-resolved companyId.
+ *   Required; a falsy value returns no recipients.
+ * @returns {Promise<Array>} List of recipients, all belonging to companyId
  */
-async function getRecipientsByFilter(filter) {
+async function getRecipientsByFilter(filter, companyId) {
   if (!filter || !filter.filterType) {
+    return [];
+  }
+
+  // Issue #1110: no company means no recipients. Never fall through to an
+  // unscoped read.
+  if (!companyId) {
+    console.error('getRecipientsByFilter called with no companyId; refusing to resolve recipients');
     return [];
   }
 
@@ -21,7 +63,7 @@ async function getRecipientsByFilter(filter) {
 
   switch (filter.filterType) {
     case 'all':
-      // No filter - get all stakeholders
+      // "All" means all of THIS company's stakeholders.
       query = {};
       break;
 
@@ -32,8 +74,13 @@ async function getRecipientsByFilter(filter) {
       break;
 
     case 'company':
+      // The caller may name companies, but only its own survives the
+      // intersection. Naming solely a foreign company therefore selects
+      // nobody rather than that company's stakeholders.
       if (filter.companyIds && filter.companyIds.length > 0) {
-        query = { projectId: { $in: filter.companyIds } };
+        if (!filter.companyIds.includes(companyId)) {
+          return [];
+        }
       }
       break;
 
@@ -41,7 +88,7 @@ async function getRecipientsByFilter(filter) {
       if (filter.stakeholderIds && filter.stakeholderIds.length > 0) {
         query = { stakeholderId: { $in: filter.stakeholderIds } };
       } else if (filter.customQuery) {
-        query = filter.customQuery;
+        query = { ...filter.customQuery };
       }
       break;
 
@@ -49,13 +96,74 @@ async function getRecipientsByFilter(filter) {
       return [];
   }
 
+  // Issue #1110: assigned AFTER the caller's filter is spread in, so a
+  // customQuery carrying its own `companyId` (or a future branch that forgets
+  // to scope) cannot override the tenant boundary.
+  query.companyId = companyId;
+
   try {
     const stakeholders = await databaseAdapter.find('Stakeholder', query, {
       limit: 10000 // Max recipients per message
     });
-    return stakeholders || [];
+
+    // Issue #1110, defence in depth: #979 found that ZeroDB read filters
+    // substring-match rather than matching exactly, so a company id that is a
+    // substring of another tenant's id could survive the query above. Re-check
+    // each row in JS, where the comparison is exact and verifiable.
+    return (stakeholders || []).filter((s) => s && s.companyId === companyId);
   } catch (error) {
     console.error('Error fetching recipients:', error);
+    return [];
+  }
+}
+
+/**
+ * Confine an already-STORED recipient list to one company.
+ *
+ * Issue #1110: recipients persisted on a BulkMessage record carry only
+ * stakeholderId/name/email/phone — no company field — so a list resolved
+ * before this fix (or by any future path that bypasses getRecipientsByFilter)
+ * cannot be judged from the stored rows alone. retryFailedRecipients re-sends
+ * straight from that stored list, so without this it would keep re-dispatching
+ * to foreign stakeholders captured by the old unscoped resolution even after
+ * resolution itself was fixed.
+ *
+ * Re-reads the named stakeholders scoped to the company and keeps only the
+ * stored entries that still resolve inside it. An empty/missing company
+ * confines to nothing, per #834/#970.
+ *
+ * @param {Array} storedRecipients
+ * @param {string} companyId
+ * @returns {Promise<Array>} the subset belonging to companyId
+ */
+async function confineStoredRecipientsToCompany(storedRecipients, companyId) {
+  const list = Array.isArray(storedRecipients) ? storedRecipients : [];
+  if (list.length === 0) return [];
+
+  if (!companyId) {
+    console.error('confineStoredRecipientsToCompany called with no companyId; refusing to retry');
+    return [];
+  }
+
+  const ids = [...new Set(list.map(r => r && r.stakeholderId).filter(Boolean))];
+  if (ids.length === 0) return [];
+
+  try {
+    const owned = await databaseAdapter.find(
+      'Stakeholder',
+      { stakeholderId: { $in: ids }, companyId },
+      { limit: 10000 }
+    );
+    // Exact re-check in JS for the same #979 substring-matching reason as above.
+    const allowed = new Set(
+      (owned || [])
+        .filter(s => s && s.companyId === companyId)
+        .map(s => s.stakeholderId)
+    );
+    return list.filter(r => r && allowed.has(r.stakeholderId));
+  } catch (error) {
+    // Fail CLOSED: a lookup failure must not license an unverified re-send.
+    console.error('Error confining stored recipients to company:', error);
     return [];
   }
 }
@@ -103,8 +211,13 @@ async function sendSingleMessage(message, recipient) {
 async function sendBulkMessage(message) {
   const { rateLimiting = { batchSize: 100, delayBetweenBatches: 500 } } = message;
 
-  // Get recipients
-  const recipients = await getRecipientsByFilter(message.recipientFilter);
+  // Issue #1110: recipients are confined to the message's OWN company. That
+  // companyId is trustworthy — createBulkMessage pins it from the JWT via
+  // resolveTargetCompanyId (#1022) and never from the request body — so it is
+  // the right authority here, and it also covers the scheduled-send path,
+  // which reaches this function from processScheduledMessages rather than
+  // through any controller.
+  const recipients = await getRecipientsByFilter(message.recipientFilter, message.companyId);
 
   if (recipients.length === 0) {
     return {
@@ -270,7 +383,10 @@ async function cancelScheduledMessage(messageId) {
  * @returns {Promise<Object>} Retry results
  */
 async function retryFailedRecipients(message) {
-  const failedRecipients = (message.recipients || []).filter(r => r.status === 'failed');
+  const failedRecipients = await confineStoredRecipientsToCompany(
+    (message.recipients || []).filter(r => r.status === 'failed'),
+    message.companyId
+  );
 
   if (failedRecipients.length === 0) {
     return {
