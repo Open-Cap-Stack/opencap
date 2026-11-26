@@ -9,17 +9,22 @@ const router = express.Router();
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const multer = require('multer');
+const { documentFileFilter } = require('../../middleware/documentUploadFilter');
 const documentVersionController = require('../../controllers/documentVersionController');
 
 // Apply authentication middleware to all routes
 router.use(authenticateToken);
 
 // Configure multer for file uploads (memory storage)
+// Issue #1195: this config had no fileFilter at all. These routes are not
+// currently mounted in app.js, so the gap was latent rather than live — fixed
+// here anyway, so it cannot become live-by-accident the day someone mounts it.
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: 100 * 1024 * 1024 // 100MB limit
-  }
+  },
+  fileFilter: documentFileFilter
 });
 
 // Create a new version (with file upload)

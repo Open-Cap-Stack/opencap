@@ -21,6 +21,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { documentFileFilter } = require('../../middleware/documentUploadFilter');
 
 // Configure multer for SPV document uploads
 const isRailway = process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_SERVICE_NAME;
@@ -37,7 +38,16 @@ const spvDocStorage = multer.diskStorage({
     cb(null, uniqueSuffix + path.extname(file.originalname));
   }
 });
-const spvDocUpload = multer({ storage: spvDocStorage, limits: { fileSize: 50 * 1024 * 1024 } });
+// Issue #1195: a FOURTH unfiltered multer config, not named in the issue —
+// found by the derived ratchet in tests/security/documentUploadFileType.test.js
+// rather than by the issue's own list of three. Same shape as documentRoutes:
+// live (POST /api/v1/spv/:id/documents), diskStorage, and `filename:` above
+// writes the caller's own extension to disk verbatim.
+const spvDocUpload = multer({
+  storage: spvDocStorage,
+  limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: documentFileFilter
+});
 const { requireLPMembership } = require('../../middleware/spvAccessMiddleware');
 
 /**

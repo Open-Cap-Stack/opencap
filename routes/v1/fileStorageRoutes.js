@@ -11,17 +11,22 @@ const router = express.Router();
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const multer = require('multer');
+const { documentFileFilter } = require('../../middleware/documentUploadFilter');
 const fileStorageController = require('../../controllers/fileStorageController');
 
 // Apply authentication middleware to all routes
 router.use(authenticateToken);
 
 // Configure multer for file uploads (memory storage)
+// Issue #1195: this config had no fileFilter at all, so it accepted any file
+// type — unlike the five sibling upload configs in this same codebase. Uses
+// the shared canonical allowlist rather than adding a sixth hand-rolled list.
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: 100 * 1024 * 1024 // 100MB limit
-  }
+  },
+  fileFilter: documentFileFilter
 });
 
 /**

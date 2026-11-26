@@ -12,6 +12,7 @@ const router = express.Router();
 const multer = require('multer');
 const path = require('path');
 const os = require('os');
+const { documentFileFilter } = require('../../middleware/documentUploadFilter');
 const documentController = require('../../controllers/documentController');
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
@@ -39,11 +40,20 @@ const storage = multer.diskStorage({
   }
 });
 
+// Issue #1195: this config had no fileFilter at all, so it accepted any file
+// type. It is the most exposed of the three the issue names: `filename:` above
+// writes the caller's own extension to disk verbatim, and documentController
+// stores the caller's declared mimetype as the record's contentType, which
+// `downloadDocument` echoes back as the response Content-Type — rendered, for
+// `?disposition=inline`, with same-origin framing deliberately allowed. The
+// shared filter requires extension and declared type to be allowed AND to
+// agree, which is what breaks that chain.
 const upload = multer({
   storage: storage,
   limits: {
     fileSize: 100 * 1024 * 1024 // 100MB limit
-  }
+  },
+  fileFilter: documentFileFilter
 });
 
 // Folder Management Routes (MUST BE FIRST - before :id routes)
