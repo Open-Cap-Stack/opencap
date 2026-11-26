@@ -83,7 +83,12 @@ describe('Notification Controller', () => {
   });
 
   describe('getNotifications', () => {
+    // Issue #875: this used to assert an empty `{}` filter — i.e. that a caller
+    // with no company scope received EVERY tenant's notifications. That was the
+    // leak. The query is now always company-constrained; an admin is used here
+    // so the pagination assertions still exercise a populated result.
     it('should return all notifications with pagination info', async () => {
+      req.user = { userId: 'admin-1', role: 'super_admin', companyId: 'COMP-001' };
       const mockNotifications = [
         { _id: 'notif1', notificationId: 'NOTIF001', title: 'Notification 1' },
         { _id: 'notif2', notificationId: 'NOTIF002', title: 'Notification 2' }
@@ -93,13 +98,29 @@ describe('Notification Controller', () => {
 
       await notificationController.getNotifications(req, res);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith('Notification', {}, expect.any(Object));
+      expect(databaseAdapter.find).toHaveBeenCalledWith(
+        'Notification', expect.objectContaining({ companyId: 'COMP-001' }), expect.any(Object)
+      );
       expect(res.statusCode).toBe(200);
       const data = JSON.parse(res._getData());
       expect(data.notifications).toEqual(mockNotifications);
       expect(data).toHaveProperty('total');
       expect(data).toHaveProperty('hasMore');
       expect(data).toHaveProperty('unreadCount');
+    });
+
+    it('returns nothing to a caller with no company scope (#875)', async () => {
+      req.user = { userId: 'u1', role: 'founder', companyId: null };
+      databaseAdapter.find.mockResolvedValue([]);
+      databaseAdapter.count.mockResolvedValue(0);
+
+      await notificationController.getNotifications(req, res);
+
+      // Never an unconstrained filter.
+      const usedFilter = databaseAdapter.find.mock.calls[0][1];
+      expect(Object.keys(usedFilter)).toContain('companyId');
+      expect(usedFilter.companyId).toBeTruthy();
+      expect(JSON.parse(res._getData()).notifications).toEqual([]);
     });
 
     it('should return empty array when no notifications exist', async () => {

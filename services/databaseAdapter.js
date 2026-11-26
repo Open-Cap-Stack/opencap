@@ -608,7 +608,21 @@ class DatabaseAdapter {
         filter: query,
         countOnly: true
       });
-      return typeof results === 'number' ? results : (results?.count || results?.length || 0);
+
+      if (typeof results === 'number') return results;
+
+      // Issue #875: a countOnly query resolves to
+      //   { total, skip, limit, has_more, filter_summary, execution_time_ms, data }
+      // so neither `count` nor `length` exists on it and this always returned 0.
+      // That is why GET /notifications reported total:0 / unreadCount:0 while
+      // the notifications array held rows. `total` is the real count; the other
+      // keys stay as fallbacks for differently-shaped or already-unwrapped
+      // responses.
+      if (Number.isFinite(results?.total)) return results.total;
+      if (Number.isFinite(results?.count)) return results.count;
+      if (Array.isArray(results?.data)) return results.data.length;
+      if (Number.isFinite(results?.length)) return results.length;
+      return 0;
     } catch (error) {
       // Handle table not found gracefully - return 0 count
       if (error.response?.data?.detail?.includes('not found') ||

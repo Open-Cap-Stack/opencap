@@ -435,6 +435,44 @@ describe('Database Adapter Service', () => {
         expect(result).toBe(3);
       });
 
+      // Issue #875: this is the shape ZeroDB ACTUALLY returns for a countOnly
+      // query. Neither `count` nor `length` exists on it, so count() always
+      // returned 0 — which is why GET /notifications reported total:0 and
+      // unreadCount:0 while its notifications array held rows. The cases above
+      // only ever covered shapes the real service does not produce, which is
+      // how the bug survived.
+      it('reads `total` from a real ZeroDB countOnly response', async () => {
+        zerodbService.queryTable.mockResolvedValue({
+          total: 7,
+          skip: 0,
+          limit: 100,
+          has_more: false,
+          filter_summary: { companyId: 'acme' },
+          execution_time_ms: 10.72,
+          data: [{ row_data: {}, row_id: 'r1' }]
+        });
+
+        const result = await databaseAdapter.count('Notification', { companyId: 'acme' });
+
+        expect(result).toBe(7);
+      });
+
+      it('reports 0 when total is genuinely 0', async () => {
+        zerodbService.queryTable.mockResolvedValue({ total: 0, data: [] });
+
+        const result = await databaseAdapter.count('Notification', { companyId: 'nobody' });
+
+        expect(result).toBe(0);
+      });
+
+      it('falls back to data.length when total is absent', async () => {
+        zerodbService.queryTable.mockResolvedValue({ data: [{ row_id: 'a' }, { row_id: 'b' }] });
+
+        const result = await databaseAdapter.count('Notification', {});
+
+        expect(result).toBe(2);
+      });
+
       it('should return 0 for table not found', async () => {
         const error = new Error('Table not found');
         zerodbService.queryTable.mockRejectedValue(error);

@@ -12,6 +12,37 @@ const KYCAuditLog = require('../models/KYCAuditLog');
 const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
 
 /**
+ * Enforce exact equality on a filter that was already passed to ZeroDB.
+ *
+ * Issue #875: ZeroDB substring-matches string fields in row_data, and
+ * ZeroDBModel.find() — unlike updateRows/deleteRows, which both post-filter and
+ * say so in a comment (services/zerodbService.js:398, :499) — returns whatever
+ * ZeroDB matched. So filtering by companyId 'ainative-studio' also returned
+ * 'ainative-studio-team' rows: a cross-tenant read that looks scoped.
+ *
+ * Applied at the call site rather than inside find(), because find() is used by
+ * every model in the codebase and silently narrowing all of its results is a
+ * much larger behavioural change than this issue should make. Tracked for a
+ * systemic fix separately.
+ */
+function exactMatch(rows, filter) {
+  if (!Array.isArray(rows)) return rows;
+  const keys = Object.keys(filter || {}).filter((k) => {
+    const v = filter[k];
+    return v !== null && v !== undefined && typeof v !== 'object';
+  });
+  if (keys.length === 0) return rows;
+  return rows.filter((row) => keys.every((k) => {
+    // A row that does not carry the field at all belongs to no tenant, so it is
+    // not a cross-tenant match. Keep it rather than silently hiding legacy rows
+    // — the same rule assertCompanyOwnership uses in middleware/companyScope.js,
+    // which only rejects on a positive mismatch.
+    if (row?.[k] === undefined || row?.[k] === null) return true;
+    return String(row[k]) === String(filter[k]);
+  }));
+}
+
+/**
  * Issue #878: decides whether the caller may read KYC for a given investorId,
  * and what company scope to apply.
  *
@@ -245,7 +276,10 @@ exports.listPendingVerifications = async (req, res) => {
     }
     const filter = { companyId };
 
-    const all = await KYCVerification.find(filter);
+    // exactMatch guards the same ZeroDB substring behaviour described in #875:
+    // a caller-supplied companyId that is a prefix of another tenant's id would
+    // otherwise match that tenant's rows too.
+    const all = exactMatch(await KYCVerification.find(filter), filter);
     const pending = all.filter(v => ['submitted', 'under_review'].includes(v.status));
 
     return res.status(200).json({ success: true, data: pending });
@@ -261,13 +295,38 @@ exports.listPendingVerifications = async (req, res) => {
  */
 exports.getAuditLog = async (req, res) => {
   try {
-    const { investorId, companyId } = req.query;
+    const { investorId } = req.query;
+
+    // Issue #875: the companyId filter was applied only when the CALLER supplied
+    // it, with no fallback to the caller's own company and no rejection when
+    // absent — so the ordinary request (no query params) built an unconstrained
+    // {} filter and returned every company's KYC audit trail. Live: 20 rows
+    // across ainative-studio-team and ainative-studio to a scopeless account.
+    //
+    // A falsy companyId means "return nothing", matching listPendingVerifications
+    // above (#850). Admins keep platform-wide visibility.
+    const role = (req.user?.role || '').toLowerCase();
+    const isAdmin = ADMIN_ROLES.has(role);
+    const companyId = isAdmin
+      ? (req.query.companyId || req.user?.companyId)
+      : req.user?.companyId;
+
+    if (!companyId && !isAdmin) {
+      return res.status(200).json({ success: true, data: [] });
+    }
+
     const filter = {};
     if (investorId) filter.investorId = investorId;
     if (companyId) filter.companyId = companyId;
 
     const logs = await KYCAuditLog.find(filter);
-    return res.status(200).json({ success: true, data: logs });
+
+    // Issue #875 (the "bonus finding"): passing an explicitly WRONG company
+    // still returned the victim's rows, because ZeroDB substring-matches JSON
+    // fields and ZeroDBModel.find() — unlike updateRows/deleteRows — does not
+    // post-filter for exact equality. "ainative-studio" is a substring of
+    // "ainative-studio-team". Enforce exact equality here.
+    return res.status(200).json({ success: true, data: exactMatch(logs, filter) });
   } catch (err) {
     console.error('Audit log error:', err.message);
     return res.status(500).json({ success: false, error: err.message });

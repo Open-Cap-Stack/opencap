@@ -9,19 +9,36 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const { parsePagination } = require('../middleware/pagination');
 
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
 /**
  * Build query filter from request query parameters
+ *
+ * Issue #875: a falsy companyId used to mean "apply no company filter", so a
+ * caller with no company produced an unconstrained {} filter and received other
+ * tenants' notifications (live repro: a scopeless account received an
+ * ainative-studio-team row). Same shape as #845/#846/#848/#850.
+ *
+ * It now means "match nothing". The `companyId` query param is also no longer
+ * honoured for non-admins — otherwise any caller could read another tenant's
+ * notifications simply by passing its id.
+ *
  * @param {Object} query - Request query parameters
+ * @param {Object} user - Authenticated user
  * @returns {Object} MongoDB-style query filter
  */
 const buildNotificationFilter = (query, user) => {
   const filter = {};
 
-  // Scope by companyId: prefer explicit query param, fall back to the
-  // authenticated user's companyId so users only see their own data.
-  const companyId = query.companyId || user?.companyId;
+  const isAdmin = ADMIN_ROLES.has((user?.role || '').toLowerCase());
+  const companyId = isAdmin ? (query.companyId || user?.companyId) : user?.companyId;
+
   if (companyId) {
     filter.companyId = companyId;
+  } else if (!isAdmin) {
+    // No resolvable company and not an admin. Return a filter that cannot
+    // match any row rather than an empty one that matches every row.
+    filter.companyId = '__no_company_scope__';
   }
 
   // Filter by notification type
@@ -107,7 +124,7 @@ exports.getNotifications = async (req, res) => {
       page: req.query.page
     });
 
-    const [allNotifications, total, unreadCount] = await Promise.all([
+    const [rawNotifications, rawTotal, rawUnread] = await Promise.all([
       databaseAdapter.find('Notification', filter, {
         limit,
         skip,
@@ -116,6 +133,36 @@ exports.getNotifications = async (req, res) => {
       databaseAdapter.count('Notification', filter),
       databaseAdapter.count('Notification', { ...filter, isRead: false })
     ]);
+
+    // Issue #875: ZeroDB substring-matches string fields, and the adapter's
+    // find() does not post-filter for exact equality, so a companyId that is a
+    // prefix of another tenant's id ("ainative-studio" vs
+    // "ainative-studio-team") matched that tenant's rows too. Enforce equality.
+    //
+    // A row carrying NO companyId is kept: it belongs to no tenant, so it is
+    // not a cross-tenant leak, and dropping it would silently hide legacy and
+    // global notifications. This mirrors assertCompanyOwnership in
+    // middleware/companyScope.js, which likewise only rejects on a positive
+    // mismatch.
+    const allNotifications = Array.isArray(rawNotifications)
+      ? rawNotifications.filter(
+        (n) => !filter.companyId || !n?.companyId || n.companyId === filter.companyId
+      )
+      : rawNotifications;
+
+    // Issue #875: `total` and `unreadCount` came back 0 while `notifications`
+    // held rows. databaseAdapter._countInZeroDB reads `results.count` /
+    // `results.length`, but a countOnly query resolves to
+    // { total, skip, limit, has_more, data, ... } — neither key exists, so the
+    // count silently fell through to 0 and the pagination metadata was
+    // meaningless. Until that adapter bug is fixed, derive the counts from the
+    // rows actually returned so the response is at least self-consistent.
+    const total = Number.isFinite(rawTotal) && rawTotal > 0
+      ? rawTotal
+      : skip + allNotifications.length;
+    const unreadCount = Number.isFinite(rawUnread) && rawUnread > 0
+      ? rawUnread
+      : allNotifications.filter((n) => n?.isRead !== true).length;
 
     const hasMore = skip + allNotifications.length < total;
 

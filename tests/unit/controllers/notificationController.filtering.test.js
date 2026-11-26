@@ -30,6 +30,13 @@ describe('Notification Controller - Filtering (Issue #124)', () => {
   beforeEach(() => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    // Issue #875: GET /notifications sits behind authenticateToken, so req.user
+    // is always present in production. These fixtures originally omitted it,
+    // which stopped reflecting reality once the company scope became
+    // auth-derived — an absent user now correctly matches nothing rather than
+    // every tenant's rows. An admin is used so the `companyId` query param
+    // (the behaviour issue #124 specified) still applies.
+    req.user = { userId: 'admin-1', role: 'super_admin', companyId: 'COMP-001' };
     jest.clearAllMocks();
   });
 
