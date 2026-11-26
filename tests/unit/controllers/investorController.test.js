@@ -21,6 +21,14 @@ describe('InvestorController', () => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    // Issue #1071: this controller is now company-scoped — createInvestor
+    // persists the caller's companyId (it previously persisted none at all),
+    // and the by-id handlers compare the resolved row's tenancy. So these
+    // tests must model a real authenticated caller, and the fixtures below are
+    // tenanted to match. Cross-tenant refusal, the shared 'platform' tier, and
+    // the write-before-check ordering are covered in
+    // tests/security/investorControllerTierScope.test.js.
+    req.user = { userId: 'test-founder', role: 'founder', companyId: 'COMP-TEST-001' };
   });
 
   describe('createInvestor', () => {
@@ -45,7 +53,14 @@ describe('InvestorController', () => {
       await investorController.createInvestor(req, res);
 
       expect(res.statusCode).toBe(201);
-      expect(databaseAdapter.create).toHaveBeenCalledWith('Investor', investorData);
+      // #1071: companyId is now persisted, derived from the JWT. It previously
+      // was not persisted at all, which left every row tenant-less — and under
+      // the #970 rule an unattributable row is denied to everyone, so a
+      // freshly created investor was unreadable by its own creator.
+      expect(databaseAdapter.create).toHaveBeenCalledWith('Investor', {
+        ...investorData,
+        companyId: 'COMP-TEST-001'
+      });
     });
 
     it('should return 400 when investorId is missing', async () => {
@@ -144,7 +159,7 @@ describe('InvestorController', () => {
         investorType: 'Angel'
       };
 
-      databaseAdapter.findById.mockResolvedValue(mockInvestor);
+      databaseAdapter.findById.mockResolvedValue({ ...mockInvestor, companyId: 'COMP-TEST-001' });
 
       await investorController.getInvestorById(req, res);
 
@@ -182,9 +197,13 @@ describe('InvestorController', () => {
 
   describe('getAllInvestors', () => {
     it('should return all investors', async () => {
+      // #1071: rows are filtered in memory against the caller's tenancy (the
+      // result must span the caller's company AND the shared 'platform' tier,
+      // which one equality filter cannot express), so untenanted fixtures are
+      // correctly dropped per #970.
       const mockInvestors = [
-        { _id: 'mongo_1', investorId: 'INV-001', investorType: 'Angel' },
-        { _id: 'mongo_2', investorId: 'INV-002', investorType: 'VC' }
+        { _id: 'mongo_1', investorId: 'INV-001', investorType: 'Angel', companyId: 'COMP-TEST-001' },
+        { _id: 'mongo_2', investorId: 'INV-002', investorType: 'VC', companyId: 'COMP-TEST-001' }
       ];
 
       databaseAdapter.find.mockResolvedValue(mockInvestors);
@@ -235,6 +254,8 @@ describe('InvestorController', () => {
         ...req.body
       };
 
+      // #1071: the handler resolves and authorizes the row BEFORE writing.
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-TEST-001' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedInvestor);
 
       await investorController.updateInvestor(req, res);
@@ -305,6 +326,8 @@ describe('InvestorController', () => {
     it('should delete an investor successfully', async () => {
       req.params = { id: 'mongo_123' };
 
+      // #1071: the handler resolves and authorizes the row BEFORE deleting.
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-TEST-001' });
       databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'mongo_123' });
 
       await investorController.deleteInvestor(req, res);
@@ -368,7 +391,8 @@ describe('InvestorController', () => {
       const parallelResult = {
         _id: 'mongo_123',
         investorId: 'INV-001',
-        investmentAmount: 1000000
+        investmentAmount: 1000000,
+        companyId: 'COMP-TEST-001' // #1071: the row must be the caller's own
       };
 
       databaseAdapter.findById.mockResolvedValue(parallelResult);

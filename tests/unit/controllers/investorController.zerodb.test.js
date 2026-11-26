@@ -21,6 +21,11 @@ describe('InvestorController', () => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    // Issue #1071: this controller is now company-scoped. See the note in
+    // tests/unit/controllers/investorController.test.js; cross-tenant refusal
+    // and the shared 'platform' tier are covered in
+    // tests/security/investorControllerTierScope.test.js.
+    req.user = { userId: 'test-founder', role: 'founder', companyId: 'COMP-TEST-002' };
   });
 
   describe('createInvestor', () => {
@@ -45,7 +50,11 @@ describe('InvestorController', () => {
       await investorController.createInvestor(req, res);
 
       expect(res.statusCode).toBe(201);
-      expect(databaseAdapter.create).toHaveBeenCalledWith('Investor', investorData);
+      // #1071: companyId is now persisted, derived from the JWT.
+      expect(databaseAdapter.create).toHaveBeenCalledWith('Investor', {
+        ...investorData,
+        companyId: 'COMP-TEST-002'
+      });
     });
 
     it('should return 400 when investorId is missing', async () => {
@@ -141,7 +150,8 @@ describe('InvestorController', () => {
         _id: 'mongo_123',
         investorId: 'INV-001',
         investmentAmount: 1000000,
-        investorType: 'Angel'
+        investorType: 'Angel',
+        companyId: 'COMP-TEST-002' // #1071: an untenanted row is denied per #970
       };
 
       databaseAdapter.findById.mockResolvedValue(mockInvestor);
@@ -181,10 +191,15 @@ describe('InvestorController', () => {
   });
 
   describe('getAllInvestors', () => {
-    it('should return all investors filtered by companyId', async () => {
+    // Issue #1071: this test previously ASSERTED THE VULNERABILITY — it
+    // required `?companyId=company-A` to win over the caller's JWT, which is
+    // precisely the client-supplied-override hole (#950 shape). Inverted to
+    // assert the fixed behaviour: a non-platform caller's override is ignored
+    // and only their own rows (plus the shared 'platform' tier) come back.
+    it('ignores a client-supplied companyId naming another tenant', async () => {
       const mockInvestors = [
-        { _id: 'mongo_1', investorId: 'INV-001', investorType: 'Angel' },
-        { _id: 'mongo_2', investorId: 'INV-002', investorType: 'VC' }
+        { _id: 'mongo_1', investorId: 'INV-001', investorType: 'Angel', companyId: 'COMP-TEST-002' },
+        { _id: 'mongo_2', investorId: 'INV-002', investorType: 'VC', companyId: 'company-A' }
       ];
 
       req.query = { companyId: 'company-A' };
@@ -193,19 +208,21 @@ describe('InvestorController', () => {
       await investorController.getAllInvestors(req, res);
 
       expect(res.statusCode).toBe(200);
-      expect(databaseAdapter.find).toHaveBeenCalledWith('Investor', { companyId: 'company-A' }, expect.any(Object));
       const data = JSON.parse(res._getData());
-      expect(data.investors).toBeDefined();
-      expect(data.investors.length).toBe(2);
+      // Only the caller's own row survives; company-A's is dropped.
+      expect(data.investors.map((i) => i._id)).toEqual(['mongo_1']);
     });
 
-    it('should use user companyId when query param not provided', async () => {
-      req.user = { companyId: 'company-B' };
-      databaseAdapter.find.mockResolvedValue([]);
+    it('scopes to the caller\'s own company when no query param is given', async () => {
+      databaseAdapter.find.mockResolvedValue([
+        { _id: 'mine', companyId: 'COMP-TEST-002' },
+        { _id: 'theirs', companyId: 'company-B' }
+      ]);
 
       await investorController.getAllInvestors(req, res);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith('Investor', { companyId: 'company-B' }, expect.any(Object));
+      const data = JSON.parse(res._getData());
+      expect(data.investors.map((i) => i._id)).toEqual(['mine']);
     });
 
     it('should return empty array when no investors exist', async () => {
@@ -245,6 +262,8 @@ describe('InvestorController', () => {
         ...req.body
       };
 
+      // #1071: the handler resolves and authorizes the row BEFORE writing.
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-TEST-002' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedInvestor);
 
       await investorController.updateInvestor(req, res);
@@ -282,6 +301,8 @@ describe('InvestorController', () => {
         relatedFundraisingRound: 'FR-002'
       };
 
+      // #1071: the handler resolves and authorizes the row BEFORE writing.
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-TEST-002' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
 
       await investorController.updateInvestor(req, res);
@@ -315,6 +336,8 @@ describe('InvestorController', () => {
     it('should delete an investor successfully', async () => {
       req.params = { id: 'mongo_123' };
 
+      // #1071: the handler resolves and authorizes the row BEFORE deleting.
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-TEST-002' });
       databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'mongo_123' });
 
       await investorController.deleteInvestor(req, res);
@@ -328,6 +351,8 @@ describe('InvestorController', () => {
     it('should return 404 when investor to delete not found', async () => {
       req.params = { id: 'nonexistent_id' };
 
+      // #1071: the handler resolves and authorizes the row BEFORE deleting.
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-TEST-002' });
       databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
 
       await investorController.deleteInvestor(req, res);
@@ -378,7 +403,8 @@ describe('InvestorController', () => {
       const parallelResult = {
         _id: 'mongo_123',
         investorId: 'INV-001',
-        investmentAmount: 1000000
+        investmentAmount: 1000000,
+        companyId: 'COMP-TEST-002' // #1071: the row must be the caller's own
       };
 
       databaseAdapter.findById.mockResolvedValue(parallelResult);

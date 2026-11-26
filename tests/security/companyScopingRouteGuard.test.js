@@ -357,8 +357,13 @@ const KNOWN_UNSCOPED = {
   'investorRightsRoutes.js|POST /:id/exercise': true,
   'investorRightsRoutes.js|POST /:id/waive': true,
   'investorRightsRoutes.js|PUT /:id': true,
-  // investorRoutes.js
-  'investorRoutes.js|GET /:id': true,
+  // investorRoutes.js — ratchet turned for #1071. GET /:id AND DELETE /:id both
+  // served a foreign row (verified 200 -> 404 for each with this guard's own
+  // probe against pristine main); only GET was ever listed. DELETE — a
+  // cross-tenant destructive delete — was absent because nothing had probed it
+  // as a 2xx, and PUT /:id answered 400 because its body validation runs before
+  // anything else, so that one still records no verdict either way. Another
+  // instance of the blind spots named in this ledger's header.
   // inviteManagementRoutes.js
   'inviteManagementRoutes.js|GET /:id': true,
   'inviteManagementRoutes.js|PUT /:id': true,
