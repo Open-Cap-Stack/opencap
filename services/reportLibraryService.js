@@ -142,12 +142,19 @@ class ReportLibraryService {
     // Add updatedAt timestamp
     updateData.updatedAt = new Date();
 
-    return await databaseAdapter.findByIdAndUpdate(
+    await databaseAdapter.findByIdAndUpdate(
       'ReportCategory',
       categoryId,
       updateData,
       { new: true }
     );
+
+    // findByIdAndUpdate returns ZeroDB's modified-count object, never the row;
+    // its `new: true` is accepted but has no effect. Returning that straight to
+    // the controller is why PUT answered 200 with a body the client can't use.
+    // Re-read so callers get the updated record they are documented to receive
+    // (issue #961; the lookup itself was fixed at the adapter in #964).
+    return await databaseAdapter.findOne('ReportCategory', { categoryId });
   }
 
   /**
@@ -299,12 +306,15 @@ class ReportLibraryService {
     updateData.updatedAt = new Date();
     updateData.version = (existing.version || 1) + 1;
 
-    return await databaseAdapter.findByIdAndUpdate(
+    await databaseAdapter.findByIdAndUpdate(
       'ReportTemplate',
       templateId,
       updateData,
       { new: true }
     );
+
+    // Re-read for the same reason as updateCategory above (issue #961).
+    return await databaseAdapter.findOne('ReportTemplate', { templateId });
   }
 
   /**
@@ -438,12 +448,18 @@ class ReportLibraryService {
       throw new Error('Share not found');
     }
 
-    return await databaseAdapter.findByIdAndUpdate(
+    await databaseAdapter.findByIdAndUpdate(
       'ReportShare',
       shareId,
       { status: 'revoked', revokedAt: new Date() },
       { new: true }
     );
+
+    // Re-read so the caller can confirm status actually became 'revoked'
+    // (issue #961). This is the one of the three where the stale return value
+    // was most dangerous: revoking access to a shared report reported success
+    // while the share stayed live.
+    return await databaseAdapter.findOne('ReportShare', { shareId });
   }
 
   /**

@@ -180,6 +180,10 @@ class DatabaseAdapter {
       EmailTracking: 'trackingId',
       ReportTemplate: 'templateId',
       ReportCategory: 'categoryId',
+      // #964 added ReportTemplate and ReportCategory but not ReportShare, so
+      // reportLibraryService.revokeShare — the third findByIdAndUpdate caller
+      // in that same file — was still unreachable (issue #961).
+      ReportShare: 'shareId',
       EquityGrant: 'grantId',
       SAFE: 'safeId',
     };

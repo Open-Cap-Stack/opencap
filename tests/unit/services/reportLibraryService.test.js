@@ -64,8 +64,13 @@ describe('ReportLibraryService', () => {
 
     describe('updateCategory', () => {
       it('should update an existing category', async () => {
-        databaseAdapter.findOne.mockResolvedValue({ categoryId: 'CAT-001' });
-        databaseAdapter.findByIdAndUpdate.mockResolvedValue({ categoryId: 'CAT-001', name: 'New Name' });
+        // Issue #961: findByIdAndUpdate yields a modified-count object, not the
+        // row, so updateCategory re-reads. First findOne is the existence
+        // check, second is the re-read.
+        databaseAdapter.findOne
+          .mockResolvedValueOnce({ categoryId: 'CAT-001' })
+          .mockResolvedValueOnce({ categoryId: 'CAT-001', name: 'New Name' });
+        databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1 });
         const result = await ReportLibraryService.updateCategory('CAT-001', { name: 'New Name' });
         expect(result.name).toBe('New Name');
       });
@@ -159,8 +164,11 @@ describe('ReportLibraryService', () => {
 
     describe('updateTemplate', () => {
       it('should update an existing template', async () => {
-        databaseAdapter.findOne.mockResolvedValue({ templateId: 'TPL-001', version: 1 });
-        databaseAdapter.findByIdAndUpdate.mockResolvedValue({ templateId: 'TPL-001', name: 'Updated' });
+        // Re-read after the write, same as updateCategory above (#961).
+        databaseAdapter.findOne
+          .mockResolvedValueOnce({ templateId: 'TPL-001', version: 1 })
+          .mockResolvedValueOnce({ templateId: 'TPL-001', name: 'Updated', version: 2 });
+        databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1 });
         const result = await ReportLibraryService.updateTemplate('TPL-001', { name: 'Updated' });
         expect(result.name).toBe('Updated');
       });
@@ -239,8 +247,12 @@ describe('ReportLibraryService', () => {
 
     describe('revokeShare', () => {
       it('should revoke a share', async () => {
-        databaseAdapter.findOne.mockResolvedValue({ shareId: 'SHR-001' });
-        databaseAdapter.findByIdAndUpdate.mockResolvedValue({ shareId: 'SHR-001', status: 'revoked' });
+        // Re-read after the write so the revocation is actually observable
+        // rather than assumed from a count object (#961).
+        databaseAdapter.findOne
+          .mockResolvedValueOnce({ shareId: 'SHR-001', status: 'active' })
+          .mockResolvedValueOnce({ shareId: 'SHR-001', status: 'revoked' });
+        databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1 });
         const result = await ReportLibraryService.revokeShare('SHR-001');
         expect(result.status).toBe('revoked');
       });
