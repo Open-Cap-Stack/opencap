@@ -12,7 +12,73 @@
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #1179 — every by-ID method here fetched and mutated rows by business
+ * id alone, with no company-ownership check anywhere in the file.
+ *
+ * NOT EXPLOITABLE TODAY. No controller and no route references this service;
+ * verified by grepping controllers/, routes/, app.js and services/. It is dead
+ * code, so this fix is pre-emptive — the same "unmounted landmine" shape as
+ * #949 and #1095.
+ *
+ * Both models DO carry tenancy (`companyId: { required: true }` on
+ * SecondaryMarketListing and SecondaryTransaction), so unlike #1073/#1044/#1159
+ * there is a real field to compare against. This is a #1188 "the check is
+ * missing" case rather than "nothing to check against".
+ *
+ * THE DEFAULT IS THE WHOLE POINT OF THE FIX
+ *
+ * The hazard in hardening a service with no callers is that an OPTIONAL
+ * companyId which confines only when supplied recreates the landmine: whoever
+ * writes the controller later gets unscoped behaviour by omission, and their
+ * tests pass. So omitting the company is REFUSED, and a deliberate
+ * cross-company read must name the PLATFORM sentinel explicitly.
+ *
+ *   concrete id -> confine to that company
+ *   PLATFORM    -> explicit, deliberate cross-company access
+ *   undefined   -> refused
+ *
+ * PLATFORM is a Symbol rather than a string so that no company id can ever
+ * collide with it.
+ *
+ * Severity had this been wired up: these rows carry seller identity, pricing
+ * and the full interestedBuyers list, and the mutating methods withdraw,
+ * complete, cancel and approve secondary-market transactions.
+ */
+const PLATFORM = Symbol('secondaryTransaction.platformWideAccess');
+
+const TENANCY_ALIASES = [
+  'companyId', 'company_id', 'ownerCompany',
+  'ownerCompanyId', 'ParentCompanyID', 'parentCompanyId',
+];
+
+const rowCompanyId = (row) => {
+  if (!row || typeof row !== 'object') return null;
+  for (const alias of TENANCY_ALIASES) {
+    if (row[alias]) return row[alias];
+  }
+  return null;
+};
+
+/**
+ * Returns the row when the caller may act on it, otherwise null.
+ * A row whose tenancy cannot be determined is refused (#970) rather than
+ * shared, and an absent `companyId` argument is refused rather than widened.
+ */
+const ownedOrNull = (row, companyId) => {
+  if (!row) return null;
+  if (companyId === PLATFORM) return row;
+  if (!companyId) return null;
+  return rowCompanyId(row) === companyId ? row : null;
+};
+
 class SecondaryTransactionService {
+  /**
+   * Issue #1179: the explicit sentinel for deliberate cross-company access.
+   * Exported so a future controller must name the intent rather than omit an
+   * argument.
+   */
+  static PLATFORM = PLATFORM;
   /**
    * Fee rates for different transaction types (as percentages)
    */
@@ -69,11 +135,23 @@ class SecondaryTransactionService {
    * @param {Object} updateData - Update data
    * @returns {Object|null} Updated listing or null if not found
    */
-  static async updateListing(listingId, updateData) {
+  static async updateListing(listingId, updateData, companyId) {
+    // Issue #1179: fetch and check ownership BEFORE writing. A refusal that
+    // arrives after findByIdAndUpdate has already mutated another company's
+    // listing is not a refusal.
+    const existing = await databaseAdapter.findById('SecondaryMarketListing', listingId);
+    if (!ownedOrNull(existing, companyId)) return null;
+
+    // Tenancy is never reassignable through an update payload: moving a row to
+    // another company is self-legitimising, since every later ownership check
+    // then agrees (#1161/#1162).
+    const safeUpdate = { ...updateData };
+    for (const alias of TENANCY_ALIASES) delete safeUpdate[alias];
+
     return await databaseAdapter.findByIdAndUpdate(
       'SecondaryMarketListing',
       listingId,
-      { ...updateData, updatedAt: new Date() },
+      { ...safeUpdate, updatedAt: new Date() },
       { new: true }
     );
   }
@@ -83,8 +161,11 @@ class SecondaryTransactionService {
    * @param {string} listingId - Listing ID
    * @returns {Object|null} Listing or null
    */
-  static async getListingById(listingId) {
-    return await databaseAdapter.findById('SecondaryMarketListing', listingId);
+  static async getListingById(listingId, companyId) {
+    // Issue #1179: null for both "absent" and "not yours", so the result
+    // cannot be used as an id oracle.
+    const listing = await databaseAdapter.findById('SecondaryMarketListing', listingId);
+    return ownedOrNull(listing, companyId);
   }
 
   /**
@@ -112,9 +193,14 @@ class SecondaryTransactionService {
    * @returns {Object} Updated listing
    */
   static async expressInterest(interestData) {
-    const { listingId, buyerId, buyerName, offeredPrice, offeredShares, message } = interestData;
+    const { listingId, buyerId, buyerName, offeredPrice, offeredShares, message, companyId } = interestData;
 
-    const listing = await databaseAdapter.findById('SecondaryMarketListing', listingId);
+    const fetched = await databaseAdapter.findById('SecondaryMarketListing', listingId);
+
+    // Issue #1179: without this, a buyer at any company could both write into
+    // another tenant's interestedBuyers array and read the whole listing —
+    // seller, pricing, rival buyers — back out of the response.
+    const listing = ownedOrNull(fetched, companyId);
 
     if (!listing) {
       throw new Error('Listing not found');
@@ -158,8 +244,9 @@ class SecondaryTransactionService {
    * @param {string} withdrawnBy - User ID who withdrew
    * @returns {Object} Updated listing
    */
-  static async withdrawListing(listingId, withdrawnBy) {
-    const listing = await databaseAdapter.findById('SecondaryMarketListing', listingId);
+  static async withdrawListing(listingId, withdrawnBy, companyId) {
+    const fetched = await databaseAdapter.findById('SecondaryMarketListing', listingId);
+    const listing = ownedOrNull(fetched, companyId);   // Issue #1179
 
     if (!listing) {
       throw new Error('Listing not found');
@@ -203,8 +290,9 @@ class SecondaryTransactionService {
    * @param {string} transactionId - Transaction ID
    * @returns {Object|null} Transaction or null
    */
-  static async getTransactionById(transactionId) {
-    return await databaseAdapter.findById('SecondaryTransaction', transactionId);
+  static async getTransactionById(transactionId, companyId) {
+    const transaction = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+    return ownedOrNull(transaction, companyId);   // Issue #1179
   }
 
   /**
@@ -213,8 +301,9 @@ class SecondaryTransactionService {
    * @param {Object} completionData - Additional completion data
    * @returns {Object} Updated transaction
    */
-  static async completeTransaction(transactionId, completionData = {}) {
-    const transaction = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+  static async completeTransaction(transactionId, completionData = {}, companyId) {
+    const fetched = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+    const transaction = ownedOrNull(fetched, companyId);   // Issue #1179
 
     if (!transaction) {
       throw new Error('Transaction not found');
@@ -225,6 +314,9 @@ class SecondaryTransactionService {
       throw new Error('Transaction cannot be completed');
     }
 
+    const safeCompletionData = { ...completionData };
+    for (const alias of TENANCY_ALIASES) delete safeCompletionData[alias];
+
     return await databaseAdapter.findByIdAndUpdate(
       'SecondaryTransaction',
       transactionId,
@@ -232,7 +324,12 @@ class SecondaryTransactionService {
         status: 'completed',
         completedAt: new Date(),
         settlementDate: completionData.settlementDate || new Date(),
-        ...completionData
+        // Issue #1179: completionData is spread wholesale, so it could carry a
+        // companyId and MOVE the transaction to another tenant — the
+        // resolve-then-spread shape from #1128, in a new place. Tenancy keys
+        // are stripped so the ownership check above cannot be undone by the
+        // very payload it just authorised.
+        ...safeCompletionData
       },
       { new: true }
     );
@@ -245,8 +342,9 @@ class SecondaryTransactionService {
    * @param {string} canceledBy - User ID who canceled
    * @returns {Object} Updated transaction
    */
-  static async cancelTransaction(transactionId, reason, canceledBy) {
-    const transaction = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+  static async cancelTransaction(transactionId, reason, canceledBy, companyId) {
+    const fetched = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+    const transaction = ownedOrNull(fetched, companyId);   // Issue #1179
 
     if (!transaction) {
       throw new Error('Transaction not found');
@@ -276,8 +374,9 @@ class SecondaryTransactionService {
    * @param {Object} approvalData - Approval data
    * @returns {Object} Updated transaction
    */
-  static async approveTransaction(transactionId, approvalData) {
-    const transaction = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+  static async approveTransaction(transactionId, approvalData, companyId) {
+    const fetched = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+    const transaction = ownedOrNull(fetched, companyId);   // Issue #1179
 
     if (!transaction) {
       throw new Error('Transaction not found');
@@ -366,8 +465,12 @@ class SecondaryTransactionService {
    * @param {string} transactionId - Transaction ID
    * @returns {Object} Transaction report
    */
-  static async generateTransactionReport(transactionId) {
-    const transaction = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+  static async generateTransactionReport(transactionId, companyId) {
+    const fetched = await databaseAdapter.findById('SecondaryTransaction', transactionId);
+    // Issue #1179: not named in the report, but this is a by-ID read of the
+    // same row and discloses the same seller/buyer/pricing detail in report
+    // form — so it needs the same gate as getTransactionById.
+    const transaction = ownedOrNull(fetched, companyId);
 
     if (!transaction) {
       throw new Error('Transaction not found');

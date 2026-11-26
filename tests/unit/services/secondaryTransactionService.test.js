@@ -73,10 +73,13 @@ describe('SecondaryTransaction Service', () => {
 
   describe('updateListing', () => {
     it('should update listing successfully', async () => {
-      const mockUpdatedListing = { _id: 'listing123', askingPrice: 60000 };
+      const mockUpdatedListing = { _id: 'listing123', companyId: 'company123', askingPrice: 60000 };
+      // Issue #1179: updateListing now fetches the row to check ownership
+      // before writing, so findById has to be mocked too.
+      databaseAdapter.findById.mockResolvedValue({ _id: 'listing123', companyId: 'company123' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedListing);
 
-      const result = await secondaryTransactionService.updateListing('listing123', { askingPrice: 60000 });
+      const result = await secondaryTransactionService.updateListing('listing123', { askingPrice: 60000 }, 'company123');
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'SecondaryMarketListing',
@@ -90,7 +93,7 @@ describe('SecondaryTransaction Service', () => {
     it('should return null if listing not found', async () => {
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
 
-      const result = await secondaryTransactionService.updateListing('nonexistent', { askingPrice: 60000 });
+      const result = await secondaryTransactionService.updateListing('nonexistent', { askingPrice: 60000 }, 'company123');
 
       expect(result).toBeNull();
     });
@@ -102,12 +105,16 @@ describe('SecondaryTransaction Service', () => {
       buyerId: 'buyer123',
       buyerName: 'John Doe',
       offeredPrice: 45000,
+      // Issue #1179: expressInterest takes the caller's company on the
+      // interest object, since that is its only argument.
+      companyId: 'company123',
       message: 'Interested in purchasing'
     };
 
     it('should add interested buyer to listing', async () => {
       const mockListing = {
         _id: 'listing123',
+        companyId: 'company123',
         status: 'active',
         interestedBuyers: [],
         addInterestedBuyer: jest.fn()
@@ -131,7 +138,7 @@ describe('SecondaryTransaction Service', () => {
     });
 
     it('should throw error if listing is not active', async () => {
-      const mockListing = { _id: 'listing123', status: 'sold' };
+      const mockListing = { _id: 'listing123', companyId: 'company123', status: 'sold' };
       databaseAdapter.findById.mockResolvedValue(mockListing);
 
       await expect(secondaryTransactionService.expressInterest(interestData)).rejects.toThrow('Listing is not active');
@@ -184,14 +191,14 @@ describe('SecondaryTransaction Service', () => {
 
   describe('completeTransaction', () => {
     it('should complete a pending transaction', async () => {
-      const mockTransaction = { _id: 'transaction123', status: 'pending' };
+      const mockTransaction = { _id: 'transaction123', companyId: 'company123', status: 'pending' };
       databaseAdapter.findById.mockResolvedValue(mockTransaction);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
         ...mockTransaction,
         status: 'completed'
       });
 
-      const result = await secondaryTransactionService.completeTransaction('transaction123');
+      const result = await secondaryTransactionService.completeTransaction('transaction123', {}, 'company123');
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'SecondaryTransaction',
@@ -208,27 +215,27 @@ describe('SecondaryTransaction Service', () => {
     it('should throw error if transaction not found', async () => {
       databaseAdapter.findById.mockResolvedValue(null);
 
-      await expect(secondaryTransactionService.completeTransaction('nonexistent')).rejects.toThrow('Transaction not found');
+      await expect(secondaryTransactionService.completeTransaction('nonexistent', {}, 'company123')).rejects.toThrow('Transaction not found');
     });
 
     it('should throw error if transaction is already completed', async () => {
-      const mockTransaction = { _id: 'transaction123', status: 'completed' };
+      const mockTransaction = { _id: 'transaction123', companyId: 'company123', status: 'completed' };
       databaseAdapter.findById.mockResolvedValue(mockTransaction);
 
-      await expect(secondaryTransactionService.completeTransaction('transaction123')).rejects.toThrow('Transaction cannot be completed');
+      await expect(secondaryTransactionService.completeTransaction('transaction123', {}, 'company123')).rejects.toThrow('Transaction cannot be completed');
     });
   });
 
   describe('cancelTransaction', () => {
     it('should cancel a pending transaction', async () => {
-      const mockTransaction = { _id: 'transaction123', status: 'pending' };
+      const mockTransaction = { _id: 'transaction123', companyId: 'company123', status: 'pending' };
       databaseAdapter.findById.mockResolvedValue(mockTransaction);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
         ...mockTransaction,
         status: 'canceled'
       });
 
-      const result = await secondaryTransactionService.cancelTransaction('transaction123', 'Buyer withdrew', 'user123');
+      const result = await secondaryTransactionService.cancelTransaction('transaction123', 'Buyer withdrew', 'user123', 'company123');
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'SecondaryTransaction',
@@ -245,10 +252,10 @@ describe('SecondaryTransaction Service', () => {
     });
 
     it('should throw error if transaction cannot be canceled', async () => {
-      const mockTransaction = { _id: 'transaction123', status: 'completed' };
+      const mockTransaction = { _id: 'transaction123', companyId: 'company123', status: 'completed' };
       databaseAdapter.findById.mockResolvedValue(mockTransaction);
 
-      await expect(secondaryTransactionService.cancelTransaction('transaction123', 'reason', 'user123')).rejects.toThrow('Transaction cannot be canceled');
+      await expect(secondaryTransactionService.cancelTransaction('transaction123', 'reason', 'user123', 'company123')).rejects.toThrow('Transaction cannot be canceled');
     });
   });
 
@@ -340,8 +347,8 @@ describe('SecondaryTransaction Service', () => {
     it('should generate a report for a transaction', async () => {
       const mockTransaction = {
         _id: 'transaction123',
-        transactionId: 'TXN-12345678',
         companyId: 'company123',
+        transactionId: 'TXN-12345678',
         sellerId: 'seller123',
         buyerId: 'buyer123',
         numberOfShares: 1000,
@@ -353,7 +360,7 @@ describe('SecondaryTransaction Service', () => {
       };
       databaseAdapter.findById.mockResolvedValue(mockTransaction);
 
-      const result = await secondaryTransactionService.generateTransactionReport('transaction123');
+      const result = await secondaryTransactionService.generateTransactionReport('transaction123', 'company123');
 
       expect(result).toHaveProperty('transaction');
       expect(result).toHaveProperty('summary');
@@ -364,7 +371,7 @@ describe('SecondaryTransaction Service', () => {
     it('should throw error if transaction not found', async () => {
       databaseAdapter.findById.mockResolvedValue(null);
 
-      await expect(secondaryTransactionService.generateTransactionReport('nonexistent')).rejects.toThrow('Transaction not found');
+      await expect(secondaryTransactionService.generateTransactionReport('nonexistent', 'company123')).rejects.toThrow('Transaction not found');
     });
   });
 
@@ -401,10 +408,10 @@ describe('SecondaryTransaction Service', () => {
 
   describe('getListingById', () => {
     it('should return a listing by ID', async () => {
-      const mockListing = { _id: 'listing123', listingId: 'LST-12345678' };
+      const mockListing = { _id: 'listing123', companyId: 'company123', listingId: 'LST-12345678' };
       databaseAdapter.findById.mockResolvedValue(mockListing);
 
-      const result = await secondaryTransactionService.getListingById('listing123');
+      const result = await secondaryTransactionService.getListingById('listing123', 'company123');
 
       expect(databaseAdapter.findById).toHaveBeenCalledWith('SecondaryMarketListing', 'listing123');
       expect(result).toHaveProperty('listingId', 'LST-12345678');
@@ -413,14 +420,14 @@ describe('SecondaryTransaction Service', () => {
 
   describe('withdrawListing', () => {
     it('should withdraw an active listing', async () => {
-      const mockListing = { _id: 'listing123', status: 'active' };
+      const mockListing = { _id: 'listing123', companyId: 'company123', status: 'active' };
       databaseAdapter.findById.mockResolvedValue(mockListing);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
         ...mockListing,
         status: 'withdrawn'
       });
 
-      const result = await secondaryTransactionService.withdrawListing('listing123', 'user123');
+      const result = await secondaryTransactionService.withdrawListing('listing123', 'user123', 'company123');
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'SecondaryMarketListing',
@@ -435,19 +442,19 @@ describe('SecondaryTransaction Service', () => {
     });
 
     it('should throw error if listing is not active', async () => {
-      const mockListing = { _id: 'listing123', status: 'sold' };
+      const mockListing = { _id: 'listing123', companyId: 'company123', status: 'sold' };
       databaseAdapter.findById.mockResolvedValue(mockListing);
 
-      await expect(secondaryTransactionService.withdrawListing('listing123', 'user123')).rejects.toThrow('Listing cannot be withdrawn');
+      await expect(secondaryTransactionService.withdrawListing('listing123', 'user123', 'company123')).rejects.toThrow('Listing cannot be withdrawn');
     });
   });
 
   describe('getTransactionById', () => {
     it('should return a transaction by ID', async () => {
-      const mockTransaction = { _id: 'transaction123', transactionId: 'TXN-12345678' };
+      const mockTransaction = { _id: 'transaction123', companyId: 'company123', transactionId: 'TXN-12345678' };
       databaseAdapter.findById.mockResolvedValue(mockTransaction);
 
-      const result = await secondaryTransactionService.getTransactionById('transaction123');
+      const result = await secondaryTransactionService.getTransactionById('transaction123', 'company123');
 
       expect(databaseAdapter.findById).toHaveBeenCalledWith('SecondaryTransaction', 'transaction123');
       expect(result).toHaveProperty('transactionId', 'TXN-12345678');
@@ -458,6 +465,7 @@ describe('SecondaryTransaction Service', () => {
     it('should add approval to a transaction', async () => {
       const mockTransaction = {
         _id: 'transaction123',
+        companyId: 'company123',
         status: 'pending',
         approvals: []
       };
@@ -471,7 +479,7 @@ describe('SecondaryTransaction Service', () => {
         approverType: 'board',
         approverId: 'approver123',
         status: 'approved'
-      });
+      }, 'company123');
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
       expect(result).toBeDefined();
