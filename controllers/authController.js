@@ -39,6 +39,33 @@ const AINATIVE_API_URL = process.env.AINATIVE_API_URL || process.env.ZERODB_BASE
 const PASSWORD_RESET_TOKEN_TYPE = 'password_reset';
 
 /**
+ * Issue #1249 (step 4) — the same claim for email-verification tokens.
+ *
+ * #1249 asked for "the same audit for JWT_VERIFICATION_SECRET", noting that
+ * #1233's type-claim fix does not cover email-verification tokens. It does
+ * not, and this path was worse than the reset one.
+ *
+ * `sendVerificationEmailToUser` minted only { userId } signed with
+ * getVerificationSecret() — JWT_VERIFICATION_SECRET || JWT_SECRET, and that
+ * variable is no more set in production than JWT_RESET_SECRET is. `verifyEmail`
+ * verified with the same fallback and read only decoded.userId, so an access
+ * token (or, after #1233, a reset token) was a valid verification token.
+ *
+ * What made it worse than #1233: verifyEmail writes
+ * `{ emailVerified: true, status: 'active' }` unconditionally, and `status` is
+ * load-bearing. models/User.js enumerates ['active','pending','inactive',
+ * 'suspended']; middleware/authMiddleware.js refuses any request whose user is
+ * not 'active'; login refuses 'inactive'/'suspended'; and
+ * controllers/userController.js soft-deletes by setting status 'inactive'.
+ * GET /api/v1/auth/verify/:token is public (routes/v1/authRoutes.js:102, no
+ * authenticateToken, unlike its sibling on line 101), so it was the one
+ * unauthenticated endpoint that could write status:'active' — letting a
+ * suspended or offboarded user reactivate themselves with any token they still
+ * held.
+ */
+const EMAIL_VERIFICATION_TOKEN_TYPE = 'email_verification';
+
+/**
  * Verifies a password-reset token, returning { decoded } or { error }.
  *
  * Shared by verifyResetToken and resetPassword so the two cannot drift — the
@@ -95,6 +122,52 @@ const googleClient = process.env.GOOGLE_CLIENT_ID
  */
 const getVerificationSecret = () =>
   process.env.JWT_VERIFICATION_SECRET || process.env.JWT_SECRET;
+
+/**
+ * Issue #1249 (step 4): verifies an email-verification token, returning
+ * { decoded } or { error }.
+ *
+ * Kept as a shared helper for the #984 reason the reset path cites: the same
+ * comparison reimplemented per call site drifts, and one copy misses a later
+ * correction.
+ *
+ * The type check is deliberately ASYMMETRIC — it refuses a WRONG type but
+ * tolerates a MISSING one. A verification link minted before this change
+ * carries no `type` claim and has a 24h expiry, so refusing untyped tokens
+ * outright would break every link already sitting in someone's inbox. That
+ * tolerance does not reopen the hole, because the dangerous tokens are excluded
+ * on what they DO carry:
+ *
+ *   - a password-reset token carries type 'password_reset'   -> wrong type
+ *   - a login access token carries no type, but always carries `role` and
+ *     `email`, which a verification token has never carried -> refused on shape
+ *
+ * Refusing an access token on its distinguishing claims rather than on a
+ * missing `type` is the part that actually matters: checking `type` alone would
+ * walk an access token straight through the legacy door.
+ */
+const verifyEmailVerificationToken = (token) => {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, getVerificationSecret());
+  } catch (tokenError) {
+    return { error: 'Invalid or expired verification token' };
+  }
+
+  if (decoded?.type && decoded.type !== EMAIL_VERIFICATION_TOKEN_TYPE) {
+    return { error: 'Invalid or expired verification token' };
+  }
+
+  if (!decoded?.type && (decoded?.role !== undefined || decoded?.email !== undefined)) {
+    return { error: 'Invalid or expired verification token' };
+  }
+
+  if (!decoded?.userId) {
+    return { error: 'Invalid or expired verification token' };
+  }
+
+  return { decoded };
+};
 
 /**
  * The only role a public, unauthenticated self-registration may obtain.
@@ -1151,12 +1224,14 @@ const verifyEmail = async (req, res) => {
       return res.status(400).json({ message: 'Verification token is required' });
     }
 
-    let decoded;
-    try {
-      // Issue #851: must resolve the secret the same way the signer does.
-      decoded = jwt.verify(token, getVerificationSecret());
-    } catch (error) {
-      return res.status(400).json({ message: 'Invalid or expired verification token' });
+    // Issue #851: must resolve the secret the same way the signer does.
+    // Issue #1249 (step 4): and must check the token is actually a verification
+    // token, not merely signed with the same key. Without the type check any
+    // JWT_SECRET-signed token — a login access token, a password-reset token —
+    // reached the status:'active' write below.
+    const { decoded, error: tokenError } = verifyEmailVerificationToken(token);
+    if (tokenError) {
+      return res.status(400).json({ message: tokenError });
     }
 
     // Find user (ZeroDB-compatible — no $or)
@@ -1168,6 +1243,23 @@ const verifyEmail = async (req, res) => {
 
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
+    }
+
+    // Issue #1249 (step 4): never let verification RESURRECT an account.
+    //
+    // The type claim above is not sufficient on its own here, because a
+    // correctly-typed verification token is legitimately mintable by anyone
+    // through the public POST /resend-verification route. Without this guard a
+    // suspended or offboarded user could clear their own suspension from an
+    // unauthenticated endpoint — undoing an administrative action.
+    //
+    // deletedAt is checked independently of status so a future soft-delete that
+    // leaves status alone is still refused (userController.js sets both today).
+    // 'pending' and 'active' are the only states verification may act on;
+    // already-active is allowed through because re-clicking a link is ordinary
+    // user behaviour, not an attack.
+    if (user.deletedAt || user.status === 'inactive' || user.status === 'suspended') {
+      return res.status(403).json({ message: 'Account is not eligible for verification' });
     }
 
     // Mark email as verified and activate account
@@ -1190,8 +1282,12 @@ const verifyEmail = async (req, res) => {
  */
 const sendVerificationEmailToUser = async (user) => {
   // Generate verification token
+  // Issue #1249 (step 4): stamp the type claim so this token is
+  // distinguishable from every other JWT signed with the same key. Links
+  // minted before this change carry no type and are still accepted by
+  // verifyEmailVerificationToken's legacy tolerance; see the comment there.
   const verificationToken = jwt.sign(
-    { userId: user.userId || user._id },
+    { userId: user.userId || user._id, type: EMAIL_VERIFICATION_TOKEN_TYPE },
     getVerificationSecret(),
     { expiresIn: '24h' }
   );
