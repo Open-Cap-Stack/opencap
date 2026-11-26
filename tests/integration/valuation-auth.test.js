@@ -63,7 +63,9 @@ describe('Valuation Routes Authentication', () => {
   afterAll(async () => {
     // Cleanup
     if (testUser && testUser.userId) {
-      await User.delete(testUser.userId);
+      // User exposes deleteOne, not delete — calling delete() threw in
+      // teardown and masked any real cleanup failure in this suite.
+      await User.deleteOne({ userId: testUser.userId });
     }
   });
 

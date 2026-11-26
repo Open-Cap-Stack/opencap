@@ -221,6 +221,55 @@ describe('AuthMiddleware', () => {
       expect(next).not.toHaveBeenCalled();
     });
 
+    // Issue #515: the account-active gate was reported as regressed. It is not,
+    // but it was only covered for 'suspended'. These pin every non-active
+    // status, including the 'inactive' value the issue was filed against.
+    it.each(['inactive', 'pending', 'deactivated', 'deleted'])(
+      'should return 403 for account status %s',
+      async (status) => {
+        const validToken = jwt.sign(
+          { userId: 'user123', email: 'test@example.com' },
+          process.env.JWT_SECRET,
+          { expiresIn: '1h' }
+        );
+        req.headers.authorization = `Bearer ${validToken}`;
+
+        User.findOne.mockResolvedValue({
+          userId: 'user123',
+          email: 'test@example.com',
+          role: 'employee',
+          status
+        });
+
+        await authMiddleware.authenticateToken(req, res, next);
+
+        expect(res.status).toHaveBeenCalledWith(403);
+        expect(res.json).toHaveBeenCalledWith({ message: 'Account is not active' });
+        expect(next).not.toHaveBeenCalled();
+      }
+    );
+
+    it('should allow an active account through', async () => {
+      const validToken = jwt.sign(
+        { userId: 'user123', email: 'test@example.com' },
+        process.env.JWT_SECRET,
+        { expiresIn: '1h' }
+      );
+      req.headers.authorization = `Bearer ${validToken}`;
+
+      User.findOne.mockResolvedValue({
+        userId: 'user123',
+        email: 'test@example.com',
+        role: 'employee',
+        status: 'active'
+      });
+
+      await authMiddleware.authenticateToken(req, res, next);
+
+      expect(next).toHaveBeenCalled();
+      expect(res.status).not.toHaveBeenCalledWith(403);
+    });
+
     it('should return 500 for server errors', async () => {
       const validToken = jwt.sign(
         { userId: 'user123', email: 'test@example.com' },
