@@ -15,6 +15,24 @@ const crypto = require('crypto');
 
 const INVITE_TABLE = 'investor_portal_invites';
 
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Resolve the caller's own company (issues #957, #996).
+ *
+ * `company_id` is a JWT claim alias, not client input, so reading it is safe —
+ * but the previous `|| 'default'` fallback was not: 'default' becomes a REAL
+ * tenant value that gets written to invite rows and queried against, so
+ * unrelated companies pooled into one shared bucket and nothing errored.
+ * Returns null when the caller genuinely has no company, which callers must
+ * treat as "refuse or return nothing", never as "use a shared default".
+ *
+ * @param {Object} req - Express request
+ * @returns {string|null} The caller's companyId, or null
+ */
+const callerCompanyId = (req) => req.user?.companyId || req.user?.company_id || null;
+
 let tablesEnsured = false;
 
 /**
@@ -67,16 +85,39 @@ function unwrap(result) {
 exports.getSummary = async (req, res) => {
   try {
     // Fetch SAFEs from the securities table (SAFE model stores there)
+    // Issue #957: both aggregations below ran with an EMPTY filter, so this
+    // endpoint summed capital raised, SAFE count, investor count and average
+    // valuation cap across EVERY company on the platform. The route admits the
+    // `investor` role — the lowest-privilege authenticated role, obtainable by
+    // self-registration — and no id guessing was needed, because the leak was
+    // in the aggregation itself rather than in a missing per-record check.
+    const companyId = callerCompanyId(req);
+    if (!companyId && !isAdminCaller(req)) {
+      return res.json({
+        success: true,
+        data: { totalRaised: 0, safeCount: 0, investorCount: 0, avgValuationCap: 0 },
+      });
+    }
+
+    // An admin with no company of their own legitimately sees platform-wide
+    // totals; everyone else is filtered to their own company.
+    const scopeFilter = companyId ? { companyId } : {};
+
     let safes = [];
     try {
-      const safeResult = await zerodbService.queryRows('securities', {}, { limit: 1000 });
+      const safeResult = await zerodbService.queryRows('securities', scopeFilter, { limit: 1000 });
       safes = unwrap(safeResult);
     } catch {
       // Table may not exist yet — return zeros
     }
 
     // Filter to only SAFE records (they have safeId or safeType)
-    const safeRecords = safes.filter(r => r.safeId || r.safeType);
+    // ZeroDB substring-matches string fields, so a company whose id is a
+    // prefix of another's could still pull in the neighbour's rows. Pin to
+    // exact equality after the query (#897's lesson).
+    const safeRecords = safes
+      .filter(r => r.safeId || r.safeType)
+      .filter(r => !companyId || r.companyId === companyId);
 
     // totalRaised — sum investmentAmount for funded/converted SAFEs
     const fundedStatuses = new Set(['funded', 'converted']);
@@ -98,8 +139,9 @@ exports.getSummary = async (req, res) => {
     // investorCount — unique stakeholders with role = investor
     let investorCount = 0;
     try {
-      const stakeholderResult = await zerodbService.queryRows('stakeholders', {}, { limit: 5000 });
-      const stakeholders = unwrap(stakeholderResult);
+      const stakeholderResult = await zerodbService.queryRows('stakeholders', scopeFilter, { limit: 5000 });
+      const stakeholders = unwrap(stakeholderResult)
+        .filter(s => !companyId || s.companyId === companyId);
       const investorRoles = new Set(['investor']);
       const uniqueInvestors = new Set();
       stakeholders.forEach(s => {
@@ -145,7 +187,13 @@ exports.inviteInvestor = async (req, res) => {
     await ensureTables();
 
     // Check for existing invite with the same email + company
-    const companyId = req.user.companyId || req.user.company_id || 'default';
+    // Issue #996: was `|| 'default'`, which pooled unrelated companies into a
+    // shared tenant rather than refusing. Both operands are req.user, so there
+    // is no client override here — only the pooling needed fixing.
+    const companyId = callerCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
     let existing = [];
     try {
       const existingResult = await zerodbService.queryRows(INVITE_TABLE, { email, companyId }, { limit: 1 });
@@ -191,7 +239,13 @@ exports.getAccessList = async (req, res) => {
   try {
     await ensureTables();
 
-    const companyId = req.user.companyId || req.user.company_id || 'default';
+    // Issue #996: was `|| 'default'`, which pooled unrelated companies into a
+    // shared tenant rather than refusing. Both operands are req.user, so there
+    // is no client override here — only the pooling needed fixing.
+    const companyId = callerCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
 
     let invites = [];
     try {
