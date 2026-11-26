@@ -76,7 +76,11 @@ describe('MercuryPaymentController', () => {
   describe('sendPayment', () => {
     it('should send payment and return 201', async () => {
       mercuryService.sendPayment.mockResolvedValue({ id: 'pay_1', status: 'pending' });
-      req.body = { recipientId: 'rec_1', amount: 5000, paymentMethod: 'ach', note: 'Invoice' };
+      // Issue #1532: sending real money now requires an explicit confirm.
+      // This fixture described a one-call payment, which was the bug.
+      req.body = {
+        recipientId: 'rec_1', amount: 5000, paymentMethod: 'ach', note: 'Invoice', confirm: true,
+      };
 
       await controller.sendPayment(req, res);
       expect(res.statusCode).toBe(201);
@@ -107,8 +111,9 @@ describe('MercuryPaymentController', () => {
   // -----------------------------------------------------------------------
   describe('createTransfer', () => {
     it('should create an internal transfer and return 201', async () => {
+      // Issue #1532: same confirm requirement — see the note above.
       mercuryService.createInternalTransfer.mockResolvedValue({ id: 'xfr_1', status: 'completed' });
-      req.body = { fromAccountId: 'acc_1', toAccountId: 'acc_2', amount: 10000 };
+      req.body = { fromAccountId: 'acc_1', toAccountId: 'acc_2', amount: 10000, confirm: true };
 
       await controller.createTransfer(req, res);
       expect(res.statusCode).toBe(201);
