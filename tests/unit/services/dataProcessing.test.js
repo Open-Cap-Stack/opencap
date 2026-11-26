@@ -97,16 +97,76 @@ const memoryService = require('../../../services/memoryService');
 const vectorService = require('../../../services/vectorService');
 const path = require('path');
 
+/**
+ * Issue #1387: stop this suite leaking timers into LATER suites.
+ *
+ * THE MECHANISM
+ *
+ * The mocked stream handlers in this file schedule their 'end'/'error'
+ * callbacks with `setTimeout(..., 0)` (around lines 85, 225 and 825). When the
+ * promise under test settles before that timer fires — which it usually does,
+ * since the assertions only need the rejection — the timer SURVIVES this suite.
+ * Jest then runs the next test file in the same worker and the stale callback
+ * fires inside it, throwing there.
+ *
+ * That is one concrete mechanism behind #1387's wandering failure counts.
+ * Observed directly: `browserAutomationService.test.js` passes 6/6 in
+ * isolation but fails on a 30s timeout in a full run, and its stack trace
+ * names THIS file:
+ *
+ *     at Timeout._onTimeout (tests/unit/services/dataProcessing.test.js:225:43)
+ *     at Timeout._onTimeout (tests/unit/services/dataProcessing.test.js:825:41)
+ *
+ * `--detectOpenHandles` on this suite alone reports both timers while STILL
+ * reporting 43/43 passed. So the leak is invisible from this file's own
+ * result, and the cost lands on whichever suite jest happens to schedule next
+ * — which is why the failure appeared to move between runs and between worker
+ * counts, and why it moved even at `--maxWorkers=1`.
+ *
+ * WHY THIS AND NOT `jest.clearAllTimers()`
+ *
+ * `clearAllTimers` only acts on FAKE timers; this suite uses real ones, so it
+ * would be a silent no-op — the #1355/#1369 shape of a fix that looks present
+ * and does nothing. These are tracked and cleared explicitly instead.
+ *
+ * WHY NOT MAKE THE MOCKS SYNCHRONOUS
+ *
+ * The async scheduling is what makes them behave like real stream events, and
+ * the tests depend on that ordering. This removes the escape without changing
+ * what is being tested.
+ */
+const leakedTimers = new Set();
+const realSetTimeout = global.setTimeout;
+
+beforeAll(() => {
+  global.setTimeout = (...args) => {
+    const handle = realSetTimeout(...args);
+    leakedTimers.add(handle);
+    return handle;
+  };
+});
+
+afterAll(() => {
+  global.setTimeout = realSetTimeout;
+});
+
 describe('Data Processing Service', () => {
   beforeEach(() => {
     // Reset all mocks
     jest.clearAllMocks();
-    
+
     // Setup default mock responses
     streamingService.publishEvent.mockResolvedValue(true);
     streamingService.subscribeToStream.mockResolvedValue(true);
     memoryService.store.mockResolvedValue(true);
     vectorService.indexDocument.mockResolvedValue(true);
+  });
+
+  // Issue #1387: see the note above. Any timer still pending when a test ends
+  // would otherwise fire inside a later test FILE.
+  afterEach(() => {
+    for (const handle of leakedTimers) clearTimeout(handle);
+    leakedTimers.clear();
   });
 
   describe('Processing Job Management', () => {
