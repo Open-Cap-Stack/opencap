@@ -21,6 +21,64 @@ const analyticsService = require('../services/analyticsService');
  * @param {Error} error - The error object
  * @returns {number} HTTP status code
  */
+/**
+ * Patterns that mark an error message as safe to return to the client.
+ *
+ * These are this codebase's own validation and not-found messages, which the
+ * frontend relies on and which getErrorStatusCode() already keys its status
+ * code off. Anything that does NOT match is treated as internal.
+ */
+const CLIENT_SAFE_ERROR_PATTERNS = [
+  /not found/i,
+  /not configured/i,
+  /required/i,
+  /invalid/i,
+  /cannot/i,
+  /no active/i,
+  /already on/i,
+  /not completed/i,
+  /unauthorized/i,
+  /forbidden/i
+];
+
+/**
+ * Reduce an error to something safe to send to a client (issue #993).
+ *
+ * Every handler in this file answered with `error.message` verbatim. Those
+ * messages include third-party text we do not control: when the live Stripe
+ * key expired (#986), the API returned
+ * `Expired API Key provided: sk_live_****...NfEtAK` and the billing page
+ * rendered it to the end user — disclosing a partial live secret key and
+ * internal failure detail to anyone who clicked Upgrade.
+ *
+ * Our own validation and not-found messages are still passed through, since
+ * they are useful and the frontend displays them deliberately. Anything else
+ * becomes a generic message, with the real error left to the server logs.
+ *
+ * @param {Error} error - The caught error
+ * @param {number} statusCode - The status code already derived from it
+ * @returns {string} A message safe to return to the client
+ */
+function clientSafeErrorMessage(error, statusCode) {
+  const message = String(error?.message || '');
+
+  // Never echo anything that looks like a credential, whatever else matches.
+  if (/sk_live|sk_test|rk_live|rk_test|whsec_|Bearer\s/i.test(message)) {
+    return 'Billing is temporarily unavailable. Please try again later.';
+  }
+
+  if (CLIENT_SAFE_ERROR_PATTERNS.some((re) => re.test(message))) {
+    return message;
+  }
+
+  // A 5xx is by definition not the caller's problem to debug.
+  if (statusCode >= 500) {
+    return 'Billing is temporarily unavailable. Please try again later.';
+  }
+
+  return 'Unable to complete the billing request.';
+}
+
 function getErrorStatusCode(error) {
   const message = error.message.toLowerCase();
 
@@ -47,7 +105,11 @@ function getErrorStatusCode(error) {
  */
 async function getCurrentPlan(req, res) {
   try {
-    const companyId = req.user?.companyId || req.query?.companyId;
+    // Issue #951: this fell back to a client-supplied `req.query.companyId`
+    // whenever the JWT had none, so a caller with no company scope could read
+    // another tenant's billing data by naming it. Every other handler in this
+    // file derives the company strictly from the JWT; these now match.
+    const companyId = req.user?.companyId;
 
     // Return default free plan if no companyId
     if (!companyId) {
@@ -81,7 +143,7 @@ async function getCurrentPlan(req, res) {
   } catch (error) {
     console.error('Error getting current plan:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -91,7 +153,11 @@ async function getCurrentPlan(req, res) {
  */
 async function getUsageMetrics(req, res) {
   try {
-    const companyId = req.user?.companyId || req.query?.companyId;
+    // Issue #951: this fell back to a client-supplied `req.query.companyId`
+    // whenever the JWT had none, so a caller with no company scope could read
+    // another tenant's billing data by naming it. Every other handler in this
+    // file derives the company strictly from the JWT; these now match.
+    const companyId = req.user?.companyId;
 
     // Return default empty usage if no companyId
     if (!companyId) {
@@ -110,7 +176,7 @@ async function getUsageMetrics(req, res) {
   } catch (error) {
     console.error('Error getting usage metrics:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -120,7 +186,11 @@ async function getUsageMetrics(req, res) {
  */
 async function getInvoices(req, res) {
   try {
-    const companyId = req.user?.companyId || req.query?.companyId;
+    // Issue #951: this fell back to a client-supplied `req.query.companyId`
+    // whenever the JWT had none, so a caller with no company scope could read
+    // another tenant's billing data by naming it. Every other handler in this
+    // file derives the company strictly from the JWT; these now match.
+    const companyId = req.user?.companyId;
 
     // Return empty invoices if no companyId
     if (!companyId) {
@@ -143,7 +213,7 @@ async function getInvoices(req, res) {
   } catch (error) {
     console.error('Error getting invoices:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -170,7 +240,7 @@ async function getInvoiceById(req, res) {
   } catch (error) {
     console.error('Error getting invoice:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -200,7 +270,7 @@ async function downloadInvoice(req, res) {
   } catch (error) {
     console.error('Error downloading invoice:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -227,7 +297,7 @@ async function createInvoice(req, res) {
   } catch (error) {
     console.error('Error creating invoice:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -254,7 +324,7 @@ async function updateInvoice(req, res) {
   } catch (error) {
     console.error('Error updating invoice:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -264,7 +334,11 @@ async function updateInvoice(req, res) {
  */
 async function getPaymentMethods(req, res) {
   try {
-    const companyId = req.user?.companyId || req.query?.companyId;
+    // Issue #951: this fell back to a client-supplied `req.query.companyId`
+    // whenever the JWT had none, so a caller with no company scope could read
+    // another tenant's billing data by naming it. Every other handler in this
+    // file derives the company strictly from the JWT; these now match.
+    const companyId = req.user?.companyId;
 
     // Return empty payment methods if no companyId
     if (!companyId) {
@@ -276,7 +350,7 @@ async function getPaymentMethods(req, res) {
   } catch (error) {
     console.error('Error getting payment methods:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -311,7 +385,7 @@ async function addPaymentMethod(req, res) {
   } catch (error) {
     console.error('Error adding payment method:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -341,7 +415,7 @@ async function removePaymentMethod(req, res) {
   } catch (error) {
     console.error('Error removing payment method:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -368,7 +442,7 @@ async function setDefaultPaymentMethod(req, res) {
   } catch (error) {
     console.error('Error setting default payment method:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -395,7 +469,7 @@ async function upgradePlan(req, res) {
   } catch (error) {
     console.error('Error upgrading plan:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -422,7 +496,7 @@ async function downgradePlan(req, res) {
   } catch (error) {
     console.error('Error downgrading plan:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -450,7 +524,7 @@ async function getPaymentHistory(req, res) {
   } catch (error) {
     console.error('Error getting payment history:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -518,12 +592,17 @@ async function createCheckoutSession(req, res) {
   } catch (error) {
     console.error('Error creating checkout session:', error);
 
+    // Issue #993: this is the exact path that surfaced
+    // `Expired API Key provided: sk_live_****...NfEtAK` to the end user on
+    // /billing when the live key expired (#986). A StripeInvalidRequestError
+    // is Stripe telling US that OUR request or OUR credentials were wrong —
+    // never something the customer can act on, and never safe to echo.
     if (error.type === 'StripeInvalidRequestError') {
-      return res.status(400).json({ error: error.message });
+      return res.status(400).json({ error: clientSafeErrorMessage(error, 400) });
     }
 
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -544,7 +623,7 @@ async function verifyCheckoutSession(req, res) {
   } catch (error) {
     console.error('Error verifying checkout session:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -566,7 +645,7 @@ async function cancelSubscription(req, res) {
   } catch (error) {
     console.error('Error cancelling subscription:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -587,7 +666,7 @@ async function reactivateSubscription(req, res) {
   } catch (error) {
     console.error('Error reactivating subscription:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -617,7 +696,7 @@ async function createSetupIntent(req, res) {
   } catch (error) {
     console.error('Error creating setup intent:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -668,7 +747,7 @@ async function handleStripeWebhook(req, res) {
   } catch (error) {
     console.error('Webhook processing error:', error);
     // Always return 200 to prevent Stripe retries for non-transient errors
-    return res.status(200).json({ received: true, error: error.message });
+    return res.status(200).json({ received: true, error: clientSafeErrorMessage(error, 500) });
   }
 }
 
@@ -682,7 +761,7 @@ async function getPlans(req, res) {
     return res.status(200).json({ plans });
   } catch (error) {
     console.error('Error getting plans:', error);
-    return res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: clientSafeErrorMessage(error, 500) });
   }
 }
 
@@ -720,7 +799,7 @@ async function createCustomerPortalSession(req, res) {
   } catch (error) {
     console.error('Error creating customer portal session:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 
@@ -757,7 +836,7 @@ async function getCheckoutSession(req, res) {
   } catch (error) {
     console.error('Error getting checkout session:', error);
     const statusCode = getErrorStatusCode(error);
-    return res.status(statusCode).json({ error: error.message });
+    return res.status(statusCode).json({ error: clientSafeErrorMessage(error, statusCode) });
   }
 }
 

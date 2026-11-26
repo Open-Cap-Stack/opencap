@@ -38,7 +38,12 @@ describe('BillingController', () => {
       BillingService.getCurrentPlan.mockRejectedValue(new Error('Database error'));
       await billingController.getCurrentPlan(mockReq, mockRes);
       expect(mockRes.status).toHaveBeenCalledWith(500);
-      expect(mockRes.json).toHaveBeenCalledWith({ error: 'Database error' });
+      // Issue #993: internal error text is no longer echoed to the client.
+      // Our own validation/not-found messages still pass through; an
+      // unrecognised 5xx becomes a generic message, with the real error in
+      // the server logs. This is the path that leaked a partial sk_live_ key
+      // when the Stripe key expired (#986).
+      expect(mockRes.json).toHaveBeenCalledWith({ error: 'Billing is temporarily unavailable. Please try again later.' });
     });
   });
 

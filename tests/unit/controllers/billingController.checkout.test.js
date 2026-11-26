@@ -480,7 +480,12 @@ describe('Billing Controller - Checkout & Plan Resolution', () => {
       await billingController.getCurrentPlan(req, res);
 
       expect(res.status).toHaveBeenCalledWith(500);
-      expect(res.json).toHaveBeenCalledWith({ error: 'Database error' });
+      // Issue #993: internal error text is no longer echoed to the client.
+      // Our own validation/not-found messages still pass through; an
+      // unrecognised 5xx becomes a generic message, with the real error in
+      // the server logs. This is the path that leaked a partial sk_live_ key
+      // when the Stripe key expired (#986).
+      expect(res.json).toHaveBeenCalledWith({ error: 'Billing is temporarily unavailable. Please try again later.' });
     });
   });
 
@@ -514,7 +519,8 @@ describe('Billing Controller - Checkout & Plan Resolution', () => {
       await billingController.getPlans(req, res);
 
       expect(res.status).toHaveBeenCalledWith(500);
-      expect(res.json).toHaveBeenCalledWith({ error: 'Config error' });
+      // Issue #993: see above — internal detail is redacted.
+      expect(res.json).toHaveBeenCalledWith({ error: 'Billing is temporarily unavailable. Please try again later.' });
     });
   });
 
