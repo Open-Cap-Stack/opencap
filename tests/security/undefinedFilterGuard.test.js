@@ -51,6 +51,32 @@
 process.env.SKIP_DB_SETUP = 'true';
 process.env.NODE_ENV = 'test';
 
+/**
+ * OPT OUT OF THE GLOBAL zerodbService MOCK — load-bearing, not tidying.
+ *
+ * `tests/setup.js` replaces `services/zerodbService` with a mock for EVERY
+ * suite in the repo, via `setupFilesAfterEnv` in `config/jest.config.js`. That
+ * mock does not define `_reportVanishedFilter` or `_normalizeFilterForZeroDB`,
+ * so without this line the suite holds the mock and 12 of 17 tests die with
+ *
+ *     TypeError: zerodbService._reportVanishedFilter is not a function
+ *
+ * which reads as a MISSING IMPLEMENTATION rather than a mocking problem, and
+ * was initially misread that way. The methods are present and reachable on the
+ * real singleton; only the mock lacks them.
+ *
+ * `unmock` rather than adding the methods to setup.js's factory: this suite's
+ * whole purpose is to pin the REAL detector's behaviour, and asserting against
+ * a reimplementation inside a mock factory would make it vacuous in exactly the
+ * way its own anti-vacuity tests exist to prevent.
+ *
+ * WHY THIS WENT UNNOTICED: bare `npx jest` does NOT pick up
+ * config/jest.config.js, so the suite passes when run directly and fails under
+ * `npm test`. Any new test exercising the real service needs this line — see
+ * the note added at the top of tests/setup.js.
+ */
+jest.unmock('../../services/zerodbService');
+
 const zerodbService = require('../../services/zerodbService');
 
 /** Capture console.error without letting it reach the test output. */

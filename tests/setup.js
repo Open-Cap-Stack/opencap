@@ -18,7 +18,40 @@ const { zerodbMock } = require('./mocks');
 // Store the mock instance
 let zerodbMocks;
 
-// Mock the ZeroDB service module
+// Mock the ZeroDB service module.
+//
+// ====================================================================
+// THIS MOCK APPLIES TO EVERY SUITE IN THE REPO (setupFilesAfterEnv in
+// config/jest.config.js). IF YOUR TEST EXERCISES THE REAL SERVICE, YOU
+// MUST OPT OUT EXPLICITLY:
+//
+//     jest.unmock('../../services/zerodbService');
+//
+// Two traps that have each cost a debugging session (#1033, #1260):
+//
+// 1. The factory below does not implement every method on the real
+//    singleton — `_reportVanishedFilter`, `_normalizeFilterForZeroDB`,
+//    `_rowMatchesFilterExactly`, `resolveFilterPath` and the local-fallback
+//    internals are all absent. A test that calls one gets
+//
+//        TypeError: zerodbService._X is not a function
+//
+//    which reads as a MISSING IMPLEMENTATION rather than a mocking
+//    problem. Both times it was first misdiagnosed that way. The methods
+//    are present on the real module; only this mock lacks them.
+//
+// 2. Bare `npx jest` does NOT load config/jest.config.js, so it does not
+//    apply this file at all. A suite that needs `unmock` therefore PASSES
+//    when run as `npx jest path/to/test` and FAILS under `npm test`. Always
+//    verify with the project config:
+//
+//        NODE_ENV=test npx jest --config config/jest.config.js <path>
+//
+// Prefer `unmock` over extending this factory when the suite's purpose is
+// to pin the real implementation's behaviour — asserting against a
+// reimplementation here makes such a test vacuous, which is precisely what
+// its anti-vacuity cases exist to prevent.
+// ====================================================================
 jest.mock('../services/zerodbService', () => {
   const mockData = new Map();
   let idCounter = 0;

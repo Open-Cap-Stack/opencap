@@ -40,6 +40,27 @@
  * could over-match a tenant whose id is a prefix of another's).
  */
 
+/**
+ * OPT OUT OF THE GLOBAL zerodbService MOCK — load-bearing.
+ *
+ * `tests/setup.js` replaces `services/zerodbService` for EVERY suite via
+ * `setupFilesAfterEnv` in `config/jest.config.js`. This suite drives the REAL
+ * local-fallback engine (`_localMatchesFilter`, `queryTable`, `updateRows`,
+ * `deleteRows`) and the real `_rowMatchesFilterExactly`, so the mock is
+ * actively unwanted: against it, `queryTable` returns a different shape and 19
+ * of 19 tests die on `Cannot read properties of undefined (reading 'map')`.
+ *
+ * My own oversight when this file shipped with #1260: bare `npx jest` does NOT
+ * load config/jest.config.js, so the suite was green run directly and red under
+ * `npm test`. Same root cause as the #1033 guard's failure, fixed the same way
+ * — see the note at the top of tests/setup.js.
+ *
+ * `unmock` rather than teaching the setup.js factory about dotted paths, which
+ * would assert against a reimplementation of the very resolution logic this
+ * file exists to pin, and make every test here vacuous.
+ */
+jest.unmock('../../services/zerodbService');
+
 const zerodbService = require('../../services/zerodbService');
 
 const TENANT = 'ainative-studio';
