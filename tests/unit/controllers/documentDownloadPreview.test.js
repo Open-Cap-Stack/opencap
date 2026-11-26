@@ -183,7 +183,7 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
 
     it('should allow admin users to download any document', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'admin-user', role: 'admin' };
+      mockReq.user = { userId: 'admin-user', companyId: 'company-456', role: 'admin' };
 
       const privateDoc = {
         ...mockDocument,
@@ -201,7 +201,7 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
 
     it('should allow document owner to download their document', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'owner-user', role: 'employee' };
+      mockReq.user = { userId: 'owner-user', companyId: 'company-456', role: 'employee' };
 
       const ownedDoc = {
         ...mockDocument,
@@ -218,7 +218,7 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
 
     it('should allow shared users to download shared document', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'shared-user', role: 'employee' };
+      mockReq.user = { userId: 'shared-user', companyId: 'company-456', role: 'employee' };
 
       const sharedDoc = {
         ...mockDocument,
@@ -475,7 +475,7 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
 
     it('should return access permissions for a document', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'owner-user', role: 'employee' };
+      mockReq.user = { userId: 'owner-user', companyId: 'company-456', role: 'employee' };
 
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [mockDocument] });
 
@@ -499,7 +499,7 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
 
     it('should return limited permissions for shared users', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'user-1', role: 'employee' };
+      mockReq.user = { userId: 'user-1', companyId: 'company-456', role: 'employee' };
 
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [mockDocument] });
 
@@ -519,7 +519,7 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
 
     it('should return full permissions for admin users', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'admin-user', role: 'admin' };
+      mockReq.user = { userId: 'admin-user', companyId: 'company-456', role: 'admin' };
 
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [mockDocument] });
 
@@ -552,7 +552,7 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
 
     it('should return view-only permissions for public documents to any user', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'random-user', role: 'employee' };
+      mockReq.user = { userId: 'random-user', companyId: 'company-456', role: 'employee' };
 
       const publicDoc = {
         ...mockDocument,
@@ -627,8 +627,13 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
 
   describe('Access Control Helper - checkDocumentAccess', () => {
     it('should grant access to public documents for any user', async () => {
-      const doc = { accessLevel: 'public' };
-      const user = { userId: 'anyone', role: 'employee' };
+      // Issue #1087: these positive cases omitted companyId on the user and/or
+      // the document, modelling a pre-tenancy world. checkDocumentAccess now
+      // requires company scope as a PRECONDITION, matching the already-shipped
+      // assertCompanyOwnership used by getDocumentById — which denies this exact
+      // fixture too (verified). The two gates disagreeing was the bug.
+      const doc = { accessLevel: 'public', companyId: 'company-456' };
+      const user = { userId: 'anyone', companyId: 'company-456', role: 'employee' };
 
       // This tests the internal access check logic used by all endpoints
       mockReq.params = { id: 'doc-123' };
@@ -650,9 +655,10 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
     it('should grant access to document owner', async () => {
       const doc = {
         accessLevel: 'private',
+        companyId: 'company-456',
         uploadedBy: 'owner-123'
       };
-      const user = { userId: 'owner-123', role: 'employee' };
+      const user = { userId: 'owner-123', companyId: 'company-456', role: 'employee' };
 
       mockReq.params = { id: 'doc-123' };
       mockReq.user = user;
@@ -673,10 +679,11 @@ describe('Document Download and Preview Endpoints - Issue #122', () => {
     it('should grant access to users in sharedWith array', async () => {
       const doc = {
         accessLevel: 'private',
+        companyId: 'company-456',
         uploadedBy: 'owner-123',
         sharedWith: ['shared-user-1', 'shared-user-2']
       };
-      const user = { userId: 'shared-user-1', role: 'employee' };
+      const user = { userId: 'shared-user-1', companyId: 'company-456', role: 'employee' };
 
       mockReq.params = { id: 'doc-123' };
       mockReq.user = user;

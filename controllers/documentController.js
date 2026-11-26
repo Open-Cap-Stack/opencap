@@ -13,7 +13,12 @@ const eventStreamingService = require('../services/eventStreamingService');
 const documentGeneratorService = require('../services/documentGeneratorService');
 const DocumentFolder = require('../models/DocumentFolder');
 const { errorResponse } = require('../middleware/errorResponse');
-const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
+const {
+    assertCompanyOwnership,
+    resolveTargetCompanyId,
+    isPlatformRole,
+    resourceCompanyId
+} = require('../middleware/companyScope');
 
 const crypto = require('crypto');
 
@@ -284,8 +289,20 @@ exports.getDocuments = async (req, res) => {
 
         // Apply user-level access control filtering for non-admin users.
         // Documents without an accessLevel are treated as accessible (no-restriction default).
-        // Role list matches checkDocumentAccess() below — 'admin' alone would wrongly
-        // subject super_admin and founder to per-document filtering.
+        //
+        // Issue #1087: these roles bypass the PER-DOCUMENT filter, which is
+        // safe here and was NOT safe in checkDocumentAccess, for one reason —
+        // this query is already pinned to `resolvedCompanyId` above, and
+        // refuses outright when no company resolves. So the bypass operates
+        // strictly inside the caller's own tenant.
+        //
+        // checkDocumentAccess had no such precondition, which is why the same
+        // role list was a cross-tenant hole there and is merely a
+        // within-company ACL exemption here. The comment formerly said this
+        // list "matches checkDocumentAccess() below"; they now deliberately
+        // differ, because the two sit at different points relative to the
+        // company filter. Same rule in two places with different preconditions
+        // is how the divergence arose.
         const ADMIN_DOC_ROLES = ['admin', 'super_admin', 'founder'];
         if (!ADMIN_DOC_ROLES.includes(req.user?.role)) {
             documents = documents.filter(doc => {
@@ -899,28 +916,72 @@ exports.bulkIndexDocuments = async (req, res) => {
  * @returns {boolean} - Whether the user has access
  */
 const checkDocumentAccess = (document, user) => {
-    // Admin and super_admin users have access to all documents
-    if (user?.role === 'admin' || user?.role === 'super_admin' || user?.role === 'founder') {
+    // Issue #1087: this file has TWO access gates with different rules.
+    // getDocumentById/updateDocumentById/deleteDocumentById use the shared
+    // assertCompanyOwnership (correct); downloadDocument, getDocumentPreview,
+    // getDocumentAccess and logDocumentAccess use this one, which was
+    // materially more permissive. Three independent ways it crossed tenants:
+    //
+    //   1. `role === 'founder'` (and 'admin') returned true unconditionally.
+    //      founder is an ordinary per-company role, and admin is company-scoped
+    //      as of #1007/#1008 — so a founder at any company could DOWNLOAD any
+    //      document belonging to any other company.
+    //   2. `accessLevel === 'public'` returned true with no company term at
+    //      all. "Public" here means "open within the company", not "open to
+    //      the internet", so a document marked public was readable by every
+    //      tenant.
+    //   3. The owner and sharedWith branches compared only user ids. Those are
+    //      per-document grants, meaningful WITHIN a tenant; with no company
+    //      term they could carry a document out of its company.
+    //
+    // Company scope is now a PRECONDITION rather than one branch among
+    // several: establish the tenant first, then apply the per-document rules
+    // inside it. Only platform roles cross companies.
+    //
+    // Keeping the two gates separate is deliberate — this one answers a richer
+    // question than assertCompanyOwnership (access levels, ownership, share
+    // lists), so collapsing them would lose real behaviour. What they must
+    // agree on is TENANCY, and the regression suite asserts exactly that.
+    if (isPlatformRole(user?.role)) {
         return true;
     }
 
-    // Public documents are accessible to everyone
-    if (document.accessLevel === 'public') {
+    // Tenancy that cannot be established is denied, not assumed (#970), and
+    // equality is asserted rather than trusted (#875). resourceCompanyId reads
+    // the alias field names real rows use.
+    const callerCompanyId = user?.companyId;
+    const documentCompanyId = resourceCompanyId(document);
+    if (!callerCompanyId || !documentCompanyId) {
+        return false;
+    }
+    if (String(documentCompanyId) !== String(callerCompanyId)) {
+        return false;
+    }
+
+    // ── Within the caller's own company, the per-document rules apply ──
+
+    // Company-wide and public documents are open to the whole company.
+    if (document.accessLevel === 'public' || document.accessLevel === 'company') {
         return true;
     }
 
-    // Document owner has access
+    // Document owner has access.
     if (document.uploadedBy === user?.userId) {
         return true;
     }
 
-    // Users in sharedWith array have access
+    // Explicitly shared users have access.
     if (document.sharedWith && document.sharedWith.includes(user?.userId)) {
         return true;
     }
 
-    // Company-level documents are accessible to users in the same company
-    if (document.accessLevel === 'company' && document.companyId === user?.companyId) {
+    // A founder or admin OF THIS COMPANY keeps broad access to its own
+    // documents. This preserves the #1007 lesson that narrowing a role out of
+    // the platform tier must not remove the company-tier access it
+    // legitimately had (the taxDocumentController and SPV.js regressions). The
+    // difference from before is that the company comparison above now gates it.
+    const role = String(user?.role || '').toLowerCase();
+    if (role === 'founder' || role === 'admin') {
         return true;
     }
 

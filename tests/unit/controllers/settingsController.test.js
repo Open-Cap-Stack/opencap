@@ -293,19 +293,60 @@ describe('Settings Controller', () => {
             expect(data.error).toBe('Access denied to company settings');
         });
 
-        it('should allow access for admin users', async () => {
+        it('should DENY a caller from another company even with admin:all', async () => {
+            // Issue #1094: this test previously asserted the vulnerability. It
+            // put the caller at `different_company`, gave them `admin:all`, and
+            // expected a 200 on company_123's settings — i.e. it encoded
+            // "admin:all means all tenants" as the intended behaviour.
+            //
+            // admin:all means "all PERMISSIONS", never "all tenants". #1007/
+            // #1008 settled that admin is company-scoped and only super_admin
+            // is platform-wide, so a cross-company read must be refused
+            // regardless of which permissions the caller holds.
             const companyId = 'company_123';
             const userId = 'admin_user';
             req.params = { id: companyId };
-            req.user = { userId };
+            req.user = { userId, role: 'admin', companyId: 'different_company' };
 
             const mockCompany = { companyId };
-            const mockUser = { userId, companyId: 'different_company', permissions: ['admin:all'] };
+            const mockUser = { userId, role: 'admin', companyId: 'different_company', permissions: ['admin:all'] };
             const mockSettings = { companyId };
 
             Company.findByCompanyId.mockResolvedValue(mockCompany);
             User.findByUserId.mockResolvedValue(mockUser);
             Settings.getCompanySettings.mockResolvedValue(mockSettings);
+
+            await settingsController.getCompanySettings(req, res);
+
+            expect(res.statusCode).toBe(403);
+        });
+
+        it('should allow a super_admin from outside the company', async () => {
+            // The platform tier is the legitimate cross-company path, and it is
+            // the role — not a permission string — that confers it.
+            const companyId = 'company_123';
+            const userId = 'su_user';
+            req.params = { id: companyId };
+            req.user = { userId, role: 'super_admin' };
+
+            Company.findByCompanyId.mockResolvedValue({ companyId });
+            User.findByUserId.mockResolvedValue({ userId, role: 'super_admin', permissions: [] });
+            Settings.getCompanySettings.mockResolvedValue({ companyId });
+
+            await settingsController.getCompanySettings(req, res);
+
+            expect(res.statusCode).toBe(200);
+        });
+
+        it('should allow a caller who belongs to the company', async () => {
+            const companyId = 'company_123';
+            const userId = 'member_user';
+            req.params = { id: companyId };
+            req.user = { userId, role: 'manager', companyId };
+
+            Company.findByCompanyId.mockResolvedValue({ companyId });
+            User.findByUserId.mockResolvedValue({ userId, role: 'manager', companyId, permissions: [] });
+            Settings.getCompanySettings.mockResolvedValue({ companyId });
 
             await settingsController.getCompanySettings(req, res);
 
