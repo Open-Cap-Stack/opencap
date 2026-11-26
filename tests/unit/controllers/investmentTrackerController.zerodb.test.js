@@ -22,11 +22,24 @@ describe('Investment Tracker Controller - ZeroDB Migration', () => {
   let res;
   let next;
 
+  // Issue #1013: trackInvestment now pins the caller's company server-side and
+  // actually persists it. These fixtures previously built `req` with no `user`
+  // at all — a shape that cannot occur behind authenticateToken, and exactly
+  // why a dropped companyId went unnoticed here. The two assertions comparing
+  // `create`'s argument to the bare four-field body were encoding the
+  // company-less write as the expected contract; they now expect the company.
+  const CALLER_COMPANY = 'company-123';
+
   beforeEach(() => {
     jest.clearAllMocks();
     req = {
       body: {},
       params: {},
+      user: {
+        userId: 'user-123',
+        role: 'founder',
+        companyId: CALLER_COMPANY,
+      },
     };
     res = {
       status: jest.fn().mockReturnThis(),
@@ -54,7 +67,11 @@ describe('Investment Tracker Controller - ZeroDB Migration', () => {
 
       await trackInvestment(req, res, next);
 
-      expect(databaseAdapter.create).toHaveBeenCalledWith('InvestmentTracker', investmentData);
+      // Issue #1013: the record must carry the caller's company.
+      expect(databaseAdapter.create).toHaveBeenCalledWith('InvestmentTracker', {
+        ...investmentData,
+        companyId: CALLER_COMPANY,
+      });
       expect(res.status).toHaveBeenCalledWith(201);
       expect(res.json).toHaveBeenCalledWith(mockSavedInvestment);
     });
@@ -145,7 +162,10 @@ describe('Investment Tracker Controller - ZeroDB Migration', () => {
 
       await trackInvestment(req, res, next);
 
-      expect(databaseAdapter.create).toHaveBeenCalledWith('InvestmentTracker', investmentData);
+      expect(databaseAdapter.create).toHaveBeenCalledWith('InvestmentTracker', {
+        ...investmentData,
+        companyId: CALLER_COMPANY,
+      });
       expect(res.status).toHaveBeenCalledWith(201);
     });
   });
