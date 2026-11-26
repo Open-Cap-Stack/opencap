@@ -9,6 +9,36 @@
 
 const zerodbService = require('./zerodbService');
 
+/**
+ * Issue #1082: mark an empty result as a FAILED query rather than "no rows".
+ *
+ * This duplicates zerodbService.markQueryFailed deliberately rather than
+ * calling through to it. tests/setup.js replaces the whole zerodbService
+ * module with a hand-written object literal, so `zerodbService.markQueryFailed`
+ * is `undefined` under the global test mock — calling it would raise
+ * `TypeError: ... is not a function` from inside the core data-access layer, on
+ * the error path, where it would be least expected and hardest to attribute.
+ * A local definition cannot be removed by a mock.
+ *
+ * Properties are NON-ENUMERABLE so `Array.isArray`, `.length`, iteration,
+ * spread and `.map` are all unchanged and `JSON.stringify` does not serialise
+ * the marker into any API response — the array contract the ~150 call sites
+ * rely on is preserved exactly.
+ */
+const markQueryFailed = (rows, errorCode, tableName) => {
+  const marked = Array.isArray(rows) ? rows : [];
+  const hidden = (key, value) => Object.defineProperty(marked, key, {
+    value,
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
+  hidden('queryFailed', true);
+  hidden('error', errorCode);
+  hidden('tableName', tableName);
+  return marked;
+};
+
 class DatabaseAdapter {
   constructor() {
     this.metrics = {
@@ -656,20 +686,67 @@ class DatabaseAdapter {
       // Unwrap ZeroDB response: { data: [{ row_id, row_data }] } → flat array
       const rawData = result?.data || result?.rows || result || [];
       if (Array.isArray(rawData)) {
-        return rawData.map(item => {
+        const unwrapped = rawData.map(item => {
           if (item.row_data) {
             return { ...item.row_data, row_id: item.row_id };
           }
           return item;
         });
+        // Issue #1082: queryTable now RESOLVES with a marked empty array for a
+        // missing table instead of rejecting, so the catch block below never
+        // runs for that case. The unwrap+map above would then silently DROP
+        // the marker — reintroducing the exact bug at the layer that matters
+        // most, since almost every controller reaches ZeroDB through this
+        // adapter rather than through zerodbService directly. Propagate it.
+        if (result?.queryFailed || rawData?.queryFailed) {
+          return markQueryFailed(
+            unwrapped,
+            result?.error || rawData?.error || 'TABLE_NOT_FOUND',
+            tableName
+          );
+        }
+        return unwrapped;
       }
       return rawData;
     } catch (error) {
-      // Handle table not found gracefully - return empty array
-      if (error.response?.data?.detail?.includes('not found') ||
-          error.message?.includes('not found')) {
-        console.warn(`Table '${tableName}' not found, returning empty results`);
-        return [];
+      // Issue #1082: mark rather than silently coerce, for the same reason as
+      // zerodbService.queryTable — an empty array here was indistinguishable
+      // from a real empty table, which manufactured false clean results for
+      // any audit or migration count. Non-enumerable marker, so the array
+      // contract every caller relies on is unchanged.
+      //
+      // The CONDITION also had to change, and the reason is its own bug.
+      // ZeroDB's missing-table body is capitalised:
+      //
+      //     {"detail": "Not found: /api/v1/projects/P/database/tables/t/query"}
+      //
+      // but this matcher tested `.includes('not found')` — lower-case, and
+      // String.includes is case-sensitive. So `'Not found: ...'.includes('not
+      // found')` is FALSE, and the axios message ('Request failed with status
+      // code 404') contains no such text either. This branch therefore never
+      // matched a real ZeroDB 404: the adapter RETHREW instead of returning
+      // empty, meaning the "graceful" handling the comment advertised has
+      // never actually run in production.
+      //
+      // I only found this because the test fixture reproduces the real
+      // capitalised body rather than a lower-cased paraphrase — a reminder
+      // that a fixture which "looks close enough" can hide the defect.
+      //
+      // Matching on status 404 is the reliable signal (the status is
+      // structured; the prose is not), with the string checks kept
+      // case-INSENSITIVELY as a fallback for transports that surface the
+      // detail without a status.
+      const detail = error.response?.data?.detail;
+      const notFoundText = /not found/i;
+      if (error.response?.status === 404 ||
+          (typeof detail === 'string' && notFoundText.test(detail)) ||
+          (typeof error.message === 'string' && notFoundText.test(error.message))) {
+        console.warn(
+          `[ZeroDB #1082] Table '${tableName}' not found — returning an empty result ` +
+          `MARKED as a failed query (result.queryFailed === true). This is NOT evidence ` +
+          `that the table is empty.`
+        );
+        return markQueryFailed([], 'TABLE_NOT_FOUND', tableName);
       }
       throw error;
     }

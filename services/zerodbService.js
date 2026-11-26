@@ -10,10 +10,86 @@ const axios = require('axios');
 const config = require('../config');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #1082: marker names for a query that FAILED rather than returned no
+ * rows. Exported on the service so a caller never has to hardcode the string.
+ */
+const TABLE_NOT_FOUND = 'TABLE_NOT_FOUND';
+
+/**
+ * Issue #1082: tag an empty result as a FAILED query rather than no rows.
+ *
+ * The properties are NON-ENUMERABLE on purpose, and that choice is the whole
+ * reason this fix is safe to ship against ~150 existing call sites:
+ *
+ *   - `Array.isArray`, `.length`, iteration, spread and `.map` are unchanged,
+ *     so every caller that treats the result as a list still works;
+ *   - `Object.keys`, `for..in`, object-spread and `JSON.stringify` do not see
+ *     the marker, so nothing serialises it into an API response or a row;
+ *   - but `result.queryFailed` is readable by anything that asks.
+ *
+ * The alternative shapes were both rejected: throwing breaks the bootstrap
+ * path where a table legitimately does not exist yet, and returning
+ * `{ data: [], error: ... }` changes the return TYPE, which would silently
+ * break `result.length` and `.map` at every call site — a reporting bug
+ * upgraded into an outage.
+ *
+ * @param {Array} rows - the (empty) result to mark
+ * @param {string} errorCode - e.g. TABLE_NOT_FOUND
+ * @param {string} tableName
+ * @returns {Array} the same array, marked
+ */
+const markQueryFailed = (rows, errorCode, tableName) => {
+  const marked = Array.isArray(rows) ? rows : [];
+  const hidden = (key, value) => Object.defineProperty(marked, key, {
+    value,
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
+  hidden('queryFailed', true);
+  hidden('error', errorCode);
+  hidden('tableName', tableName);
+  return marked;
+};
+
+/**
+ * Issue #1082: normalise ZERODB_BASE_URL so the `/api/v1` prefix is supplied
+ * exactly once.
+ *
+ * The constructor took the env value verbatim as the axios baseURL, and every
+ * call site then prepends its own `/api/v1/...`. But the DOCUMENTED value of
+ * that variable — in CLAUDE.md and .env.example — already ends in `/api/v1`:
+ *
+ *     ZERODB_BASE_URL=https://api.ainative.studio/api/v1
+ *
+ * so the request URL became
+ *
+ *     /api/v1/api/v1/projects/<id>/database/tables/<t>/query
+ *
+ * which 404s without ever reaching a table.
+ *
+ * Normalising HERE rather than at the ~35 call sites is deliberate: the call
+ * sites are the thing a reader can see is consistent, and a correctly
+ * documented env value must not be able to produce a doubled path. Only a
+ * TRAILING `/api/v1` is stripped — a base URL pointing at a proxy path such as
+ * `/api/v1-gateway` must survive, so the match is anchored and segment-exact.
+ *
+ * This is idempotent in both directions: a base URL that already omits the
+ * suffix is returned unchanged, so the fix is a no-op wherever the env var is
+ * already set to the bare host.
+ */
+const normalizeBaseURL = (raw) => {
+  const baseHost = raw || 'api.ainative.studio';
+  const withScheme = baseHost.startsWith('http') ? baseHost : `https://${baseHost}`;
+  // Strip one trailing /api/v1, with or without a trailing slash. Anchored at
+  // the end and requiring a segment boundary, so /api/v1-gateway is untouched.
+  return withScheme.replace(/\/api\/v1\/?$/, '');
+};
+
 class ZeroDBService {
   constructor() {
-    const baseHost = process.env.ZERODB_BASE_URL || 'api.ainative.studio';
-    this.baseURL = baseHost.startsWith('http') ? baseHost : `https://${baseHost}`;
+    this.baseURL = normalizeBaseURL(process.env.ZERODB_BASE_URL);
     this.projectId = null;
     this.token = process.env.AINATIVE_API_TOKEN || null;
     this.useLocalFallback = false;
@@ -303,16 +379,79 @@ class ZeroDBService {
       ));
       return response.data;
     } catch (error) {
-      // Handle table not found gracefully - return empty array
+      // Issue #1082: a missing table used to return a BARE `[]`, so a caller
+      // could not distinguish "this table has no rows" from "this request
+      // never reached a table". That is the dangerous half of #1082, worse
+      // than the path-doubling that caused it: it manufactures a false clean
+      // result on exactly the question a migration decision rests on.
+      //
+      // #1020's remediation needed a row count in `api_key` vs `api_keys`
+      // before correcting a table mapping, because if the singular table holds
+      // partner keys then fixing the mapping ORPHANS them — they stop
+      // authenticating and simultaneously stop being listable, so the outage
+      // is invisible to whoever caused it. That count returned
+      //
+      //     api_key    rows=0
+      //     api_keys   rows=0
+      //
+      // which reads as "both empty, nothing to migrate, safe to ship", and was
+      // actually two swallowed transport failures.
+      //
+      // The string fallbacks are matched case-INSENSITIVELY. ZeroDB's body is
+      // capitalised ('Not found: ...'), so `.includes('not found')` was always
+      // false against the real payload; here the leading `status === 404` was
+      // already carrying the branch, so the dead string checks changed
+      // nothing. In databaseAdapter._findInZeroDB there was NO status check,
+      // so the same dead strings meant that branch never fired at all — see
+      // the note there. Aligned rather than left to differ by accident.
+      const detail = error.response?.data?.detail;
+      const notFoundText = /not found/i;
       if (error.response?.status === 404 ||
-          error.response?.data?.detail?.includes('not found') ||
-          error.message?.includes('not found')) {
-        console.warn(`Table '${tableName}' not found, returning empty results`);
-        return [];
+          (typeof detail === 'string' && notFoundText.test(detail)) ||
+          (typeof error.message === 'string' && notFoundText.test(error.message))) {
+        console.warn(
+          `[ZeroDB #1082] Table '${tableName}' not found — returning an empty result ` +
+          `MARKED as a failed query (result.queryFailed === true). This is NOT evidence ` +
+          `that the table is empty. Use zerodbService.assertRealQuery(result, '${tableName}') ` +
+          `in any audit, count or migration path.`
+        );
+        return markQueryFailed([], TABLE_NOT_FOUND, tableName);
       }
       console.error('Error querying table:', error.message);
       throw error;
     }
+  }
+
+  /**
+   * Issue #1082: refuse to let a swallowed query masquerade as a real result.
+   *
+   * The counterpart to markQueryFailed. Any code whose CONCLUSION depends on a
+   * row count being real — audits, migrations, "is the wrong-name table
+   * empty?" checks — should pass its result through here, so a transport or
+   * naming failure raises instead of printing a zero that reads as "clean".
+   *
+   * Deliberately NOT applied inside queryTable itself. A missing table is a
+   * legitimate bootstrap state for a request-serving controller, and ~150 call
+   * sites consume the return value as an array; throwing for all of them would
+   * convert a reporting bug into an outage. The marker is therefore passive by
+   * default and asserted at the call sites whose correctness depends on it.
+   *
+   * @param {*} result - whatever queryTable/find returned
+   * @param {string} [tableName] - for the error message
+   * @returns {*} the same result, when it represents a real query
+   * @throws {Error} when the result is a marked failure
+   */
+  assertRealQuery(result, tableName) {
+    if (result && result.queryFailed) {
+      const reason = result.error || 'QUERY_FAILED';
+      const name = tableName || result.tableName || 'unknown';
+      throw new Error(
+        `[ZeroDB #1082] Refusing to treat a failed query as data: table '${name}' ` +
+        `returned ${reason}. An empty result here means the request did not reach a ` +
+        `table, NOT that the table is empty — do not conclude "nothing to migrate".`
+      );
+    }
+    return result;
   }
 
   /**
@@ -1121,4 +1260,14 @@ class ZeroDBService {
 }
 
 // Export singleton instance
-module.exports = new ZeroDBService();
+const instance = new ZeroDBService();
+
+// Issue #1082: the marker helpers belong to the module, not to an instance,
+// but callers only ever see the singleton — so attach them here rather than
+// changing the export shape (which the ~150 `require('./zerodbService')` call
+// sites would all have to be checked against).
+instance.markQueryFailed = markQueryFailed;
+instance.TABLE_NOT_FOUND = TABLE_NOT_FOUND;
+instance.normalizeBaseURL = normalizeBaseURL;
+
+module.exports = instance;
