@@ -80,11 +80,17 @@ describe('#760: OAuth routes are mounted', () => {
   });
 
   it('puts a role gate in front of every OAuth route, not just a handler', () => {
-    // 2 = [hasRole gate, controller]. A bare 1 would mean the route is open to
-    // any authenticated caller.
-    expect(rolesFor(router, 'GET', '/connect')).toBe(2);
-    expect(rolesFor(router, 'GET', '/callback')).toBe(2);
-    expect(rolesFor(router, 'DELETE', '/')).toBe(2);
+    // A bare 1 would mean the route is open to any authenticated caller — THAT
+    // is what this guards, so the assertion is ">= 2" rather than "=== 2".
+    //
+    // Issue #768 added `auditAction` middleware to these three routes, making
+    // the chain [hasRole, auditAction, controller] = 3. The original `toBe(2)`
+    // failed on a change that made the routes STRICTER, which is the wrong way
+    // round for a security test: pinning an exact chain length punishes adding
+    // a guard. Asserting the intent instead.
+    expect(rolesFor(router, 'GET', '/connect')).toBeGreaterThanOrEqual(2);
+    expect(rolesFor(router, 'GET', '/callback')).toBeGreaterThanOrEqual(2);
+    expect(rolesFor(router, 'DELETE', '/')).toBeGreaterThanOrEqual(2);
   });
 });
 

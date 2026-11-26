@@ -84,7 +84,12 @@ export const reconciliationTools: ToolDefinition[] = [
       + 'Use this first when a reconciliation question might fail simply because QuickBooks was never connected.',
     inputSchema: z.object({}),
     handler: async (_input, client) => {
-      const { data } = await client.get('/api/v1/integrations/quickbooks/connection');
+      // Issue #768 (self-review of #767): this called
+      // `/integrations/quickbooks/connection`, which DOES NOT EXIST — the
+      // router only serves `/sync` and `/status`. The tool would have 404'd on
+      // every call. Caught by auditing my own #767 work against the real route
+      // table rather than against the endpoint name I assumed.
+      const { data } = await client.get('/api/v1/integrations/quickbooks/status');
       return json(data);
     },
   },

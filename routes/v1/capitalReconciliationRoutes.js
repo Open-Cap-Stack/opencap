@@ -25,6 +25,13 @@ const router = express.Router();
 
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
+// Issue #768: the system audit trail, same pattern as routes/v1/authRoutes.js.
+// #766 recorded `matchedBy`/`matchedAt` ON THE ROW, which is the record's own
+// provenance — but that is not the platform audit log, and #768's checklist
+// asks for both. A row's matchedBy is also overwritten by the next decision,
+// so without this there is no durable history of who rejected something before
+// someone else confirmed it.
+const { auditAction } = require('../../middleware/auditLog');
 const controller = require('../../controllers/capitalReconciliationController');
 
 /** Roles that may COMMIT a reconciliation decision. */
@@ -59,21 +66,21 @@ router.get('/summary', hasRole(RECONCILE_READ_ROLES), controller.getSummary);
  *        capital record (#764's guarantee; see the controller header).
  * @access Private (write roles)
  */
-router.post('/:id/confirm', hasRole(RECONCILE_WRITE_ROLES), controller.confirmMatch);
+router.post('/:id/confirm', hasRole(RECONCILE_WRITE_ROLES), auditAction('confirm_capital_reconciliation', 'capital_reconciliation'), controller.confirmMatch);
 
 /**
  * @route POST /api/v1/capital-reconciliation/:id/reject
  * @desc  Drop the suggested association, back to REVIEW_REQUIRED.
  * @access Private (write roles)
  */
-router.post('/:id/reject', hasRole(RECONCILE_WRITE_ROLES), controller.rejectMatch);
+router.post('/:id/reject', hasRole(RECONCILE_WRITE_ROLES), auditAction('reject_capital_reconciliation', 'capital_reconciliation'), controller.rejectMatch);
 
 /**
  * @route POST /api/v1/capital-reconciliation/:id/ignore
  * @desc  Mark the transaction as unrelated to capitalization.
  * @access Private (write roles)
  */
-router.post('/:id/ignore', hasRole(RECONCILE_WRITE_ROLES), controller.ignoreMatch);
+router.post('/:id/ignore', hasRole(RECONCILE_WRITE_ROLES), auditAction('ignore_capital_reconciliation', 'capital_reconciliation'), controller.ignoreMatch);
 
 /**
  * @route POST /api/v1/capital-reconciliation/:id/link
@@ -82,6 +89,6 @@ router.post('/:id/ignore', hasRole(RECONCILE_WRITE_ROLES), controller.ignoreMatc
  *        written — capitalRecordId is caller-supplied.
  * @access Private (write roles)
  */
-router.post('/:id/link', hasRole(RECONCILE_WRITE_ROLES), controller.linkMatch);
+router.post('/:id/link', hasRole(RECONCILE_WRITE_ROLES), auditAction('link_capital_reconciliation', 'capital_reconciliation'), controller.linkMatch);
 
 module.exports = router;

@@ -49,6 +49,10 @@
 const express = require('express');
 const router = express.Router();
 const { authenticateToken } = require('../../middleware/authMiddleware');
+// Issue #768: a sync pulls external financial data into this tenant and
+// re-runs reconciliation matching against the cap table — a state change worth
+// recording in the platform audit trail, not just in sync-status fields.
+const { auditAction } = require('../../middleware/auditLog');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const quickbooksSyncController = require('../../controllers/quickbooksSyncController');
 const quickbooksOAuthController = require('../../controllers/quickbooksOAuthController');
@@ -59,13 +63,18 @@ const SYNC_ROLES = ['super_admin', 'admin', 'founder', 'accountant'];
 const READ_ROLES = ['super_admin', 'admin', 'founder', 'accountant', 'manager'];
 const CONNECT_ROLES = ['super_admin', 'admin', 'founder'];
 
-// #760 — OAuth lifecycle
-router.get('/connect', hasRole(CONNECT_ROLES), quickbooksOAuthController.connect);
-router.get('/callback', hasRole(CONNECT_ROLES), quickbooksOAuthController.callback);
-router.delete('/', hasRole(CONNECT_ROLES), quickbooksOAuthController.disconnect);
+// #760 — OAuth lifecycle.
+//
+// Issue #768: these are audited too. Connecting or disconnecting an accounting
+// provider changes which external ledger this tenant's capital records are
+// reconciled against, and a disconnect destroys stored tokens — both are
+// exactly the kind of state change the platform audit trail exists for.
+router.get('/connect', hasRole(CONNECT_ROLES), auditAction('connect_quickbooks', 'accounting_connection'), quickbooksOAuthController.connect);
+router.get('/callback', hasRole(CONNECT_ROLES), auditAction('complete_quickbooks_oauth', 'accounting_connection'), quickbooksOAuthController.callback);
+router.delete('/', hasRole(CONNECT_ROLES), auditAction('disconnect_quickbooks', 'accounting_connection'), quickbooksOAuthController.disconnect);
 
 // #763 — sync + status
-router.post('/sync', hasRole(SYNC_ROLES), quickbooksSyncController.syncNow);
+router.post('/sync', hasRole(SYNC_ROLES), auditAction('sync_quickbooks', 'accounting_connection'), quickbooksSyncController.syncNow);
 router.get('/status', hasRole(READ_ROLES), quickbooksSyncController.getStatus);
 
 module.exports = router;

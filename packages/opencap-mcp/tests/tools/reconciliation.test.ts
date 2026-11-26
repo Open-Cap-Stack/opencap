@@ -85,12 +85,55 @@ describe('#767 all six tools from the spec exist and are registered', () => {
   });
 });
 
+describe('#768 every tool must call an endpoint that actually exists', () => {
+  /**
+   * Issue #768's self-review of #767 found `quickbooks_connection_status`
+   * calling `/integrations/quickbooks/connection`, which DOES NOT EXIST — the
+   * router serves only `/sync` and `/status`. The tool would have 404'd on
+   * every call, and no test caught it because a mocked axios client answers
+   * whatever URL it is handed.
+   *
+   * That is the generalisable trap: a mock client makes every URL look valid.
+   * So this asserts each tool's URL against the REAL route files.
+   */
+  const fs = require('fs');
+  const path = require('path');
+  const repoRoot = path.join(__dirname, '../../../..');
+
+  const toolSource = fs.readFileSync(
+    path.join(__dirname, '../../src/tools/reconciliation.ts'), 'utf8'
+  );
+  const urls = Array.from(
+    new Set((toolSource.match(/'\/api\/v1\/[a-z0-9/_-]+/g) || []).map((u: string) => u.slice(1)))
+  );
+
+  it('extracts the URLs it is going to check, so this cannot pass vacuously', () => {
+    expect(urls.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it.each(urls as string[])('%s is served by a real route', (url) => {
+    if (url.startsWith('/api/v1/integrations/quickbooks')) {
+      const src = fs.readFileSync(path.join(repoRoot, 'routes/v1/quickbooksRoutes.js'), 'utf8');
+      const tail = url.replace('/api/v1/integrations/quickbooks', '') || '/';
+      expect(src).toContain(`'${tail}'`);
+      return;
+    }
+    if (url.startsWith('/api/v1/capital-reconciliation')) {
+      const src = fs.readFileSync(path.join(repoRoot, 'routes/v1/capitalReconciliationRoutes.js'), 'utf8');
+      const tail = url.replace('/api/v1/capital-reconciliation', '') || '/';
+      expect(src).toContain(`'${tail}'`);
+      return;
+    }
+    throw new Error(`No route file known for ${url} — add one to this check`);
+  });
+});
+
 describe('#767 read tools', () => {
-  it('quickbooks_connection_status reads the connection', async () => {
+  it('quickbooks_connection_status reads the real status endpoint', async () => {
     const get = jest.fn().mockResolvedValue({ data: { connected: true, provider: 'quickbooks' } });
     const result = await statusTool.handler({}, makeClient({ get }));
 
-    expect(get).toHaveBeenCalled();
+    expect(get).toHaveBeenCalledWith('/api/v1/integrations/quickbooks/status');
     expect(firstText(result)).toContain('quickbooks');
   });
 
