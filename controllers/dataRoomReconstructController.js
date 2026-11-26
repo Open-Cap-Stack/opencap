@@ -24,6 +24,60 @@ const zipExtractionService = require('../services/zipExtractionService');
 // in one bucket and listJobs returned all of them to anyone unscoped.
 const { resolveTargetCompanyId } = require('../middleware/companyScope');
 
+const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
+const isPlatformCaller = (req) =>
+  PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Confirm the reconstruction job named by :jobId belongs to the caller's
+ * company, before any read or mutation (issue #1045).
+ *
+ * There is NO middleware safety net here, unlike most of this codebase:
+ * `/reconstruct` is on app.js's skip-list for both the global
+ * authenticateToken and verifyCompanyAccess gates (app.js:711, :720), so the
+ * router's own `router.use(authenticate)` is the only thing in front of these
+ * handlers and nothing anywhere compared the job's company to the caller's.
+ * That makes this a genuine cross-tenant hole rather than the
+ * already-mitigated shape — and it would have been invisible to anyone
+ * reasoning from "everything under /api/v1 is gated", which is the mistake
+ * documented in #1050.
+ *
+ * A reconstruction job ingests documents and finalises into real cap-table
+ * data, so cross-tenant access here is both a confidentiality and an
+ * integrity problem.
+ *
+ * Returns the job when access is allowed, or null once a 404/403 has been
+ * sent — callers must bail out immediately on null. Answers 404 rather than
+ * 403 for a foreign job so job ids cannot be enumerated across tenants.
+ *
+ * @param {Object} req - Express request (reads req.params.jobId)
+ * @param {Object} res - Express response
+ * @returns {Promise<Object|null>} The authorized job, or null if refused
+ */
+const resolveOwnedJob = async (req, res) => {
+  const { jobId } = req.params;
+  const job = await ReconstructionJob.findByJobId(jobId);
+
+  if (!job) {
+    res.status(404).json({ success: false, error: `Job ${jobId} not found` });
+    return null;
+  }
+
+  if (isPlatformCaller(req)) return job;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    return null;
+  }
+  if (job.companyId !== callerCompanyId) {
+    res.status(404).json({ success: false, error: `Job ${jobId} not found` });
+    return null;
+  }
+
+  return job;
+};
+
 // Lazy-loaded OCF export service
 let _ocfExportService;
 function getOCFExportService() {
@@ -113,10 +167,8 @@ exports.startJob = async (req, res) => {
 exports.uploadFiles = async (req, res) => {
   try {
     const { jobId } = req.params;
-    const job = await ReconstructionJob.findByJobId(jobId);
-    if (!job) {
-      return res.status(404).json({ success: false, error: `Job ${jobId} not found` });
-    }
+    const job = await resolveOwnedJob(req, res);
+    if (!job) return;
     if (!['queued', 'intake'].includes(job.status)) {
       return res.status(409).json({
         success: false,
@@ -204,10 +256,8 @@ exports.uploadFiles = async (req, res) => {
 exports.runJob = async (req, res) => {
   try {
     const { jobId } = req.params;
-    const job = await ReconstructionJob.findByJobId(jobId);
-    if (!job) {
-      return res.status(404).json({ success: false, error: `Job ${jobId} not found` });
-    }
+    const job = await resolveOwnedJob(req, res);
+    if (!job) return;
     if (job.status === 'running') {
       return res.status(409).json({ success: false, error: 'Pipeline already running' });
     }
@@ -255,10 +305,8 @@ exports.runJob = async (req, res) => {
 exports.getStatus = async (req, res) => {
   try {
     const { jobId } = req.params;
-    const job = await ReconstructionJob.findByJobId(jobId);
-    if (!job) {
-      return res.status(404).json({ success: false, error: `Job ${jobId} not found` });
-    }
+    const job = await resolveOwnedJob(req, res);
+    if (!job) return;
     return res.status(200).json({ success: true, job });
   } catch (err) {
     console.error('[reconstruct] getStatus error:', err);
@@ -273,10 +321,8 @@ exports.getStatus = async (req, res) => {
 exports.finalizeJob = async (req, res) => {
   try {
     const { jobId } = req.params;
-    const job = await ReconstructionJob.findByJobId(jobId);
-    if (!job) {
-      return res.status(404).json({ success: false, error: `Job ${jobId} not found` });
-    }
+    const job = await resolveOwnedJob(req, res);
+    if (!job) return;
     if (job.status !== 'complete') {
       return res.status(409).json({
         success: false,
@@ -340,10 +386,8 @@ exports.listJobs = async (req, res) => {
 exports.exportOCF = async (req, res) => {
   try {
     const { jobId } = req.params;
-    const job = await ReconstructionJob.findByJobId(jobId);
-    if (!job) {
-      return res.status(404).json({ success: false, error: `Job ${jobId} not found` });
-    }
+    const job = await resolveOwnedJob(req, res);
+    if (!job) return;
     if (job.status !== 'complete') {
       return res.status(409).json({
         success: false,
@@ -375,10 +419,8 @@ exports.exportOCF = async (req, res) => {
 exports.deleteJob = async (req, res) => {
   try {
     const { jobId } = req.params;
-    const job = await ReconstructionJob.findByJobId(jobId);
-    if (!job) {
-      return res.status(404).json({ success: false, error: `Job ${jobId} not found` });
-    }
+    const job = await resolveOwnedJob(req, res);
+    if (!job) return;
 
     // Mark as cancelled (soft delete) rather than hard-deleting to preserve audit trail
     await ReconstructionJob.updateOne(

@@ -21,7 +21,11 @@ router.post('/start', hasRole(['super_admin', 'admin', 'founder', 'manager', 'se
 
 // POST /api/v1/reconstruct/:jobId/upload
 // Accepts multipart "files" field — multer + zip expansion
-router.post('/:jobId/upload', uploadFiles, handleUploadError, ctrl.uploadFiles);
+// Issue #1045: this route had NO hasRole() while every other route in the file
+// is gated, so any authenticated role — including investor, employee and
+// client — could upload files into an arbitrary reconstruction job. Gated to
+// match its siblings.
+router.post('/:jobId/upload', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), uploadFiles, handleUploadError, ctrl.uploadFiles);
 
 // POST /api/v1/reconstruct/:jobId/run
 // Kick off the async pipeline (202 Accepted, no file upload)
