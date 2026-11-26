@@ -25,7 +25,28 @@ describe('browserAutomationService', () => {
   beforeEach(() => {
     jest.resetModules();
     jest.clearAllMocks();
-    jest.useFakeTimers();
+
+    // Issue #1387: `jest.useFakeTimers()` was installed HERE, for every test.
+    //
+    // Five of the six tests then `await` real async work (module loading, a
+    // rejected promise, a resolved mock) while the clock they are being timed
+    // against is frozen and never advanced. Jest's own 30s test timeout is
+    // measured in REAL time, so under CPU contention from a full-suite run the
+    // await would not settle before that real-time guard fired:
+    //
+    //     thrown: "Exceeded timeout of 30000 ms for a test."
+    //
+    // That is the entire source of the suite-wide failure-count variance this
+    // repo had been living with — measured at 280/280/280/284 across four
+    // identical full-suite runs, where the 4-test delta was always and only
+    // this file. It reproduces roughly 1 run in 4 under `--maxWorkers=4` with
+    // tests/unit + tests/security + tests/integration together, and never in
+    // isolation, which is why it read as mysterious cross-suite interference.
+    //
+    // Only the 'timeout behavior' test needs fake timers, and it already calls
+    // jest.useFakeTimers() itself — so this line was redundant as well as
+    // harmful. Removed rather than worked around with a longer timeout: the
+    // tests are not slow, they were being timed against a stopped clock.
 
     // Re-require after reset so module picks up fresh mocks
     jest.mock('playwright', () => ({
