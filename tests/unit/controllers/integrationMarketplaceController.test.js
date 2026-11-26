@@ -36,7 +36,21 @@ describe('IntegrationMarketplaceController', () => {
   let req, res, next;
 
   beforeEach(() => {
+    // Issue #1176: company is now resolved from the authenticated caller
+    // rather than taken from the request body/query, so the fixture needs a
+    // user. Every one of these routes sits behind authenticateToken + hasRole
+    // (routes/v1/integrationMarketplaceRoutes.js), so an unauthenticated
+    // request is a state the live pipeline never produces. The refusal path
+    // for a caller with no company is asserted in
+    // tests/security/integrationMarketplaceTenancy.test.js, so widening this
+    // fixture removes no coverage.
     req = httpMocks.createRequest();
+    // The authenticated company deliberately matches the 'company123' these
+    // tests already pass in the body/query, so their existing assertions still
+    // describe correct behaviour — the value now originates from the token
+    // instead of the request, which is the whole point of the fix.
+    req.user = { userId: 'user_123', role: 'admin', companyId: 'company123' };
+    req.resolvedCompanyId = 'company123';
     res = httpMocks.createResponse();
     next = jest.fn();
     jest.clearAllMocks();
@@ -162,15 +176,23 @@ describe('IntegrationMarketplaceController', () => {
       expect(JSON.parse(res._getData()).data).toHaveLength(1);
     });
 
-    it('should return 200 with empty array when companyId is missing', async () => {
+    // Issue #1176: an omitted query companyId is now the normal case, since
+    // company comes from the authenticated caller. The empty-array path is
+    // reached when the CALLER has no company to resolve to — asserted here,
+    // and it must stay an empty array rather than an unscoped query.
+    it('should return 200 with empty array when the caller has no company', async () => {
       req.query = {};
+      req.user = { userId: 'user_123', role: 'admin', companyId: null };
+      req.resolvedCompanyId = null;
 
       await integrationMarketplaceController.getInstalledIntegrations(req, res, next);
 
-      // Controller returns empty array instead of error when no companyId
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData()).success).toBe(true);
       expect(JSON.parse(res._getData()).data).toEqual([]);
+      // The decisive part: no query ran at all. An unscoped find() here would
+      // return every tenant's installed integrations.
+      expect(databaseAdapter.find).not.toHaveBeenCalled();
     });
 
     it('should return empty array when no integrations installed', async () => {
@@ -299,9 +321,15 @@ describe('IntegrationMarketplaceController', () => {
       expect(res.statusCode).toBe(404);
     });
 
-    it('should return 400 when companyId is missing', async () => {
+    // Issue #1176: an omitted request companyId is no longer the trigger —
+    // company comes from the authenticated caller, so omitting it from the
+    // query is now the NORMAL case. What still must 400 is a caller who has
+    // no company to resolve to, which is what this asserts.
+    it('should return 400 when the caller has no company to resolve', async () => {
       req.params = { id: 'int1' };
       req.query = {};
+      req.user = { userId: 'user_123', role: 'admin', companyId: null };
+      req.resolvedCompanyId = null;
 
       await integrationMarketplaceController.uninstallIntegration(req, res, next);
 

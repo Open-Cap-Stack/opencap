@@ -4,6 +4,56 @@
  */
 const databaseAdapter = require('../services/databaseAdapter');
 const integrationMarketplaceService = require('../services/integrationMarketplaceService');
+const { isPlatformRole } = require('../middleware/companyScope');
+
+/**
+ * Issue #1176 — these handlers took `companyId` straight from req.query or
+ * req.body with no comparison to the caller, in seven places.
+ *
+ * NOT LIVE TODAY, AND WORTH SAYING SO. `/api/v1/integrations` is in no skip
+ * list, so the global `enforceCompanyScope` (app.js:727) runs here, and unlike
+ * #1121 these handlers DO read the key it rewrites — so a forged companyId is
+ * already replaced with the caller's own before reaching the data layer.
+ * Verified end-to-end against the real middleware: a plain `admin` sending
+ * {companyId: VICTIM} to updateConfiguration reaches the service with OWN.
+ *
+ * This is therefore defence-in-depth, not an exploit fix. The controller was
+ * correct only BY INHERITANCE: its safety depended on a global middleware
+ * staying mounted ahead of it with unchanged semantics. That breaks if a
+ * skip-list entry is added for any `/integrations/*` subpath (that list already
+ * contains '/connect', and these routes include `/integrations/connect`), if a
+ * handler moves to req.params or a nested body field (neither of which the
+ * middleware rewrites), or if a handler is called directly from a job or
+ * another module.
+ *
+ * Resolving here makes each handler independently correct.
+ *
+ * Blast radius had it ever become reachable: InstalledIntegration stores
+ * OAuth/API configuration for QuickBooks, Stripe and Mercury, so
+ * updateConfiguration would be a cross-tenant credential overwrite.
+ */
+const TENANCY_ALIASES = [
+  'companyId', 'company_id', 'ownerCompany',
+  'ownerCompanyId', 'ParentCompanyID', 'parentCompanyId',
+];
+
+/**
+ * A platform role may name a target company; everyone else is pinned to their
+ * own, and a caller with no company resolves to null so the handler refuses
+ * rather than querying with an undefined filter — the #1146 shape, where an
+ * absent filter value matched everything instead of nothing.
+ */
+const resolveCompanyId = (req) => {
+  if (isPlatformRole(req.user?.role)) {
+    const named = TENANCY_ALIASES
+      .map((a) => req.body?.[a] || req.query?.[a])
+      .find(Boolean);
+    return named || req.user?.companyId || null;
+  }
+  return req.resolvedCompanyId || req.user?.companyId || null;
+};
+
+const SCOPE_REQUIRED = { success: false, message: 'companyId is required' };
 
 /**
  * Get all marketplace listings
@@ -57,7 +107,8 @@ async function getMarketplaceListings(req, res, next) {
  */
 async function getInstalledIntegrations(req, res, next) {
   try {
-    const { companyId } = req.query;
+    // Issue #1176: resolved server-side; a forged query value is ignored.
+    const companyId = resolveCompanyId(req);
 
     // Return empty array if no companyId (instead of error)
     if (!companyId) {
@@ -91,8 +142,19 @@ async function getInstalledIntegrations(req, res, next) {
 async function installIntegration(req, res, next) {
   try {
     const { id } = req.params;
-    const { companyId, configuration, installedBy, permissions } = req.body;
-    
+    const { configuration, installedBy, permissions } = req.body;
+    // Issue #1176: resolved server-side; a forged body value is ignored.
+    const companyId = resolveCompanyId(req);
+
+    // This handler never validated companyId at all — the other six do. A
+    // scopeless caller would have installed with companyId null, creating an
+    // InstalledIntegration row that no company owns and no company-scoped read
+    // can ever return (the #1188 bucket-3 shape). Refuse instead of writing an
+    // unattributable row.
+    if (!companyId) {
+      return res.status(400).json(SCOPE_REQUIRED);
+    }
+
     const integration = await databaseAdapter.findById('IntegrationMarketplaceItem', id);
     if (!integration) {
       return res.status(404).json({ success: false, message: 'Integration not found' });
@@ -128,7 +190,8 @@ async function installIntegration(req, res, next) {
 async function uninstallIntegration(req, res, next) {
   try {
     const { id } = req.params;
-    const { companyId } = req.query;
+    // Issue #1176: resolved server-side; a forged query value is ignored.
+    const companyId = resolveCompanyId(req);
     
     if (!companyId) {
       return res.status(400).json({ success: false, message: 'companyId is required' });
@@ -156,7 +219,8 @@ async function uninstallIntegration(req, res, next) {
 async function getConfiguration(req, res, next) {
   try {
     const { id } = req.params;
-    const { companyId } = req.query;
+    // Issue #1176: resolved server-side; a forged query value is ignored.
+    const companyId = resolveCompanyId(req);
     
     if (!companyId) {
       return res.status(400).json({ success: false, message: 'companyId is required' });
@@ -203,7 +267,12 @@ async function getConfiguration(req, res, next) {
 async function updateConfiguration(req, res, next) {
   try {
     const { id } = req.params;
-    const { companyId, configuration, updatedBy } = req.body;
+    const { configuration, updatedBy } = req.body;
+    // Issue #1176: resolved server-side. This is the most severe handler —
+    // InstalledIntegration holds OAuth/API config for QuickBooks, Stripe and
+    // Mercury, so a forged company here would be a cross-tenant credential
+    // overwrite rather than a read.
+    const companyId = resolveCompanyId(req);
     
     if (!companyId) {
       return res.status(400).json({ success: false, message: 'companyId is required' });
@@ -235,7 +304,8 @@ async function updateConfiguration(req, res, next) {
 async function testConnection(req, res, next) {
   try {
     const { id } = req.params;
-    const { companyId } = req.body;
+    // Issue #1176: resolved server-side; a forged body value is ignored.
+    const companyId = resolveCompanyId(req);
     
     if (!companyId) {
       return res.status(400).json({ success: false, message: 'companyId is required' });
@@ -280,7 +350,8 @@ async function getCategories(req, res, next) {
 async function getIntegrationDetails(req, res, next) {
   try {
     const { id } = req.params;
-    const { companyId } = req.query;
+    // Issue #1176: resolved server-side; a forged query value is ignored.
+    const companyId = resolveCompanyId(req);
     
     const integration = await databaseAdapter.findById('IntegrationMarketplaceItem', id);
     
