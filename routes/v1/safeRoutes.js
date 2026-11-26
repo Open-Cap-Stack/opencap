@@ -24,9 +24,31 @@ router.use(authenticateToken);
 router.post('/', hasRole(['super_admin', 'admin', 'founder', 'manager']), requireAccreditation('safe'), safeController.createSAFE);
 // Root GET — list SAFEs for the authenticated user's company (frontend calls GET /safes)
 router.get('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'employee']), (req, res, next) => {
-  // Always delegate to getCompanySAFEs — it handles null/default companyId by returning all
-  const companyId = req.user?.companyId || 'default';
-  req.params = { ...req.params, companyId };
+  // Issue #996: this previously read `req.user?.companyId || 'default'`, with a
+  // comment claiming getCompanySAFEs "handles null/default companyId by
+  // returning all". THE CODE WAS SAFE AND THE COMMENT WAS WRONG, which is the
+  // more dangerous way round — "returning all" describes exactly the
+  // unconstrained cross-tenant read that #834 fixed, so the prose stood as an
+  // invitation to "simplify" the controller until it matched its own
+  // documentation. #996 flagged this file as a documentation liability rather
+  // than a live bug for that reason; it was the last of that issue's seven
+  // sites left standing.
+  //
+  // getCompanySAFEs actually does the opposite of the old comment: a missing
+  // or 'default' companyId resolves to the CALLER'S OWN company, and a falsy
+  // result returns an empty list rather than an unfiltered read. So no
+  // synthesised value is needed here — passing the caller's own companyId
+  // (or nothing at all) reaches the same branch without manufacturing a
+  // tenant-shaped string. 'default' is not inert: #996's finding is that it
+  // becomes a REAL tenant value elsewhere, written to rows and queried
+  // against, pooling every unscoped caller into one shared bucket that looks
+  // correctly scoped because it genuinely is — to a tenant nobody owns.
+  //
+  // Behaviour is unchanged. tests/security/safeRootListScope.test.js pins it
+  // as assertions instead of prose: no-scope yields an empty list and issues
+  // no query at all, a scoped caller is confined to their own company, plain
+  // `admin` cannot cross (#1007) and super_admin can.
+  req.params = { ...req.params, companyId: req.user?.companyId };
   return safeController.getCompanySAFEs(req, res, next);
 });
 router.get('/company/:companyId', hasRole(['super_admin', 'admin', 'founder', 'manager', 'employee']), safeController.getCompanySAFEs);
