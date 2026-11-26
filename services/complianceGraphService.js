@@ -135,16 +135,31 @@ class ComplianceGraphService {
    * @param {string} documentId - Document ID
    * @returns {Promise<Object>} Compliance trail
    */
-  async getComplianceTrail(documentId) {
+  async getComplianceTrail(documentId, companyId = null) {
+    // Issue #1131: this bound the document on id alone, so any of the five
+    // roles the route admits could pull another company's full compliance
+    // trail — every action taken on the document, with the actor's id, name
+    // and role — by supplying its documentId. Compliance and audit records
+    // are exactly the category whose cross-tenant exposure is itself a
+    // compliance failure, not merely a data leak.
+    //
+    // The convention already existed in this file: findCompanyComplianceGaps,
+    // generateComplianceReport and getDocumentsByComplianceStatus all bind
+    // `MATCH (d:Document {companyId: $companyId})`. This method and getAuditPath
+    // were the two that skipped an in-file rule rather than needing a new one.
     try {
+      const docScope = companyId
+        ? '{id: $documentId, companyId: $companyId}'
+        : '{id: $documentId}';
       const query = `
-        MATCH (d:Document {id: $documentId})<-[:ACTION_ON]-(action:ComplianceAction)
+        MATCH (d:Document ${docScope})<-[:ACTION_ON]-(action:ComplianceAction)
         OPTIONAL MATCH (actor:Actor)-[:PERFORMED]->(action)
         RETURN action, actor
         ORDER BY action.timestamp ASC
       `;
 
-      const result = await graphDatabaseService.runCypherQuery(query, { documentId });
+      const params = companyId ? { documentId, companyId } : { documentId };
+      const result = await graphDatabaseService.runCypherQuery(query, params);
 
       const trail = result.records.map(record => {
         const action = record.get('action');
@@ -181,8 +196,25 @@ class ComplianceGraphService {
    * @param {Object} options - Path options
    * @returns {Promise<Object>} Audit path
    */
-  async getAuditPath(documentId, options = {}) {
+  async getAuditPath(documentId, options = {}, companyId = null) {
     try {
+      // Issue #1131: findShortestPath takes node descriptors rather than a
+      // Cypher string, so there is no query here to append a filter to — the
+      // document's ownership has to be established first, with its own query,
+      // before any pathing is attempted. Confirming afterwards would mean the
+      // path through another tenant's compliance graph had already been walked.
+      if (companyId) {
+        const ownershipCheck = await graphDatabaseService.runCypherQuery(
+          'MATCH (d:Document {id: $documentId, companyId: $companyId}) RETURN d LIMIT 1',
+          { documentId, companyId }
+        );
+        if (!ownershipCheck?.records?.length) {
+          // Same shape as the genuine no-path answer, so a foreign documentId
+          // is indistinguishable from one with no audit path.
+          return { documentId, path: null, complete: false };
+        }
+      }
+
       let fromNode, toNode;
 
       if (options.fromAction && options.toAction) {

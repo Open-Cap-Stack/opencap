@@ -11,10 +11,76 @@
 
 const graphDatabaseService = require('./graphDatabaseService');
 
+/**
+ * Issues #1103/#1131: constrain the node label before it reaches a query.
+ *
+ * Cypher cannot parameterise a label, which is why the by-id queries below
+ * interpolate `label` into the query text. With `label` arriving from a URL
+ * path param, that is an injection vector — and it is load-bearing for the
+ * company scoping added here, not merely injection hygiene: a crafted label
+ * can close the node pattern and then comment out or disjoin the `companyId`
+ * filter appended after it, producing a tenant boundary that looks present in
+ * the source and is absent at runtime. Scoping these queries without
+ * constraining `label` would be worse than leaving them unscoped, because it
+ * would look fixed.
+ *
+ * WHY A FORMAT RULE RATHER THAN AN ALLOWLIST. A fixed allowlist was the first
+ * thing I tried, and it was wrong: this graph's labels are not declared
+ * anywhere in the codebase. graphDatabaseService.createNode accepts any label
+ * the caller passes, and the real set is discovered at runtime via
+ * `CALL db.labels()`. Deriving a list from the MATCH literals in services
+ * yielded four labels and immediately refused Company, Investor, Stakeholder
+ * and Person — all of which the existing test suites exercise as legitimate
+ * node types. An allowlist here would have been a guess at the schema,
+ * enforced as a security control, breaking real queries.
+ *
+ * So the rule is on FORM: a single Cypher identifier, letters/digits/underscore
+ * only, starting with a letter, bounded length. That cannot contain a brace,
+ * paren, backtick, colon, semicolon, whitespace or comment marker, which is
+ * every primitive needed to break out of `MATCH (n:<label> {...})`. It
+ * deliberately does not attempt to know which labels exist — that is the
+ * schema's business, and a nonexistent-but-well-formed label simply matches
+ * no nodes, which is already handled.
+ */
+const VALID_LABEL_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+/**
+ * Validate a label before it can reach a query, or throw.
+ * @param {string} label
+ * @returns {string} the label, guaranteed safe to interpolate
+ */
+const assertValidLabel = (label) => {
+  if (typeof label !== 'string' || !VALID_LABEL_PATTERN.test(label)) {
+    const err = new Error(
+      `Invalid node label: ${label}. A label must be a single alphanumeric ` +
+      'identifier starting with a letter.'
+    );
+    err.statusCode = 400;
+    err.isValidationError = true;
+    throw err;
+  }
+  return label;
+};
+
+/**
+ * The inline property filter for a node pattern, scoped to one company.
+ *
+ * `{id: $id, companyId: $companyId}` when a company is given, `{id: $id}` when
+ * it is not — the platform-role path, which may legitimately inspect the whole
+ * graph. The company value stays a PARAMETER; only the label is ever
+ * interpolated, and only after assertValidLabel.
+ */
+const scopedIdPattern = (companyId) =>
+  companyId ? '{id: $id, companyId: $companyId}' : '{id: $id}';
+
+/** The same, for a comparison-set binding that carries no id. */
+const scopedPattern = (companyId) => (companyId ? ' {companyId: $companyId}' : '');
+
 class NetworkAnalysisService {
   constructor() {
     this.validCentralityTypes = ['degree', 'betweenness', 'closeness', 'eigenvector', 'pagerank'];
     this.validCommunityAlgorithms = ['louvain', 'labelPropagation', 'wcc'];
+    this.validLabelPattern = VALID_LABEL_PATTERN;
   }
 
   // ==================== Centrality Calculations ====================
@@ -140,10 +206,15 @@ class NetworkAnalysisService {
    * @param {string} id - Node ID
    * @returns {Promise<Object|null>} Node centrality
    */
-  async getNodeCentrality(label, id) {
+  async getNodeCentrality(label, id, companyId = null) {
+    // Issue #1103: this bound on label and id alone, so any of the five roles
+    // the route admits could read the degree profile of any company's node by
+    // supplying its id. Scoped IN the query, not by filtering the result: a
+    // cross-tenant read narrowed afterwards has still read the node.
+    assertValidLabel(label);
     try {
       const query = `
-        MATCH (n:${label} {id: $id})
+        MATCH (n:${label} ${scopedIdPattern(companyId)})
         OPTIONAL MATCH (n)-[r]-()
         OPTIONAL MATCH (n)<-[inR]-()
         OPTIONAL MATCH (n)-[outR]->()
@@ -153,7 +224,8 @@ class NetworkAnalysisService {
           count(DISTINCT outR) as outDegree
       `;
 
-      const result = await graphDatabaseService.runCypherQuery(query, { id });
+      const params = companyId ? { id, companyId } : { id };
+      const result = await graphDatabaseService.runCypherQuery(query, params);
 
       if (result.records.length === 0) {
         return null;
@@ -321,17 +393,23 @@ class NetworkAnalysisService {
    * @param {string} id - Node ID
    * @returns {Promise<Object>} Node's community info
    */
-  async getNodeCommunity(label, id) {
+  async getNodeCommunity(label, id, companyId = null) {
+    // Issue #1103: the target node was unscoped, and so was the community
+    // itself — `MATCH (m)` with no label and no filter counts every node in
+    // the database whose internal id shares a residue, so communitySize was a
+    // platform-wide figure disclosed to any caller. Both halves are scoped.
+    assertValidLabel(label);
     try {
       const query = `
-        MATCH (n:${label} {id: $id})
+        MATCH (n:${label} ${scopedIdPattern(companyId)})
         WITH n, id(n) % 10 as communityId
-        MATCH (m)
+        MATCH (m${scopedPattern(companyId)})
         WHERE id(m) % 10 = communityId
         RETURN communityId, count(m) as communitySize
       `;
 
-      const result = await graphDatabaseService.runCypherQuery(query, { id });
+      const params = companyId ? { id, companyId } : { id };
+      const result = await graphDatabaseService.runCypherQuery(query, params);
 
       if (result.records.length === 0) {
         return { nodeId: id, communityId: null, communitySize: 0 };
@@ -490,13 +568,21 @@ class NetworkAnalysisService {
    * @param {string} id - Node ID
    * @returns {Promise<Object>} Influence score
    */
-  async getInfluenceScore(label, id) {
+  async getInfluenceScore(label, id, companyId = null) {
+    // Issue #1103, and the half an id-ownership check does NOT fix: rank and
+    // percentile were computed against `MATCH (m:${label})` — every node of
+    // that label in the database. So even when the target id legitimately
+    // belonged to the caller, the rank returned was a position within every
+    // tenant's nodes and the percentile disclosed how many exist. Scoping only
+    // the target `n` would have left that entirely intact, so the comparison
+    // set carries the filter too.
+    assertValidLabel(label);
     try {
       const query = `
-        MATCH (n:${label} {id: $id})
+        MATCH (n:${label} ${scopedIdPattern(companyId)})
         OPTIONAL MATCH (n)-[r]-()
         WITH n, count(r) as connections
-        MATCH (m:${label})
+        MATCH (m:${label}${scopedPattern(companyId)})
         OPTIONAL MATCH (m)-[r2]-()
         WITH n, connections, m, count(r2) as mConnections
         ORDER BY mConnections DESC
@@ -507,7 +593,8 @@ class NetworkAnalysisService {
           toFloat([i IN range(0, size(rankedNodes)-1) WHERE rankedNodes[i] = n][0]) / size(rankedNodes) * 100 as percentile
       `;
 
-      const result = await graphDatabaseService.runCypherQuery(query, { id });
+      const params = companyId ? { id, companyId } : { id };
+      const result = await graphDatabaseService.runCypherQuery(query, params);
 
       if (result.records.length === 0) {
         return null;

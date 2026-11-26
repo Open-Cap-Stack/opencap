@@ -8,6 +8,62 @@
 const graphDatabaseService = require('../services/graphDatabaseService');
 const complianceGraphService = require('../services/complianceGraphService');
 const networkAnalysisService = require('../services/networkAnalysisService');
+const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
+
+/**
+ * Issues #1103 and #1131: five endpoints here took an id from the URL path and
+ * passed it into a Cypher query with no tenant boundary anywhere — not in this
+ * controller, not in the service.
+ *
+ *   #1103  getNodeCentrality, getInfluenceScore, getNodeCommunity
+ *          /graph/analysis/nodes/:label/:id/*
+ *   #1131  getComplianceTrail, getAuditPath
+ *          /graph/compliance/{trail,audit}/:documentId
+ *
+ * The routes are gated hasRole(['super_admin','admin','founder','manager',
+ * 'service_provider']) — five roles, four of them company-scoped. A role gate
+ * proves the caller is a founder or manager SOMEWHERE, never HERE.
+ *
+ * The global enforceCompanyScope could not help even if it ran: it recognises
+ * a literal `companyId` key in body or query, and these parameters are named
+ * `:label`, `:id` and `:documentId` (#1050).
+ *
+ * The enforcement is in the SERVICE, because the boundary has to be inside the
+ * Cypher. Filtering a returned record would mean the node had already been
+ * read, and for getInfluenceScore the aggregate it returns is derived from
+ * every node of that label — there is no returned row to filter.
+ *
+ * STILL UNMOUNTED. routes/v1/graphAnalyticsRoutes.js is not referenced in
+ * app.js, so none of this was reachable; the QA comments on both issues
+ * established it as a landmine rather than a live IDOR. No route is added
+ * here, and a test asserts that, so wiring it up stays a deliberate separate
+ * decision.
+ */
+
+/**
+ * The company a non-platform caller is confined to, or null for a platform
+ * role — meaning "no filter", deliberately whole-graph.
+ *
+ * Returns undefined when the caller has no usable company scope, which every
+ * handler refuses: null means "no companyId filter" in these services, so
+ * passing a scopeless caller through would reinstate the exact leak.
+ */
+const graphScopeFor = (req) => {
+  if (isPlatformRole(req.user?.role)) return null;
+  return resolveTargetCompanyId(req) || undefined;
+};
+
+const SCOPE_DENIED = { error: 'Access denied: no company scope for this request' };
+
+/**
+ * Label validation lives in the service (it is what builds the query), so its
+ * rejection arrives as a thrown error. Mapped to 400 rather than 500: an
+ * unrecognised label is a bad request, and answering 500 would make a probing
+ * caller unable to tell refusal from breakage — but would also hide a real
+ * fault from operators.
+ */
+const isLabelValidationError = (error) =>
+  error?.isValidationError === true || /Invalid node label/.test(error?.message || '');
 
 // ==================== Node Operations ====================
 
@@ -366,7 +422,10 @@ const getComplianceTrail = async (req, res) => {
   try {
     const { documentId } = req.params;
 
-    const result = await complianceGraphService.getComplianceTrail(documentId);
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await complianceGraphService.getComplianceTrail(documentId, scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -387,11 +446,14 @@ const getAuditPath = async (req, res) => {
     const { documentId } = req.params;
     const { fromAction, toAction, maxDepth } = req.query;
 
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
     const result = await complianceGraphService.getAuditPath(documentId, {
       fromAction,
       toAction,
       maxDepth: maxDepth ? parseInt(maxDepth) : undefined
-    });
+    }, scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -613,7 +675,10 @@ const getNodeCentrality = async (req, res) => {
   try {
     const { label, id } = req.params;
 
-    const result = await networkAnalysisService.getNodeCentrality(label, id);
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await networkAnalysisService.getNodeCentrality(label, id, scope);
 
     if (!result) {
       return res.status(404).json({ error: 'Node not found' });
@@ -622,6 +687,9 @@ const getNodeCentrality = async (req, res) => {
     res.status(200).json(result);
   } catch (error) {
     console.error('Get node centrality error:', error);
+    if (isLabelValidationError(error)) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({
       error: 'Failed to get node centrality',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined
@@ -637,7 +705,10 @@ const getInfluenceScore = async (req, res) => {
   try {
     const { label, id } = req.params;
 
-    const result = await networkAnalysisService.getInfluenceScore(label, id);
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await networkAnalysisService.getInfluenceScore(label, id, scope);
 
     if (!result) {
       return res.status(404).json({ error: 'Node not found' });
@@ -646,6 +717,9 @@ const getInfluenceScore = async (req, res) => {
     res.status(200).json(result);
   } catch (error) {
     console.error('Get influence score error:', error);
+    if (isLabelValidationError(error)) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({
       error: 'Failed to get influence score',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined
@@ -661,11 +735,17 @@ const getNodeCommunity = async (req, res) => {
   try {
     const { label, id } = req.params;
 
-    const result = await networkAnalysisService.getNodeCommunity(label, id);
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await networkAnalysisService.getNodeCommunity(label, id, scope);
 
     res.status(200).json(result);
   } catch (error) {
     console.error('Get node community error:', error);
+    if (isLabelValidationError(error)) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({
       error: 'Failed to get node community',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined

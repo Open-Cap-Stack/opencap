@@ -41,7 +41,15 @@ describe('Graph Analytics Controller', () => {
       body: {},
       params: {},
       query: {},
-      user: { id: 'USER001' }
+      // Issues #1103/#1131: this was `{ id: 'USER001' }` — no role, no
+      // companyId. With the graph queries now scoped to the caller's company,
+      // a caller with no usable scope is refused rather than served an
+      // unfiltered query — so these cases were implicitly asserting that an
+      // identity-less caller may read any company's node metrics and
+      // compliance trail. A scoped caller is supplied instead; the
+      // authorisation rules have their own coverage in
+      // tests/security/graphAnalyticsNodeScope.test.js.
+      user: { id: 'USER001', userId: 'USER001', role: 'founder', companyId: 'COMP-TEST' }
     };
 
     mockRes = {
