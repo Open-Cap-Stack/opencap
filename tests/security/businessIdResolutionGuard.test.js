@@ -59,6 +59,9 @@ jest.mock('../../services/zerodbService', () => ({
   insertRow: jest.fn(),
 }));
 
+const fs = require('fs');
+const path = require('path');
+
 const zerodbService = require('../../services/zerodbService');
 const databaseAdapter = require('../../services/databaseAdapter');
 
@@ -81,6 +84,13 @@ const CASES = [
   ['Subscription', 'subscriptionId', 'SUB-12345678'],
   ['SubscriptionPlan', 'planId', 'PLAN-ABCDEF01'],
   ['ReportTemplate', 'templateId', 'TPL-DEADBEEF'],
+  // #1200: three more subsystems hit the identical break because the map is a
+  // fixed list and these models were never swept into it. DocumentTemplate and
+  // DocumentVersion are the two with live findById* callers (every single-record
+  // op in documentTemplateService / documentVersionService), so they are the
+  // ones whose resolution is asserted behaviourally here.
+  ['DocumentTemplate', 'templateId', 'TMPL-1764100000000-AB12CD'],
+  ['DocumentVersion', 'versionId', 'DV-1A2B3C4D'],
 ];
 
 /**
@@ -232,6 +242,69 @@ describe('Business-id resolution guard (#964)', () => {
       await expect(databaseAdapter.findByIdAndDelete('Termination', null))
         .rejects.toThrow(/no id/i);
       expect(zerodbService.deleteRows).not.toHaveBeenCalled();
+    });
+  });
+
+  /**
+   * #1200: the map is a FIXED LIST, and that is the actual root cause of the
+   * recurrence. #964 added ReportTemplate and ReportCategory but not ReportShare
+   * (#961 reopened it); then DocumentTemplate and DocumentVersion turned up the
+   * same way. Enumerating cases by hand means the seventh instance lands the
+   * same way as the sixth.
+   *
+   * So this derives the expectation from the SOURCE OF TRUTH — the models that
+   * mint a prefixed business id — and requires the map to cover every one whose
+   * id actually flows into a findById* call. It is not a "calls findById" grep
+   * of handler source (the approach the file header explains cannot work); it
+   * pairs a generator in models/ with a literal `findById*('<Model>'` call site,
+   * both of which are unambiguous.
+   */
+  describe('the map covers every model whose business id reaches findById* (#1200)', () => {
+    const repoRoot = path.join(__dirname, '..', '..');
+
+    /** Models that mint their own prefixed business id, e.g. data.fooId = `FOO-...` */
+    function modelsMintingBusinessIds() {
+      const dir = path.join(repoRoot, 'models');
+      const found = [];
+      for (const file of fs.readdirSync(dir)) {
+        if (!file.endsWith('.js')) continue;
+        const src = fs.readFileSync(path.join(dir, file), 'utf8');
+        // `data.someId = ` + a template literal opening with an uppercase prefix.
+        const m = src.match(/data\.([a-zA-Z]+I[dD]) = `[A-Z]/);
+        if (m) found.push({ model: path.basename(file, '.js'), field: m[1] });
+      }
+      return found;
+    }
+
+    /** Does any service/controller pass an id into findById* for this model? */
+    function hasByIdCallSite(model) {
+      const needle = new RegExp(`findById[A-Za-z]*\\(\\s*\\n?\\s*'${model}'`);
+      for (const sub of ['services', 'controllers']) {
+        const dir = path.join(repoRoot, sub);
+        for (const file of fs.readdirSync(dir)) {
+          if (!file.endsWith('.js')) continue;
+          if (needle.test(fs.readFileSync(path.join(dir, file), 'utf8'))) return true;
+        }
+      }
+      return false;
+    }
+
+    it('finds the generators at all, so the scan cannot pass vacuously', () => {
+      const minting = modelsMintingBusinessIds();
+      // If the regex ever stops matching, every assertion below becomes a no-op.
+      expect(minting.length).toBeGreaterThanOrEqual(8);
+      expect(minting.map((m) => m.model)).toContain('DocumentTemplate');
+    });
+
+    it('leaves no business-id model with a findById* caller out of the map', () => {
+      const uncovered = modelsMintingBusinessIds()
+        .filter(({ model }) => hasByIdCallSite(model))
+        .filter(({ model, field }) => databaseAdapter._businessIdField(model) !== field)
+        .map(({ model, field }) => `${model}: '${field}'`);
+
+      // A failure here is the #1200 bug recurring: a model whose documented
+      // client-facing id 404s on every single-record read/write.
+      expect(uncovered).toEqual([]);
     });
   });
 

@@ -216,6 +216,16 @@ class DatabaseAdapter {
       ReportShare: 'shareId',
       EquityGrant: 'grantId',
       SAFE: 'safeId',
+      // #1200: the same fixed-list gap, two models further on. Both mint a
+      // prefixed id (TMPL-…, DV-…), return it to the client as THE identifier,
+      // then pass it straight back into findById* — so every single-record op
+      // in documentTemplateService (get/update/delete/generate/preview/clone)
+      // and documentVersionService (get/compare/restore/delete/publish)
+      // resolved to null for every caller, regardless of role or company.
+      // ReportTemplate (TPL-) and DocumentTemplate (TMPL-) are distinct models
+      // that happen to share the field name.
+      DocumentTemplate: 'templateId',
+      DocumentVersion: 'versionId',
     };
     return map[modelName] || null;
   }
