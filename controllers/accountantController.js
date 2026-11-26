@@ -17,6 +17,39 @@ const {
   resolveTargetCompanyId,
 } = require('../middleware/companyScope');
 
+/**
+ * Issue #1108: a 409A exists to establish a defensible per-share fair market
+ * value for ISO strike pricing. Neither sign-off nor release required one, so
+ * a valuation could reach `released` — fully approved, accountant-signed — with
+ * no FMV stored anywhere on the record, leaving every downstream consumer
+ * (strike-price defaults, the valuation-history chart, the cap table's "Latest
+ * Valuation" stat, AMT tooling) nothing to read.
+ *
+ * `createValuationRequest` writes `fairMarketValue` only when the caller
+ * supplies one, so the field is frequently ABSENT rather than zero or null —
+ * which is why the production record in the issue has no such key at all. Only
+ * the AI path (`valuation409AAgentService`) reliably writes a number.
+ *
+ * Zero counts as missing, deliberately. $0.00/share is not a defensible 409A
+ * result, and it is precisely the value the AI reconciliation falls back to
+ * when the cap table has no fully-diluted shares
+ * (`totalFDShares > 0 ? weightedEquityValue / totalFDShares : 0`). Accepting it
+ * would readmit this same unusable-record failure in numeric disguise. Negative
+ * is rejected for the same reason.
+ *
+ * @param {*} value - the candidate fairMarketValue from the record
+ * @returns {boolean} true when it is a usable per-share FMV
+ */
+const hasUsableFairMarketValue = (value) => {
+  const n = Number(value);
+  return value !== null && value !== undefined && value !== '' && Number.isFinite(n) && n > 0;
+};
+
+// Shared so the two gates cannot drift apart in wording or in rule (#984).
+const FMV_REQUIRED_ERROR =
+  'Valuation has no stored fair market value. A 409A cannot be signed off or '
+  + 'released without a per-share fair market value recorded on the record.';
+
 // ─── Queue ────────────────────────────────────────────────────────────────────
 
 exports.getQueue = async (req, res) => {
@@ -266,6 +299,17 @@ exports.approveAndSign = async (req, res) => {
     if (!val) val = await Valuation409A.findOne({ row_id: valuationId });
     if (!assertCompanyOwnership(req, res, val)) return;
 
+    // Issue #1108: refuse to sign before building the signature record. The
+    // statement below attests that the valuation "meets professional standards
+    // for IRC Section 409A compliance" and stamps `fairMarketValue` into the
+    // record — with the field absent that stored `undefined`, i.e. an
+    // accountant's signed attestation to a number that does not exist. This is
+    // the earlier of the two gates, so a record cannot reach
+    // `accountant_approved` without an FMV in the first place.
+    if (!hasUsableFairMarketValue(val.fairMarketValue)) {
+      return res.status(400).json({ success: false, error: FMV_REQUIRED_ERROR });
+    }
+
     const fk = val.valuationId ? { valuationId: val.valuationId } : { row_id: val.row_id };
     const now = new Date().toISOString();
 
@@ -326,6 +370,16 @@ exports.releaseToCompany = async (req, res) => {
     if (!assertCompanyOwnership(req, res, val)) return;
     if (val.status !== 'accountant_approved') {
       return res.status(400).json({ success: false, error: 'Valuation must be accountant_approved before release' });
+    }
+
+    // Issue #1108: the second gate. Not redundant with the one in
+    // approveAndSign — records already sitting at `accountant_approved` from
+    // before that check existed must not be released either, and a status can
+    // be advanced by paths other than approveAndSign. Release is the point at
+    // which the company and every downstream consumer start treating this as
+    // the authoritative FMV, so it is the last place to refuse an empty one.
+    if (!hasUsableFairMarketValue(val.fairMarketValue)) {
+      return res.status(400).json({ success: false, error: FMV_REQUIRED_ERROR });
     }
 
     const fk = val.valuationId ? { valuationId: val.valuationId } : { row_id: val.row_id };
