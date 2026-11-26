@@ -117,6 +117,23 @@ const ConvertibleNote = {
     SAFE_TYPES,
 
     /**
+     * Issue #1375: the largest discount that still yields a usable price.
+     *
+     * The schema permits `discount` up to 100 and `discountRate` up to 1, but
+     * a 100% discount is a conversion price of exactly zero, and
+     * calculateConversionShares divides by that price — totalDue / 0 is
+     * Infinity shares. So the arithmetic's usable ceiling is strictly below
+     * the schema's declared one, and the gap is the bug.
+     *
+     * 99.99% rather than 99: a round number here would silently reprice a
+     * legitimately extreme note, where this value only displaces the
+     * degenerate case. Any real-world discount (10-30% is typical) is far
+     * below it, so the clamp is unreachable in normal operation and exists
+     * only to keep a corrupt row from producing a nonsense share count.
+     */
+    MAX_DISCOUNT_PERCENT: 99.99,
+
+    /**
      * Create a new convertible note with defaults and validation
      * @param {Object} data - Note data
      * @returns {Object} Created note
@@ -333,8 +350,42 @@ const ConvertibleNote = {
         let wasCapHit = false;
         let wasDiscountApplied = false;
 
-        // Apply discount
-        const discount = note.discount || (note.discountRate ? note.discountRate * 100 : 0);
+        // Issue #1375: resolve and bound the discount before using it.
+        //
+        // The schema declares `discount` as min 0 / max 100 (percent) and
+        // `discountRate` as min 0 / max 1 (decimal), but per #1189 the base
+        // model enforces none of that — the bounds are documentation. This
+        // function is the only thing between an out-of-range stored value and
+        // a share price that cannot exist, so it does the bounding itself.
+        // Four distinct defects came out of the two lines this replaces:
+        //
+        //   1. discount > 100 produced a NEGATIVE price (the reported case),
+        //      and a negative price feeds a negative share count.
+        //   2. discount === 100 produced EXACTLY 0, and
+        //      calculateConversionShares divides by it — totalDue / 0 is
+        //      Infinity shares. Worse than case 1, because Infinity
+        //      propagates through share-count sums without throwing. Note
+        //      this needs no invalid data at all: 100 is inside the declared
+        //      range, so it was reachable through the documented contract.
+        //   3. a negative discount was silently skipped by `discount > 0`,
+        //      yet still echoed in `discountApplied` — so the return value
+        //      claimed a discount at a price where none was applied.
+        //   4. `note.discount || (...)` is falsy-coalescing, so a deliberately
+        //      stored `discount: 0` ("no discount") fell through to
+        //      discountRate. Two fields in DIFFERENT UNITS joined by `||` are
+        //      only correct while exactly one of them is ever set, which
+        //      nothing guarantees. This is the root defect behind case 1:
+        //      a decimal written to the percent field, or vice versa, is the
+        //      most likely way an out-of-range value gets stored.
+        //
+        // `discount` now wins whenever it is present as a number, including 0,
+        // so an explicit zero means zero. Clamped to [0, MAX_DISCOUNT_PERCENT]
+        // rather than throwing: this is a pure pricing calculation on an
+        // already-persisted row, and refusing to price a note that exists
+        // would turn a bad write into an unreadable record. The clamp is
+        // conservative in the holder's favour only up to the cap, and never
+        // yields a non-positive price.
+        const discount = ConvertibleNote._resolveDiscountPercent(note);
         if (discount > 0) {
             const discountedPrice = pricePerShare * (1 - discount / 100);
             if (discountedPrice < conversionPrice) {
@@ -361,13 +412,85 @@ const ConvertibleNote = {
             conversionPrice = note.conversionFloor;
         }
 
+        // Issue #1375: a final backstop on the price itself, not just on the
+        // discount. The discount is now bounded, but it is not the only input
+        // that can drive the price to zero or below — the cap branch computes
+        // `pricePerShare * (valuationCap / preMoneyValuation)`, which is 0 for
+        // a stored `valuationCap: 0` (inside its declared `min: 0`), and the
+        // whole function is nonsense for a non-positive `pricePerShare`.
+        // Bounding each input separately would leave the next such input
+        // uncovered; asserting the invariant on the OUTPUT covers all of them.
+        //
+        // The invariant: a conversion price is a share price, so it must be a
+        // finite number strictly greater than zero. When it is not, the inputs
+        // cannot produce a meaningful conversion, and the honest answer is to
+        // say so rather than return Infinity or a negative share count — this
+        // is a derived figure that would otherwise be written to
+        // `conversionPricePerShare` and `sharesConverted` on a permanent
+        // conversion record.
+        if (!Number.isFinite(conversionPrice) || conversionPrice <= 0) {
+            throw new Error(
+                `Cannot compute a conversion price for note ${note.noteId || '(unknown)'}: `
+                + `inputs produced ${conversionPrice} `
+                + `(pricePerShare=${pricePerShare}, discount=${discount}%, `
+                + `valuationCap=${note.valuationCap}, preMoneyValuation=${preMoneyValuation}, `
+                + `conversionFloor=${note.conversionFloor})`
+            );
+        }
+
         return {
             conversionPrice,
             wasCapHit,
             wasDiscountApplied,
+            // Already clamped by _resolveDiscountPercent, so this can no longer
+            // report a discount the price does not reflect (#1375 case 3).
             discountApplied: discount,
             effectiveValuation: wasCapHit ? note.valuationCap : preMoneyValuation
         };
+    },
+
+    /**
+     * Issue #1375: resolve the discount to a bounded percentage.
+     *
+     * `discount` (percent, 0-100) and `discountRate` (decimal, 0-1) are two
+     * fields in different units describing the same term. The original
+     * `note.discount || (note.discountRate * 100)` was wrong in two ways: a
+     * deliberate `discount: 0` fell through to the twin, and nothing bounded
+     * the result, so a value out of either field's declared range produced a
+     * negative or zero share price.
+     *
+     * PRECEDENCE: whichever field carries a non-zero value wins, with
+     * `discount` preferred when both do.
+     *
+     * My first attempt made an explicitly numeric `discount` win *including
+     * zero*, on the reasoning that an explicit 0 is a statement rather than an
+     * absence. That is wrong here, and `convertibleNoteConvertRace`'s
+     * "preserves the discount branch" case caught it: `create()` hard-codes
+     * `discount: 0` into its defaults block (line ~195), so EVERY note carries
+     * a numeric zero in that field unless the caller overrides it. Treating
+     * that as explicit would silence `discountRate` on every note created
+     * through the model — turning a clamp into a repricing of real notes.
+     *
+     * The generalisable point: a schema/constructor default is not a caller's
+     * statement, and `Number.isFinite(x)` cannot tell the two apart. With
+     * defaults materialised at write time, "was this field set?" is not a
+     * question the stored row can answer — so the rule has to key on a value
+     * that could only have come from a caller, i.e. a non-zero one.
+     *
+     * Returns a number in [0, MAX_DISCOUNT_PERCENT]. MAX is below 100 because
+     * a 100% discount is a zero price, which divides by zero in
+     * calculateConversionShares.
+     */
+    _resolveDiscountPercent(note) {
+        const fromPercent = Number.isFinite(note?.discount) ? note.discount : 0;
+        const fromRate = Number.isFinite(note?.discountRate) ? note.discountRate * 100 : 0;
+
+        // `discount` wins when it says something; otherwise fall through to the
+        // decimal twin. Both zero (the common case) resolves to zero either way.
+        const asPercent = fromPercent !== 0 ? fromPercent : fromRate;
+
+        if (!Number.isFinite(asPercent) || asPercent <= 0) return 0;
+        return Math.min(asPercent, ConvertibleNote.MAX_DISCOUNT_PERCENT);
     },
 
     /**

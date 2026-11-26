@@ -341,25 +341,31 @@ describe('Issue #1263 — ConvertibleNote.convert concurrency', () => {
   });
 
   /**
-   * Characterisation test, NOT an endorsement — filed as a note on #1263.
+   * Was a characterisation test pinning a NEGATIVE conversion price for an
+   * out-of-range `discountRate`. UPDATED by #1375 exactly as its own closing
+   * instruction asked — "If a future change makes this throw or clamp
+   * instead, this test should be UPDATED to assert that better behaviour, not
+   * deleted."
    *
-   * `calculateConversionPrice` does
-   *     const discount = note.discount || (note.discountRate ? note.discountRate * 100 : 0);
-   * so `discountRate` must be the decimal form the schema documents
-   * (0.20 = 20%, `max: 1`). But schema `min`/`max` in this codebase are
-   * documentation only — nothing in ZeroDBModel enforces them — so a caller
-   * writing the percentage form (20, the natural mistake, and the same spelling
-   * `discount` uses) gets a 2000% discount and a NEGATIVE conversion price,
-   * which then yields negative `sharesConverted`: shares removed from the cap
-   * table by a conversion.
+   * The original note was right on every count: schema `min`/`max` are
+   * documentation only (#1189), so a caller writing the percentage form (20 —
+   * the natural mistake, and the spelling `discount` uses) produced a 2000%
+   * discount, a negative price, and negative `sharesConverted`: shares removed
+   * from the cap table by a conversion.
    *
-   * Pinned here rather than fixed because it is a separate defect from this
-   * issue's race, in dead code, and choosing between "clamp", "reject" and
-   * "infer the unit from magnitude" is a product decision about existing data
-   * — exactly the kind of guess that should not ride along in a concurrency
-   * fix. If someone wires this model up, this test is the breadcrumb.
+   * `calculateConversionPrice` now bounds the discount to
+   * MAX_DISCOUNT_PERCENT and asserts a finite, strictly-positive price before
+   * returning, so none of those outputs is reachable.
+   *
+   * It deliberately does NOT "infer the unit from magnitude" — the option this
+   * note correctly flagged as a product decision about existing data.
+   * Clamping makes the output safe without guessing that `20` meant `0.20`: a
+   * clamped note converts at a steep but valid price, which is visibly wrong
+   * and correctable, whereas a silently reinterpreted one looks right and is
+   * unauditable. The unit-confusion question stays open; only the nonsense
+   * output is closed.
    */
-  it('DOCUMENTS a separate defect: an out-of-range discountRate gives a negative price', async () => {
+  it('an out-of-range discountRate is clamped, not turned into a negative price (#1375)', async () => {
     const note = await ConvertibleNote.create(baseNote({
       valuationCap: null,
       discountRate: 20 // percentage form, which this field does NOT take
@@ -373,9 +379,17 @@ describe('Issue #1263 — ConvertibleNote.convert concurrency', () => {
     });
 
     const stored = store.raw((r) => r.noteId === note.noteId);
-    // Current behaviour. If a future change makes this throw or clamp instead,
-    // this test should be UPDATED to assert that better behaviour, not deleted.
-    expect(stored.conversionPricePerShare).toBeLessThan(0);
-    expect(stored.sharesConverted).toBeLessThan(0);
+
+    // The invariant that matters: a share price is finite and positive, and a
+    // conversion ADDS shares to the cap table rather than removing them.
+    expect(stored.conversionPricePerShare).toBeGreaterThan(0);
+    expect(Number.isFinite(stored.conversionPricePerShare)).toBe(true);
+    expect(stored.sharesConverted).toBeGreaterThan(0);
+    expect(Number.isFinite(stored.sharesConverted)).toBe(true);
+
+    // Clamped to the ceiling rather than reinterpreted as 20%: at a correctly
+    // inferred 20% the price would be 8.0, so asserting it is far below that
+    // proves the magnitude was NOT silently inferred.
+    expect(stored.conversionPricePerShare).toBeLessThan(1.0);
   });
 });
