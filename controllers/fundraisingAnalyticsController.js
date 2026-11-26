@@ -6,44 +6,16 @@
  */
 
 const fundraisingAnalyticsService = require('../services/fundraisingAnalyticsService');
+// Issue #1148: the shared path-param ownership check.
+const { assertCompanyParam } = require('../middleware/companyScope');
 
 const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
 
-/**
- * Confirm the caller may act for the company named in the path (#1016).
- *
- * Context so this is not mistaken for the only protection: these routes sit
- * behind a global `app.use('/api/v1', verifyCompanyAccess())` (app.js:719)
- * which reads `req.params.companyId` and 403s on mismatch, and `/fundraising`
- * is not on its skip-list — so cross-tenant access was already blocked. The
- * issue's "missing authentication entirely" reading does not hold; an
- * unauthenticated probe of all seven endpoints returns 401 from that gate.
- *
- * This check is defence in depth, for two reasons that are not theoretical:
- * the global protection is one `app.use` or skip-list entry away from
- * vanishing with nothing here to catch it, and this router is mounted at TWO
- * prefixes (`/api/v1/fundraising` and `/api/v1/fundraising-analytics` via
- * app.js:992), so any future mount or skip-list change has to be reasoned
- * about twice.
- *
- * `admin` is deliberately NOT platform-wide here, per #1007/#1008.
- *
- * @returns {boolean} true if allowed; false once a 403 was sent
- */
-const assertCompanyParam = (req, res, companyId) => {
-  if (PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase())) return true;
-
-  const callerCompanyId = req.user?.companyId;
-  if (!callerCompanyId) {
-    res.status(403).json({ error: 'Access denied: no company scope' });
-    return false;
-  }
-  if (companyId !== callerCompanyId) {
-    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
-    return false;
-  }
-  return true;
-};
+// Issue #1148: the local assertCompanyParam that stood here is now imported
+// from middleware/companyScope. It was one of NINE byte-equivalent copies
+// across 53 call sites, so a correction to the role set or the
+// case-normalisation had to be made nine times by hand — the drift shape
+// #1007/#1008 eliminated for ADMIN_ROLES, recurring one layer up.
 
 /**
  * Get aggregated fundraising overview

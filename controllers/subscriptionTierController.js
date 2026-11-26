@@ -16,47 +16,18 @@ const DEFAULT_TIER_NAMES = ['free', 'starter', 'professional', 'enterprise'];
 // that identical literal, so narrowing the platform tier centrally would NOT
 // have reached any of them — the #984 drift pattern, on the role set. Now
 // imported, so there is exactly one definition: super_admin only.
-const { PLATFORM_ROLES } = require('../middleware/companyScope');
+const { PLATFORM_ROLES,
+  assertCompanyParam,
+} = require('../middleware/companyScope');
 const ADMIN_ROLES = PLATFORM_ROLES;
 
-/**
- * Confirm the caller may ask about the company named in the path (issue #927).
- *
- * The four /company/:companyId/* routes are gated by a hasRole list that
- * includes 'investor', 'employee' and 'client' — the lowest-privilege
- * authenticated roles on the platform — and nothing compared the path's
- * companyId against the caller's own. So any authenticated user could read
- * another company's subscription tier, feature entitlements, usage against
- * limits, and available upgrade paths by substituting the id.
- *
- * That is commercially sensitive rather than merely private: usage-against-limit
- * tells you how close a competitor is to outgrowing their plan, and the upgrade
- * options response enumerates what they are not paying for.
- *
- * Admin tiers keep cross-company access, consistent with the shared helpers.
- *
- * @param {Object} req - Express request
- * @param {Object} res - Express response
- * @param {string} companyId - The company named by the path
- * @returns {boolean} true if allowed; false once a 403 was sent
- */
-const assertCompanyParam = (req, res, companyId) => {
-  if (ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase())) return true;
-
-  const callerCompanyId = req.user?.companyId;
-  if (!callerCompanyId) {
-    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
-    return false;
-  }
-  if (companyId !== callerCompanyId) {
-    res.status(403).json({
-      success: false,
-      error: 'Access denied: resource belongs to another company'
-    });
-    return false;
-  }
-  return true;
-};
+// Issue #1148: the local assertCompanyParam that stood here is now imported
+// from middleware/companyScope. It was one of NINE byte-equivalent copies
+// across 53 call sites, so a correction to the role set or the
+// case-normalisation had to be made nine times by hand — the drift shape
+// #1007/#1008 eliminated for ADMIN_ROLES, recurring one layer up.
+// This file's copy answered {success:false, error}; the shared helper keeps
+// that via its `success` option rather than flattening the envelope.
 
 /**
  * Get all subscription tiers
@@ -198,7 +169,7 @@ exports.checkFeatureAccess = async (req, res) => {
     }
 
     // Issue #927: the path's companyId was passed straight to the service.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const access = await featureGatingService.canAccessFeature(companyId, featureName);
 
@@ -232,7 +203,7 @@ exports.checkUsageLimit = async (req, res) => {
     }
 
     // Issue #927: see checkFeatureAccess above.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const result = await featureGatingService.checkLimit(companyId, limitName, currentUsage);
 
@@ -266,7 +237,7 @@ exports.getUpgradeOptions = async (req, res) => {
 
     // Issue #927: the upgrade-options response enumerates what a company is
     // NOT paying for, so this was commercially sensitive as well as private.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const upgrades = await featureGatingService.getUpgradeOptions(companyId);
 
@@ -315,7 +286,7 @@ exports.getCompanyLimits = async (req, res) => {
 
     // Issue #927: usage-against-limit tells you how close a company is to
     // outgrowing its plan, which is commercially sensitive about a competitor.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const limits = await featureGatingService.getUsageLimits(companyId);
 

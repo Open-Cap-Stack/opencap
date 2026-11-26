@@ -198,6 +198,73 @@ const isCompanyScopeSatisfied = (resource, user) => {
 };
 
 /**
+ * Issue #1148: the ONE path-param company-ownership check.
+ *
+ * WHY THIS EXISTS. The global `verifyCompanyAccess` middleware cannot see path
+ * params (#1050/#1051) — an `app.use(path, mw)` callback runs before Express
+ * has matched the specific route, so `req.params` is empty there. A
+ * `:companyId` route is therefore protected only by what its own controller
+ * does, and the pattern adopted across #1011/#1016/#1017/#1019 was for each
+ * controller to add its own local `assertCompanyParam`.
+ *
+ * That left NINE independently-maintained copies across 53 call sites:
+ * financialAnalytics, riskAssessment, fundraisingAnalytics,
+ * advancedAnalytics, termination, dilution, exercise, investorRights and
+ * subscriptionTier. Exactly the drift shape #1007/#1008 spent PR #1076
+ * eliminating for ADMIN_ROLES — a correction to the role set or the
+ * case-normalisation would have had to be applied nine times by hand.
+ *
+ * A NEAR-MISS WORTH RECORDING, because the names actively mislead. Five copies
+ * gated on `ADMIN_ROLES` and four on `PLATFORM_ROLES`, which reads like two
+ * different authorization policies — and merging them would then have widened
+ * access at five sites, letting a company-scoped `admin` cross tenants, which
+ * is the #1007 bug itself. It does not, because `ADMIN_ROLES = PLATFORM_ROLES`
+ * is literally the same object (aliased above with "Same object, so there is
+ * exactly one definition"). So this merge is behaviour-preserving — but only
+ * because #1007 had already collapsed the two sets.
+ *
+ * THE ENVELOPE IS PRESERVED PER CALLER, not flattened. Seven copies answered
+ * `{error}` and two `{success: false, error}`. A client switching on
+ * `body.success` would start reading `undefined` if that were "tidied", so the
+ * shape is a parameter rather than a house style imposed here.
+ *
+ * Status and message text were byte-identical across all nine, and every copy
+ * answered 403 — so unlike #1075's document templates there is no deliberate
+ * 404-to-avoid-probing behaviour to accommodate.
+ *
+ * @param {Object} req - express request, for req.user
+ * @param {Object} res - express response, written to on refusal
+ * @param {string} companyId - the :companyId path param being acted on
+ * @param {Object} [options]
+ * @param {boolean} [options.success=false] - wrap the body as
+ *   `{ success: false, error }` instead of a bare `{ error }`
+ * @returns {boolean} true when allowed; false when the response has been sent
+ */
+const assertCompanyParam = (req, res, companyId, options = {}) => {
+  // Platform roles cross companies. isPlatformRole normalises casing, which a
+  // role read from a DB user record does not guarantee (#1007).
+  if (isPlatformRole(req.user?.role)) return true;
+
+  const deny = (message) => {
+    res.status(403).json(
+      options.success ? { success: false, error: message } : { error: message }
+    );
+    return false;
+  };
+
+  const callerCompanyId = req.user?.companyId;
+  // A caller with no company scope is refused outright rather than treated as
+  // a wildcard — the contract #950/#916 established and #996 found inverted.
+  if (!callerCompanyId) return deny('Access denied: no company scope');
+
+  if (companyId !== callerCompanyId) {
+    return deny('Access denied: resource belongs to another company');
+  }
+
+  return true;
+};
+
+/**
  * Validates that a fetched resource belongs to the requesting user's company.
  * Returns false and sends 403/404 if it does not.
  *
@@ -567,6 +634,7 @@ module.exports = {
   // code had to copy the comparison — and then missed the #970 fix.
   resourceCompanyId,
   isCompanyScopeSatisfied,
+  assertCompanyParam,
   // Issue #1161/#1162/#1168/#1170/#1174: the write-side counterpart to the
   // ownership checks above. Exported from here so there is one definition,
   // covering every alias resourceCompanyId reads.

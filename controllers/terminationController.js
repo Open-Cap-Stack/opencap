@@ -10,6 +10,7 @@ const databaseAdapter = require('../services/databaseAdapter');
 const terminationService = require('../services/terminationService');
 const { assertCompanyOwnership, resolveTargetCompanyId,
   PLATFORM_ROLES,
+  assertCompanyParam,
 } = require('../middleware/companyScope');
 
 // Issue #1007/#1008: this file used to define its own
@@ -18,31 +19,15 @@ const { assertCompanyOwnership, resolveTargetCompanyId,
 // have reached any of them — the #984 drift pattern, on the role set. Now
 // imported, so there is exactly one definition: super_admin only.
 const ADMIN_ROLES = PLATFORM_ROLES;
-const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+// Issue #1148: the local isAdminCaller is gone with the local
+// assertCompanyParam that was its only caller. Use isPlatformRole from
+// middleware/companyScope if a platform check is needed here again.
 
-/**
- * Confirm the caller may act for a companyId taken from the request (issue
- * #940). Every route in routes/v1/terminationRoutes.js is gated by
- * hasRole(['super_admin','admin','founder','manager']), which only proves the
- * caller holds one of those roles at SOME company — the list endpoints then
- * read `companyId` straight out of the query string.
- *
- * @returns {boolean} true if allowed; false once a 403 was sent
- */
-const assertCompanyParam = (req, res, companyId) => {
-  if (isAdminCaller(req)) return true;
-
-  const callerCompanyId = req.user?.companyId;
-  if (!callerCompanyId) {
-    res.status(403).json({ error: 'Access denied: no company scope' });
-    return false;
-  }
-  if (companyId !== callerCompanyId) {
-    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
-    return false;
-  }
-  return true;
-};
+// Issue #1148: the local assertCompanyParam that stood here is now imported
+// from middleware/companyScope. It was one of NINE byte-equivalent copies
+// across 53 call sites, so a correction to the role set or the
+// case-normalisation had to be made nine times by hand — the drift shape
+// #1007/#1008 eliminated for ADMIN_ROLES, recurring one layer up.
 
 /**
  * Resolve the termination named by :id and confirm the caller's company owns

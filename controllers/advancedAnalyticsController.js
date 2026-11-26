@@ -8,50 +8,19 @@
 const advancedAnalyticsService = require('../services/advancedAnalyticsService');
 
 
-const { assertCompanyOwnership } = require('../middleware/companyScope');
+const { assertCompanyOwnership,
+  assertCompanyParam,
+} = require('../middleware/companyScope');
 
 const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
 const isPlatformCaller = (req) =>
   PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase());
 
-/**
- * Confirm the caller may act for a company named in the request (#1019).
- *
- * IMPORTANT CONTEXT, so this is not mistaken for the only protection: these
- * routes already sit behind a global `app.use('/api/v1', verifyCompanyAccess())`
- * (app.js:719) which reads `req.params.companyId` and 403s on mismatch. For
- * the thirteen handlers taking a singular `companyId`, that gate is what
- * actually blocks cross-tenant access today, and this check is defence in
- * depth — the global protection is one `app.use` or skip-list entry away from
- * vanishing, with nothing in the controller to catch it.
- *
- * batchGetMetrics is the exception and the real bug: it takes `companyIds`
- * (PLURAL), and extractRequestCompanyId (middleware/companyAuth.js:16) reads
- * only the singular key. So the global gate resolves null, takes its
- * "no company in request" branch, and allows the call — a genuine live
- * cross-tenant read reachable by `manager`. Same field-name asymmetry as
- * #1001: a shared resolver is only as good as the key names it knows.
- *
- * `admin` is deliberately NOT treated as platform-wide here. #1007/#1008
- * decided admin is company-scoped (rbacMiddleware reserves
- * platform:manage_tenants to super_admin alone).
- *
- * @returns {boolean} true if allowed; false once a 403 was sent
- */
-const assertCompanyParam = (req, res, companyId) => {
-  if (isPlatformCaller(req)) return true;
-
-  const callerCompanyId = req.user?.companyId;
-  if (!callerCompanyId) {
-    res.status(403).json({ error: 'Access denied: no company scope' });
-    return false;
-  }
-  if (companyId !== callerCompanyId) {
-    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
-    return false;
-  }
-  return true;
-};
+// Issue #1148: the local assertCompanyParam that stood here is now imported
+// from middleware/companyScope. It was one of NINE byte-equivalent copies
+// across 53 call sites, so a correction to the role set or the
+// case-normalisation had to be made nine times by hand — the drift shape
+// #1007/#1008 eliminated for ADMIN_ROLES, recurring one layer up.
 /**
  * Get cap table summary
  * GET /api/v1/analytics/cap-table/:companyId

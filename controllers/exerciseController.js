@@ -8,6 +8,7 @@ const ExerciseService = require('../services/exerciseService');
 const TaxWithholdingService = require('../services/taxWithholdingService');
 const { assertCompanyOwnership, resolveTargetCompanyId,
   PLATFORM_ROLES,
+  assertCompanyParam,
 } = require('../middleware/companyScope');
 
 // Issue #1007/#1008: this file used to define its own
@@ -18,28 +19,11 @@ const { assertCompanyOwnership, resolveTargetCompanyId,
 const ADMIN_ROLES = PLATFORM_ROLES;
 const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
 
-/**
- * Confirm the caller may act for a companyId taken from the request (#909).
- * Every route in routes/v1/exerciseRoutes.js is gated by
- * hasRole(['super_admin','admin','founder','manager']), which only proves the
- * caller holds one of those roles at SOME company.
- *
- * @returns {boolean} true if allowed; false once a 403 was sent
- */
-const assertCompanyParam = (req, res, companyId) => {
-  if (isAdminCaller(req)) return true;
-
-  const callerCompanyId = req.user?.companyId;
-  if (!callerCompanyId) {
-    res.status(403).json({ error: 'Access denied: no company scope' });
-    return false;
-  }
-  if (companyId !== callerCompanyId) {
-    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
-    return false;
-  }
-  return true;
-};
+// Issue #1148: the local assertCompanyParam that stood here is now imported
+// from middleware/companyScope. It was one of NINE byte-equivalent copies
+// across 53 call sites, so a correction to the role set or the
+// case-normalisation had to be made nine times by hand — the drift shape
+// #1007/#1008 eliminated for ADMIN_ROLES, recurring one layer up.
 
 /**
  * Resolve the exercise request named by :id and confirm the caller's company

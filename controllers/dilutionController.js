@@ -13,6 +13,7 @@ const OptionPoolCalculatorService = require('../services/optionPoolCalculatorSer
 const { parsePagination } = require('../middleware/pagination');
 const { assertCompanyOwnership, resolveTargetCompanyId,
   PLATFORM_ROLES,
+  assertCompanyParam,
 } = require('../middleware/companyScope');
 
 // Roles with legitimate platform-wide access. Matches the set the shared
@@ -24,46 +25,17 @@ const { assertCompanyOwnership, resolveTargetCompanyId,
 // imported, so there is exactly one definition: super_admin only.
 const ADMIN_ROLES = PLATFORM_ROLES;
 
-const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+// Issue #1148: the local isAdminCaller is gone with the local
+// assertCompanyParam that was its only caller. Use isPlatformRole from
+// middleware/companyScope if a platform check is needed here again.
 
-/**
- * Confirm the caller may act on behalf of a companyId taken from the request
- * (a `:companyId` path param, or a `companyId` in the body) — issue #945.
- *
- * Every route in routes/v1/dilutionRoutes.js is gated by
- * hasRole(['super_admin','admin','founder','manager']), which only proves the
- * caller holds one of those roles at SOME company. Six endpoints then read a
- * company straight out of the URL and four more read one out of the body, with
- * nothing comparing either to req.user.companyId — so a manager at Company A
- * could request Company B's dilution history, option-pool summary, SAFE
- * summary, scenario list, or complete fully-diluted cap table by substituting
- * the id.
- *
- * Admin and super_admin keep cross-company access, consistent with
- * assertCompanyOwnership() elsewhere.
- *
- * @param {Object} req - Express request
- * @param {Object} res - Express response
- * @param {string} companyId - The company named by the request
- * @returns {boolean} true if allowed; false once a 403 was sent
- */
-const assertCompanyParam = (req, res, companyId) => {
-  if (isAdminCaller(req)) return true;
-
-  const callerCompanyId = req.user?.companyId;
-  if (!callerCompanyId) {
-    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
-    return false;
-  }
-  if (companyId !== callerCompanyId) {
-    res.status(403).json({
-      success: false,
-      error: 'Access denied: resource belongs to another company'
-    });
-    return false;
-  }
-  return true;
-};
+// Issue #1148: the local assertCompanyParam that stood here is now imported
+// from middleware/companyScope. It was one of NINE byte-equivalent copies
+// across 53 call sites, so a correction to the role set or the
+// case-normalisation had to be made nine times by hand — the drift shape
+// #1007/#1008 eliminated for ADMIN_ROLES, recurring one layer up.
+// This file's copy answered {success:false, error}; the shared helper keeps
+// that via its `success` option rather than flattening the envelope.
 
 /**
  * Resolve a dilution scenario by its scenarioId and confirm the caller's
@@ -115,7 +87,7 @@ exports.calculate = async (req, res) => {
 
     // Issue #945: companyId arrived from the body unchecked, so a manager could
     // run (and persist) a calculation against another company's figures.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     // Validate positive numbers to prevent division by zero and invalid calculations
     if (existingShares <= 0) {
@@ -177,7 +149,7 @@ exports.calculateSAFE = async (req, res) => {
     }
 
     // Issue #945: see calculate() above.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     if (!valuationCap && !discountRate) {
       return res.status(400).json({
@@ -255,7 +227,7 @@ exports.calculateOptionPool = async (req, res) => {
     }
 
     // Issue #945: see calculate() above.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     // Validate positive numbers to prevent division by zero and invalid calculations
     if (currentTotalShares <= 0) {
@@ -313,7 +285,7 @@ exports.calculateMultiRound = async (req, res) => {
     }
 
     // Issue #945: see calculate() above.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     let currentShares = rounds[0].existingShares || 0;
     const results = [];
@@ -440,7 +412,7 @@ exports.getHistory = async (req, res) => {
     }
 
     // Issue #945: the :companyId path param was trusted outright.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const history = await DilutionCalculatorService.getCompanyDilutionHistory(companyId);
 
@@ -525,7 +497,7 @@ exports.getScenarios = async (req, res) => {
     const { limit, skip } = parsePagination(req.query);
 
     // Issue #945: unchecked :companyId path param.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const query = { companyId };
     if (type) {
@@ -702,7 +674,7 @@ exports.getFullyDiluted = async (req, res) => {
 
     // Issue #945: this returns a company's COMPLETE fully-diluted cap table
     // from a path param that was never checked against the caller's company.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const results = await DilutionCalculatorService.calculateFullyDiluted({
       companyId,
@@ -732,7 +704,7 @@ exports.getOptionPoolSummary = async (req, res) => {
     const { companyId } = req.params;
 
     // Issue #945: unchecked :companyId path param.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const summary = await OptionPoolCalculatorService.getCompanyOptionPoolSummary(companyId);
 
@@ -757,7 +729,7 @@ exports.getSAFESummary = async (req, res) => {
     const { companyId } = req.params;
 
     // Issue #945: unchecked :companyId path param.
-    if (!assertCompanyParam(req, res, companyId)) return;
+    if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
     const summary = await SAFEDilutionService.getCompanySAFEDilution(companyId);
 
