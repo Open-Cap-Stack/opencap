@@ -111,6 +111,43 @@ async function resolveSafe(id) {
 }
 
 /**
+ * Issue #1550: the business id a WRITE must be keyed on, taken from the record
+ * `resolveSafe` actually found rather than from the URL.
+ *
+ * THE BUG. `resolveSafe` reaches a SAFE by `safeId` OR by `row_id` (above).
+ * Six handlers then handed the raw URL param to the write — `updateSAFE`
+ * (`updateOne({ safeId }, …)`), `sendSAFE`/`markFunded`/`cancelSAFE`
+ * (`transitionTo(safeId, …)`), and both signature handlers
+ * (`addInvestorSignature`/`addCompanySignature(safeId, …)`). So on the row_id
+ * path the write was keyed on a row_id, and the read and the write disagreed
+ * about what identifies the record.
+ *
+ * `models/SAFE.js`'s `transitionTo`, `addInvestorSignature` and
+ * `addCompanySignature` each do their OWN `findOne({ safeId })` and
+ * `throw new Error('SAFE not found')` on a miss, and all six handlers map a
+ * throw to 400. That is why this presented as a 400 "SAFE not found" on a SAFE
+ * that demonstrably existed, one layer below the guard everyone was reading:
+ * ownership passed, `canTransitionTo` passed (both read the correctly-resolved
+ * record), then the write re-looked-up by the wrong key and threw. #905's QA
+ * pass was right that `canTransitionTo('draft','cancelled')` returns true and
+ * so could not explain the 400 — and #953's 400 was unreproducible for three
+ * agents because it fires only when the SAFE is ADDRESSED by row_id, a
+ * data-shape repro rather than a request-shape one.
+ *
+ * `updateStatus` was the only handler already doing this (its inline
+ * `safe.safeId || safeId`). Extracted to one definition rather than copied into
+ * six more call sites: this file carries three separate notes (#984/#1148/#1161)
+ * about duplicated logic where a correction to one copy never reached the
+ * others, and six copies of an id-derivation rule is exactly that shape.
+ *
+ * Lookup-key change only, never an access change: every caller is already past
+ * `assertCompanyOwnership` on the resolved record before this is used.
+ */
+function writeKeyFor(safe, fallbackId) {
+  return safe?.safeId || fallbackId;
+}
+
+/**
  * Normalize safeType to use hyphen-format regardless of how it was stored in DB.
  * Handles legacy underscore variants (e.g. "post_money" -> "post-money").
  */
@@ -382,7 +419,35 @@ exports.updateSAFE = async (req, res) => {
 
     updates.updatedBy = req.user?._id || req.user?.userId;
 
-    await SAFE.updateOne({ safeId }, { $set: updates });
+    const result = await SAFE.updateOne(
+      { safeId: writeKeyFor(safe, safeId) },
+      { $set: updates }
+    );
+
+    // Issue #1550: the result was discarded, so an update that matched no row
+    // still answered 200 — with the re-read, UNCHANGED record as `data`. That
+    // made this the worst of the six handlers: the other five at least failed
+    // loudly (a misleading 400), whereas this one showed the user a save that
+    // silently did not happen and handed back stale values as confirmation.
+    //
+    // Same false-200 shape as #1452 (findByIdAndUpdate) and #905 (the delete
+    // path): a false 404 makes a caller retry, a false 200 tells them the write
+    // landed and they stop looking.
+    //
+    // Only treated as a miss when the store actually reports one. A model or
+    // test double that returns nothing meaningful must not be read as failure —
+    // inferring "no match" from an absent count would turn every such caller
+    // into a spurious 404, which is the #1142 false-404 trap in reverse.
+    const reportedNoMatch = result
+      && (result.matchedCount === 0 || result.modifiedCount === 0)
+      && result.upsertedCount !== 1;
+    if (reportedNoMatch) {
+      return res.status(404).json({
+        success: false,
+        error: 'SAFE not found'
+      });
+    }
+
     const updatedSafe = await resolveSafe(safeId);
 
     res.json({
@@ -419,7 +484,7 @@ exports.updateStatus = async (req, res) => {
     }
     if (!assertCompanyOwnership(req, res, safe)) return;
 
-    const currentSafeId = safe.safeId || safeId;
+    const currentSafeId = writeKeyFor(safe, safeId);
 
     // Valid transitions map — mirrors the one in models/SAFE.js
     const validTransitions = {
@@ -515,7 +580,7 @@ exports.sendSAFE = async (req, res) => {
     await SignatureRequest.send(signatureRequest._id, req.user._id);
 
     // Update SAFE status
-    const updatedSafe = await SAFE.transitionTo(safeId, 'sent', req.user._id, 'Sent for signatures');
+    const updatedSafe = await SAFE.transitionTo(writeKeyFor(safe, safeId), 'sent', req.user._id, 'Sent for signatures');
 
     res.json({
       success: true,
@@ -547,7 +612,7 @@ exports.recordInvestorSignature = async (req, res) => {
     }
     if (!assertCompanyOwnership(req, res, safe)) return;
 
-    const updatedSafe = await SAFE.addInvestorSignature(safeId, {
+    const updatedSafe = await SAFE.addInvestorSignature(writeKeyFor(safe, safeId), {
       signerName,
       signerEmail,
       signerTitle,
@@ -583,7 +648,7 @@ exports.recordCompanySignature = async (req, res) => {
     }
     if (!assertCompanyOwnership(req, res, safe)) return;
 
-    const updatedSafe = await SAFE.addCompanySignature(safeId, {
+    const updatedSafe = await SAFE.addCompanySignature(writeKeyFor(safe, safeId), {
       signerId: req.user._id,
       signerName: signerName || req.user.displayName,
       signerEmail: signerEmail || req.user.email,
@@ -627,7 +692,7 @@ exports.markFunded = async (req, res) => {
       });
     }
 
-    const updatedSafe = await SAFE.transitionTo(safeId, 'funded', req.user._id, notes || 'Investment received', {
+    const updatedSafe = await SAFE.transitionTo(writeKeyFor(safe, safeId), 'funded', req.user._id, notes || 'Investment received', {
       fundedAmount: fundedAmount || safe.investmentAmount,
       fundedDate: fundedDate || new Date()
     });
@@ -730,7 +795,7 @@ exports.cancelSAFE = async (req, res) => {
       });
     }
 
-    const updatedSafe = await SAFE.transitionTo(safeId, 'cancelled', req.user._id, reason || 'Cancelled');
+    const updatedSafe = await SAFE.transitionTo(writeKeyFor(safe, safeId), 'cancelled', req.user._id, reason || 'Cancelled');
 
     res.json({
       success: true,
