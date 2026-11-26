@@ -645,8 +645,22 @@ describe('SecurityIssuance Controller', () => {
 
       // Real ZeroDB rows carry row_id, which is the key the write must use
       // (#829) — the handler resolves it before updating.
+      //
+      // Issue #1342: the row gained `companyId`. PR #1307 added
+      // assertIssuanceOwnership to addStateFiling (#1204), and this fixture's
+      // row carried no tenancy at all while mockReq.user is at COMP-001 — so
+      // the check correctly denied the write and these assertions never fired.
+      //
+      // Note `role: 'admin'` does NOT bypass it: ADMIN_ROLES is
+      // {super_admin, superadmin} only, because `admin` is company-scoped
+      // rather than platform-wide (#1007/#1008). So the row must genuinely
+      // belong to the caller's company, which is what the sibling
+      // tests/security/securityIssuanceOwnership.test.js already does.
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: issuanceId, row_data: { issuanceId: 'ISS-1', stateFilings: [] } }]
+        data: [{
+          row_id: issuanceId,
+          row_data: { issuanceId: 'ISS-1', companyId: 'COMP-001', stateFilings: [] }
+        }]
       });
 
       zerodbService.updateRows.mockResolvedValue({
@@ -728,11 +742,15 @@ describe('SecurityIssuance Controller', () => {
       };
 
       // Real ZeroDB rows carry row_id, which the write must key on (#829).
+      // Issue #1342: `companyId` added — see the note in the addStateFiling
+      // test above. PR #1307's assertIssuanceOwnership (#1204) denies a write
+      // against a row with no tenancy, and `admin` is not a platform role.
       zerodbService.queryTable.mockResolvedValue({
         data: [{
           row_id: issuanceId,
           row_data: {
             issuanceId: 'ISS-1',
+            companyId: 'COMP-001',
             stateFilings: [{ stateCode: 'CA', filingStatus: 'pending' }]
           }
         }]
