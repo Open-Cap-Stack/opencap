@@ -18,7 +18,11 @@ const {
     resolveTargetCompanyId,
     isPlatformRole,
     resourceCompanyId,
-    stripTenancyFields
+    stripTenancyFields,
+    // Issue #914: the DECISION without the 403, so the folder handlers can
+    // answer 404 for anti-enumeration while still sharing one definition of
+    // "belongs to this company" — the split #984 added this export for.
+    isCompanyScopeSatisfied
 } = require('../middleware/companyScope');
 
 const crypto = require('crypto');
@@ -1462,6 +1466,46 @@ exports.logDocumentAccess = async (req, res) => {
  */
 
 /**
+ * Issue #914: resolve a folder by its business id and decide tenancy in one
+ * step, so no folder handler can resolve a record without deciding whether the
+ * caller may have it.
+ *
+ * WHY THE CHECK LIVES IN THE CONTROLLER AND NOT THE MODEL FILTER
+ *
+ * The obvious fix is to thread `ownerCompany` into the model's query filter,
+ * the way `findRootFolders(ownerCompany)` already does. That is wrong for
+ * `findByFolderId` specifically, because the model calls it on itself for
+ * non-authorisation purposes: `getBreadcrumbs` walks `parentId` upward,
+ * `validateHierarchy` walks it upward to detect cycles, and `update` uses it to
+ * resolve a prospective new parent. Scoping the shared lookup would make a
+ * cycle check silently stop at the first row it could not see and return
+ * "valid" — turning a read fix into a data-integrity bug. So the lookup stays
+ * unscoped and every REQUEST ENTRY POINT decides tenancy, which is also where
+ * `req.user` actually lives.
+ *
+ * 404 rather than 403 on a cross-tenant hit: folder ids are uuidv4, so a
+ * distinguishable 403 would confirm which random ids are real folders
+ * somewhere on the platform. `assertCompanyOwnership` answers 403, which is
+ * right for resources whose existence is already known to the caller; here it
+ * is not. So this uses the shared DECISION (`isCompanyScopeSatisfied`) with
+ * this handler's own response shape — exactly the split #984 created the
+ * export for, rather than re-deriving the comparison locally.
+ *
+ * @param {string} folderId - the client-supplied folder id
+ * @param {Object} user - req.user
+ * @returns {Promise<Object|null>} the folder, or null when absent OR not the
+ *   caller's — the two are deliberately indistinguishable to the caller.
+ */
+const resolveOwnedFolder = async (folderId, user) => {
+    const folder = await DocumentFolder.findByFolderId(folderId);
+    if (!folder) return null;
+    // Folders carry tenancy as `ownerCompany`, which resourceCompanyId already
+    // reads (it is in COMPANY_ID_ALIASES precisely because data_rooms and
+    // folders spell it this way) — so this needs no folder-specific field name.
+    return isCompanyScopeSatisfied(folder, user) ? folder : null;
+};
+
+/**
  * Create a new folder
  */
 exports.createFolder = async (req, res) => {
@@ -1474,6 +1518,23 @@ exports.createFolder = async (req, res) => {
             ownerCompany: req.user?.companyId,
             createdBy: req.user?.userId
         };
+
+        // Issue #914: a parentId the caller does not own is a cross-tenant
+        // WRITE, not a read leak — the new folder lands inside the victim's
+        // tree, inherits its `path` prefix (DocumentFolder.generatePath walks
+        // the parent) and appears in the victim's own getFolderContents
+        // listing. `ownerCompany` above is correctly pinned from the JWT, which
+        // is what makes this easy to miss: the row is honestly labelled and
+        // still ends up in someone else's folder hierarchy.
+        if (folderData.parentId) {
+            const parent = await resolveOwnedFolder(folderData.parentId, req.user);
+            if (!parent) {
+                // Same wording the model raises for a genuinely absent parent,
+                // so a cross-tenant parent id is indistinguishable from a
+                // nonexistent one.
+                return errorResponse(res, 400, 'Parent folder not found');
+            }
+        }
 
         const folder = await DocumentFolder.create(folderData);
 
@@ -1493,7 +1554,16 @@ exports.getFolders = async (req, res) => {
 
         let folders;
         if (parentId) {
-            // Get child folders of specific parent
+            // Issue #914: `findByParentId` filters on parentId ALONE. So the
+            // ?parentId= branch bypassed the company scoping that the else
+            // branch gets from findRootFolders(companyId) — one query param
+            // turned a scoped list endpoint into an unscoped one. Resolving
+            // the parent through the ownership gate first is what restores
+            // parity between the two branches.
+            const parent = await resolveOwnedFolder(parentId, req.user);
+            if (!parent) {
+                return errorResponse(res, 404, 'Folder not found');
+            }
             folders = await DocumentFolder.findByParentId(parentId);
         } else {
             // Get root folders for company
@@ -1514,7 +1584,8 @@ exports.getFolderById = async (req, res) => {
     try {
         const { id } = req.params;
 
-        const folder = await DocumentFolder.findByFolderId(id);
+        // Issue #914: was findByFolderId with no ownership check at all.
+        const folder = await resolveOwnedFolder(id, req.user);
 
         if (!folder) {
             return errorResponse(res, 404, 'Folder not found');
@@ -1539,6 +1610,15 @@ exports.getFolderById = async (req, res) => {
 exports.updateFolderById = async (req, res) => {
     try {
         const { id } = req.params;
+
+        // Issue #914: write-side IDOR. `DocumentFolder.update` resolves via the
+        // same unscoped findByFolderId and then calls updateRows
+        // unconditionally, so this renamed and MOVED another company's folder.
+        const existing = await resolveOwnedFolder(id, req.user);
+        if (!existing) {
+            return errorResponse(res, 404, 'Folder not found');
+        }
+
         const updateData = {
             name: req.body.name,
             parentId: req.body.parentId,
@@ -1551,7 +1631,32 @@ exports.updateFolderById = async (req, res) => {
             updateData[key] === undefined && delete updateData[key]
         );
 
-        const updatedFolder = await DocumentFolder.update(id, updateData);
+        // Issue #914: reparenting is a second, independent tenancy decision.
+        // Owning the folder being moved says nothing about owning its
+        // destination, and the model only checks the new parent EXISTS. Without
+        // this, a caller who legitimately owns folder X could move X under
+        // another tenant's folder — grafting their own subtree into the
+        // victim's hierarchy, where it then shows up in the victim's contents
+        // listing. Note `null` must still be allowed through: that is "move to
+        // root", not a parent id.
+        if (updateData.parentId) {
+            const newParent = await resolveOwnedFolder(updateData.parentId, req.user);
+            if (!newParent) {
+                return errorResponse(res, 400, 'New parent folder not found');
+            }
+        }
+
+        // Issue #914/#1161: strip tenancy fields from the payload. updateData
+        // is assembled field-by-field above and so cannot currently carry
+        // `ownerCompany`, which makes this look redundant — it is here because
+        // the allowlist is one `...req.body` away from not being one, and that
+        // is the exact edit (#1021/#1102/#1140/#1145/#1161/#1162/#1168/#1170/
+        // #1174) that keeps reintroducing reassignment. Reassignment is worse
+        // than a read leak and self-legitimising: after the move, every later
+        // ownership comparison agrees the new owner is correct.
+        const safeUpdate = stripTenancyFields(updateData, req.user);
+
+        const updatedFolder = await DocumentFolder.update(id, safeUpdate);
 
         res.status(200).json(updatedFolder);
     } catch (error) {
@@ -1566,6 +1671,15 @@ exports.updateFolderById = async (req, res) => {
 exports.deleteFolderById = async (req, res) => {
     try {
         const { id } = req.params;
+
+        // Issue #914: delete-side IDOR. `DocumentFolder.delete` ran
+        // validateDelete (subfolders/documents present?) and then
+        // deleteRows({ folderId }) with no tenancy constraint — so another
+        // company's empty folder was deletable by id alone.
+        const existing = await resolveOwnedFolder(id, req.user);
+        if (!existing) {
+            return errorResponse(res, 404, 'Folder not found');
+        }
 
         await DocumentFolder.delete(id);
 
@@ -1582,6 +1696,15 @@ exports.deleteFolderById = async (req, res) => {
 exports.getFolderContents = async (req, res) => {
     try {
         const { id } = req.params;
+
+        // Issue #914: the worst read of the set. `getContents` returns the
+        // folder, its child folders AND every row in the `documents` table
+        // matching { folderId } — filenames, metadata, the lot — for any
+        // folder id, cross-tenant.
+        const folder = await resolveOwnedFolder(id, req.user);
+        if (!folder) {
+            return errorResponse(res, 404, 'Folder not found');
+        }
 
         const contents = await DocumentFolder.getContents(id);
 
