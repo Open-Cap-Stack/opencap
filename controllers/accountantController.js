@@ -10,7 +10,7 @@ const Valuation409A = require('../models/Valuation409A');
 const User = require('../models/User');
 const emailService = require('../services/emailService');
 const stripeService = require('../services/stripeService');
-const { assertCompanyOwnership } = require('../middleware/companyScope');
+const { assertCompanyOwnership, isPlatformRole } = require('../middleware/companyScope');
 
 // ─── Queue ────────────────────────────────────────────────────────────────────
 
@@ -70,6 +70,49 @@ exports.getQueueItem = async (req, res) => {
     const { queueId } = req.params;
     const item = await AccountantQueue.findOne({ queueId });
     if (!item) return res.status(404).json({ success: false, error: 'Queue item not found' });
+
+    // Issue #1089: this had no role or company narrowing at all, while its own
+    // sibling getQueue does both — it 403s any role that is not accountant or
+    // admin, and confines an accountant to their own assigned plus unassigned
+    // items. The route, however, admits `founder` to BOTH. So a founder was
+    // refused the list and granted any single item by id: the
+    // list-fixed/by-ID-missed asymmetry in its sharpest form, where two
+    // endpoints over the same data disagree about who may read it.
+    //
+    // The queue is a MARKETPLACE, which is why this is not a plain company
+    // check. Accountants legitimately review 409A valuations across tenants,
+    // and getQueue deliberately scopes them by ASSIGNMENT rather than company.
+    // Imposing company scope on an accountant here would break legitimate
+    // access — the taxDocumentController/SPV.js trap, where narrowing removed
+    // the path a role was relying on. So this mirrors the sibling's rule rather
+    // than inventing a second one:
+    //
+    //   - platform roles: everything;
+    //   - accountant: their own assigned items, plus unassigned ones they
+    //     could claim;
+    //   - anyone else, founder included: only their own company's item.
+    //
+    // 404 rather than 403 throughout, identical to the genuinely-missing case
+    // above, so queue ids cannot be enumerated across tenants.
+    const role = String(req.user?.role || '').toLowerCase();
+    const notFound = () =>
+      res.status(404).json({ success: false, error: 'Queue item not found' });
+
+    if (!isPlatformRole(req.user?.role)) {
+      if (role === 'accountant') {
+        const assignee = item.assignedAccountantId;
+        const mine = !assignee || assignee === (req.user?.userId || req.user?.id);
+        if (!mine) return notFound();
+      } else {
+        // Tenancy that cannot be established is denied, not assumed (#970),
+        // and equality is asserted rather than trusted (#875).
+        const callerCompanyId = req.user?.companyId;
+        if (!callerCompanyId || !item.companyId ||
+            String(item.companyId) !== String(callerCompanyId)) {
+          return notFound();
+        }
+      }
+    }
 
     let valuation = await Valuation409A.findOne({ valuationId: item.valuationId });
     if (!valuation) valuation = await Valuation409A.findOne({ row_id: item.valuationId });

@@ -12,6 +12,7 @@
 
 const readinessScoreService = require('../services/readinessScoreService');
 const zerodbService = require('../services/zerodbService');
+const { isPlatformRole } = require('../middleware/companyScope');
 
 /**
  * POST /api/v1/readiness/score
@@ -73,11 +74,52 @@ async function scoreFull(req, res) {
  */
 async function scoreCompany(req, res) {
   try {
-    const { companyId } = req.params;
+    const { companyId: requestedCompanyId } = req.params;
 
-    if (!companyId) {
+    if (!requestedCompanyId) {
       return res.status(400).json({ message: 'companyId is required' });
     }
+
+    // Issue #1093: the path param went straight into four ZeroDB queries —
+    // documents, share_classes, equity_grants and safes — with no company
+    // check, so any founder could pull another company's entire cap-table
+    // picture by substituting the id in the URL.
+    //
+    // There was no mitigating control anywhere, for TWO independent reasons,
+    // and I confirmed both rather than assuming one:
+    //   1. `/readiness` is on app.js's skip-list for BOTH global gates
+    //      (:711 authenticateToken, :720 verifyCompanyAccess), so the router's
+    //      own authenticateToken is all that runs in front of this.
+    //   2. Even if it were not skip-listed, the global gate cannot read path
+    //      params at all — req.params is empty when `app.use('/api/v1')`
+    //      executes (#1050).
+    // The route's hasRole(['super_admin','admin','founder']) proves the caller
+    // holds a privileged role at SOME company, never at THIS one.
+    //
+    // 404 rather than 403, so a foreign company id is indistinguishable from a
+    // nonexistent one.
+    //
+    // The platform case is checked FIRST and separately, rather than going
+    // through resolveTargetCompanyId. That helper reads a target from body and
+    // query only — NOT from params — so for a path-param route it returns null
+    // for a super_admin who has no company of their own, and my first version
+    // of this fix refused a legitimate platform caller. The regression test
+    // caught it. Worth recording: "it fails closed so it must be safe" is how
+    // #1007 broke SPV lifecycle transitions, and a fix that locks out the one
+    // role meant to cross companies is a real regression, not a conservative
+    // default.
+    if (!isPlatformRole(req.user?.role)) {
+      const callerCompanyId = req.user?.companyId;
+      if (!callerCompanyId) {
+        return res.status(403).json({ message: 'Access denied: no company scope' });
+      }
+      // Equality asserted and String()-normalised, matching the shared helper.
+      if (String(requestedCompanyId) !== String(callerCompanyId)) {
+        return res.status(404).json({ message: 'Company not found' });
+      }
+    }
+
+    const companyId = requestedCompanyId;
 
     // Fetch company data from ZeroDB in parallel
     const [documentsRes, shareClassesRes, equityGrantsRes, safesRes] = await Promise.all([

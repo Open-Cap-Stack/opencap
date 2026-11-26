@@ -192,24 +192,52 @@ exports.getInvestorById = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // Issue #1086: this looked the investor up by id with NO company term,
+    // while its sibling listInvestors was correctly scoped by #852 — the
+    // list-fixed/by-ID-missed asymmetry that has now appeared in six files
+    // today (#1021, #1015, #1022, #1102, #1043). BOTH of this handler's lookup
+    // paths were affected: the investorId query and the stakeholderId fallback.
+    //
+    // Mirrors the sibling's rule deliberately rather than inventing a second
+    // one — two endpoints over the same table disagreeing about scope is its
+    // own bug class. So: the caller's own company, and nothing at all when they
+    // have no company, rather than the hardcoded tenant the list used to fall
+    // back to.
+    const companyId = req.user?.companyId;
+    if (!companyId) {
+      return res.status(404).json({ error: 'Investor not found' });
+    }
+
+    // The company goes INTO the filter, since these rows are read through
+    // zerodbService directly rather than a model. ZeroDB substring-matches
+    // string fields, so the filter alone is not a guarantee (#875) — equality
+    // is asserted before anything is returned.
+    const belongsToCaller = (row) =>
+      row && row.companyId !== undefined && row.companyId !== null &&
+      String(row.companyId) === String(companyId);
+
     const result = await zerodbService.queryTable('stakeholders', {
-      filter: { investorId: id },
+      filter: { investorId: id, companyId },
       limit: 1,
     });
 
     let rows = Array.isArray(result) ? result : (result.data || []);
     rows = rows.map((r) => (r.row_data ? { ...r.row_data, _rowId: r.row_id } : r));
+    rows = rows.filter(belongsToCaller);
 
     if (rows.length === 0) {
       // Try by stakeholderId field as fallback
       const result2 = await zerodbService.queryTable('stakeholders', {
-        filter: { stakeholderId: id },
+        filter: { stakeholderId: id, companyId },
         limit: 1,
       });
       let rows2 = Array.isArray(result2) ? result2 : (result2.data || []);
       rows2 = rows2.map((r) => (r.row_data ? { ...r.row_data, _rowId: r.row_id } : r));
+      rows2 = rows2.filter(belongsToCaller);
 
       if (rows2.length === 0) {
+        // 404, identical to the genuinely-missing case, so investor ids cannot
+        // be enumerated across tenants.
         return res.status(404).json({ error: 'Investor not found' });
       }
       return res.status(200).json({ investor: enrichInvestorRecord(rows2[0]) });

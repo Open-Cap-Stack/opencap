@@ -49,10 +49,18 @@ function isDeniedAccess(model, req, res) {
  */
 exports.createModel = async (req, res) => {
     try {
-        const { companyId, name, modelType, baseCapTable, financing } = req.body;
+        const { name, modelType, baseCapTable, financing } = req.body;
+
+        // Issue #1041: companyId came from the request body, so a caller could
+        // create a fundraise model inside another company. Resolved
+        // server-side; validation below still runs first, so a malformed body
+        // reports as malformed. The `companyId` name is kept in the error text
+        // because the field remains part of the documented contract for
+        // platform callers, who may legitimately target a company.
+        const companyId = resolveTargetCompanyId(req);
 
         // Validate required fields
-        if (!companyId || !name || !modelType) {
+        if (!name || !modelType) {
             return res.status(400).json({
                 success: false,
                 error: 'Missing required fields: companyId, name, and modelType are required'
@@ -66,6 +74,13 @@ exports.createModel = async (req, res) => {
             });
         }
 
+        if (!companyId) {
+            return res.status(403).json({
+                success: false,
+                error: 'Access denied: no company scope'
+            });
+        }
+
         // Validate numeric fields
         if (financing.amount < 0) {
             return res.status(400).json({
@@ -74,10 +89,24 @@ exports.createModel = async (req, res) => {
             });
         }
 
+        // Issue #1041: `...req.body` spread the client's companyId straight
+        // back in, DEFEATING the server-side resolution above. Resolving the
+        // company and then spreading the request over it is worse than not
+        // resolving at all, because the handler then reads as fixed. The
+        // resolved value is applied AFTER the spread so it wins, and the
+        // internal row keys are stripped so a writable identity cannot make one
+        // row impersonate another.
+        //
+        // My own first version of this fix had exactly that bug. The regression
+        // test caught it — which is the argument for asserting the value passed
+        // to create() rather than only the handler's status code.
         const modelData = {
             ...req.body,
+            companyId,
             createdBy: req.user.userId
         };
+        delete modelData._id;
+        delete modelData.row_id;
 
         const savedModel = await FundraisingModel.create(modelData);
         res.status(201).json({
@@ -667,11 +696,27 @@ exports.compareScenarios = async (req, res) => {
             });
         }
 
-        // Fetch all scenarios
+        // Issue #1041: this took a LIST of scenario ids and fetched each by id
+        // with no company check — the same plural-key shape as #1019's
+        // batchGetMetrics, where the shared gate reads only a singular
+        // `companyId` and therefore sees nothing to compare. An attacker's
+        // realistic payload hides a foreign id behind a legitimate one, so a
+        // naive "does the list contain anything of mine" check would pass;
+        // EVERY id must belong to the caller.
+        //
+        // Refusing the whole request rather than silently dropping foreign
+        // ids: a comparison built from a quietly-reduced set would present a
+        // misleading result as a complete one.
         const scenarios = [];
         for (const scenarioId of scenarioIds) {
             const scenario = await ModelScenario.findOne({ scenarioId });
             if (scenario) {
+                if (!isCompanyScopeSatisfied(scenario, req.user)) {
+                    return res.status(403).json({
+                        success: false,
+                        error: 'Access denied: scenario belongs to another company'
+                    });
+                }
                 scenarios.push(scenario);
             }
         }
