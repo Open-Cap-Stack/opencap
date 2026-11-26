@@ -16,7 +16,14 @@ const DocumentAuditService = require('../services/documentAuditService');
 // only for admin/super_admin; everyone else is pinned to their JWT company,
 // and a non-admin with no resolvable company gets nothing rather than
 // everything (the #834 falsy-fallback shape).
+// Issue #1265: stripTenancyFields added for logAuditEntry's WRITE path. #1214
+// scoped this file's reads on `metadata.companyId`; a caller who can author
+// that field on a write therefore still chooses which tenant's trail its entry
+// lands in. Imported from the shared module rather than reimplemented (#1148's
+// drift lesson), and it covers every alias resourceCompanyId reads rather than
+// only the `companyId` spelling.
 const { resolveTargetCompanyId,
+  stripTenancyFields,
   PLATFORM_ROLES,
 } = require('../middleware/companyScope');
 // Issue #1007/#1008: this file used to define its own
@@ -502,6 +509,46 @@ exports.logAuditEntry = async (req, res) => {
 
     const userAgent = req.headers['user-agent'] || 'unknown';
 
+    // Issue #1265: the row was stamped
+    // `metadata?.companyId || req.user?.companyId` — #1203's shape. `||` means
+    // the CLIENT value WINS whenever it is supplied; it is not a fallback at
+    // all. So the caller chose which tenant its audit entry was filed under.
+    //
+    // #1214 made this worse rather than better: `metadata.companyId` is now
+    // exactly the field the read path scopes on, so a planted entry both lands
+    // in the victim's compliance trail (a forged record, carrying a genuine
+    // server-derived `actor`, in a cap-table platform) AND vanishes from the
+    // author's own scoped reads. The write is self-concealing.
+    //
+    // resolveTargetCompanyId reads a LITERAL top-level body/query `companyId`,
+    // while this endpoint's operator target lives NESTED at
+    // `body.metadata.companyId` — the same key-source blind spot as #1136's
+    // `filters.companyId` and #1019's plural `companyIds`. Filing an entry
+    // into another tenant's trail is a legitimate platform-operator action
+    // that predates this bug, so the nested spelling is honoured for PLATFORM
+    // ROLES ONLY. Reading only the top-level key would have silently removed
+    // that capability for super_admin — the taxDocumentController/SPV.js trap,
+    // where narrowing deleted the path a role was relying on.
+    const scopedCompanyId = isScopeAdmin(req)
+      ? (metadata?.companyId || resolveTargetCompanyId(req))
+      : resolveTargetCompanyId(req);
+
+    if (!scopedCompanyId) {
+      // Refuse rather than write a company-less row. #1033: a row with no
+      // resolvable tenancy is invisible to every scoped read, so writing one
+      // silently discards the audit record it claims to have created.
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: no company scope'
+      });
+    }
+
+    // Strip client-supplied tenancy from the metadata BEFORE it is spread, so
+    // no alias spelling (company_id, ownerCompany, ParentCompanyID, …) can
+    // shadow the server-resolved value below — the read side resolves those
+    // aliases, so authoring any one of them would be enough.
+    const safeMetadata = stripTenancyFields(metadata, req.user);
+
     const auditEntry = await DocumentAuditService.logAction({
       documentId,
       actionType,
@@ -512,9 +559,9 @@ exports.logAuditEntry = async (req, res) => {
       previousValues,
       newValues,
       metadata: {
-        ...metadata,
+        ...safeMetadata,
         reason,
-        companyId: metadata?.companyId || req.user?.companyId,
+        companyId: scopedCompanyId,
         details: {
           method: 'POST',
           endpoint: req.originalUrl,

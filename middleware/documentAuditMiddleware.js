@@ -8,6 +8,12 @@
  */
 
 const DocumentAuditService = require('../services/documentAuditService');
+// Issue #1265: see buildMetadata below. This module is currently required by
+// nothing outside its own tests, so the gap it carried was a landmine rather
+// than a live exposure — fixed here anyway, because the whole point of the
+// recurring-pattern issues (#1151/#1157/#1212/#1215) is that dead code with a
+// real IDOR inside becomes a live one the moment something mounts it.
+const { resolveTargetCompanyId } = require('./companyScope');
 
 /**
  * Extract IP address from request
@@ -57,7 +63,15 @@ const getActor = (req) => {
 const buildMetadata = (req, additionalMetadata = {}) => {
   return {
     sessionId: req.sessionID || req.headers['x-session-id'],
-    companyId: req.body?.companyId || req.params?.companyId || req.user?.companyId,
+    // Issue #1265: was
+    // `req.body?.companyId || req.params?.companyId || req.user?.companyId`
+    // — TWO client-controlled sources ahead of the token, on the helper that
+    // stamps tenancy onto every automatic audit record. Worse on paper than
+    // the controller's single-source version, and on the same field #1214's
+    // reads now filter by, so a wrong value here both misfiles the record and
+    // hides it. resolveTargetCompanyId honours a client override for platform
+    // roles only and pins everyone else to their JWT.
+    companyId: resolveTargetCompanyId(req),
     requestId: req.headers['x-request-id'] || req.id,
     documentVersion: additionalMetadata.documentVersion,
     details: additionalMetadata.details,

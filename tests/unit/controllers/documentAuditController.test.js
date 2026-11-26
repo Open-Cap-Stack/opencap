@@ -444,11 +444,17 @@ describe('DocumentAuditController', () => {
         metadata: { companyId: 'company-789' },
         reason: 'Manual audit'
       };
+      // Issue #1265: this overrode the suite's req.user with one carrying NO
+      // companyId, so the handler fell through to the client-supplied
+      // metadata.companyId — the assertion passed because the bug was present.
+      // A caller behind authenticateToken always has a company.
       req.user = {
         id: 'user-456',
+        userId: 'user-456',
         email: 'user@example.com',
         name: 'Test User',
-        role: 'admin'
+        role: 'admin',
+        companyId: 'company-789'
       };
       req.headers = {
         'x-forwarded-for': '192.168.1.1',

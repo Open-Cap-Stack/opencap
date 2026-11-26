@@ -24,12 +24,18 @@ describe('DocumentAuditMiddleware', () => {
       method: 'GET',
       url: '/api/v1/documents/doc-123',
       params: { id: 'doc-123' },
+      // Issue #1265: this fixture carried no companyId, which is a shape that
+      // cannot occur behind authenticateToken — and its absence is exactly why
+      // buildMetadata reading `req.body.companyId` first went unnoticed. The
+      // token now carries the company, as a real request does.
       user: {
         id: 'user-456',
+        userId: 'user-456',
         email: 'user@example.com',
         firstName: 'Test',
         lastName: 'User',
-        role: 'admin'
+        role: 'admin',
+        companyId: 'company-789'
       },
       headers: {
         'user-agent': 'Mozilla/5.0',
@@ -121,14 +127,27 @@ describe('DocumentAuditMiddleware', () => {
 
     describe('buildMetadata', () => {
       it('should build metadata from request context', () => {
-        req.body = { companyId: 'company-789' };
         req.headers['x-request-id'] = 'req-123';
 
         const metadata = documentAuditMiddleware.buildMetadata(req);
 
         expect(metadata.sessionId).toBe('session-abc');
+        // Issue #1265: the company comes from the TOKEN. This previously
+        // supplied it via req.body only, so the assertion passed precisely
+        // because the client-controlled source was trusted.
         expect(metadata.companyId).toBe('company-789');
         expect(metadata.requestId).toBe('req-123');
+      });
+
+      it('does not let the request body choose the company (#1265)', () => {
+        // `admin` is company-scoped since #1007/#1008, so a body override is
+        // ignored. The cross-tenant case for platform roles is covered in
+        // tests/security/documentAuditLogWriteScope.test.js.
+        req.body = { companyId: 'company-other' };
+
+        const metadata = documentAuditMiddleware.buildMetadata(req);
+
+        expect(metadata.companyId).toBe('company-789');
       });
 
       it('should merge additional metadata', () => {
