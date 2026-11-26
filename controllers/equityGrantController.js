@@ -128,15 +128,32 @@ const resolveOwnedGrant = async (req, res) => {
  */
 exports.createEquityGrant = async (req, res) => {
   try {
+    // Issue #913 follow-up: this was `req.user?.companyId || req.body.companyId`.
+    // #1307 closed the read-side IDOR on this controller but left the create
+    // path alone, so the write-side mirror stayed open: for a caller whose
+    // token carries no company scope, the fallback handed the decision to the
+    // request body and the grant landed in whatever company the caller named.
+    //
+    // Planting is worse than reading. The row then legitimately belongs to the
+    // victim's tenant — it passes every subsequent ownership check, counts
+    // toward their fully-diluted share count, and appears on their cap table.
+    //
+    // The removed comment claimed companyId was "preferred but not required"
+    // so the frontend could work without it in the JWT. That tolerance is what
+    // made untenanted grants possible, and since #970 denies rows with no
+    // determinable tenancy to every role but super_admin, creating more of them
+    // only produces records nobody can reach. Fail closed instead.
+    const targetCompanyId = resolveTargetCompanyId(req);
+    if (!targetCompanyId) {
+      return res.status(403).json({ message: 'No company scope — access denied' });
+    }
+
     const grantData = {
       ...req.body,
-      companyId: req.user?.companyId || req.body.companyId,
+      companyId: targetCompanyId,
       grantId: req.body.grantId || equityGrantService.generateGrantId(),
       status: req.body.status || 'pending'
     };
-
-    // companyId is preferred but not required — allow creation without it
-    // so the frontend can work without companyId in JWT
 
     if (grantData.numberOfShares !== undefined && grantData.numberOfShares <= 0) {
       return res.status(400).json({ error: 'numberOfShares must be a positive number' });
@@ -376,9 +393,22 @@ exports.exerciseGrant = async (req, res) => {
     const currentHistory = grant.exerciseHistory || [];
     const updatedHistory = [...currentHistory, exerciseRecord];
 
+    // Issue #913 follow-up (correctness, not security): the read above goes
+    // through `resolveOwnedGrant`, which resolves a `GRANT-` prefixed id into a
+    // row key. This write still passed the RAW `req.params.id`, so for a
+    // grantId the two disagree — the read authorized and loaded the correct
+    // grant, then the write targeted an id that is not a row key.
+    //
+    // The failure is silent in the worst way: findByIdAndUpdate returns null,
+    // nothing in this handler checks it, and the response is 200 with a `null`
+    // body while `exercisedShares` and `exerciseHistory` never move. An
+    // optionholder is told their exercise succeeded and the ledger disagrees.
+    //
+    // #1307 added the resolved id to the helper's return and used it for the
+    // read; this is the matching write.
     const updatedGrant = await databaseAdapter.findByIdAndUpdate(
       'EquityGrant',
-      req.params.id,
+      resolvedId,
       {
         exercisedShares: newExercisedShares,
         exerciseHistory: updatedHistory,
@@ -386,6 +416,14 @@ exports.exerciseGrant = async (req, res) => {
       },
       { new: true }
     );
+
+    // Issue #913 follow-up: the write result was never inspected, which is what
+    // let the id mismatch above pass as a success. Even with the id fixed, a
+    // write that returns nothing must not be reported as a completed exercise —
+    // the caller would record an exercise that did not happen.
+    if (!updatedGrant) {
+      return res.status(500).json({ error: 'Exercise could not be recorded' });
+    }
 
     res.status(200).json(updatedGrant);
   } catch (error) {
@@ -455,11 +493,27 @@ exports.createGrantFromTemplate = async (req, res) => {
       });
     }
 
+    // Issue #913 follow-up: this path set no companyId WHATSOEVER and spread
+    // `grantData` (the request body minus templateName) straight into the
+    // write. Two problems from one omission: a caller could name another
+    // company and plant a grant there, and a caller who named none created an
+    // untenanted row that #970 now denies to every role but super_admin — a
+    // grant nobody can read, update or delete.
+    const targetCompanyId = resolveTargetCompanyId(req);
+    if (!targetCompanyId) {
+      return res.status(403).json({ message: 'No company scope — access denied' });
+    }
+
     // Apply template to grant data
     const fullGrantData = equityGrantService.applyTemplate(templateName, grantData);
 
-    // Create the grant
-    const savedGrant = await databaseAdapter.create('EquityGrant', fullGrantData);
+    // Create the grant. companyId is applied AFTER the template spread so
+    // neither the request body nor a future template field can override the
+    // server-pinned scope.
+    const savedGrant = await databaseAdapter.create('EquityGrant', {
+      ...fullGrantData,
+      companyId: targetCompanyId
+    });
     res.status(201).json(savedGrant);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -497,7 +551,22 @@ exports.getVestingSchedule = async (req, res) => {
  */
 exports.getEmployeeGrantSummary = async (req, res) => {
   try {
-    const summary = await equityGrantService.getGrantSummary(req.params.employeeId);
+    // Issue #913 follow-up: #1307 scoped the sibling `getGrantsByEmployee` to
+    // the caller's company and left this one, which is the same leak one call
+    // deeper. It handed `req.params.employeeId` to a service that queried
+    // `{ employeeId }` with no company filter.
+    //
+    // `employeeId` is a caller-supplied opaque string, not a scoped reference:
+    // nothing stops two companies using the same identifier, and an attacker
+    // needs only to guess one rather than find an existing collision. What
+    // came back was aggregate share and exercise totals — compensation data in
+    // summary form rather than raw rows, which is no less sensitive.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ message: 'No company scope — access denied' });
+    }
+
+    const summary = await equityGrantService.getGrantSummary(req.params.employeeId, companyId);
     res.status(200).json(summary);
   } catch (error) {
     res.status(500).json({ error: error.message });

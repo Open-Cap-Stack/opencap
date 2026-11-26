@@ -255,12 +255,29 @@ class EquityGrantService {
   }
 
   /**
-   * Get summary of all grants for an employee
+   * Get summary of all grants for an employee, within one company.
+   *
+   * Issue #913 follow-up: this queried `{ employeeId }` alone. `employeeId` is
+   * a caller-supplied opaque string, not a scoped reference — nothing stops two
+   * companies using the same identifier, and an attacker needs only to guess
+   * one rather than find an existing collision.
+   *
+   * `companyId` is REQUIRED and throws when absent, rather than being an
+   * optional filter applied when present. An optional scope argument silently
+   * reverts to the unconstrained cross-tenant query at any call site that
+   * forgets it, which is the exact shape of the bug being fixed here — the
+   * controller forgot it for as long as this method allowed it.
+   *
    * @param {string} employeeId - Employee ID
+   * @param {string} companyId - Company scope; required
    * @returns {Object} Grant summary
    */
-  async getGrantSummary(employeeId) {
-    const grants = await databaseAdapter.find('EquityGrant', { employeeId });
+  async getGrantSummary(employeeId, companyId) {
+    if (!companyId) {
+      throw new Error('getGrantSummary requires a companyId scope');
+    }
+
+    const grants = await databaseAdapter.find('EquityGrant', { companyId, employeeId });
 
     if (!grants || grants.length === 0) {
       return {

@@ -268,8 +268,15 @@ describe('EquityGrant Service', () => {
 
       databaseAdapter.find.mockResolvedValue(mockGrants);
 
-      const result = await equityGrantService.getGrantSummary('EMP-001');
+      const result = await equityGrantService.getGrantSummary('EMP-001', 'COMP-001');
 
+      // #913 follow-up: the query is scoped by company as well as employee.
+      // employeeId is a caller-supplied opaque string, so on its own it
+      // crossed tenants.
+      expect(databaseAdapter.find).toHaveBeenCalledWith(
+        'EquityGrant',
+        { companyId: 'COMP-001', employeeId: 'EMP-001' }
+      );
       expect(result.totalGrants).toBe(2);
       expect(result.totalShares).toBe(15000);
       expect(result.totalExercised).toBe(2500);
@@ -280,7 +287,7 @@ describe('EquityGrant Service', () => {
     it('should handle employee with no grants', async () => {
       databaseAdapter.find.mockResolvedValue([]);
 
-      const result = await equityGrantService.getGrantSummary('EMP-NO-GRANTS');
+      const result = await equityGrantService.getGrantSummary('EMP-NO-GRANTS', 'COMP-001');
 
       expect(result.totalGrants).toBe(0);
       expect(result.totalShares).toBe(0);
