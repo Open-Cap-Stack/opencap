@@ -11,13 +11,56 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const DigitalSignatureService = require('../services/digitalSignatureService');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
+
+// Roles with legitimate platform-wide access. Matches the set
+// assertCompanyOwnership() and resolveTargetCompanyId() use, so the list
+// endpoints and the by-ID endpoints agree on who may cross tenants.
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+/**
+ * Resolve the signature request named by :id and confirm it belongs to the
+ * caller's company before any read or mutation (issue #954).
+ *
+ * Every by-ID route in routes/v1/digitalSignatureRoutes.js is gated by
+ * hasRole(['super_admin','admin','founder','manager','service_provider']),
+ * which only proves the caller holds one of those roles at SOME company. None
+ * of these handlers compared the resolved record's companyId to the caller's,
+ * so a manager at Company A could read, update, delete, send, sign, decline,
+ * cancel, void, remind on, or DOWNLOAD the executed PDF of Company B's legal
+ * signature requests by id alone.
+ *
+ * Returns the record when access is allowed, or null once a 403/404 has been
+ * sent — callers must bail out immediately on null and must not fall through.
+ *
+ * assertCompanyOwnership() preserves platform-wide access for admin and
+ * super_admin, matching how it behaves everywhere else in this codebase.
+ *
+ * @param {Object} req - Express request (reads req.params.id)
+ * @param {Object} res - Express response
+ * @returns {Promise<Object|null>} The authorized record, or null if refused
+ */
+const resolveOwnedRequest = async (req, res) => {
+  const request = await databaseAdapter.findById('DigitalSignature', req.params.id);
+  if (!request) {
+    res.status(404).json({ message: 'Signature request not found' });
+    return null;
+  }
+  if (!assertCompanyOwnership(req, res, request)) {
+    return null;
+  }
+  return request;
+};
 /**
  * Create a new signature request
  */
 exports.createSignatureRequest = async (req, res) => {
   try {
-    req.body.companyId = req.user?.companyId || req.body.companyId;
+    // The JWT already won over req.body.companyId, but a caller with no company
+    // scope of their own could still inject one and create a signature request
+    // under another tenant. resolveTargetCompanyId honours a body override only
+    // for admin/super_admin (issue #954, same shape as #795/#943).
+    req.body.companyId = resolveTargetCompanyId(req);
     const requestData = {
       ...req.body,
       createdBy: req.user?._id || req.body.createdBy
@@ -44,8 +87,7 @@ exports.getSignatureRequests = async (req, res) => {
     // resolved — the same falsy-fallback shape as #834/#845/#848/#875. Admins
     // are exempt: resolveTargetCompanyId returns null for an admin with no
     // company, and platform-wide access is legitimate for them.
-    const ADMIN_ROLES_950 = new Set(['admin', 'superadmin', 'super_admin']);
-    const isAdmin950 = ADMIN_ROLES_950.has(String(req.user?.role || '').toLowerCase());
+    const isAdmin950 = ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
     if (!companyId && !isAdmin950) {
       return res.status(200).json({ success: true, data: [] });
     }
@@ -69,10 +111,9 @@ exports.getSignatureRequests = async (req, res) => {
  */
 exports.getSignatureRequestById = async (req, res) => {
   try {
-    const request = await databaseAdapter.findById('DigitalSignature', req.params.id);
-    if (!request) {
-      return res.status(404).json({ message: 'Signature request not found' });
-    }
+    const request = await resolveOwnedRequest(req, res);
+    if (!request) return;
+
     res.status(200).json(request);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -84,15 +125,27 @@ exports.getSignatureRequestById = async (req, res) => {
  */
 exports.updateSignatureRequest = async (req, res) => {
   try {
-    const request = await databaseAdapter.findByIdAndUpdate(
+    // Issue #954: check ownership BEFORE the update, not after — the previous
+    // code mutated the row first and only then inspected the result, so a
+    // cross-tenant write had already landed by the time anything was checked.
+    const existing = await resolveOwnedRequest(req, res);
+    if (!existing) return;
+
+    // companyId is not client-assignable: letting it through would allow a
+    // caller to move a request into or out of their own tenant.
+    const update = { ...req.body };
+    delete update.companyId;
+
+    await databaseAdapter.findByIdAndUpdate(
       'DigitalSignature',
       req.params.id,
-      req.body,
+      update,
       { new: true }
     );
-    if (!request) {
-      return res.status(404).json({ message: 'Signature request not found' });
-    }
+
+    // findByIdAndUpdate returns ZeroDB's modified-count object rather than the
+    // row, so re-read to answer with the updated record (same shape as #961).
+    const request = await databaseAdapter.findById('DigitalSignature', req.params.id);
     res.status(200).json(request);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -104,10 +157,14 @@ exports.updateSignatureRequest = async (req, res) => {
  */
 exports.deleteSignatureRequest = async (req, res) => {
   try {
-    const request = await databaseAdapter.findByIdAndDelete('DigitalSignature', req.params.id);
-    if (!request) {
-      return res.status(404).json({ message: 'Signature request not found' });
-    }
+    // Issue #954: ownership check before the delete. The old `if (!request)`
+    // guard after findByIdAndDelete could never fire anyway — that call returns
+    // a deleted-count object, which is always truthy — so a missing record
+    // reported success just as a cross-tenant delete did.
+    const existing = await resolveOwnedRequest(req, res);
+    if (!existing) return;
+
+    await databaseAdapter.findByIdAndDelete('DigitalSignature', req.params.id);
     res.status(200).json({ message: 'Signature request deleted' });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -119,6 +176,8 @@ exports.deleteSignatureRequest = async (req, res) => {
  */
 exports.sendSignatureRequest = async (req, res) => {
   try {
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const userId = req.user?._id || req.body.userId;
     const result = await DigitalSignatureService.sendSignatureRequest(req.params.id, userId);
     res.status(200).json(result);
@@ -135,6 +194,8 @@ exports.sendSignatureRequest = async (req, res) => {
  */
 exports.recordView = async (req, res) => {
   try {
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { signerEmail } = req.body;
     const ipAddress = req.ip || req.connection?.remoteAddress;
     const userAgent = req.headers?.['user-agent'] || '';
@@ -157,6 +218,10 @@ exports.recordView = async (req, res) => {
  */
 exports.recordSignature = async (req, res) => {
   try {
+    // Recording a signature on another tenant's legal document is the most
+    // consequential write in this file (issue #954).
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { signerEmail, signatureData } = req.body;
     const ipAddress = req.ip || req.connection?.remoteAddress;
     const userAgent = req.headers?.['user-agent'] || '';
@@ -180,6 +245,8 @@ exports.recordSignature = async (req, res) => {
  */
 exports.recordDecline = async (req, res) => {
   try {
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { signerEmail, reason } = req.body;
     const ipAddress = req.ip || req.connection?.remoteAddress;
     const userAgent = req.headers?.['user-agent'] || '';
@@ -203,6 +270,8 @@ exports.recordDecline = async (req, res) => {
  */
 exports.cancelSignatureRequest = async (req, res) => {
   try {
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const userId = req.user?._id || req.body.userId;
     const { reason } = req.body;
 
@@ -226,6 +295,8 @@ exports.cancelSignatureRequest = async (req, res) => {
  */
 exports.sendReminder = async (req, res) => {
   try {
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { signerEmail } = req.body;
     const userId = req.user?._id || req.body.userId;
 
@@ -246,6 +317,10 @@ exports.sendReminder = async (req, res) => {
  */
 exports.getSigningLink = async (req, res) => {
   try {
+    // A signing link is a bearer credential for the document, so handing one
+    // out for another tenant's request is a credential leak (issue #954).
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { signerEmail } = req.query;
 
     const result = await DigitalSignatureService.generateSigningLink(
@@ -264,6 +339,8 @@ exports.getSigningLink = async (req, res) => {
  */
 exports.getSignatureStatus = async (req, res) => {
   try {
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const result = await DigitalSignatureService.getSignatureStatus(req.params.id);
     res.status(200).json(result);
   } catch (error) {
@@ -279,6 +356,8 @@ exports.getSignatureStatus = async (req, res) => {
  */
 exports.getAuditTrail = async (req, res) => {
   try {
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const auditTrail = await DigitalSignatureService.getAuditTrail(req.params.id);
     res.status(200).json({
       signatureId: req.params.id,
@@ -311,7 +390,17 @@ exports.getRequestsBySignerEmail = async (req, res) => {
   try {
     const { email, status } = req.query;
 
+    // Issue #954: this queried by signer email alone across every tenant, so
+    // any privileged caller could enumerate a signer's requests at other
+    // companies. Scope it the same way getSignatureRequests above does.
+    const companyId = resolveTargetCompanyId(req);
+    const isAdmin = ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+    if (!companyId && !isAdmin) {
+      return res.status(200).json([]);
+    }
+
     const query = { 'signers.email': email };
+    if (companyId) query.companyId = companyId;
     if (status) {
       query['signers.status'] = status;
     }
@@ -331,10 +420,10 @@ exports.voidSignatureRequest = async (req, res) => {
     const userId = req.user?._id || req.body.userId;
     const { reason } = req.body;
 
-    const request = await databaseAdapter.findById('DigitalSignature', req.params.id);
-    if (!request) {
-      return res.status(404).json({ message: 'Signature request not found' });
-    }
+    // Issue #954: this already resolved the record but never checked whose it
+    // was before voiding it.
+    const request = await resolveOwnedRequest(req, res);
+    if (!request) return;
 
     const auditTrail = [
       ...(request.auditTrail || []),
@@ -373,10 +462,20 @@ exports.getExpiringRequests = async (req, res) => {
     const cutoffDate = new Date();
     cutoffDate.setDate(cutoffDate.getDate() + parseInt(days));
 
-    const requests = await databaseAdapter.find('DigitalSignature', {
+    // Issue #954: unscoped, so this listed every tenant's expiring requests.
+    const companyId = resolveTargetCompanyId(req);
+    const isAdmin = ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+    if (!companyId && !isAdmin) {
+      return res.status(200).json([]);
+    }
+
+    const query = {
       status: { $in: ['sent', 'in_progress'] },
       expiresAt: { $lte: cutoffDate, $gt: new Date() }
-    });
+    };
+    if (companyId) query.companyId = companyId;
+
+    const requests = await databaseAdapter.find('DigitalSignature', query);
 
     res.status(200).json(requests);
   } catch (error) {
@@ -401,11 +500,11 @@ exports.processExpiredRequests = async (req, res) => {
  */
 exports.downloadSignedDocument = async (req, res) => {
   try {
-    const request = await databaseAdapter.findById('DigitalSignature', req.params.id);
-
-    if (!request) {
-      return res.status(404).json({ message: 'Signature request not found' });
-    }
+    // Issue #954: the only gate here was `status === 'completed'`, so any
+    // privileged caller could pull the download URL for another tenant's
+    // fully-executed legal document. Ownership is checked first now.
+    const request = await resolveOwnedRequest(req, res);
+    if (!request) return;
 
     if (request.status !== 'completed') {
       return res.status(400).json({ message: 'Document not yet fully signed' });

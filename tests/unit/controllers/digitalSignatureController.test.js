@@ -54,6 +54,18 @@ describe('DigitalSignatureController', () => {
       status: jest.fn().mockReturnThis(),
       json: jest.fn().mockReturnThis()
     };
+
+    // Issue #954: every by-ID handler now resolves the signature request and
+    // checks it belongs to the caller's company before acting on it. Default
+    // the lookup to a request owned by the caller's own company, so the
+    // behavioural assertions below exercise the post-authorization path. Tests
+    // about the authorization decision itself override this.
+    databaseAdapter.findById.mockResolvedValue({
+      _id: 'sig-123',
+      signatureId: 'SIG-123',
+      companyId: 'company-123',
+      status: 'draft'
+    });
   });
 
   describe('createSignatureRequest', () => {
@@ -200,11 +212,19 @@ describe('DigitalSignatureController', () => {
 
       const mockUpdated = {
         _id: 'sig-123',
+        companyId: 'company-123',
         title: 'Updated Title',
         status: 'draft'
       };
 
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdated);
+      // Issue #954: the handler resolves the record for the ownership check,
+      // writes, then re-reads — findByIdAndUpdate returns ZeroDB's
+      // modified-count object, never the row. First findById is the ownership
+      // lookup, second is the re-read.
+      databaseAdapter.findById
+        .mockResolvedValueOnce({ _id: 'sig-123', companyId: 'company-123', status: 'draft' })
+        .mockResolvedValueOnce(mockUpdated);
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1 });
 
       await digitalSignatureController.updateSignatureRequest(req, res);
 
@@ -216,11 +236,14 @@ describe('DigitalSignatureController', () => {
       req.params.id = 'sig-nonexistent';
       req.body = { title: 'Updated' };
 
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
+      // The 404 now comes from the ownership lookup, before any write — which
+      // is the point: the old code wrote first and inspected afterwards.
+      databaseAdapter.findById.mockResolvedValue(null);
 
       await digitalSignatureController.updateSignatureRequest(req, res);
 
       expect(res.status).toHaveBeenCalledWith(404);
+      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
     });
 
     it('should return 400 for validation errors', async () => {
@@ -250,11 +273,16 @@ describe('DigitalSignatureController', () => {
     it('should return 404 if not found', async () => {
       req.params.id = 'sig-nonexistent';
 
-      databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
+      // Issue #954: the 404 now comes from the ownership lookup. The old guard
+      // checked findByIdAndDelete's return value, which is a deleted-count
+      // object and therefore always truthy — so this case could never actually
+      // produce a 404 before, and a missing record reported success.
+      databaseAdapter.findById.mockResolvedValue(null);
 
       await digitalSignatureController.deleteSignatureRequest(req, res);
 
       expect(res.status).toHaveBeenCalledWith(404);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
   });
 
@@ -584,9 +612,13 @@ describe('DigitalSignatureController', () => {
 
       await digitalSignatureController.getRequestsBySignerEmail(req, res);
 
+      // Issue #954: the query is now company-scoped as well. Without the
+      // companyId term this endpoint enumerated a signer's requests across
+      // every tenant.
       expect(databaseAdapter.find).toHaveBeenCalledWith('DigitalSignature', {
         'signers.email': 'john@example.com',
-        'signers.status': 'viewed'
+        'signers.status': 'viewed',
+        companyId: 'company-123'
       });
     });
 
