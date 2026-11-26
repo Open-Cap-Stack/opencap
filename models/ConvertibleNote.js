@@ -7,6 +7,10 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+// Issue #1263: the same shared, version-asserted transition the SAFE
+// conversion chain uses (#1264). Reused rather than re-derived — a second
+// local implementation of this rule is how the first one stops getting fixed.
+const { guardedTransition } = require('./base/guardedTransition');
 const { v4: uuidv4 } = require('uuid');
 
 // Enum definitions for validation
@@ -438,16 +442,6 @@ const ConvertibleNote = {
      * @returns {Object} Updated note
      */
     async convert(noteId, conversionDetails) {
-        const note = await this.findByNoteId(noteId);
-
-        if (!note) {
-            throw new Error('Note not found');
-        }
-
-        if (note.status !== 'outstanding') {
-            throw new Error(`Cannot convert note with status: ${note.status}`);
-        }
-
         const {
             pricePerShare,
             preMoneyValuation,
@@ -456,31 +450,65 @@ const ConvertibleNote = {
             conversionDate = new Date()
         } = conversionDetails;
 
+        // Argument validation before the read: nothing about the note changes
+        // whether the caller supplied a price, and failing here leaves the row
+        // untouched.
         if (!pricePerShare) {
             throw new Error('Price per share is required for conversion');
         }
 
-        const { conversionPrice, wasCapHit, wasDiscountApplied } =
-            this.calculateConversionPrice(note, pricePerShare, preMoneyValuation);
+        // Issue #1263: this was read-check-write with the write filtered only
+        // by `{ noteId }` — no status term — and `findOneAndUpdate` delegates
+        // to `updateOne` WITHOUT `expectedVersion`, so there was no
+        // compare-and-set anywhere in the path. Two concurrent conversions
+        // both read `outstanding`, both passed the guard, and both wrote; the
+        // second silently overwrote the first's conversionPricePerShare,
+        // sharesConverted, conversionValuation, wasCapHit, wasDiscountApplied
+        // and convertedToRoundId, with no error raised to either caller.
+        //
+        // Unlike the TenderOffer counter (#974) there is nothing to derive
+        // here: "which round did this note convert into, at what price" is a
+        // fact stored in exactly one place, and the thing to prevent is two
+        // callers each deciding they are the one to establish it. That makes
+        // this the same shape as #1264's SAFE chain, so it uses the same
+        // helper — `guardedTransition` asserts the row is still at the version
+        // the precondition was checked against, and writes the status and the
+        // whole domain payload in ONE row write so there is no interleavable
+        // window leaving a note with conversion terms but an `outstanding`
+        // status.
+        return guardedTransition({
+            model: this,
+            filter: { noteId },
+            notFoundMessage: 'Note not found',
+            precondition: (note) => (note.status === 'outstanding'
+                ? null
+                : `Cannot convert note with status: ${note.status}`),
+            nextStatus: 'converted',
+            // Computed from the FRESH row, not from a snapshot the caller read
+            // earlier: accrued interest and the cap/discount branch both
+            // depend on note fields, so deriving them from a stale copy would
+            // reintroduce the same staleness the version assert is closing.
+            buildFields: (note) => {
+                const { conversionPrice, wasCapHit, wasDiscountApplied } =
+                    this.calculateConversionPrice(note, pricePerShare, preMoneyValuation);
 
-        const sharesConverted = this.calculateConversionShares(note, conversionPrice, conversionDate);
+                const sharesConverted =
+                    this.calculateConversionShares(note, conversionPrice, conversionDate);
 
-        return baseModel.findOneAndUpdate.call(baseModel,
-            { noteId },
-            {
-                status: 'converted',
-                conversionDate,
-                conversionPricePerShare: conversionPrice,
-                sharesConverted,
-                conversionValuation: wasCapHit ? note.valuationCap : preMoneyValuation,
-                wasCapHit,
-                wasDiscountApplied,
-                convertedToRoundId: roundId,
-                shareClassId,
-                accruedInterest: this.calculateAccruedInterest(note, conversionDate),
-                updatedAt: new Date()
+                return {
+                    conversionDate,
+                    conversionPricePerShare: conversionPrice,
+                    sharesConverted,
+                    conversionValuation: wasCapHit ? note.valuationCap : preMoneyValuation,
+                    wasCapHit,
+                    wasDiscountApplied,
+                    convertedToRoundId: roundId,
+                    shareClassId,
+                    accruedInterest: this.calculateAccruedInterest(note, conversionDate),
+                    updatedAt: new Date()
+                };
             }
-        );
+        });
     },
 
     /**
