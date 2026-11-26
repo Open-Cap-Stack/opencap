@@ -406,6 +406,15 @@ exports.checkRofrEligibility = async (req, res) => {
     if (error.message === 'Transfer request not found') {
       return res.status(404).json({ error: error.message });
     }
+    // Issue #1380: ROFR eligibility is not implemented — nothing populates a
+    // source of right-of-first-refusal holders, so the service now refuses to
+    // answer rather than reporting "no eligible parties", which was
+    // indistinguishable from a real negative determination. Surfaced as 501
+    // Not Implemented: a 500 reads as a transient fault and invites a retry,
+    // when the correct message is "this capability does not exist yet".
+    if (error.code === 'ROFR_NOT_IMPLEMENTED') {
+      return res.status(501).json({ error: error.message, code: error.code });
+    }
     res.status(500).json({ error: error.message });
   }
 };

@@ -265,9 +265,58 @@ class TransferApprovalService {
   }
 
   /**
-   * Check ROFR (Right of First Refusal) eligibility for a transfer
+   * Check ROFR (Right of First Refusal) eligibility for a transfer.
+   *
+   * Issue #1380: this used to query
+   *
+   *     find('Stakeholder', { companyId, hasRofrRights: true })
+   *
+   * and `models/Stakeholder.js` declares 41 fields, none of them
+   * `hasRofrRights` (nor anything rofr/right/refusal-shaped — checked). So
+   * `eligibleParties` was ALWAYS empty, `isEligible` always false, and the
+   * right-of-first-refusal step was reported as "not applicable" for every
+   * transfer, in a response shaped exactly like a real determination.
+   *
+   * The issue asked for the right question first — is this a wrong field name,
+   * or a step that was never implemented? — and it is the second:
+   *
+   *   - Nothing anywhere stores ROFR rights per stakeholder.
+   *   - ROFR is modelled as a SHARE-CLASS right, not a stakeholder attribute:
+   *     `models/PreferredTerms.js:108` declares `hasROFR` keyed by
+   *     `shareClassId`. That model has no controller or service consumer at
+   *     all — nothing reads or writes it — so there is no populated source to
+   *     repoint this query at.
+   *   - The original comment said so: "This is a simplified implementation".
+   *
+   * So the filter is NOT renamed. A filter on a real-but-never-populated field
+   * (`PreferredTerms.hasROFR`) would return empty just as reliably while
+   * looking correct — the precise trap the issue flagged, and the reason the
+   * previous version survived review.
+   *
+   * Instead this now REFUSES to answer rather than answering "no ROFR
+   * holders". A transfer-approval flow that silently omits a substantive
+   * shareholder right, and records that omission as a negative finding, is
+   * worse than one that admits it cannot evaluate the right: the first is
+   * indistinguishable from a real "no holders" result to every caller and to
+   * any audit of the resulting record.
+   *
+   * Reachability, for severity: `controllers/transferApprovalController.js`
+   * exposes this at `exports.checkRofrEligibility`, but there is NO route file
+   * for it (`ls routes/v1 | grep -i transfer` is empty and nothing in app.js
+   * mounts it), so this is currently unreachable — a latent landmine, not a
+   * live compliance failure. The issue rated it "the most consequential of the
+   * four"; it is the most consequential if it is ever wired up, which is why
+   * it fails loudly now rather than waiting to be mounted.
+   *
+   * Implementing it properly means deciding where ROFR holders live
+   * (PreferredTerms per share class, InvestorRights, or a new stakeholder
+   * field) and populating that store — tracked separately.
+   *
    * @param {string} requestId - Transfer request ID
    * @returns {Object} ROFR eligibility information
+   * @throws {Error} ROFR_NOT_IMPLEMENTED — always, until a source of ROFR
+   *   rights exists. Carries `code` so a caller can distinguish "cannot
+   *   evaluate" from "evaluated: nobody holds the right".
    */
   static async checkRofrEligibility(requestId) {
     const request = await databaseAdapter.findOne('TransferRequest', { requestId });
@@ -276,29 +325,15 @@ class TransferApprovalService {
       throw new Error('Transfer request not found');
     }
 
-    // Find stakeholders with ROFR rights for this share class
-    // This is a simplified implementation
-    const eligibleParties = await databaseAdapter.find(
-      'Stakeholder',
-      {
-        companyId: request.companyId,
-        hasRofrRights: true
-      }
-    ) || [];
-
-    const isEligible = eligibleParties.length > 0;
-    const expirationDate = isEligible
-      ? new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) // 30 days from now
-      : null;
-
-    return {
-      requestId,
-      isEligible,
-      eligibleParties: eligibleParties.map(p => p._id || p.stakeholderId),
-      expirationDate,
-      shareClassId: request.shareClassId,
-      numberOfShares: request.numberOfShares
-    };
+    const error = new Error(
+      'ROFR eligibility cannot be determined: no source of right-of-first-refusal '
+      + 'holders is populated. ROFR is modelled per share class on PreferredTerms '
+      + '(hasROFR), which no code currently writes. Determine ROFR holders out of '
+      + 'band before relying on this transfer approval.'
+    );
+    error.code = 'ROFR_NOT_IMPLEMENTED';
+    error.status = 501;
+    throw error;
   }
 
   /**

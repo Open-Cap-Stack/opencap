@@ -4,7 +4,27 @@
  * Phase 3: Employee self-service equity API
  *
  * TDD: Tests written before implementation (Red phase)
- * All /me/* endpoints MUST filter by req.user.userId — never return other users' data
+ *
+ * Every /me/* endpoint returns ONLY the caller's own records, within the
+ * caller's own company.
+ *
+ * Issue #1380 corrected the sentence that used to be here — "All /me/*
+ * endpoints MUST filter by req.user.userId" — along with the assertions that
+ * enforced it. Neither model involved has a `userId` field:
+ *
+ *   EquityGrant (33 fields) keys the holder as `employeeId`, and `employeeId`
+ *     holds a STAKEHOLDER id — equityGrantController.js:38-39 resolves it via
+ *     `find('Stakeholder', { stakeholderId: savedGrant.employeeId })`.
+ *   Document (26 fields) keys the owner as `uploadedBy`.
+ *
+ * So "filter by userId" was not a loose phrasing of the right rule; it named a
+ * query that could never match. These tests asserted the controller issued
+ * exactly that call, which is a large part of why the dead lookups survived
+ * review — a test demanding a broken query keeps it broken.
+ *
+ * The identity rule itself is unchanged; only the field expressing it is
+ * corrected. Cross-company scoping is covered separately by
+ * tests/security/employeeSelfServiceTenancy.test.js (#1173).
  */
 
 const httpMocks = require('node-mocks-http');
@@ -30,24 +50,37 @@ describe('EmployeeSelfServiceController', () => {
     req.user = {
       userId: 'user_emp_001',
       role: 'employee',
-      companyId: 'company_abc'
+      companyId: 'company_abc',
+      // Issue #1380: equity grants are reached through the caller's own
+      // stakeholder record (resolved by email), because EquityGrant keys the
+      // holder as `employeeId` — a stakeholder id — and declares no `userId`.
+      // A token without an email can resolve no grants at all.
+      email: 'emp@example.com'
     };
   });
 
   // -------------------------------------------------------------------------
   describe('getMyEquity', () => {
     it('should return equity grants for the authenticated user only', async () => {
-      const grants = [
-        {
-          grantId: 'grant_001',
-          userId: 'user_emp_001',
-          companyId: 'company_abc',
-          numberOfShares: 1000,
-          vestingSchedule: { cliffMonths: 12, durationMonths: 48 }
+      // Issue #1380: the grant is keyed by `employeeId` (a stakeholder id) and
+      // reached through the caller's own stakeholder record, because
+      // EquityGrant declares no `userId`. The mock therefore has to answer the
+      // Stakeholder lookup as well as the grant lookup.
+      databaseAdapter.find = jest.fn().mockImplementation(async (model, filter = {}) => {
+        if (model === 'Stakeholder') {
+          return [{ stakeholderId: 'stk_001', email: 'emp@example.com', companyId: 'company_abc' }];
         }
-      ];
-
-      databaseAdapter.find = jest.fn().mockResolvedValue(grants);
+        if (model === 'EquityGrant' && filter.employeeId === 'stk_001') {
+          return [{
+            grantId: 'grant_001',
+            employeeId: 'stk_001',
+            companyId: 'company_abc',
+            numberOfShares: 1000,
+            vestingSchedule: { cliffMonths: 12, durationMonths: 48 }
+          }];
+        }
+        return [];
+      });
       equityGrantService.calculateVestedShares = jest.fn().mockReturnValue({
         vestedShares: 250,
         unvestedShares: 750
@@ -60,11 +93,16 @@ describe('EmployeeSelfServiceController', () => {
       expect(Array.isArray(data)).toBe(true);
       expect(data[0].grantId).toBe('grant_001');
 
-      // Verify it queried with the user's own userId
+      // Verify it queried by the holder field the model actually declares, and
+      // never by `userId` — the assertion that used to be here demanded the
+      // dead query, which is how it survived.
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'EquityGrant',
-        expect.objectContaining({ userId: 'user_emp_001' })
+        expect.objectContaining({ employeeId: 'stk_001' })
       );
+      for (const [model, filter] of databaseAdapter.find.mock.calls) {
+        if (model === 'EquityGrant') expect(filter).not.toHaveProperty('userId');
+      }
     });
 
     it('should return empty array when no grants found', async () => {
@@ -78,16 +116,22 @@ describe('EmployeeSelfServiceController', () => {
     });
 
     it('should attach vesting schedule info to each grant', async () => {
-      const grants = [
-        {
-          grantId: 'grant_001',
-          userId: 'user_emp_001',
-          companyId: 'company_abc',
-          numberOfShares: 1000
+      // Issue #1380: keyed by `employeeId` and reached via the caller's own
+      // stakeholder record. See the file header.
+      databaseAdapter.find = jest.fn().mockImplementation(async (model, filter = {}) => {
+        if (model === 'Stakeholder') {
+          return [{ stakeholderId: 'stk_001', email: 'emp@example.com', companyId: 'company_abc' }];
         }
-      ];
-
-      databaseAdapter.find = jest.fn().mockResolvedValue(grants);
+        if (model === 'EquityGrant' && filter.employeeId === 'stk_001') {
+          return [{
+            grantId: 'grant_001',
+            employeeId: 'stk_001',
+            companyId: 'company_abc',
+            numberOfShares: 1000
+          }];
+        }
+        return [];
+      });
       equityGrantService.calculateVestedShares = jest.fn().mockReturnValue({
         vestedShares: 250,
         unvestedShares: 750
@@ -112,10 +156,12 @@ describe('EmployeeSelfServiceController', () => {
   // -------------------------------------------------------------------------
   describe('getMyDocuments', () => {
     it('should return only documents belonging to the authenticated user', async () => {
+      // Issue #1380: `Document` declares `uploadedBy`, not `userId`, so the
+      // fixture carries the field the schema actually has.
       const documents = [
         {
           documentId: 'doc_001',
-          userId: 'user_emp_001',
+          uploadedBy: 'user_emp_001',
           companyId: 'company_abc',
           documentType: 'offer_letter',
           title: 'Offer Letter'
@@ -131,11 +177,17 @@ describe('EmployeeSelfServiceController', () => {
       expect(Array.isArray(data)).toBe(true);
       expect(data[0].documentId).toBe('doc_001');
 
-      // Must query by userId
+      // Must query by the owner field Document declares. The previous
+      // assertion required `userId`, i.e. required the query that returned
+      // nothing in production.
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         expect.stringMatching(/[Dd]ocument/),
-        expect.objectContaining({ userId: 'user_emp_001' })
+        expect.objectContaining({ uploadedBy: 'user_emp_001' })
       );
+      for (const [, filter] of databaseAdapter.find.mock.calls) {
+        expect(filter || {}).not.toHaveProperty('userId');
+        expect(filter || {}).not.toHaveProperty('stakeholderId');
+      }
     });
 
     it('should return empty array when no documents found', async () => {
@@ -168,17 +220,27 @@ describe('EmployeeSelfServiceController', () => {
         totalShares: 1000000
       };
 
-      const grants = [
-        {
-          grantId: 'grant_001',
-          userId: 'user_emp_001',
-          companyId: 'company_abc',
-          numberOfShares: 1000
-        }
-      ];
-
       Valuation409A.findOne = jest.fn().mockResolvedValue(latestValuation);
-      databaseAdapter.find = jest.fn().mockResolvedValue(grants);
+      // Issue #1380: grants reached via the caller's own stakeholder record,
+      // keyed by `employeeId`. This handler is the one where the dead `userId`
+      // query mattered most: its result is SUMMED into totalVestedShares and
+      // multiplied by price-per-share, so a suppressed stakeholder lookup
+      // understated the employee's own share value rather than just
+      // shortening a list.
+      databaseAdapter.find = jest.fn().mockImplementation(async (model, filter = {}) => {
+        if (model === 'Stakeholder') {
+          return [{ stakeholderId: 'stk_001', email: 'emp@example.com', companyId: 'company_abc' }];
+        }
+        if (model === 'EquityGrant' && filter.employeeId === 'stk_001') {
+          return [{
+            grantId: 'grant_001',
+            employeeId: 'stk_001',
+            companyId: 'company_abc',
+            numberOfShares: 1000
+          }];
+        }
+        return [];
+      });
       equityGrantService.calculateVestedShares = jest.fn().mockReturnValue({
         vestedShares: 250,
         unvestedShares: 750

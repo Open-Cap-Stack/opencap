@@ -92,16 +92,30 @@ const THEIR_GRANT = {
   grantId: 'GRANT-THEIRS', employeeId: 'STK-THEIRS', companyId: OTHER_CO, numberOfShares: 9000,
 };
 
-const MY_DOC = { id: 'DOC-MINE', stakeholderId: 'STK-MINE', companyId: MY_CO, title: 'My Offer' };
+// Issue #1380: these document fixtures were keyed by `stakeholderId`, which
+// `models/Document.js` DOES NOT DECLARE (26 fields: `uploadedBy`, no
+// `stakeholderId`, no `userId`). The rows fed in here could therefore never
+// exist, and the handler's real query matched nothing in production — so the
+// tenancy assertions below were validated against impossible data, and would
+// have passed equally well against a handler that always returned `[]`.
+//
+// Re-keyed onto `uploadedBy`: the field the handler now queries, and the one
+// documentController itself uses as "this is your document"
+// (controllers/documentController.js:397 and :1103). Every tenancy assertion
+// is preserved verbatim — only the identity field is corrected — so these keep
+// testing exactly what #1173 intended, now against data the schema can hold.
+const MY_DOC = { id: 'DOC-MINE', uploadedBy: 'user-1', companyId: MY_CO, title: 'My Offer' };
+// Still `uploadedBy: 'user-1'`, so this row passes the IDENTITY term and can
+// only be excluded by the tenancy check — which is the point of the test.
 const THEIR_DOC = {
-  id: 'DOC-THEIRS', stakeholderId: 'STK-THEIRS', companyId: OTHER_CO, title: 'Their Offer',
+  id: 'DOC-THEIRS', uploadedBy: 'user-1', companyId: OTHER_CO, title: 'Their Offer',
 };
 // Documents are the one model here whose tenancy is NOT reliably on
 // `companyId` — documentController writes `ownerCompany` on some paths. A fix
 // that read a bare `row.companyId` would silently DROP this, turning a leak fix
 // into an availability bug on the same endpoint.
 const MY_DOC_ALIAS_TENANCY = {
-  id: 'DOC-MINE-ALIAS', stakeholderId: 'STK-MINE', ownerCompany: MY_CO, title: 'My Grant Agreement',
+  id: 'DOC-MINE-ALIAS', uploadedBy: 'user-1', ownerCompany: MY_CO, title: 'My Grant Agreement',
 };
 
 const mkRes = () => {
@@ -204,12 +218,23 @@ describe('#1173 GET /me/equity must not return another company\'s grants', () =>
 // ───────────────────────────── GET /me/documents ─────────────────────────────
 
 describe('#1173 GET /me/documents must not return another company\'s documents', () => {
-  test('the PRIMARY userId lookup is scoped too, not just the email join', async () => {
+  test('the PRIMARY identity lookup is scoped too, not just the email join', async () => {
     // Defect 2: this handler never destructured companyId, so this path alone
-    // leaked — a foreign document carrying a substring-matching userId came
+    // leaked — a foreign document carrying a substring-matching identity came
     // back with no stakeholder join involved at all.
-    const myDocByUser = { id: 'DOC-U-MINE', userId: 'user-1', companyId: MY_CO };
-    const theirDocByUser = { id: 'DOC-U-THEIRS', userId: 'user-10', companyId: OTHER_CO };
+    //
+    // Issue #1380: re-keyed from `userId` to `uploadedBy` and retitled. The
+    // property under test is unchanged and still the one #1173 cares about —
+    // the primary lookup must be company-scoped, and a substring-matching
+    // identity from another tenant must not survive it. Only the field name is
+    // corrected: `Document` never declared `userId`, so the old fixture rows
+    // could not exist and the real query matched nothing.
+    //
+    // `user-10` substring-contains `user-1`, which is how ZeroDB's matching
+    // (#979) returns the foreign row in the first place — so this also covers
+    // the exact-match re-assertion the handler now makes on `uploadedBy`.
+    const myDocByUser = { id: 'DOC-U-MINE', uploadedBy: 'user-1', companyId: MY_CO };
+    const theirDocByUser = { id: 'DOC-U-THEIRS', uploadedBy: 'user-10', companyId: OTHER_CO };
     databaseAdapter.find.mockImplementation(zeroDbLike([myDocByUser, theirDocByUser]));
 
     const res = await call(controller.getMyDocuments, EMPLOYEE);

@@ -386,7 +386,30 @@ describe('TransferApprovalService', () => {
   });
 
   describe('checkRofrEligibility', () => {
-    it('should return ROFR eligibility status', async () => {
+    /**
+     * Issue #1380 replaced the two tests that were here:
+     *
+     *   'should return ROFR eligibility status'  — asserted only that the
+     *       result had isEligible/eligibleParties/expirationDate KEYS, never
+     *       their values. It passed against a function that always answered
+     *       "isEligible: false".
+     *   'should identify eligible ROFR parties' — seeded
+     *       `[{ hasRofrRights: true }, ...]` and then asserted only that
+     *       `eligibleParties` was an array. `[]` is an array, so it passed
+     *       while the seeded parties were silently dropped. The seed itself was
+     *       impossible: Stakeholder declares 41 fields and none is
+     *       `hasRofrRights`.
+     *
+     * Between them they gave full-looking coverage of a function that could
+     * never return a positive determination — shape assertions over a value
+     * that was always the same wrong value.
+     *
+     * Nothing stores ROFR holders anywhere (the right is modelled per share
+     * class on models/PreferredTerms.js `hasROFR`, which no controller or
+     * service reads or writes), so the service now refuses to answer rather
+     * than reporting a false negative against a securities transfer.
+     */
+    it('refuses to answer rather than reporting a false negative', async () => {
       const mockRequest = {
         _id: 'request123',
         requestId: 'TR-001',
@@ -396,32 +419,21 @@ describe('TransferApprovalService', () => {
       };
       databaseAdapter.findOne.mockResolvedValue(mockRequest);
 
-      const result = await TransferApprovalService.checkRofrEligibility('TR-001');
-
-      expect(result).toHaveProperty('isEligible');
-      expect(result).toHaveProperty('eligibleParties');
-      expect(result).toHaveProperty('expirationDate');
+      await expect(
+        TransferApprovalService.checkRofrEligibility('TR-001')
+      ).rejects.toMatchObject({ code: 'ROFR_NOT_IMPLEMENTED', status: 501 });
     });
 
-    it('should identify eligible ROFR parties', async () => {
-      const mockRequest = {
-        _id: 'request123',
-        requestId: 'TR-001',
-        companyId: 'company123',
-        shareClassId: 'shareClass123'
-      };
-      databaseAdapter.findOne.mockResolvedValue(mockRequest);
+    it('never queries Stakeholder for the undeclared hasRofrRights field', async () => {
+      databaseAdapter.findOne.mockResolvedValue({
+        _id: 'request123', requestId: 'TR-001', companyId: 'company123'
+      });
 
-      // Mock stakeholders with ROFR rights
-      databaseAdapter.find.mockResolvedValue([
-        { _id: 'stakeholder1', hasRofrRights: true },
-        { _id: 'stakeholder2', hasRofrRights: true }
-      ]);
+      await TransferApprovalService.checkRofrEligibility('TR-001').catch(() => {});
 
-      const result = await TransferApprovalService.checkRofrEligibility('TR-001');
-
-      expect(result.eligibleParties).toBeDefined();
-      expect(Array.isArray(result.eligibleParties)).toBe(true);
+      for (const call of databaseAdapter.find.mock.calls) {
+        expect(call[1] || {}).not.toHaveProperty('hasRofrRights');
+      }
     });
 
     it('should throw error if request not found', async () => {

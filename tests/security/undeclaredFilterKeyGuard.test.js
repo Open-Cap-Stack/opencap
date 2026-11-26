@@ -210,21 +210,23 @@ const KNOWN_UNDECLARED = {
   'controllers/Notification.js|Notification.update|companyId':
     'Notification declares no companyId',
 
-  // EquityGrant declares `employeeId`, not `userId`. The controller's own
-  // comment concedes the by-userId lookup finds nothing ("If no grants found by
-  // userId, try matching via stakeholder email. This is the COMMON path, not a
-  // fallback") — the bug documenting itself.
-  'controllers/employeeSelfServiceController.js|EquityGrant.find|userId':
-    'employee equity lookup by userId never matches',
-  'controllers/employeeSelfServiceController.js|Document.find|userId':
-    'Document declares uploadedBy, not userId',
-  'controllers/employeeSelfServiceController.js|Document.find|stakeholderId':
-    'Document declares no stakeholderId',
-
-  // Stakeholder declares no `hasRofrRights`, so the ROFR rights-holder lookup
-  // returns nobody and the right-of-first-refusal step is skipped entirely.
-  'services/transferApprovalService.js|Stakeholder.find|hasRofrRights':
-    'ROFR rights-holders never found, approval step silently skipped',
+  // Issue #1380 (FIXED): the four entries that were here are gone.
+  //
+  //   employeeSelfServiceController|EquityGrant.find|userId   — query DELETED.
+  //       `employeeId` holds a stakeholderId, not a userId, so there was no
+  //       userId lookup to repair; the email->stakeholderId->employeeId join is
+  //       the only path and is now unconditional.
+  //   employeeSelfServiceController|Document.find|userId      — now
+  //       `{ uploadedBy: userId }`, the field documentController itself treats
+  //       as "your own document".
+  //   employeeSelfServiceController|Document.find|stakeholderId — query
+  //       DELETED. Document has no stakeholder relation to point it at;
+  //       delivering documents by stakeholder identity is unimplemented (#1393).
+  //   transferApprovalService|Stakeholder.find|hasRofrRights  — query DELETED
+  //       and replaced with an explicit ROFR_NOT_IMPLEMENTED refusal. Nothing
+  //       stores ROFR holders (it is modelled per share class on
+  //       PreferredTerms.hasROFR, which no code writes), so a rename would
+  //       have returned empty just as reliably while looking correct.
 };
 
 // ---------------------------------------------------------------------------
