@@ -319,10 +319,92 @@ const assertUserOwnership = (req, res, resource, userIdField = 'userId') => {
 };
 
 /**
+ * Issue #999/#1001: a tenancy value is usable only if it is a non-empty string.
+ *
+ * The old `req.body?.companyId || …` chain already skipped '' and null by
+ * virtue of being a truthiness chain, but it did NOT skip a non-string. A body
+ * of `{ companyId: { $ne: null } }` returned that object verbatim, and the
+ * caller then either persisted it as a row's tenancy or passed it into a
+ * filter — where a Mongo-style operator object is an injection, and where the
+ * ZeroDB adapter serialises it to something that matches nothing. Found while
+ * writing the #999 symmetry test, not reported in either issue.
+ *
+ * Keeping this as a named predicate rather than inlining `typeof` twice means
+ * the alias loop below and any future reader share one definition of "a
+ * company id I am willing to act on".
+ */
+const isUsableCompanyId = (value) => typeof value === 'string' && value !== '';
+
+/**
+ * Issue #999/#1001: read a client-named target company from a request, trying
+ * every alias spelling the READ side knows.
+ *
+ * Scan order is COMPANY_ID_ALIASES as the outer loop and body-before-query as
+ * the inner one, so precedence is a property of the alias list rather than of
+ * object key order. #1001 called this out explicitly: a payload can carry two
+ * tenancy fields, and `for (const k of Object.keys(body))` would resolve
+ * whichever the client happened to serialise first — attacker-chosen
+ * precedence. Driving the loop off the fixed list makes it deterministic.
+ *
+ * NOT exported. This reads CLIENT-SUPPLIED values and is only ever safe inside
+ * the platform-role branch of resolveTargetCompanyId. Exporting it would make
+ * "read the caller's requested company" available as a one-liner with no role
+ * gate attached, which is the shape of every override bug in #950/#988/#996.
+ */
+const requestedCompanyId = (req) => {
+  for (const alias of COMPANY_ID_ALIASES) {
+    const fromBody = req?.body?.[alias];
+    if (isUsableCompanyId(fromBody)) return fromBody;
+
+    const fromQuery = req?.query?.[alias];
+    if (isUsableCompanyId(fromQuery)) return fromQuery;
+  }
+  return null;
+};
+
+/**
  * Resolves the target companyId for create/write operations.
- * Admin/super_admin users can specify a companyId in the request body to
- * target a different company (multi-company management, MCP operations).
- * Regular users always get their JWT companyId enforced.
+ * Platform roles can name a different company in the request body or query
+ * (multi-company management, MCP operations). Every other role always gets
+ * their JWT companyId enforced.
+ *
+ * Issue #999/#1001: this used to read a LITERAL `companyId` only, while
+ * resourceCompanyId — the read-side half of the same concept — had been taught
+ * a six-spelling alias list by #970, because production rows genuinely carry
+ * tenancy under different names (`data_rooms` -> `ownerCompany`, 36 rows, 19 of
+ * them a real paying customer's; `spvs` -> `ParentCompanyID`). The two halves
+ * therefore disagreed on 5 of the 6 spellings.
+ *
+ * The failure direction was CORRECTNESS, not a leak, which is exactly what made
+ * it dangerous: the read side could RECOGNISE an SPV's `ParentCompanyID` while
+ * the write side could not FIND it, so a legitimate platform admin naming a
+ * target company under the endpoint's own field name was silently pinned to
+ * their OWN company — or refused outright where the call site treats null as
+ * "no scope". That happened for real: applying this helper to SPV.createSPV
+ * during #988/#996 returned null for a legitimate admin and 403'd
+ * admin-initiated SPV creation. The merged #997 worked around it by reading the
+ * override from the endpoint's own field names inline, which left the trap
+ * armed for the next caller who reaches for the helper by name.
+ *
+ * Two deliberate decisions, both of which #1001 flagged as needing deciding
+ * rather than assuming:
+ *
+ *   1. THE ROLE GATE DOES NOT WIDEN. The alias scan sits strictly inside the
+ *      `isPlatformRole` branch. Widening WHERE a target may be read from while
+ *      leaving WHO may name one untouched is the whole fix; letting an alias
+ *      become reachable by a non-platform caller would convert a correctness
+ *      bug into a cross-tenant write. tests/security/resolverAliasSymmetry
+ *      asserts every alias is ignored for every non-platform role, in both
+ *      body and query, rather than only checking `companyId`.
+ *
+ *   2. PRECEDENCE IS EXPLICIT. See requestedCompanyId above — alias-list order
+ *      is the outer loop, so a payload carrying two tenancy fields resolves
+ *      deterministically and not by client-chosen key order.
+ *
+ * The non-platform branch is unchanged, and the platform fallback to the
+ * caller's own JWT company is unchanged: a platform caller who names nothing
+ * still acts on their own company, and a caller with no company still gets
+ * null so that call sites' `if (!companyId) return 403` guards keep firing.
  *
  * @param {Object} req - Express request
  * @returns {string|null} The resolved companyId
@@ -333,13 +415,18 @@ const resolveTargetCompanyId = (req) => {
   // is kept to avoid churn across call sites, but the semantics changed.
   const isAdmin = isPlatformRole(req.user?.role);
 
-  // Admins can specify a target company in body or query
+  // Platform roles only: a target company may be named in body or query, under
+  // any spelling the read side would recognise (#999/#1001).
   if (isAdmin) {
-    return req.body?.companyId || req.query?.companyId || req.user?.companyId || null;
+    const requested = requestedCompanyId(req);
+    if (requested) return requested;
+    return isUsableCompanyId(req.user?.companyId) ? req.user.companyId : null;
   }
 
-  // Regular users: always use JWT companyId (prevents spoofing)
-  return req.user?.companyId || null;
+  // Every other role: always the JWT companyId (prevents spoofing). No alias is
+  // consulted here — a non-platform caller's request body must never be able to
+  // name, or acquire, a company scope.
+  return isUsableCompanyId(req.user?.companyId) ? req.user.companyId : null;
 };
 
 const enforceCompanyScope = (req, res, next) => {
