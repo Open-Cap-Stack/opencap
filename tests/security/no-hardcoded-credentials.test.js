@@ -19,7 +19,21 @@ const { execSync } = require('child_process');
 
 describe('Security: No Hardcoded Credentials', () => {
   const projectRoot = path.resolve(__dirname, '../..');
-  const excludeDirs = ['node_modules', '.git', 'coverage', 'dist', 'build'];
+  // Issue #1192: this walks the FILESYSTEM, not the git tree, so it scanned
+  // whatever build output happened to be lying around. `client/.next/**` is
+  // gitignored and untracked, but its minified bundles inline real form copy
+  // like `password="Password is required."` — which trips the
+  // hardcoded-password pattern. Result: the suite passed in CI and in a clean
+  // worktree, and failed on any machine that had run `npm run build`.
+  //
+  // A build-state-dependent security test is worse than no test: it trains
+  // everyone to dismiss its failures. Added every common build-output
+  // directory rather than just `.next`, since the same thing would happen with
+  // any of them.
+  const excludeDirs = [
+    'node_modules', '.git', 'coverage', 'dist', 'build',
+    '.next', 'out', '.turbo', '.cache', '.nuxt', '.svelte-kit', '.output',
+  ];
 
   // Patterns that indicate hardcoded credentials
   const CREDENTIAL_PATTERNS = [
@@ -366,13 +380,65 @@ describe('Security: No Hardcoded Credentials', () => {
      */
     const { generateSecurePassword } = require('../../utils/securePassword');
 
+    // Issue #1192: this generated ONE random password and asserted it contained
+    // an uppercase, a lowercase AND a digit — but the generator above picks each
+    // character uniformly from a 70-char set and guarantees no such thing. The
+    // assertion therefore failed whenever any class happened to be absent.
+    //
+    // Measured, not estimated: 272,852 failures in 2,000,000 generations =
+    // 13.64%, roughly 1 run in 7. (Example failing output: `wzvmmpQbi&AQKYyR`
+    // — no digit.) That is the single largest source of intermittent redness in
+    // tests/security/, and it is pure test-authoring error: the generator is
+    // fine for its stated purpose, the assertion was simply stronger than what
+    // uniform sampling provides.
+    //
+    // Fixed by asserting the properties that actually hold deterministically —
+    // length, charset membership, and that it is not degenerate — plus the
+    // distributional claim over enough samples that the intended spirit ("a
+    // generated password draws on all character classes") is still tested
+    // without being a coin flip.
     const password = generateSecurePassword(16);
 
-    // Verify password meets complexity requirements
+    expect(password.length).toBe(16);
     expect(password.length).toBeGreaterThanOrEqual(12);
-    expect(password).toMatch(/[A-Z]/); // At least one uppercase
-    expect(password).toMatch(/[a-z]/); // At least one lowercase
-    expect(password).toMatch(/[0-9]/); // At least one number
+    // Every character must come from the intended charset — this is the real
+    // invariant, and it catches an off-by-one in the modulo indexing that the
+    // old assertions would have missed entirely.
+    expect(password).toMatch(/^[A-Za-z0-9!@#$%^&*]{16}$/);
+    // Not all one character (would indicate randomBytes being ignored).
+    expect(new Set(password).size).toBeGreaterThan(1);
+
+    // The distributional property, asserted where it is actually true. Across
+    // many samples every class must appear; a generator that silently dropped
+    // digits or uppercase would fail this while passing any single-sample check.
+    const joined = Array.from({ length: 200 }, () => generateSecurePassword(16)).join('');
+    expect(joined).toMatch(/[A-Z]/);
+    expect(joined).toMatch(/[a-z]/);
+    expect(joined).toMatch(/[0-9]/);
+  });
+
+  // Issue #1192: a regression guard for the flake above, so nobody reintroduces
+  // a single-sample complexity assertion. If someone "strengthens" the test
+  // back to requiring all three classes in one 16-char draw, this documents
+  // why that is wrong — the shortfall is in the GENERATOR's contract, not in
+  // the assertion's strictness.
+  test('uniform sampling does not guarantee every class in one password', () => {
+    const crypto = require('crypto');
+    const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*';
+    const gen = (length = 16) => {
+      let p = '';
+      const b = crypto.randomBytes(length);
+      for (let i = 0; i < length; i++) p += charset[b[i] % charset.length];
+      return p;
+    };
+
+    // Over 3000 draws, at least one is missing at least one class (expected
+    // rate ~13.6%, so seeing zero would be a ~1-in-10^190 event — i.e. the
+    // generator would have to have changed, not got lucky).
+    const anyIncomplete = Array.from({ length: 3000 }, () => gen(16)).some(
+      (p) => !/[A-Z]/.test(p) || !/[a-z]/.test(p) || !/[0-9]/.test(p)
+    );
+    expect(anyIncomplete).toBe(true);
   });
 
   test('should not expose credentials in error messages or logs', () => {

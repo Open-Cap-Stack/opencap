@@ -12,7 +12,94 @@
  * - Edge cases and attack vectors
  */
 
+// Issue #1192: these must be set BEFORE app.js is required.
+//
+// Without JWT_SECRET, authMiddleware's jwt.verify throws a plain
+// `Error('JWT_SECRET environment variable is required')` rather than a
+// `JsonWebTokenError`. The catch block keys its 401 off the error NAME, so a
+// plain Error falls past every 4xx branch to `res.status(500)`. Every
+// malformed-token request in this suite therefore answered 500.
+//
+// That is what made `Should prevent JWT token manipulation` fail (it expects
+// 401) and, more importantly, what let the injection cases pass without
+// testing anything: their common assertion is
+// `expect(response.status).toBeLessThan(500)`, which a 500 fails only by the
+// luck of being exactly 500 rather than less.
+//
+// Verified the APPLICATION is correct here, so this is test config rather than
+// an app fix: with JWT_SECRET set, `Bearer garbage`, `Bearer a.b.c` and
+// `Bearer ' OR '1'='1` all return 401 {"message":"Invalid token"}.
+process.env.NODE_ENV = process.env.NODE_ENV || 'test';
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-sql-injection-suite';
+
+// Issue #1192: stub the auth user lookup so this suite does not depend on a
+// LIVE ZeroDB call to authenticate every request.
+//
+// Traced cause of the A01/injection 503s: authMiddleware's findUserCached ->
+// User.findOne reaches the real ZeroDB API, whose credentials in this
+// environment answer 401. authMiddleware correctly maps an upstream failure to
+// 503 ("do not log the user out over a transient backend error"), so the
+// request dies in auth and the injection payload never reaches a query builder.
+// The application is RIGHT; the test's dependency on live infrastructure is
+// what is wrong. Verified by observing the exact chain:
+//
+//   ZeroDB API Error -> Error querying table: status 401
+//   -> Authentication error (upstream unavailable) -> 503
+//
+// Stubbing only the identity lookup keeps every layer this suite actually
+// targets — routing, validation, sanitisation, the query builders — running for
+// real. jest.mock is hoisted above the `require('../../app')` below.
+jest.mock('../../models/User', () => {
+  const actual = jest.requireActual('../../models/User');
+  return {
+    ...actual,
+    findOne: jest.fn(async (query) => {
+      // Issue #1192: delegate EMAIL lookups to the real model. authController's
+      // duplicate-registration check queries by email, not userId, so a mock
+      // that only answered userId would make every registration look new.
+      // (Same trap this suite's sibling owasp-top-10 mock fell into.)
+      if (query && query.email && !query.userId) return actual.findOne(query);
+
+      // Only the authenticating lookup is answered; anything else behaves as a
+      // miss, so a test that expects "no such user" still gets one.
+      if (query && query.userId === 'security-test-user-id') {
+        return {
+          userId: 'security-test-user-id',
+          _id: 'security-test-user-id',
+          email: 'security-test@example.com',
+          role: 'admin',
+          permissions: ['read:all', 'write:all'],
+          companyId: 'security-test-company-id',
+          status: 'active',
+        };
+      }
+      return null;
+    }),
+  };
+});
+
+// Issue #1192: force zerodbService onto its own in-memory store so this suite
+// does not reach the live ZeroDB API for data access either.
+//
+// zerodbService already has a `useLocalFallback` mode and flips to it when the
+// remote API is UNREACHABLE — but not when the API is reachable and answers
+// 401, which is this environment's actual condition. So every data call failed
+// upstream, every handler returned 500, and the assertions (mostly
+// `expect(status).toBeLessThan(500)`) failed for a reason entirely unrelated to
+// injection.
+//
+// Setting it explicitly is the right call for a security suite specifically:
+// the queries and sanitisation under test are built identically either way,
+// but the result stops depending on a shared backend's credential state. A
+// security test that goes red when someone else's token expires gets ignored,
+// which is how this suite ended up with seven cases that passed without
+// testing anything.
+const zerodbServiceForStub = require('../../services/zerodbService');
+zerodbServiceForStub.useLocalFallback = true;
+zerodbServiceForStub.projectId = zerodbServiceForStub.projectId || 'sqli-suite-local';
+
 const request = require('supertest');
+const jwt = require('jsonwebtoken');
 const app = require('../../app');
 const User = require('../../models/User');
 const Company = require('../../models/Company');
@@ -29,14 +116,28 @@ describe('SQL/NoSQL Injection Prevention', () => {
     testUserId = 'security-test-user-id';
     testCompanyId = 'security-test-company-id';
 
-    // Get auth token
-    const response = await request(app)
-      .post('/api/auth/login')
-      .send({
+    // Issue #1192: this depended on a LIVE login against the real backend, for
+    // a `security-test@example.com` account that does not exist in any
+    // environment this suite runs in. The login 500s (or 401s), `authToken`
+    // comes back undefined, and every case below then sends
+    // `Authorization: Bearer undefined`.
+    //
+    // That is why these tests could not detect an injection either way: they
+    // never got past authentication, so nothing they sent ever reached a query
+    // builder. Mint the token locally instead — the suite's subject is input
+    // handling on the far side of auth, not the login flow itself (which has
+    // its own coverage), so a real signed token is both sufficient and
+    // deterministic.
+    authToken = jwt.sign(
+      {
+        userId: testUserId,
         email: 'security-test@example.com',
-        password: 'SecurePassword123!'
-      });
-    authToken = response.body.token;
+        role: 'admin',
+        companyId: testCompanyId,
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: '1h' }
+    );
   });
 
   afterAll(async () => {
@@ -57,7 +158,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
 
       for (const payload of maliciousPayloads) {
         const response = await request(app)
-          .post('/api/auth/login')
+          .post('/api/v1/auth/login')
           .send({
             email: payload,
             password: 'anything'
@@ -81,7 +182,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
 
       for (const query of maliciousQueries) {
         const response = await request(app)
-          .get(`/api/users`)
+          .get(`/api/v1/users`)
           .set('Authorization', `Bearer ${authToken}`)
           .query({ email: query });
 
@@ -136,7 +237,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
 
       for (const payload of operatorPayloads) {
         const response = await request(app)
-          .post('/api/users/search')
+          .post('/api/v1/users/search')
           .set('Authorization', `Bearer ${authToken}`)
           .send(payload);
 
@@ -162,7 +263,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
       for (const payload of wherePayloads) {
         const startTime = Date.now();
         const response = await request(app)
-          .get('/api/users')
+          .get('/api/v1/users')
           .set('Authorization', `Bearer ${authToken}`)
           .query(payload);
 
@@ -189,7 +290,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
 
       for (const invalidId of invalidIds) {
         const response = await request(app)
-          .get(`/api/users/${invalidId}`)
+          .get(`/api/v1/users/${invalidId}`)
           .set('Authorization', `Bearer ${authToken}`);
 
         // Should return 400 or 404, not 500
@@ -207,7 +308,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
 
       for (const payload of maliciousArrays) {
         const response = await request(app)
-          .post('/api/users/bulk-query')
+          .post('/api/v1/users/bulk-query')
           .set('Authorization', `Bearer ${authToken}`)
           .send(payload);
 
@@ -227,7 +328,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
 
       for (const payload of maliciousNumbers) {
         const response = await request(app)
-          .get('/api/users')
+          .get('/api/v1/users')
           .set('Authorization', `Bearer ${authToken}`)
           .query({ limit: payload });
 
@@ -292,7 +393,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
 
       for (const payload of escalationAttempts) {
         const response = await request(app)
-          .put(`/api/users/${testUserId}`)
+          .put(`/api/v1/users/${testUserId}`)
           .set('Authorization', `Bearer ${authToken}`)
           .send(payload);
 
@@ -312,7 +413,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
 
       for (const token of maliciousTokens) {
         const response = await request(app)
-          .get('/api/users/me')
+          .get('/api/v1/users/me')
           .set('Authorization', token);
 
         // Should reject invalid tokens
@@ -483,7 +584,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
   describe('Security Best Practices Compliance', () => {
     test('Should not expose sensitive error details', async () => {
       const response = await request(app)
-        .get('/api/users/invalid-id-format')
+        .get('/api/v1/users/invalid-id-format')
         .set('Authorization', `Bearer ${authToken}`);
 
       // Should not expose database structure or query details
@@ -498,7 +599,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
       const injectionAttempt = "'; DROP TABLE users; --";
 
       await request(app)
-        .post('/api/auth/login')
+        .post('/api/v1/auth/login')
         .send({
           email: injectionAttempt,
           password: 'test'
@@ -515,7 +616,7 @@ describe('SQL/NoSQL Injection Prevention', () => {
       for (let i = 0; i < 10; i++) {
         attempts.push(
           request(app)
-            .post('/api/auth/login')
+            .post('/api/v1/auth/login')
             .send({
               email: `injection-attempt-${i}`,
               password: 'test'
