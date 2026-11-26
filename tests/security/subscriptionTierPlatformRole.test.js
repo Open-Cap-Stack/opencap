@@ -193,34 +193,41 @@ describe('Issue #1229 — subscription tier writes are platform-only', () => {
     });
 
     it.each(['superadmin', 'Super_Admin', 'SUPER_ADMIN', 'SuperAdmin'])(
-      'this gate itself accepts %s, but hasRole upstream still refuses it',
+      'admits %s now that hasRole no longer refuses it upstream (#1252)',
       async (role) => {
-        // A FINDING, written as the behaviour that actually holds rather than
-        // the behaviour one would want.
+        // These four spellings used to be asserted as 403 — a recorded FINDING
+        // rather than desired behaviour. `isPlatformRole` normalises casing and
+        // accepts both the 'super_admin' and 'superadmin' spellings, so
+        // requirePlatformRole admitted all four; they were refused by `hasRole`
+        // MOUNTED ABOVE IT, whose check was a case-sensitive
+        // `roles.includes(req.user.role)` against a list containing only
+        // 'super_admin'. The casing robustness #1229 added here was real but
+        // unreachable on these three routes.
         //
-        // `isPlatformRole` normalises casing and accepts both the
-        // 'super_admin' and 'superadmin' spellings, so requirePlatformRole
-        // below would admit all four of these. They are nevertheless refused
-        // — by `hasRole` MOUNTED ABOVE IT, whose check is a case-sensitive
-        // `roles.includes(req.user.role)` (rbacMiddleware.js:163) against a
-        // literal list containing only 'super_admin'.
-        //
-        // So the casing robustness this fix adds is real but currently
-        // unreachable on these three routes. Fixing hasRole is a platform-wide
-        // authorization change touching every gated route in the codebase and
-        // is deliberately NOT bundled here; filed separately.
-        //
-        // Asserted as 403 rather than deleted, so the limitation is a recorded
-        // fact with a located cause instead of a silent gap. When hasRole is
-        // fixed, this test fails and points at the issue.
+        // #1252 fixed hasRole — it now lowercases both sides and defers to
+        // `isPlatformRole` for the platform tier — so these spellings reach
+        // this gate and are admitted, exactly as the note predicted would
+        // happen when hasRole was fixed.
         CALLER.current = user(role);
 
         const res = await drive('put', '/api/v1/subscription-tiers/t-pro', { limits: {} });
 
-        expect(res.status).toBe(403);
-        expect(controller.updateTier).not.toHaveBeenCalled();
+        expect(res.status).not.toBe(403);
+        // Non-vacuous: the controller actually ran.
+        expect(controller.updateTier).toHaveBeenCalled();
       }
     );
+
+    it('#1252: an unprivileged role is still refused on these routes', async () => {
+      // Guards the widening above: hasRole's normalisation must not have
+      // admitted anything beyond alternate spellings of the platform tier.
+      for (const role of ['admin', 'ADMIN', 'founder', 'Employee', 'investor']) {
+        CALLER.current = user(role);
+        const res = await drive('put', '/api/v1/subscription-tiers/t-pro', { limits: {} });
+        expect(res.status).toBe(403);
+      }
+      expect(controller.updateTier).not.toHaveBeenCalled();
+    });
 
     it('requirePlatformRole in isolation does accept the variant spellings', async () => {
       // Proves the claim above rather than asserting it: the gate this fix

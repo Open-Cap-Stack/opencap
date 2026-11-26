@@ -71,7 +71,17 @@ router.post(
 router.put(
     '/:id',
     authenticateToken,
-    hasRole(['admin', 'accountant', 'finance']),
+    // Issue #1165: 'finance' removed — it is not a role this system defines, so
+    // it was a dead gate entry that made this gate read as three audiences while
+    // admitting two. #944 corrected the same mistaken list
+    // (['accountant','finance','cfo','ceo']) in taxDocumentController but missed
+    // this route gate one layer up; this finishes that fix.
+    //
+    // Deliberately NOT also adding 'super_admin'/'founder' here, which the
+    // sibling POST and GET gates on this router do admit. That inconsistency is
+    // real but widening a write gate is a product decision, not a dead-entry
+    // cleanup — left as-is so this change is a strict no-op on who can write.
+    hasRole(['admin', 'accountant']),
     taxDocumentController.updateTaxDocument
 );
 
