@@ -216,10 +216,29 @@ class SAFEConversionService {
 
   /**
    * Execute a single conversion
+   *
+   * @param {string} conversionId
+   * @param {string} userId
+   * @param {string|null} equityGrantId
+   * @param {string|null} expectedCompanyId - Issue #898: when supplied, the
+   *   conversion must belong to this company or the call throws before any
+   *   equity is issued. The controller authorizes the caller, but this lookup
+   *   was a bare findOne with no company constraint anywhere in the call chain,
+   *   so a future caller that forgets to check would silently re-open a
+   *   cross-tenant WRITE that issues shares and mutates cap table state.
+   *   Optional, so the internal executeRoundConversions batch — already scoped
+   *   by fundingRoundId — keeps working unchanged.
    */
-  static async executeConversion(conversionId, userId, equityGrantId = null) {
+  static async executeConversion(conversionId, userId, equityGrantId = null, expectedCompanyId = null) {
     const conversion = await SAFEConversion.findOne({ conversionId });
     if (!conversion) {
+      throw new Error('Conversion not found');
+    }
+
+    // Indistinguishable from "not found", so conversionIds at other companies
+    // cannot be enumerated through this path.
+    if (expectedCompanyId && conversion.companyId
+        && conversion.companyId !== expectedCompanyId) {
       throw new Error('Conversion not found');
     }
 

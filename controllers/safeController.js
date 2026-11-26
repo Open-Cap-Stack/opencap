@@ -8,6 +8,43 @@ const SAFEConversion = require('../models/SAFEConversion');
 const SAFEConversionService = require('../services/safeConversionService');
 const { assertCompanyOwnership } = require('../middleware/companyScope');
 
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+/**
+ * Issue #898: the three SAFE conversion handlers were the only ones in this
+ * file with no ownership check at all — every other handler either calls
+ * assertCompanyOwnership on the resolved record or compares the requested
+ * company to the caller's (see getCompanySAFEs and getCompanySummary).
+ *
+ * This confirms a caller may act on a company they named in the URL. Admins may
+ * target any company; everyone else only their own. A caller with no company
+ * scope is refused outright rather than treated as a wildcard.
+ *
+ * Returns true when allowed; otherwise the response has already been sent.
+ */
+function assertRequestedCompany(req, res, requestedCompanyId) {
+  if (ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase())) {
+    return true;
+  }
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    return false;
+  }
+
+  if (requestedCompanyId && requestedCompanyId !== 'default'
+      && requestedCompanyId !== callerCompanyId) {
+    res.status(403).json({
+      success: false,
+      error: 'Access denied: resource belongs to another company'
+    });
+    return false;
+  }
+
+  return true;
+}
+
 /**
  * Resolve a SAFE lookup ID — tries safeId first, falls back to _id/row_id.
  */
@@ -101,7 +138,6 @@ exports.getCompanySAFEs = async (req, res) => {
     const { companyId: requestedCompanyId } = req.params;
     const { status, page = 1, limit = 20 } = req.query;
 
-    const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
     const isAdmin = ADMIN_ROLES.has(req.user?.role);
 
     // 'default' / missing means "use the caller's own company" — never "all companies".
@@ -566,6 +602,11 @@ exports.previewConversion = async (req, res) => {
     const { companyId } = req.params;
     const { roundTerms } = req.body;
 
+    // Issue #898: without this a founder or manager at Company A could preview
+    // Company B's SAFE conversions, which discloses every investor's name,
+    // cheque size, discount/cap terms and resulting share count.
+    if (!assertRequestedCompany(req, res, companyId)) return undefined;
+
     if (!roundTerms || !roundTerms.pricePerShare || !roundTerms.fullyDilutedShares) {
       return res.status(400).json({
         success: false,
@@ -593,6 +634,11 @@ exports.createConversions = async (req, res) => {
     const { companyId } = req.params;
     const { fundingRoundId, roundTerms, shareClassId } = req.body;
 
+    // Issue #898: this is a WRITE — it creates SAFEConversion records against
+    // the named company. Unchecked, a caller could manufacture pending
+    // conversions inside another company's cap table.
+    if (!assertRequestedCompany(req, res, companyId)) return undefined;
+
     const result = await SAFEConversionService.createRoundConversions(
       companyId,
       fundingRoundId,
@@ -618,9 +664,33 @@ exports.executeConversion = async (req, res) => {
   try {
     const { conversionId } = req.params;
 
+    // Issue #898: this is the most consequential gap in the file. The service
+    // did a bare SAFEConversion.findOne({ conversionId }) with no company check
+    // anywhere in the call chain, then executed — issuing shares, recording the
+    // conversion on the SAFE and mutating cap table state. So any founder,
+    // manager or admin at ANY company could finalize another company's pending
+    // SAFE conversion into real equity by guessing or enumerating a
+    // conversionId. That is data corruption, not merely disclosure, and it is
+    // not something the affected company could easily undo.
+    //
+    // Resolve and authorize BEFORE executing — a check after the call would be
+    // worthless, the equity would already be issued.
+    let existing = await SAFEConversion.findOne({ conversionId });
+    if (!existing) existing = await SAFEConversion.findOne({ row_id: conversionId });
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Conversion not found' });
+    }
+    if (!assertCompanyOwnership(req, res, existing)) return undefined;
+
     const conversion = await SAFEConversionService.executeConversion(
       conversionId,
-      req.user._id
+      req.user._id,
+      null,
+      // Defence in depth: the service re-looks-up the record, so hand it the
+      // company it must match. Admins pass null to keep platform-wide access.
+      ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase())
+        ? null
+        : req.user?.companyId
     );
 
     res.json({
@@ -639,7 +709,6 @@ exports.executeConversion = async (req, res) => {
 exports.getCompanySummary = async (req, res) => {
   try {
     const { companyId: requestedCompanyId } = req.params;
-    const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
     const isAdmin = ADMIN_ROLES.has(req.user?.role);
 
     if (requestedCompanyId !== req.user?.companyId && !isAdmin) {
