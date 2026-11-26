@@ -107,6 +107,11 @@ describe('validateEnvironment', () => {
       // token — so a production env missing it is genuinely not fully
       // configured, and the new warning is correct rather than noise.
       process.env.RESEND_API_KEY = 're_test_valid_key';
+      // Issue #791: a real x402 wallet is likewise part of "properly set"
+      // in production — without one, the live 402 challenge advertises a
+      // placeholder pay_to and agent payments cannot be received, so the
+      // warning is correct rather than noise.
+      process.env.X402_PLATFORM_WALLET_ADDRESS = '0x1111111111111111111111111111111111111111';
       const result = validateEnvironment();
       expect(result.errors).toHaveLength(0);
       expect(result.warnings).toHaveLength(0);
@@ -130,6 +135,11 @@ describe('validateEnvironment', () => {
       // token — so a production env missing it is genuinely not fully
       // configured, and the new warning is correct rather than noise.
       process.env.RESEND_API_KEY = 're_test_valid_key';
+      // Issue #791: a real x402 wallet is likewise part of "properly set"
+      // in production — without one, the live 402 challenge advertises a
+      // placeholder pay_to and agent payments cannot be received, so the
+      // warning is correct rather than noise.
+      process.env.X402_PLATFORM_WALLET_ADDRESS = '0x1111111111111111111111111111111111111111';
       const result = validateEnvironment();
       expect(result.errors).toHaveLength(0);
       expect(result.warnings).toHaveLength(0);

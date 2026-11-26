@@ -176,6 +176,49 @@ function validateEnvironment() {
     );
   }
 
+  // Issue #791: production advertises a PLACEHOLDER x402 pay_to address.
+  //
+  // Confirmed live: GET /.well-known/x402 returns
+  // `pay_to: 0x0000000000000000000000000000000000000402`, which is
+  // config/x402.js's PLACEHOLDER_WALLET. The feature is live-discoverable and
+  // advertises a real price (1 USDC on Base), so an agent that actually paid
+  // would send funds to a burn-style address.
+  //
+  // routes/v1/healthRoutes.js already surfaces this as an `x402_wallet`
+  // readiness warning (and it is live). This adds the other half #791 asks
+  // for: a STARTUP warning. A readiness probe only tells something that polls
+  // it; a boot-time warning puts it in the deploy log, where the person who
+  // just deployed sees it.
+  //
+  // The detector is REUSED rather than reimplemented as a presence check,
+  // because `isPlatformWalletConfigured()` compares against the placeholder —
+  // so setting the var TO the placeholder is the same condition as not setting
+  // it. A hand-rolled `!process.env.X402_...` here would disagree with the 402
+  // challenge in exactly that case, and a warning that disagrees with the
+  // thing it reports on is worse than none.
+  //
+  // A WARNING, NOT AN ERROR: the rest of the API is fully usable without agent
+  // payments, which is the same reasoning healthRoutes gives for warn-not-fail.
+  if (isProd) {
+    try {
+      // Required lazily: this module is loaded at boot before much else, and a
+      // config file should not be able to break startup by failing to import.
+      // eslint-disable-next-line global-require
+      const { isPlatformWalletConfigured } = require('./x402');
+      if (!isPlatformWalletConfigured()) {
+        warnings.push(
+          'X402_PLATFORM_WALLET_ADDRESS is unset (or set to the placeholder) — '
+          + 'GET /.well-known/x402 and the live 402 challenge advertise a real '
+          + 'price with a PLACEHOLDER pay_to address, so agent payments cannot '
+          + 'be received and anything actually paid is sent to a burn-style '
+          + 'address. Set it to a wallet OpenCap Stack controls (see #791).'
+        );
+      }
+    } catch (err) {
+      warnings.push(`Could not evaluate x402 wallet configuration: ${err.message}`);
+    }
+  }
+
   // OAuth configuration validation (Issue #381)
   // If GOOGLE_CLIENT_ID is set, validate it's properly configured
   if (process.env.GOOGLE_CLIENT_ID) {
