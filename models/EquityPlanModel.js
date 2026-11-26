@@ -7,6 +7,7 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+const { guardedMerge } = require('./base/guardedTransition');
 const { v4: uuidv4 } = require('uuid');
 
 const PLAN_TYPES = ['Stock Option Plan', 'Restricted Stock Plan'];
@@ -154,21 +155,52 @@ const EquityPlan = {
      * @returns {Object} Updated equity plan
      */
     async addParticipant(planId, participantId) {
-        const plan = await this.findByPlanId(planId);
-        if (!plan) {
+        // Issue #1500: this was read-modify-write on the whole participants
+        // array with an unconditional $set filtered only by planId. Two
+        // concurrent adds both read the pre-change array, each pushed its own
+        // id onto its own copy, and whichever write landed second overwrote the
+        // first — one addition silently lost, with the caller told it
+        // succeeded because the return value is a fresh read and the write
+        // result was never checked. 11th instance of this family
+        // (#1261/#1263/#1264/#1289/#1304/#1334/#1361/#1428/#1437/#1489).
+        //
+        // NOT fixed with $addToSet, despite zerodbService implementing it
+        // (#972/PR #1363). Checked rather than assumed: _applyOperators
+        // computes `next[field] = [...arr, candidate]` on a row already read
+        // into memory, so the operators are applied CLIENT-SIDE. They are a
+        // convenience over manual array handling, not an atomic server-side
+        // operation, and they carry exactly the same race. $addToSet here
+        // would have looked like a fix and changed nothing.
+        //
+        // guardedMerge supplies what no write-layer operator in this stack
+        // does: an optimistic expectedVersion check plus a re-read-and-
+        // re-merge retry. `participants` is re-derived from the FRESHLY READ
+        // row inside merge on every attempt, so a retry merges onto the
+        // winner's write rather than over it.
+        const existing = await this.findByPlanId(planId);
+        if (!existing) {
             throw new Error(`Equity plan not found: ${planId}`);
         }
 
-        const participants = plan.participants || [];
-        if (!participants.includes(participantId)) {
-            participants.push(participantId);
-            await baseModel.updateOne(
-                { planId, _type: 'equity_plan' },
-                { $set: { participants } }
-            );
+        // Short-circuit preserved: a no-op add should not bump __v and make a
+        // concurrent legitimate write retry for nothing. Re-checked inside the
+        // merge as well, since this read can itself be stale.
+        if ((existing.participants || []).includes(participantId)) {
+            return existing;
         }
 
-        return this.findByPlanId(planId);
+        return guardedMerge({
+            model: baseModel,
+            filter: { planId, _type: 'equity_plan' },
+            notFoundMessage: `Equity plan not found: ${planId}`,
+            merge: (plan) => {
+                const participants = [...(plan.participants || [])];
+                if (!participants.includes(participantId)) {
+                    participants.push(participantId);
+                }
+                return { participants };
+            },
+        });
     },
 
     /**
@@ -178,18 +210,18 @@ const EquityPlan = {
      * @returns {Object} Updated equity plan
      */
     async removeParticipant(planId, participantId) {
-        const plan = await this.findByPlanId(planId);
-        if (!plan) {
-            throw new Error(`Equity plan not found: ${planId}`);
-        }
-
-        const participants = (plan.participants || []).filter(p => p !== participantId);
-        await baseModel.updateOne(
-            { planId, _type: 'equity_plan' },
-            { $set: { participants } }
-        );
-
-        return this.findByPlanId(planId);
+        // Issue #1500: same shape as addParticipant above, and the mirror
+        // failure mode — a removal racing an addition could lose either one
+        // depending on which write landed second. The filter is re-derived from
+        // the freshly read row on each attempt.
+        return guardedMerge({
+            model: baseModel,
+            filter: { planId, _type: 'equity_plan' },
+            notFoundMessage: `Equity plan not found: ${planId}`,
+            merge: (plan) => ({
+                participants: (plan.participants || []).filter(p => p !== participantId),
+            }),
+        });
     },
 
     /**
