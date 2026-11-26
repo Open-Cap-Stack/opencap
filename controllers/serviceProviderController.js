@@ -18,10 +18,64 @@ const crypto = require('crypto');
 const { signUserToken } = require('../utils/jwtSigner');
 const User = require('../models/User');
 const { sendServiceProviderInvite } = require('../services/inviteEmailService');
+const { isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/companyScope');
 
 const INVITE_TOKEN_TTL_HOURS = 72;
 
 const VALID_ENGAGEMENT_TYPES = ['legal', 'accounting', 'compliance', 'tax', 'other'];
+
+/**
+ * Issue #1139: resolve a service provider by userId, but only within the
+ * caller's own company.
+ *
+ * All three by-ID handlers did a bare `User.findOne({ userId })` with no
+ * company comparison anywhere, and the route gate
+ * (`MANAGE_ROLES = ['super_admin','admin','founder']`) carries no company
+ * dimension either. Since `admin` and `founder` are per-company roles
+ * (#1007/#1008), any founder at Company A could enumerate another company's
+ * service-provider userIds and:
+ *
+ *   - read that provider's profile;
+ *   - overwrite their `accessScopes`, changing what documents an ACTIVE
+ *     third-party legal/accounting/compliance/tax provider can reach at the
+ *     VICTIM company;
+ *   - set their status to 'inactive', a denial of service against another
+ *     tenant's live engagement.
+ *
+ * The scope decision is delegated to `isCompanyScopeSatisfied` rather than
+ * compared locally, per #984 — a hand-rolled `provider.companyId !==
+ * req.user.companyId` would miss the tenancy aliases #970 found in production
+ * and would not inherit later corrections.
+ *
+ * Returns null when the provider does not exist OR belongs to another company,
+ * so the caller answers 404 for both. 404 rather than 403 is deliberate and
+ * matches the rest of this codebase's by-id lookups: a 403 would confirm that
+ * the guessed userId is real, which is exactly the enumeration oracle the
+ * attack above depends on.
+ */
+async function findOwnServiceProvider(req, userId) {
+  if (!userId) return null;
+
+  const provider = await User.findOne({ userId });
+  if (!provider) return null;
+
+  // #979: ZeroDB SUBSTRING-matches string fields, so `findOne({ userId })` for
+  // 'sp-1' can resolve 'sp-12' — a different provider, possibly at a different
+  // company. Assert the id rather than trusting the filter that fetched it.
+  if (String(provider.userId || '') !== String(userId)) return null;
+
+  // Platform roles legitimately act across companies (#1007) — and only
+  // platform roles, which no longer includes plain `admin`.
+  if (isPlatformRole(req.user?.role)) return provider;
+
+  // A caller with no company scope has no company to match against, so there
+  // is nothing it may legitimately reach here. Deny rather than fall through.
+  if (!req.user?.companyId) return null;
+
+  if (!isCompanyScopeSatisfied(provider, req.user)) return null;
+
+  return provider;
+}
 
 // ---------------------------------------------------------------------------
 // Helper
@@ -191,7 +245,19 @@ exports.acceptServiceProviderInvite = async (req, res) => {
 // ---------------------------------------------------------------------------
 exports.listServiceProviders = async (req, res) => {
   try {
+    // Issue #1139 (part 2): this was `if (companyId) query.companyId = companyId`,
+    // so a caller with no company scope got an UNCONSTRAINED query — every
+    // tenant's service providers. `companyId: null` is a realistic token shape
+    // post-#1007/#1008, not a hypothetical. A caller with no company has no
+    // providers to list, so refuse rather than widen the query.
     const companyId = req.user?.companyId;
+    if (!companyId && !isPlatformRole(req.user?.role)) {
+      return res.status(403).json({
+        error: 'Cannot list service providers without a company scope',
+        details: 'This token is not associated with a company.',
+      });
+    }
+
     const query = { role: 'service_provider' };
     if (companyId) query.companyId = companyId;
 
@@ -213,7 +279,8 @@ exports.getServiceProvider = async (req, res) => {
   try {
     const { userId } = req.params;
 
-    const provider = await User.findOne({ userId });
+    // Issue #1139: was `User.findOne({ userId })` with no company comparison.
+    const provider = await findOwnServiceProvider(req, userId);
     if (!provider) {
       return res.status(404).json({ error: 'Service provider not found' });
     }
@@ -240,15 +307,20 @@ exports.updateServiceProviderScopes = async (req, res) => {
       return res.status(400).json({ error: 'accessScopes must be an array' });
     }
 
-    const provider = await User.findOne({ userId });
+    // Issue #1139: confirm the provider is this company's BEFORE writing.
+    const provider = await findOwnServiceProvider(req, userId);
     if (!provider) {
       return res.status(404).json({ error: 'Service provider not found' });
     }
 
     const updatedProfile = { ...(provider.profile || {}), accessScopes };
 
+    // The company stays in the write filter as a second constraint, not just in
+    // the pre-fetch. #1202 is the cautionary case: a guarded read followed by an
+    // unguarded write agrees with itself while targeting a row the check never
+    // saw, so the 403 that should fire never does.
     const updatedProvider = await User.findOneAndUpdate(
-      { userId },
+      { userId, companyId: provider.companyId },
       { $set: { profile: updatedProfile } },
       { new: true }
     );
@@ -267,13 +339,16 @@ exports.revokeServiceProvider = async (req, res) => {
   try {
     const { userId } = req.params;
 
-    const provider = await User.findOne({ userId });
+    // Issue #1139: revoking another tenant's provider was a denial of service
+    // against their live engagement. Confirm ownership before the write.
+    const provider = await findOwnServiceProvider(req, userId);
     if (!provider) {
       return res.status(404).json({ error: 'Service provider not found' });
     }
 
+    // Company in the write filter too, per the #1202 read/write-agreement trap.
     await User.findOneAndUpdate(
-      { userId },
+      { userId, companyId: provider.companyId },
       { $set: { status: 'inactive' } },
       { new: true }
     );
