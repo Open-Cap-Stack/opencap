@@ -8,6 +8,24 @@
  */
 
 const zerodbService = require('./zerodbService');
+const { COMPANY_ID_ALIASES } = require('../middleware/companyScope');
+
+/**
+ * Issue #1033: the filter keys that carry a row's tenancy.
+ *
+ * Sourced from companyScope's COMPANY_ID_ALIASES rather than retyped, so the
+ * detector automatically covers any alias added there later — the whole point
+ * of #970 having found these spellings in production data. `company_id` is
+ * included explicitly because the adapter also sees ZeroDB-native snake_case
+ * filters that never pass through the middleware layer.
+ *
+ * Safe from a require cycle: middleware/companyScope.js imports nothing from
+ * this file (verified — it requires no services at all).
+ */
+const TENANCY_FILTER_KEYS = Array.from(new Set([
+  ...COMPANY_ID_ALIASES,
+  'company_id',
+]));
 
 /**
  * Issue #1082: mark an empty result as a FAILED query rather than "no rows".
@@ -802,6 +820,62 @@ class DatabaseAdapter {
     return Math.min(Math.max(needed, base), 2000);
   }
 
+  /**
+   * Issue #1033: warn when a filter's tenancy key carries no value.
+   *
+   * WHY WARN AND NOT THROW. The issue proposes making the adapter refuse, and
+   * notes that needs care because some callers may legitimately rely on
+   * undefined-meaning-unfiltered. That caution is correct: a platform-wide
+   * read by `super_admin` is a real, intended case, and several services pass
+   * `{ companyId }` from a caller that has already decided the read is
+   * cross-company. Throwing unmeasured would take working endpoints down and
+   * convert a confidentiality bug into an availability one.
+   *
+   * So this stage DETECTS and RECORDS, naming the table and the key, which
+   * turns the open-ended audit #1033 says a static grep cannot do into a
+   * runtime inventory. Once the logs show which call sites actually hit it,
+   * refusing becomes a safe, informed second step.
+   *
+   * Deliberately narrow:
+   *   - only the tenancy keys (#970's alias list), not every undefined key.
+   *     An undefined `status` filter widens a query within one tenant, which
+   *     is a correctness bug, not a cross-tenant leak.
+   *   - only when the key is PRESENT with an absent value. A filter that never
+   *     mentions a company is an explicit unscoped read, which is a different
+   *     decision made elsewhere and not this detector's business.
+   *   - `null` counts. `{ companyId: null }` serialises to `'{"companyId":null}'`
+   *     rather than evaporating, so it does not match every tenant the same
+   *     way — but it is equally a scope the caller failed to resolve, and it is
+   *     the shape #1146 found, so it is worth the same visibility.
+   */
+  _warnOnEvaporatingTenancyFilter(tableName, filter) {
+    if (!filter || typeof filter !== 'object' || Array.isArray(filter)) return;
+
+    for (const key of TENANCY_FILTER_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(filter, key)) continue;
+
+      const value = filter[key];
+      if (value !== undefined && value !== null && value !== '') continue;
+
+      const rendered = value === undefined ? 'undefined' : JSON.stringify(value);
+      // One line per occurrence, with the table and key, so the inventory can
+      // be assembled from logs. Deliberately console.warn rather than error:
+      // this is not (yet) a failure, and promoting it to error would bury real
+      // errors in a codebase that already logs heavily.
+      console.warn(
+        `[#1033] Unscoped tenancy filter: ${tableName} queried with ` +
+        `${key}=${rendered}, which does not constrain the query. ` +
+        'If this read is intentionally platform-wide, omit the key; ' +
+        'otherwise the caller failed to resolve a company scope.'
+      );
+      // Count it so a test — and an operator — can assert on frequency rather
+      // than scraping stdout.
+      this._unscopedTenancyFilterCount =
+        (this._unscopedTenancyFilterCount || 0) + 1;
+      return; // one warning per query is enough
+    }
+  }
+
   async _findInZeroDB(tableName, query, options) {
     const { limit, sort, skip, projection } = options;
 
@@ -848,6 +922,19 @@ class DatabaseAdapter {
     // the empty case there is nothing that could ever match, and sending it
     // would fetch rows only to discard them all.
     if (idClause && idClause.ids.length === 0) return [];
+
+    // Issue #1033: detect a tenancy key whose value evaporates on the wire.
+    //
+    // `JSON.stringify({ companyId: undefined })` is `'{}'`, so a filter that
+    // READS as correctly scoped arrives carrying no constraint and matches
+    // every tenant. There is no greppable signature — no guard clause, no
+    // fallback literal — which is why #1030's inventory of the
+    // `if (companyId)` variant is a floor rather than a ceiling, and why
+    // #1028's handler survived three separate passes over the same file.
+    //
+    // This is the one choke point every adapter read already goes through, so
+    // it is measured HERE rather than audited across every call site.
+    this._warnOnEvaporatingTenancyFilter(tableName, wireQuery);
 
     try {
       const result = await zerodbService.queryTable(tableName, {
