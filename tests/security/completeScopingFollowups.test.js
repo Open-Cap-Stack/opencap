@@ -194,10 +194,21 @@ describe('Issue #893 — activity feed company scoping', () => {
       expect(res.statusCode).toBe(200);
     });
 
-    it('serves a record that carries no companyId', async () => {
+    // Issue #984: this asserted 200 — that a single activity record with no
+    // companyId was served to any caller. That WAS the #970 vulnerability:
+    // production proved rows without companyId are not tenant-less, they carry
+    // tenancy under other field names. Inverted rather than deleted, so the
+    // file states the corrected rule.
+    //
+    // Deliberately the OPPOSITE of the list-level expectation further up
+    // ("keeps rows that carry no companyId at all"). The two are consistent:
+    // list rows were already constrained by filter.companyId, so the survivors
+    // are the caller's own legacy rows — whereas reaching a SINGLE record by id
+    // requires guessing that id, so an unattributable row must be denied.
+    it('REFUSES a record whose tenancy cannot be determined', async () => {
       databaseAdapter.findById.mockResolvedValue({ activityId: 'legacy' });
       const { res } = await byId({ userId: 'u1', role: 'founder', companyId: CO_A });
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(404);
     });
 
     it('still 404s a genuinely missing activity', async () => {

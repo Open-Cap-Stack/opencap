@@ -147,8 +147,17 @@ describe('Notification Controller', () => {
   });
 
   describe('getNotificationById', () => {
+    // Issue #985: these handlers had NO ownership check of any kind, so the
+    // fixtures carried neither a caller company nor a row company and still
+    // passed. They now describe a row that genuinely belongs to the caller;
+    // the cross-company and untenanted-row cases are asserted in
+    // tests/security/sharedCompanyScopeDelegation.test.js.
     it('should return notification by ID', async () => {
-      const mockNotification = { _id: 'notif123', notificationId: 'NOTIF001', title: 'Test Notification' };
+      const mockNotification = {
+        _id: 'notif123', notificationId: 'NOTIF001', title: 'Test Notification',
+        companyId: 'COMP-001',
+      };
+      req.user = { userId: 'u1', role: 'founder', companyId: 'COMP-001' };
       req.params = { id: 'notif123' };
       databaseAdapter.findById.mockResolvedValue(mockNotification);
 
@@ -182,8 +191,15 @@ describe('Notification Controller', () => {
 
   describe('deleteNotification', () => {
     it('should delete notification successfully', async () => {
+      req.user = { userId: 'u1', role: 'founder', companyId: 'COMP-001' };
       req.params = { id: 'notif123' };
-      const mockDeletedNotification = { _id: 'notif123', notificationId: 'NOTIF001' };
+      const mockDeletedNotification = {
+        _id: 'notif123', notificationId: 'NOTIF001', companyId: 'COMP-001',
+      };
+      // Issue #985: the handler now RESOLVES the row and authorizes it before
+      // deleting, so findById must be mocked too. Previously it deleted first
+      // and only then checked existence, which is why no resolve was needed.
+      databaseAdapter.findById.mockResolvedValue(mockDeletedNotification);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockDeletedNotification);
 
       await notificationController.deleteNotification(req, res);
@@ -194,7 +210,10 @@ describe('Notification Controller', () => {
     });
 
     it('should return 404 when notification not found', async () => {
+      req.user = { userId: 'u1', role: 'founder', companyId: 'COMP-001' };
       req.params = { id: 'nonexistent' };
+      // The resolve now happens first, so the miss is detected there.
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
 
       await notificationController.deleteNotification(req, res);
@@ -204,7 +223,11 @@ describe('Notification Controller', () => {
     });
 
     it('should return 500 on database error', async () => {
+      req.user = { userId: 'u1', role: 'founder', companyId: 'COMP-001' };
       req.params = { id: 'notif123' };
+      // The row must resolve and authorize first for the delete to be reached,
+      // so the failure is injected on the delete itself (#985).
+      databaseAdapter.findById.mockResolvedValue({ _id: 'notif123', companyId: 'COMP-001' });
       databaseAdapter.findByIdAndDelete.mockRejectedValue(new Error('Database error'));
 
       await notificationController.deleteNotification(req, res);

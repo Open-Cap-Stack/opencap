@@ -18,9 +18,9 @@ const {
   US_STATE_CODES
 } = require('../models/SecurityIssuance');
 
-const TABLE_NAME = 'security_issuances';
+const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../middleware/companyScope');
 
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const TABLE_NAME = 'security_issuances';
 
 /**
  * Issue #876: single-record reads and writes had no company-ownership check.
@@ -40,14 +40,12 @@ const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
  * response (403), using this controller's { success, error } envelope rather
  * than middleware/companyScope.js's { error } shape.
  *
- * Issue #970 correction: an earlier version of this comment claimed such a
- * row "belongs to no tenant" and was therefore safe to keep. Production
- * disproved it — rows without a companyId carry tenancy under a DIFFERENT
- * field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
- * left 19 real spacetime-industries data rooms universally readable.
- * assertCompanyOwnership now reads those aliases and denies when tenancy is
- * indeterminable. The keep-on-absent behaviour here applies only to rows with
- * no tenancy field at all, which in production are test artifacts.
+ * Issue #984: the decision is delegated to isCompanyScopeSatisfied. This file
+ * inlined `if (record?.companyId && ...)`, which allowed any caller through on
+ * a falsy companyId. #970 corrected that rule centrally, but this copy did not
+ * inherit it — only its comment was updated, which made the file read as fixed
+ * while the conditional was unchanged. Only the { success, error } envelope is
+ * local now.
  */
 const assertIssuanceOwnership = (req, res, record) => {
   if (ADMIN_ROLES.has((req.user?.role || '').toLowerCase())) {
@@ -66,7 +64,7 @@ const assertIssuanceOwnership = (req, res, record) => {
     return false;
   }
 
-  if (record?.companyId && record.companyId !== callerCompanyId) {
+  if (!isCompanyScopeSatisfied(record, req.user)) {
     res.status(403).json({
       success: false,
       error: 'Access denied: resource belongs to another company'

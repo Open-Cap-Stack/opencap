@@ -8,8 +8,7 @@
  */
 const databaseAdapter = require('../services/databaseAdapter');
 const { parsePagination } = require('../middleware/pagination');
-
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../middleware/companyScope');
 
 /**
  * Build query filter from request query parameters
@@ -139,15 +138,15 @@ exports.getNotifications = async (req, res) => {
     // prefix of another tenant's id ("ainative-studio" vs
     // "ainative-studio-team") matched that tenant's rows too. Enforce equality.
     //
-    // Issue #970 correction: an earlier version of this comment claimed such a
-    // row "belongs to no tenant" and was therefore safe to keep. Production
-    // disproved it — rows without a companyId carry tenancy under a DIFFERENT
-    // field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
-    // left 19 real spacetime-industries data rooms universally readable.
-    // assertCompanyOwnership now reads those aliases and denies when tenancy is
-    // indeterminable. The keep-on-absent behaviour here applies only to rows with
-    // no tenancy field at all, which in production are test artifacts.
-    // mismatch.
+    //
+    // Issue #984 note: this list post-filter still keeps rows with no
+    // companyId, which is deliberate and distinct from the single-record rule.
+    // The single-record handlers DENY an unattributable row (#970), because
+    // reaching one there requires guessing a specific id. Here the rows were
+    // already constrained by filter.companyId, so the surviving no-companyId
+    // rows are this tenant's own legacy notifications; dropping them would
+    // hide a user's real notifications rather than close a leak. Tracked
+    // separately from #984 so the difference is intentional, not drift.
     const allNotifications = Array.isArray(rawNotifications)
       ? rawNotifications.filter(
         (n) => !filter.companyId || !n?.companyId || n.companyId === filter.companyId
@@ -176,11 +175,30 @@ exports.getNotifications = async (req, res) => {
   }
 };
 
-// Get a notification by ID
+/**
+ * Issue #985: getNotificationById and deleteNotification had NO ownership
+ * check of any kind — not even the flawed allow-on-falsy form that #984
+ * fixes elsewhere. #875 scoped the LIST handler in this same file and left
+ * both single-record handlers open, so any authenticated caller who knew or
+ * guessed an id could read or destroy another tenant's notification.
+ *
+ * deleteNotification was the worse of the two: it called findByIdAndDelete
+ * FIRST and only then checked whether the row existed, so the row was already
+ * gone by the time anything could have refused. The fix resolves the record,
+ * authorizes it, and only then deletes.
+ *
+ * 404 rather than 403 on a cross-company row, so these endpoints cannot be
+ * used to probe which notification ids exist at other companies. That is why
+ * this calls isCompanyScopeSatisfied rather than assertCompanyOwnership, which
+ * answers 403 — the decision is shared, only the response shape is local.
+ */
 exports.getNotificationById = async (req, res) => {
   try {
     const notification = await databaseAdapter.findById('Notification', req.params.id);
     if (!notification) {
+      return res.status(404).json({ message: 'Notification not found' });
+    }
+    if (!isCompanyScopeSatisfied(notification, req.user)) {
       return res.status(404).json({ message: 'Notification not found' });
     }
     res.status(200).json({ notification });
@@ -192,6 +210,15 @@ exports.getNotificationById = async (req, res) => {
 // Delete a notification by ID
 exports.deleteNotification = async (req, res) => {
   try {
+    // Resolve and authorize BEFORE deleting — see the note above.
+    const existing = await databaseAdapter.findById('Notification', req.params.id);
+    if (!existing) {
+      return res.status(404).json({ message: 'Notification not found' });
+    }
+    if (!isCompanyScopeSatisfied(existing, req.user)) {
+      return res.status(404).json({ message: 'Notification not found' });
+    }
+
     const deletedNotification = await databaseAdapter.findByIdAndDelete('Notification', req.params.id);
     if (!deletedNotification) {
       return res.status(404).json({ message: 'Notification not found' });

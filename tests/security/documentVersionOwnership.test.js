@@ -214,11 +214,15 @@ describe('Issue #899 — document version company ownership', () => {
       expect(service.getVersionHistory).not.toHaveBeenCalled();
     });
 
-    it('allows a document that carries no companyId (legacy)', async () => {
+    // Issue #984: previously asserted that a document with no companyId was
+    // readable by any caller. That was the #970 bug — and documents are the
+    // table where downloadVersion streams raw file bytes, so an untenanted row
+    // meant another company's file contents.
+    it('REFUSES a document whose tenancy cannot be determined', async () => {
       Document.findOne.mockResolvedValue({ documentId: 'doc-legacy' });
       const res = await call('getVersionHistory', OWNER, { params: { documentId: 'doc-legacy' } });
 
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(404);
     });
   });
 

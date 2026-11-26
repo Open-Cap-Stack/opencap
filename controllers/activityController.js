@@ -10,8 +10,7 @@
  */
 
 const databaseAdapter = require('../services/databaseAdapter');
-
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../middleware/companyScope');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
@@ -22,16 +21,22 @@ const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
  * could modify or destroy another company's record.
  *
  * Answers 404 rather than 403, so the endpoints cannot be used to probe which
- * activity ids exist at other companies. A record carrying no companyId belongs
- * to no tenant and is allowed through, matching assertCompanyOwnership's rule of
- * rejecting only on a positive mismatch.
+ * activity ids exist at other companies, which is why this does not call
+ * assertCompanyOwnership (that answers 403).
+ *
+ * Issue #984: this comment used to assert the opposite rule outright — "a
+ * record carrying no companyId belongs to no tenant and is allowed through" —
+ * and the conditional matched it. Production disproved the premise (#970):
+ * rows without companyId carry tenancy under other field names, so allowing
+ * them through exposed real tenants' rows to every caller. The decision now
+ * delegates to isCompanyScopeSatisfied and only the 404 is local.
  *
  * Returns true when allowed; otherwise the response has already been sent.
  */
 function assertActivityOwnership(req, res, activity) {
   if (isAdminRole(req.user?.role)) return true;
 
-  if (activity?.companyId && activity.companyId !== req.user?.companyId) {
+  if (!isCompanyScopeSatisfied(activity, req.user)) {
     res.status(404).send({ message: 'Activity not found' });
     return false;
   }

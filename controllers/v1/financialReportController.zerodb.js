@@ -6,7 +6,10 @@
  */
 
 const zerodbService = require('../../services/zerodbService');
-const { resolveTargetCompanyId } = require('../../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  isCompanyScopeSatisfied,
+} = require('../../middleware/companyScope');
 
 /**
  * Validate MongoDB ObjectId format
@@ -189,7 +192,9 @@ const getFinancialReportById = async (req, res) => {
     }
 
     const report = existing.row_data ? { ...existing.row_data, row_id: existing.row_id } : existing;
-    if (report.companyId && req.user?.companyId && report.companyId !== req.user.companyId) {
+    // Issue #984: shared decision. The old inline form allowed a falsy report
+    // companyId (#970) and a scopeless caller straight through.
+    if (!isCompanyScopeSatisfied(report, req.user)) {
       return res.status(403).json({ error: 'Access denied: report belongs to another company' });
     }
 
@@ -231,7 +236,8 @@ const updateFinancialReport = async (req, res) => {
     }
 
     const existingData = existing.row_data || existing;
-    if (existingData.companyId && req.user?.companyId && existingData.companyId !== req.user.companyId) {
+    // Issue #984: shared decision (see the read handler above).
+    if (!isCompanyScopeSatisfied(existingData, req.user)) {
       return res.status(403).json({ error: 'Access denied: report belongs to another company' });
     }
 
@@ -294,7 +300,8 @@ const deleteFinancialReport = async (req, res) => {
     }
 
     const existingData = existing.row_data || existing;
-    if (existingData.companyId && req.user?.companyId && existingData.companyId !== req.user.companyId) {
+    // Issue #984: shared decision (see the read handler above).
+    if (!isCompanyScopeSatisfied(existingData, req.user)) {
       return res.status(403).json({ error: 'Access denied: report belongs to another company' });
     }
 

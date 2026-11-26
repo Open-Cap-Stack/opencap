@@ -5,9 +5,11 @@
  * API controller for managing tender offers and submissions
  */
 const tenderOfferService = require('../services/tenderOfferService');
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
-
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const {
+  resolveTargetCompanyId,
+  isCompanyScopeSatisfied,
+  ADMIN_ROLES,
+} = require('../middleware/companyScope');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
@@ -27,15 +29,19 @@ const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
  * companyId is the same shape used for #847/#876/#897/#898.
  *
  * Answers 404 rather than 403 on a cross-company record, so these endpoints
- * cannot be used to probe which offer ids exist elsewhere. An offer with no
- * Issue #970 correction: an earlier version of this comment claimed such a
- * row "belongs to no tenant" and was therefore safe to keep. Production
- * disproved it — rows without a companyId carry tenancy under a DIFFERENT
- * field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
- * left 19 real spacetime-industries data rooms universally readable.
- * assertCompanyOwnership now reads those aliases and denies when tenancy is
- * indeterminable. The keep-on-absent behaviour here applies only to rows with
- * no tenancy field at all, which in production are test artifacts.
+ * cannot be used to probe which offer ids exist elsewhere. That response shape
+ * is the reason this helper exists at all instead of calling
+ * assertCompanyOwnership, which answers 403.
+ *
+ * Issue #984: the DECISION is now delegated to isCompanyScopeSatisfied, and
+ * only the 404 is local. Previously the comparison was inlined here as
+ * `if (offer.companyId && offer.companyId !== callerCompanyId)`, which allowed
+ * any caller through when companyId was falsy. #970 corrected that rule in the
+ * shared helper, but this copy never changed — and the corrected #970 paragraph
+ * was pasted into this very comment above the stale conditional, so the file
+ * claimed a fix it did not have. For a controller whose settle path moves
+ * money, that combination is the worst case: a reader checking for the bug
+ * finds prose saying it is closed.
  *
  * Returns true when allowed; otherwise the response has already been sent.
  */
@@ -60,7 +66,7 @@ async function assertOfferAccess(req, res, offerId) {
     return false;
   }
 
-  if (offer.companyId && offer.companyId !== callerCompanyId) {
+  if (!isCompanyScopeSatisfied(offer, req.user)) {
     res.status(404).json({ message: 'Tender offer not found' });
     return false;
   }

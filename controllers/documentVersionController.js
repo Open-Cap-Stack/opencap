@@ -10,8 +10,7 @@
 
 const documentVersionService = require('../services/documentVersionService');
 const Document = require('../models/Document');
-
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../middleware/companyScope');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
@@ -28,16 +27,15 @@ const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
  * companyId (verified against production: 50/50 sampled rows have it).
  *
  * Answers 404 rather than 403 on a cross-company document, so these endpoints
- * cannot be used to probe which documentIds or versionIds exist elsewhere. A
- * Issue #970 correction: an earlier version of this comment claimed such a
- * row "belongs to no tenant" and was therefore safe to keep. Production
- * disproved it — rows without a companyId carry tenancy under a DIFFERENT
- * field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
- * left 19 real spacetime-industries data rooms universally readable.
- * assertCompanyOwnership now reads those aliases and denies when tenancy is
- * indeterminable. The keep-on-absent behaviour here applies only to rows with
- * no tenancy field at all, which in production are test artifacts.
- * mismatch.
+ * cannot be used to probe which documentIds or versionIds exist elsewhere.
+ * That response shape is why this does not simply call assertCompanyOwnership,
+ * which answers 403.
+ *
+ * Issue #984: the decision is delegated to isCompanyScopeSatisfied, so the 404
+ * is the only thing that stays local. The previous inline
+ * `if (doc.companyId && ...)` allowed any caller on a falsy companyId and did
+ * not inherit #970's correction, even though this comment was rewritten to
+ * describe it.
  */
 async function resolveDocument(documentId) {
   if (!documentId) return null;
@@ -62,7 +60,7 @@ async function assertDocumentAccess(req, res, documentId) {
     return false;
   }
 
-  if (doc.companyId && doc.companyId !== callerCompanyId) {
+  if (!isCompanyScopeSatisfied(doc, req.user)) {
     res.status(404).json({ error: 'Document not found' });
     return false;
   }

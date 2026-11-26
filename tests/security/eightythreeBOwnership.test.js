@@ -271,7 +271,11 @@ describe('Issue #900 — 83(b) company ownership', () => {
       expect(res.status).toBe(200);
     });
 
-    it('allows a grant with no companyId (legacy row)', async () => {
+    // Issue #984: previously asserted that a grant with no companyId was
+    // accepted from any caller. That WAS the #970 bug, and it matters more here
+    // than on a read path because /83b-remind SENDS EMAIL against the resolved
+    // grant — an untenanted grant meant mailing another company's stakeholder.
+    it('REFUSES a grant whose tenancy cannot be determined', async () => {
       mockCurrentUser = OWNER;
       databaseAdapter.findOne.mockResolvedValue({ _id: GRANT_ID });
 
@@ -279,7 +283,7 @@ describe('Issue #900 — 83(b) company ownership', () => {
         .post('/api/v1/compliance/83b-remind')
         .send({ stakeholderId: 'stake-victim', grantId: GRANT_ID });
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
     });
   });
 });

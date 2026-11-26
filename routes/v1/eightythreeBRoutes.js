@@ -22,7 +22,7 @@ router.use(authenticateToken);
 
 const ALLOWED_ROLES = ['super_admin', 'admin', 'founder', 'manager', 'service_provider'];
 
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../../middleware/companyScope');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
@@ -67,7 +67,10 @@ async function assertGrantCompany(req, res, grantId) {
     return false;
   }
 
-  if (grant.companyId && grant.companyId !== callerCompanyId) {
+  // Issue #984: shared decision; the old inline form allowed a falsy grant
+  // companyId through, which matters here because /83b-remind SENDS EMAIL
+  // against the resolved grant.
+  if (!isCompanyScopeSatisfied(grant, req.user)) {
     res.status(404).json({ success: false, message: 'Equity grant not found' });
     return false;
   }

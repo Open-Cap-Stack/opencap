@@ -6,12 +6,159 @@
  * Migrated to ZeroDB - no Mongoose patterns (no new Model(), .save(), .populate())
  */
 const MaterialEvent = require('../models/MaterialEvent');
+const {
+  resolveTargetCompanyId,
+  isCompanyScopeSatisfied,
+  ADMIN_ROLES,
+} = require('../middleware/companyScope');
+
+const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
+
+/**
+ * Issue #942: this controller had NO company-ownership check anywhere — a grep
+ * for every ownership primitive returned zero. FOUR distinct gaps, two of them
+ * not in the original report:
+ *
+ * 1. `/company/:companyId` endpoints (events, summary, compliance-dashboard)
+ *    took the company straight from the URL and never compared it to the
+ *    caller, so any admitted role — including `service_provider` — could read
+ *    another company's material-event feed, event summary and compliance
+ *    dashboard by swapping the path param.
+ *
+ * 2. All 8 `:eventId` handlers plus the action-item handler resolved an event
+ *    by id alone, with no company comparison.
+ *
+ * 3. NOT REPORTED: `createEvent` and BOTH `detectFrom*` endpoints wrote a
+ *    client-supplied companyId (the detectors via
+ *    `companyId: roundData.companyId` / `employeeData.companyId` inside the
+ *    model statics). So a caller could PLANT material events in another
+ *    company. Material events drive 409A valuation triggers and compliance
+ *    deadlines, so a fabricated event manufactures a compliance obligation for
+ *    a tenant the caller has no relationship with, and resolving or dismissing
+ *    a real one can suppress a genuine trigger.
+ *
+ * 4. NOT REPORTED, and the worst of the four: `getActionRequired` and
+ *    `getValuationTriggers` read companyId from the QUERY STRING and passed
+ *    `companyId || null` into model statics that do
+ *    `if (companyId) query.companyId = companyId`
+ *    (models/MaterialEvent.js:714). So OMITTING the parameter returned EVERY
+ *    company's action-required events and 409A valuation triggers. No id
+ *    guessing and no path manipulation — just leave the parameter off.
+ *
+ * Tenancy here is unambiguous: models/MaterialEvent.js declares
+ * `companyId: { required: true }`, so unlike the data_rooms/spvs cases in #970
+ * there is no alias to resolve. isCompanyScopeSatisfied is still used for the
+ * row-side decision so this file inherits the shared rule (including the
+ * deny-on-indeterminable behaviour) rather than reimplementing the comparison
+ * — which is the #984 drift this codebase has already paid for once.
+ *
+ * Response shapes follow this file's existing `{ success, data }` envelope:
+ * by-ID access answers 404 on a cross-company record, so event ids cannot be
+ * enumerated (they are guessable, and the existence of a company's material
+ * event is itself a signal); an explicitly-supplied company the caller does not
+ * own answers 403, since nothing is being concealed in that case.
+ */
+
+/**
+ * Resolve the company a request may act on, for the `/company/:companyId`
+ * endpoints. Admin tiers may target another company; everyone else is pinned to
+ * their own; a scopeless caller is refused rather than silently matching
+ * nothing.
+ *
+ * Returns the company id, or null after sending the response.
+ */
+const resolveRequestedCompany = (req, res) => {
+  const requested = req.params.companyId;
+  const callerCompanyId = req.user?.companyId;
+
+  if (isAdminRole(req.user?.role)) {
+    return requested || callerCompanyId || null;
+  }
+
+  if (!callerCompanyId) {
+    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    return null;
+  }
+
+  if (requested && String(requested) !== String(callerCompanyId)) {
+    res.status(403).json({ success: false, error: 'Access denied: resource belongs to another company' });
+    return null;
+  }
+
+  return callerCompanyId;
+};
+
+/**
+ * Three-state resolution for the cross-company LIST endpoints
+ * (getActionRequired, getValuationTriggers), which accept an optional
+ * `?companyId=` and whose model statics treat a falsy company as "all
+ * companies" (models/MaterialEvent.js:714, :7xx — `if (companyId) query...`).
+ *
+ * That default is why those two endpoints leaked the whole platform to anyone
+ * who simply omitted the parameter, so the three states must stay distinct:
+ *
+ *   concrete id -> confine to that company
+ *   undefined   -> deliberately platform-wide (admin tiers only)
+ *   null        -> refused; the response has already been sent
+ *
+ * Returning `undefined` for the admin case is load-bearing: it is what the
+ * model statics interpret as "no company filter". Collapsing undefined and
+ * null together would either refuse admins or re-open the leak. Same contract
+ * as #916's report aggregation.
+ */
+const resolveScopedCompanyForList = (req, res) => {
+  const requested = req.query.companyId;
+  const callerCompanyId = req.user?.companyId;
+
+  if (isAdminRole(req.user?.role)) {
+    // Admin with no explicit company: platform-wide, intentionally.
+    return requested || undefined;
+  }
+
+  if (!callerCompanyId) {
+    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    return null;
+  }
+
+  if (requested && String(requested) !== String(callerCompanyId)) {
+    res.status(403).json({ success: false, error: 'Access denied: resource belongs to another company' });
+    return null;
+  }
+
+  return callerCompanyId;
+};
+
+/**
+ * Resolve an event by id and authorize it against the caller's company.
+ * Returns the event, or null after sending the response.
+ */
+const resolveOwnedEvent = async (req, res, eventId) => {
+  let event;
+  try {
+    event = await MaterialEvent.findOne({ eventId });
+  } catch (err) {
+    res.status(404).json({ success: false, error: 'Material event not found' });
+    return null;
+  }
+
+  if (!event) {
+    res.status(404).json({ success: false, error: 'Material event not found' });
+    return null;
+  }
+
+  if (!isCompanyScopeSatisfied(event, req.user)) {
+    // 404 rather than 403: see the note above on id enumeration.
+    res.status(404).json({ success: false, error: 'Material event not found' });
+    return null;
+  }
+
+  return event;
+};
 
 // Create a new material event
 exports.createEvent = async (req, res) => {
   try {
     const {
-      companyId,
       eventType,
       eventDate,
       description,
@@ -23,6 +170,24 @@ exports.createEvent = async (req, res) => {
       tags,
       metadata
     } = req.body;
+
+    // Issue #942 gap 3: companyId used to be destructured from the body and
+    // written verbatim, so any admitted role could PLANT a material event in
+    // another company. Material events drive 409A valuation triggers and
+    // compliance deadlines, so a fabricated event manufactures a compliance
+    // obligation for a tenant the caller has no relationship with.
+    //
+    // resolveTargetCompanyId honours a client-supplied company for admin tiers
+    // only and pins everyone else to their JWT company. The model declares
+    // companyId as required, so refusing here is correct rather than deferring
+    // to a validation error that would not say why.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: no company scope'
+      });
+    }
 
     const event = await MaterialEvent.create({
       companyId,
@@ -62,7 +227,9 @@ exports.createEvent = async (req, res) => {
 // Get all events for a company
 exports.getCompanyEvents = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #942 gap 1: companyId came straight from the URL.
+    const companyId = resolveRequestedCompany(req, res);
+    if (!companyId) return undefined;
     const { status, eventType, triggersValuation, page = 1, limit = 20 } = req.query;
 
     const query = { companyId };
@@ -106,14 +273,9 @@ exports.getEvent = async (req, res) => {
   try {
     const { eventId } = req.params;
 
-    const event = await MaterialEvent.findOne({ eventId });
-
-    if (!event) {
-      return res.status(404).json({
-        success: false,
-        error: 'Event not found'
-      });
-    }
+    // Issue #942 gap 2: resolved by id alone, no company comparison.
+    const event = await resolveOwnedEvent(req, res, eventId);
+    if (!event) return undefined;
 
     res.json({
       success: true,
@@ -133,17 +295,22 @@ exports.updateEvent = async (req, res) => {
     const { eventId } = req.params;
     const updates = { ...req.body };
 
-    const event = await MaterialEvent.findOne({ eventId });
-    if (!event) {
-      return res.status(404).json({
-        success: false,
-        error: 'Event not found'
-      });
-    }
+    // Issue #942: resolve and authorize before mutating.
+    const event = await resolveOwnedEvent(req, res, eventId);
+    if (!event) return undefined;
 
     // Prevent status changes through this endpoint
     delete updates.status;
     delete updates.statusHistory;
+
+    // Issue #942: `updates` is a spread of the raw body, so a client could
+    // previously reassign the event's companyId and move it into another
+    // tenant — a scoping fix on the read path alone would not have stopped
+    // that. Non-admins may never change tenancy; admins must go through a
+    // deliberate path rather than an incidental field in an update body.
+    if (!isAdminRole(req.user?.role)) {
+      delete updates.companyId;
+    }
 
     updates.updatedBy = req.user?.userId;
 
@@ -166,6 +333,9 @@ exports.updateEvent = async (req, res) => {
 exports.acknowledgeEvent = async (req, res) => {
   try {
     const { eventId } = req.params;
+
+    // Issue #942: authorize BEFORE the state change, not after.
+    if (!(await resolveOwnedEvent(req, res, eventId))) return undefined;
     const { notes } = req.body;
 
     const updatedEvent = await MaterialEvent.acknowledge(eventId, req.user?.userId, notes);
@@ -187,6 +357,9 @@ exports.acknowledgeEvent = async (req, res) => {
 exports.markActionRequired = async (req, res) => {
   try {
     const { eventId } = req.params;
+
+    // Issue #942: authorize BEFORE the state change, not after.
+    if (!(await resolveOwnedEvent(req, res, eventId))) return undefined;
     const { actionItems, notes } = req.body;
 
     const updatedEvent = await MaterialEvent.markActionRequired(eventId, req.user?.userId, actionItems || [], notes);
@@ -208,6 +381,9 @@ exports.markActionRequired = async (req, res) => {
 exports.resolveEvent = async (req, res) => {
   try {
     const { eventId } = req.params;
+
+    // Issue #942: authorize BEFORE the state change, not after.
+    if (!(await resolveOwnedEvent(req, res, eventId))) return undefined;
     const { notes, valuationRequestId } = req.body;
 
     const updatedEvent = await MaterialEvent.resolve(eventId, req.user?.userId, { notes, valuationRequestId });
@@ -229,6 +405,9 @@ exports.resolveEvent = async (req, res) => {
 exports.dismissEvent = async (req, res) => {
   try {
     const { eventId } = req.params;
+
+    // Issue #942: authorize BEFORE the state change, not after.
+    if (!(await resolveOwnedEvent(req, res, eventId))) return undefined;
     const { reason } = req.body;
 
     if (!reason) {
@@ -257,6 +436,9 @@ exports.dismissEvent = async (req, res) => {
 exports.addActionItem = async (req, res) => {
   try {
     const { eventId } = req.params;
+
+    // Issue #942: authorize BEFORE the state change, not after.
+    if (!(await resolveOwnedEvent(req, res, eventId))) return undefined;
     const { action, assignedTo, dueDate } = req.body;
 
     const updatedEvent = await MaterialEvent.addActionItem(eventId, { action, assignedTo, dueDate }, req.user?.userId);
@@ -280,6 +462,10 @@ exports.completeActionItem = async (req, res) => {
     const { eventId, actionItemId } = req.params;
     const { notes } = req.body;
 
+    // Issue #942: authorize through the parent event BEFORE the state change.
+    // Action items carry no companyId of their own.
+    if (!(await resolveOwnedEvent(req, res, eventId))) return undefined;
+
     const updatedEvent = await MaterialEvent.completeActionItem(eventId, actionItemId, req.user?.userId, notes);
 
     res.json({
@@ -298,9 +484,17 @@ exports.completeActionItem = async (req, res) => {
 // Get events requiring action
 exports.getActionRequired = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #942, and the most severe gap in this file: companyId came from
+    // the QUERY STRING and was passed through as `companyId || null`.
+    // MaterialEvent.findActionRequired does `if (companyId) query.companyId =`
+    // (models/MaterialEvent.js:714), so OMITTING the param returned every
+    // company's action-required events. No id guessing required — just leave
+    // the parameter off. Non-admins are now pinned to their own company and a
+    // scopeless caller is refused rather than receiving the platform.
+    const companyId = resolveScopedCompanyForList(req, res);
+    if (companyId === null) return undefined;
 
-    const events = await MaterialEvent.findActionRequired(companyId || null);
+    const events = await MaterialEvent.findActionRequired(companyId);
 
     res.json({
       success: true,
@@ -318,9 +512,12 @@ exports.getActionRequired = async (req, res) => {
 // Get events that trigger valuation
 exports.getValuationTriggers = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #942: same query-string leak as getActionRequired above — omitting
+    // ?companyId returned every company's 409A valuation triggers.
+    const companyId = resolveScopedCompanyForList(req, res);
+    if (companyId === null) return undefined;
 
-    const events = await MaterialEvent.findValuationTriggers(companyId || null);
+    const events = await MaterialEvent.findValuationTriggers(companyId);
 
     res.json({
       success: true,
@@ -338,7 +535,9 @@ exports.getValuationTriggers = async (req, res) => {
 // Get company summary
 exports.getCompanySummary = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #942 gap 1: companyId came straight from the URL.
+    const companyId = resolveRequestedCompany(req, res);
+    if (!companyId) return undefined;
 
     const summary = await MaterialEvent.getCompanySummary(companyId);
 
@@ -357,7 +556,18 @@ exports.getCompanySummary = async (req, res) => {
 // Detect event from fundraising round (webhook/internal use)
 exports.detectFromFundraisingRound = async (req, res) => {
   try {
-    const roundData = req.body;
+    // Issue #942: the whole body was forwarded to the detector, which writes
+    // `companyId: roundData.companyId` (models/MaterialEvent.js:813). So this
+    // was a second plant vector alongside createEvent — pin the company to the
+    // resolved scope rather than trusting the payload.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: no company scope'
+      });
+    }
+    const roundData = { ...req.body, companyId };
 
     const event = await MaterialEvent.detectFromFinancingRound(roundData, req.user?.userId);
 
@@ -385,8 +595,18 @@ exports.detectFromEmployeeChange = async (req, res) => {
       });
     }
 
+    // Issue #942: third plant vector — the detector writes
+    // `companyId: employeeData.companyId` (models/MaterialEvent.js:857).
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: no company scope'
+      });
+    }
+
     const event = await MaterialEvent.detectFromEmployeeChange(
-      employeeData,
+      { ...employeeData, companyId },
       changeType,
       req.user?.userId
     );
@@ -406,7 +626,11 @@ exports.detectFromEmployeeChange = async (req, res) => {
 // Get compliance dashboard data
 exports.getComplianceDashboard = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #942 gap 1: companyId came straight from the URL. This is the
+    // broadest read in the file — it fans out to action-required events,
+    // 409A valuation triggers, the company summary and the full event list.
+    const companyId = resolveRequestedCompany(req, res);
+    if (!companyId) return undefined;
 
     const [
       actionRequired,

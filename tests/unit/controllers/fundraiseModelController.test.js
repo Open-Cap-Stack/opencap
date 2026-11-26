@@ -31,9 +31,22 @@ describe('FundraiseModelController', () => {
             body: {},
             params: {},
             query: {},
+            // Issue #984: this fixture previously had NO companyId, i.e. a
+            // scopeless caller, while every model it fetches carries
+            // companyId 'company123'. Those assertions passed only because the
+            // old inline check read
+            //   if (model.companyId && req.user?.companyId && model.companyId !== ...)
+            // so a caller with no company scope skipped the comparison
+            // entirely. The tests were exercising the bypass, not the happy
+            // path. authMiddleware resolves companyId from the DB user record,
+            // so a real caller reaching these handlers always has one — give
+            // the fixture the owning company and the tests now describe a real
+            // request. A dedicated scopeless-caller case lives in
+            // tests/security/sharedCompanyScopeDelegation.test.js.
             user: {
                 userId: 'user123',
-                email: 'test@example.com'
+                email: 'test@example.com',
+                companyId: 'company123'
             }
         };
 
@@ -85,6 +98,7 @@ describe('FundraiseModelController', () => {
                 success: true,
                 data: expect.objectContaining({
                     modelId: 'fm_123456',
+                    companyId: 'company123',
                     status: 'draft'
                 })
             });
@@ -176,6 +190,7 @@ describe('FundraiseModelController', () => {
 
             const existingModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 status: 'draft'
             };
 
@@ -206,6 +221,7 @@ describe('FundraiseModelController', () => {
 
             const finalizedModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 status: 'finalized'
             };
 
@@ -305,6 +321,7 @@ describe('FundraiseModelController', () => {
 
             const mockModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 baseCapTable: {},
                 financing: {}
             };
@@ -333,6 +350,7 @@ describe('FundraiseModelController', () => {
 
             const mockModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 proFormaCapTable: {
                     shareClasses: [
                         { shareClassId: 'common-1', shares: 10000000, preferenceType: 'common' },
@@ -373,6 +391,7 @@ describe('FundraiseModelController', () => {
 
             const draftModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 status: 'draft'
             };
 
@@ -406,6 +425,7 @@ describe('FundraiseModelController', () => {
 
             const mockScenario = {
                 scenarioId: 'scn_789',
+                companyId: 'company123',
                 modelId: 'fm_123456',
                 ...mockReq.body,
                 createdBy: 'user123'
@@ -435,6 +455,7 @@ describe('FundraiseModelController', () => {
 
             const mockScenario = {
                 scenarioId: 'scn_789',
+                companyId: 'company123',
                 modelId: 'fm_123456',
                 name: 'Scenario 1'
             };
@@ -454,6 +475,7 @@ describe('FundraiseModelController', () => {
 
             const mockModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 status: 'calculated',
                 proFormaCapTable: {
                     totalShares: 12500000,
@@ -477,6 +499,7 @@ describe('FundraiseModelController', () => {
 
             const draftModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 status: 'draft'
             };
 
@@ -495,6 +518,7 @@ describe('FundraiseModelController', () => {
 
             const mockModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 name: 'Series A Model',
                 proFormaCapTable: {},
                 dilutionAnalysis: {}
@@ -509,6 +533,7 @@ describe('FundraiseModelController', () => {
                 success: true,
                 data: expect.objectContaining({
                     modelId: 'fm_123456',
+                    companyId: 'company123',
                     exportedAt: expect.any(String)
                 })
             });
@@ -520,6 +545,7 @@ describe('FundraiseModelController', () => {
 
             const mockModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 proFormaCapTable: {
                     stakeholders: [
                         {
@@ -547,6 +573,7 @@ describe('FundraiseModelController', () => {
 
             const mockModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 status: 'draft'
             };
 
@@ -570,6 +597,7 @@ describe('FundraiseModelController', () => {
 
             const finalizedModel = {
                 modelId: 'fm_123456',
+                companyId: 'company123',
                 status: 'finalized'
             };
 
@@ -611,7 +639,7 @@ describe('FundraiseModelController', () => {
             mockReq.params.id = 'fm_123456';
             mockReq.body = { name: 'Updated Name' };
 
-            FundraisingModel.findOne.mockResolvedValue({ modelId: 'fm_123456', status: 'draft' });
+            FundraisingModel.findOne.mockResolvedValue({ modelId: 'fm_123456', companyId: 'company123', status: 'draft' });
             FundraisingModel.updateOne.mockResolvedValue({ modifiedCount: 0 });
 
             await fundraiseModelController.updateModel(mockReq, mockRes);

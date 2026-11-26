@@ -136,7 +136,7 @@ describe('Valuation409A Controller', () => {
   describe('getValuation', () => {
     it('should return a specific valuation', async () => {
       mockReq.params = { valuationId: 'val_123' };
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', status: 'requested' });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'requested' });
 
       await valuation409AController.getValuation(mockReq, mockRes);
       expect(mockRes.json).toHaveBeenCalled();
@@ -156,9 +156,11 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { notes: 'Updated notes' };
 
+      // Issue #984: these fixtures need companyId — an untenanted record is now
+      // refused rather than served to every caller.
       Valuation409A.findOne
-        .mockResolvedValueOnce({ valuationId: 'val_123', status: 'requested' })
-        .mockResolvedValueOnce({ valuationId: 'val_123', status: 'requested', notes: 'Updated notes' });
+        .mockResolvedValueOnce({ valuationId: 'val_123', companyId: 'company_123', status: 'requested' })
+        .mockResolvedValueOnce({ valuationId: 'val_123', companyId: 'company_123', status: 'requested', notes: 'Updated notes' });
       Valuation409A.updateOne.mockResolvedValue({});
 
       await valuation409AController.updateValuation(mockReq, mockRes);
@@ -174,7 +176,7 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { notes: 'Updated notes' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', status: 'approved' });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'approved' });
 
       await valuation409AController.updateValuation(mockReq, mockRes);
       expect(mockRes.status).toHaveBeenCalledWith(400);
@@ -186,9 +188,9 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { name: 'ABC Valuation Services', contactName: 'John Doe', contactEmail: 'john@abc.com' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123' });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123' });
       Valuation409A.assignValuationFirm.mockResolvedValue({
-        valuationId: 'val_123',
+        valuationId: 'val_123', companyId: 'company_123',
         valuationFirm: { name: 'ABC Valuation Services' }
       });
 
@@ -207,8 +209,8 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { fairMarketValue: 1.25, valuationMethod: 'income', effectiveDate: '2024-01-15' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', status: 'in_progress' });
-      Valuation409A.receiveDraft.mockResolvedValue({ valuationId: 'val_123', status: 'draft_received', fairMarketValue: 1.25 });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'in_progress' });
+      Valuation409A.receiveDraft.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'draft_received', fairMarketValue: 1.25 });
 
       await valuation409AController.receiveDraft(mockReq, mockRes);
       expect(Valuation409A.receiveDraft).toHaveBeenCalledWith(
@@ -225,8 +227,8 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { notes: 'Starting review' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', status: 'draft_received' });
-      Valuation409A.startReview.mockResolvedValue({ valuationId: 'val_123', status: 'under_review' });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'draft_received' });
+      Valuation409A.startReview.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'under_review' });
 
       await valuation409AController.startReview(mockReq, mockRes);
       expect(Valuation409A.startReview).toHaveBeenCalledWith('val_123', 'user_123', 'Starting review');
@@ -239,8 +241,8 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { resolution: 'Board approved on 2024-01-20' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', status: 'under_review' });
-      Valuation409A.approve.mockResolvedValue({ valuationId: 'val_123', status: 'approved' });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'under_review' });
+      Valuation409A.approve.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'approved' });
 
       await valuation409AController.approveValuation(mockReq, mockRes);
       expect(Valuation409A.approve).toHaveBeenCalledWith(
@@ -255,8 +257,8 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { resolution: 'Approved', notes: 'Additional notes' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', status: 'approved', notes: 'Additional notes' });
-      Valuation409A.approve.mockResolvedValue({ valuationId: 'val_123', status: 'approved' });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'approved', notes: 'Additional notes' });
+      Valuation409A.approve.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'approved' });
       Valuation409A.updateOne.mockResolvedValue({});
 
       await valuation409AController.approveValuation(mockReq, mockRes);
@@ -273,9 +275,9 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { reason: 'No longer needed' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', status: 'requested' });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'requested' });
       Valuation409A.canTransitionTo.mockReturnValue(true);
-      Valuation409A.transitionTo.mockResolvedValue({ valuationId: 'val_123', status: 'cancelled' });
+      Valuation409A.transitionTo.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'cancelled' });
 
       await valuation409AController.cancelValuation(mockReq, mockRes);
       expect(Valuation409A.canTransitionTo).toHaveBeenCalledWith('requested', 'cancelled');
@@ -286,7 +288,7 @@ describe('Valuation409A Controller', () => {
     it('should reject cancellation for non-cancellable statuses', async () => {
       mockReq.params = { valuationId: 'val_123' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', status: 'approved' });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'approved' });
       Valuation409A.canTransitionTo.mockReturnValue(false);
 
       await valuation409AController.cancelValuation(mockReq, mockRes);
@@ -297,7 +299,7 @@ describe('Valuation409A Controller', () => {
   describe('getCurrentValuation', () => {
     it('should return current valuation for company', async () => {
       mockReq.params = { companyId: 'company_123' };
-      Valuation409A.findCurrentValuation.mockResolvedValue({ valuationId: 'val_123', status: 'approved', fairMarketValue: 1.25 });
+      Valuation409A.findCurrentValuation.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'approved', fairMarketValue: 1.25 });
 
       await valuation409AController.getCurrentValuation(mockReq, mockRes);
       expect(Valuation409A.findCurrentValuation).toHaveBeenCalledWith('company_123');
@@ -357,7 +359,7 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { companyId: 'company_123' };
       Valuation409A.find.mockResolvedValue([{ status: 'approved' }, { status: 'expired' }, { status: 'cancelled' }]);
       Valuation409A.findCurrentValuation.mockResolvedValue({
-        valuationId: 'val_123', fairMarketValue: 1.25, effectiveDate: new Date(),
+        valuationId: 'val_123', companyId: 'company_123', fairMarketValue: 1.25, effectiveDate: new Date(),
         expirationDate: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000),
         daysUntilExpiration: 180, needsRenewalReminder: false
       });
@@ -374,8 +376,8 @@ describe('Valuation409A Controller', () => {
       mockReq.params = { valuationId: 'val_123' };
       mockReq.body = { documentId: 'doc_123', type: 'valuation_report', name: 'Q1 2024 Valuation Report.pdf' };
 
-      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123' });
-      Valuation409A.addDocument.mockResolvedValue({ valuationId: 'val_123', documents: [{ documentId: 'doc_123' }] });
+      Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123' });
+      Valuation409A.addDocument.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', documents: [{ documentId: 'doc_123' }] });
 
       await valuation409AController.addDocument(mockReq, mockRes);
       expect(Valuation409A.addDocument).toHaveBeenCalledWith(
@@ -390,7 +392,7 @@ describe('Valuation409A Controller', () => {
   describe('getLatestValuation', () => {
     it('should return latest valuation for a company', async () => {
       mockReq.query = { companyId: 'company_123' };
-      Valuation409A.findCurrentValuation.mockResolvedValue({ valuationId: 'val_123', status: 'approved', fairMarketValue: 1.25 });
+      Valuation409A.findCurrentValuation.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', status: 'approved', fairMarketValue: 1.25 });
 
       await valuation409AController.getLatestValuation(mockReq, mockRes);
       expect(Valuation409A.findCurrentValuation).toHaveBeenCalledWith('company_123');

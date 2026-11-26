@@ -67,6 +67,36 @@ const resourceCompanyId = (resource) => {
 };
 
 /**
+ * Issue #984: the deny/allow DECISION, with no opinion about the response.
+ *
+ * assertCompanyOwnership below is this predicate plus a 403. Controllers that
+ * must answer 404 instead (anti-enumeration: a cross-company id must be
+ * indistinguishable from a nonexistent one) previously had no way to reuse the
+ * decision, so eight files copied the comparison inline — and when #970
+ * corrected the rule here, none of those copies changed. Several even had the
+ * corrected COMMENT pasted above the stale conditional, which is worse than no
+ * comment at all.
+ *
+ * Exported so there is exactly one place that knows what "belongs to this
+ * company" means.
+ *
+ * @param {Object|null} resource - The fetched resource
+ * @param {Object} user - req.user
+ * @returns {boolean} true when the caller may access the resource
+ */
+const isCompanyScopeSatisfied = (resource, user) => {
+  if (!resource) return false;
+  if (ADMIN_ROLES.has(user?.role)) return true;
+
+  const owner = resourceCompanyId(resource);
+  // Issue #970: tenancy that cannot be determined under ANY known field is
+  // denied, not allowed. This is the line the eight copies got wrong.
+  if (!owner) return false;
+
+  return owner === user?.companyId;
+};
+
+/**
  * Validates that a fetched resource belongs to the requesting user's company.
  * Returns false and sends 403/404 if it does not.
  *
@@ -100,6 +130,13 @@ const assertCompanyOwnership = (req, res, resource) => {
 
   const owner = resourceCompanyId(resource);
 
+  // Issue #984: the decision itself now lives in isCompanyScopeSatisfied, so
+  // this function is only the 403 wrapper around it. Keeping the two in one
+  // place is the whole point — the duplicated-logic drift is what #984 fixes.
+  if (isCompanyScopeSatisfied(resource, req.user)) {
+    return true;
+  }
+
   // Issue #970: deny by default when tenancy is indeterminable. Previously this
   // fell through to `return true`, so an unattributable row was readable and
   // writable by every authenticated caller regardless of their own company.
@@ -108,12 +145,8 @@ const assertCompanyOwnership = (req, res, resource) => {
     return false;
   }
 
-  if (owner !== req.user?.companyId) {
-    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
-    return false;
-  }
-
-  return true;
+  res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+  return false;
 };
 
 /**
@@ -184,4 +217,19 @@ const enforceCompanyScope = (req, res, next) => {
   return next();
 };
 
-module.exports = { requireCompanyScope, assertCompanyOwnership, assertUserOwnership, resolveTargetCompanyId, enforceCompanyScope };
+module.exports = {
+  requireCompanyScope,
+  assertCompanyOwnership,
+  assertUserOwnership,
+  resolveTargetCompanyId,
+  enforceCompanyScope,
+  // Issue #984: exported so controllers that must keep their own response shape
+  // (404 for anti-enumeration, success:false envelopes, res.send vs res.json)
+  // can still share the tenancy-resolution LOGIC instead of reimplementing it.
+  // The drift #984 documents happened because the logic was only reachable
+  // through assertCompanyOwnership, so any caller needing a different status
+  // code had to copy the comparison — and then missed the #970 fix.
+  resourceCompanyId,
+  isCompanyScopeSatisfied,
+  ADMIN_ROLES,
+};

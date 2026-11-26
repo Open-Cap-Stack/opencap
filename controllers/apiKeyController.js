@@ -119,27 +119,81 @@ exports.listApiKeys = async (req, res) => {
 
 /**
  * DELETE /api/v1/api-keys/:keyId
- * Revoke (delete) an API key. Only the owning user can revoke.
+ * Revoke (delete) an API key.
+ *
+ * Issue #958: three bugs lived here, and the old doc comment ("Only the owning
+ * user can revoke") asserted a rule the code did not enforce — the same
+ * comment-disagrees-with-conditional trap that made #984 expensive, since
+ * confident prose stops the next reader from checking.
+ *
+ * 1. The guard was role-only:
+ *
+ *        if (key.userId !== userId && req.user.role !== 'admin' && ... 'super_admin')
+ *
+ *    Any `admin` short-circuited it with NO company comparison, so an admin at
+ *    company A could revoke company B's key by keyId and break that tenant's
+ *    integrations / MCP access. That is a cross-tenant destructive write, not a
+ *    read leak, and not quickly reversible by the affected company.
+ *
+ * 2. The authorization decision could be made against the WRONG tenant's row.
+ *    ZeroDB substring-matches string fields on JSON columns, and queryTable has
+ *    no exact-match post-filter (unlike updateRows/deleteRows, which both
+ *    defend against this at zerodbService.js:398 and :498). So a keyId that is
+ *    a PREFIX of another company's keyId also matched, and `rows[0]` was
+ *    whichever row ZeroDB happened to order first — meaning ownership was
+ *    checked against a row the caller never named. Now resolved by exact match.
+ *
+ * 3. `const rowId = key.row_id || key.id` was computed and never used; the
+ *    delete still filtered on `{ keyId }`. Harmless today only because
+ *    deleteRows post-filters for exact equality — i.e. correctness depended on
+ *    a defence two layers away rather than on this code. Now deletes by the
+ *    resolved row_id, which is the row actually authorized.
+ *
+ * On which roles get cross-company reach: `isCompanyScopeSatisfied` is NOT used
+ * here, deliberately. Its ADMIN_ROLES exemption covers {admin, superadmin,
+ * super_admin}, which would let a plain `admin` through — exactly the reported
+ * attack. In THIS product `admin` is a per-company role, not a platform one:
+ * listApiKeys above derives `companyId` from req.user and confines an admin's
+ * company-wide view to it. So `admin` is confined to its own company here and
+ * only `super_admin` may revoke across companies.
+ *
+ * The shared helper is the right tool for row-ownership checks, but its admin
+ * exemption is a different question from "is this role platform-wide", and
+ * conflating the two would reintroduce the bug while looking like a fix.
  */
+const PLATFORM_ROLES = new Set(['super_admin', 'superadmin']);
 exports.revokeApiKey = async (req, res) => {
   try {
     const userId = req.user.userId;
     const { keyId } = req.params;
 
     const result = await zerodbService.queryTable(TABLE, { filter: { keyId } });
-    const rows = unwrap(result);
+    // Exact match: see note 2 above. Without this, a prefix collision decides
+    // authorization against another tenant's row.
+    const key = unwrap(result).find((row) => String(row.keyId) === String(keyId));
 
-    if (rows.length === 0) {
+    if (!key) {
       return res.status(404).json({ message: 'API key not found' });
     }
 
-    const key = rows[0];
-    if (key.userId !== userId && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
+    // The key's own user may always revoke it. A platform operator
+    // (super_admin) may revoke any key. Everyone else — including a plain
+    // `admin`, which is the reported attack — must be in the key's company.
+    const isOwnKey = String(key.userId) === String(userId);
+    const role = String(req.user.role || '').toLowerCase();
+    const isPlatformOperator = PLATFORM_ROLES.has(role);
+    const callerCompanyId = req.user.companyId;
+    const sameCompany = Boolean(callerCompanyId)
+      && String(key.companyId) === String(callerCompanyId);
+
+    if (!isOwnKey && !isPlatformOperator && !sameCompany) {
       return res.status(403).json({ message: 'Forbidden' });
     }
 
     const rowId = key.row_id || key.id;
-    await zerodbService.deleteRows(TABLE, { filter: { keyId } });
+    // Delete the row that was actually authorized, not a keyId filter that
+    // could match more than one row (see note 3 above).
+    await zerodbService.deleteRows(TABLE, { filter: { row_id: rowId } });
 
     return res.status(200).json({ message: 'API key revoked' });
   } catch (err) {

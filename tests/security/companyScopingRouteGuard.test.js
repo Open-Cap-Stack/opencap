@@ -344,7 +344,6 @@ const KNOWN_UNSCOPED = {
   // notificationRoutes.js
   'notificationRoutes.js|GET /:id': true,
   // paymentRoutes.js
-  'paymentRoutes.js|GET /customers/:customerId/methods': true,
   // reportLibraryRoutes.js
   'reportLibraryRoutes.js|GET /:reportId/shares': true,
   'reportLibraryRoutes.js|GET /templates/:templateId': true,

@@ -14,13 +14,27 @@
 const FundraisingModel = require('../models/FundraisingModel');
 const ModelScenario = require('../models/ModelScenario');
 const DilutionCalculationService = require('../services/dilutionCalculationService');
+const { isCompanyScopeSatisfied } = require('../middleware/companyScope');
 
 /**
  * Verify that the model belongs to the requesting user's company.
  * Returns true if access is denied (caller should return early).
+ *
+ * Issue #984: this was a local reimplementation of the shared company check,
+ * and it carried TWO defects the shared helper does not have. The condition was
+ *
+ *     if (model.companyId && req.user?.companyId && model.companyId !== ...)
+ *
+ * so it allowed the request through whenever the model's companyId was falsy
+ * (the #970 bug), AND whenever the CALLER had no company scope at all — a
+ * scopeless token skipped the comparison entirely rather than being refused.
+ * This file was not in #984's original list; it was found by grepping for the
+ * pattern rather than the named files.
+ *
+ * Note the inverted return convention: true means DENIED here.
  */
 function isDeniedAccess(model, req, res) {
-    if (model.companyId && req.user?.companyId && model.companyId !== req.user.companyId) {
+    if (!isCompanyScopeSatisfied(model, req.user)) {
         res.status(403).json({
             success: false,
             error: 'Access denied: model belongs to another company'
@@ -383,7 +397,10 @@ exports.getScenario = async (req, res) => {
             });
         }
 
-        if (scenario.companyId && req.user?.companyId && scenario.companyId !== req.user.companyId) {
+        // Issue #984: same shared decision as isDeniedAccess above; the old
+        // inline form allowed both a falsy scenario companyId and a scopeless
+        // caller straight through.
+        if (!isCompanyScopeSatisfied(scenario, req.user)) {
             return res.status(403).json({
                 success: false,
                 error: 'Access denied: scenario belongs to another company'

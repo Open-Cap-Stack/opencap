@@ -5,9 +5,11 @@
  * Handles API endpoints for 409A valuation requests.
  */
 const Valuation409A = require('../models/Valuation409A');
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
-
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const {
+  resolveTargetCompanyId,
+  isCompanyScopeSatisfied,
+  ADMIN_ROLES,
+} = require('../middleware/companyScope');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
@@ -34,15 +36,12 @@ const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
  * used to probe which valuationIds exist at other companies — the ids are
  * guessable, and the mere existence of a company's 409A is itself a signal.
  *
- * Issue #970 correction: an earlier version of this comment claimed such a
- * row "belongs to no tenant" and was therefore safe to keep. Production
- * disproved it — rows without a companyId carry tenancy under a DIFFERENT
- * field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
- * left 19 real spacetime-industries data rooms universally readable.
- * assertCompanyOwnership now reads those aliases and denies when tenancy is
- * indeterminable. The keep-on-absent behaviour here applies only to rows with
- * no tenancy field at all, which in production are test artifacts.
- * mismatch.
+ * Issue #984: the decision is delegated to isCompanyScopeSatisfied so this
+ * file cannot drift from the shared rule again. It previously inlined
+ * `if (valuation?.companyId && ...)`, which allowed every caller through when
+ * companyId was falsy; #970 fixed that rule in middleware/companyScope.js but
+ * this copy kept the old conditional while the corrected #970 paragraph was
+ * pasted into the comment above it. Only the 404 envelope stays local.
  */
 const assertValuationOwnership = (req, res, valuation) => {
   if (isAdminRole(req.user?.role)) {
@@ -55,7 +54,7 @@ const assertValuationOwnership = (req, res, valuation) => {
     return false;
   }
 
-  if (valuation?.companyId && valuation.companyId !== callerCompanyId) {
+  if (!isCompanyScopeSatisfied(valuation, req.user)) {
     res.status(404).json({ success: false, error: 'Valuation not found' });
     return false;
   }

@@ -100,9 +100,13 @@ describe('TenderOfferController', () => {
     it('should return a tender offer by id', async () => {
       mockReq.params.id = 'offer-123';
 
+      // Issue #984: an offer whose tenancy cannot be determined is now refused
+      // rather than served to any caller, so the fixture carries the caller's
+      // company as a real row does.
       const offer = {
         _id: 'offer-123',
         offerId: 'TO-12345678',
+        companyId: 'COMP-001',
         name: 'Test Offer'
       };
 

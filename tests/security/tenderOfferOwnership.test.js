@@ -269,8 +269,26 @@ describe('Issue #934 — tender offer company ownership', () => {
   });
 
   describe('unchanged behaviour', () => {
-    it('allows an offer with no companyId (legacy row)', async () => {
+    // Issue #984: this test previously asserted that an offer with no
+    // companyId was served to any caller, described as "legacy row" tolerance.
+    // That WAS the vulnerability. #970 disproved the premise in production:
+    // rows without companyId are not tenant-less, they carry tenancy under a
+    // different field name, so allowing them exposed real tenants' records.
+    // The expectation is inverted rather than deleted, so the file states the
+    // corrected rule instead of silently dropping the case.
+    it('REFUSES an offer whose tenancy cannot be determined', async () => {
       service.getTenderOffer.mockResolvedValue({ _id: OFFER_ID, status: 'open' });
+      const res = mkRes();
+      await controller.getTenderOffer(mkReq(OWNER, { params: { id: OFFER_ID } }), res);
+
+      expect(res.statusCode).toBe(404);
+    });
+
+    it('serves an offer tenanted under an alias field to its owner', async () => {
+      // The flip side: alias resolution is what makes denying safe, so pin it.
+      service.getTenderOffer.mockResolvedValue({
+        _id: OFFER_ID, status: 'open', ownerCompany: OWNER_CO,
+      });
       const res = mkRes();
       await controller.getTenderOffer(mkReq(OWNER, { params: { id: OFFER_ID } }), res);
 

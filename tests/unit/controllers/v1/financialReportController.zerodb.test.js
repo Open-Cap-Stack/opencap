@@ -23,7 +23,16 @@ describe('Financial Report Controller (ZeroDB)', () => {
       params: {},
       query: {},
       body: {},
-      user: { userId: 'user-123', role: 'employee' }
+      // Issue #984: this caller previously had NO companyId while the report
+      // fixtures carry companyId 'company-123'. The old inline check was
+      //   if (report.companyId && req.user?.companyId && report.companyId !== ...)
+      // so a scopeless caller skipped the comparison entirely — the test was
+      // passing through the bypass. authMiddleware resolves companyId from the
+      // DB user record, so a real caller always has one; give the fixture the
+      // owning company so it describes a genuine request. The cross-company
+      // and scopeless cases are asserted in
+      // tests/security/sharedCompanyScopeDelegation.test.js.
+      user: { userId: 'user-123', role: 'employee', companyId: 'company-123' }
     };
 
     mockRes = {

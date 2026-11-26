@@ -247,7 +247,26 @@ exports.getAnalytics = async (req, res) => {
  */
 exports.getEngagementReport = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #1028: the sibling of getAnalytics above, missed by #1030's fix the
+    // same way getAnalytics was missed by #988 — one function away.
+    //
+    // This one fails differently and is worth spelling out, because the service
+    // has no `if (companyId)` guard to notice. getEngagementReport passes
+    // `{ companyId }` straight to databaseAdapter.find
+    // (emailTrackingService.js:595), so an undefined value is SERIALISED AWAY:
+    // JSON.stringify({ companyId: undefined }) === '{}'. The query reaching
+    // ZeroDB has no filter at all and matches every tenant's rows — so
+    // omitting ?companyId returned per-recipient open and click counts across
+    // the whole platform.
+    //
+    // Same three-state handling as getAnalytics: non-admins pinned to their own
+    // company, admins may go platform-wide deliberately, and a scopeless
+    // non-admin gets nothing rather than everything.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId && !isScopeAdmin(req)) {
+      return res.status(200).json({});
+    }
+
     const report = await emailTrackingService.getEngagementReport(companyId);
     res.status(200).json(report);
   } catch (error) {
