@@ -416,6 +416,17 @@ describe('EmailTrackingController', () => {
   });
 
   describe('removeSuppression', () => {
+    // Issue #1348: this suite's caller is a `founder`, and these two cases
+    // therefore asserted that an ordinary per-company role may un-suppress any
+    // address on the platform-global suppression list — the bug itself, not a
+    // contract to preserve. Removal is now platform-role-only, so these drive
+    // a super_admin: they are about the removal mechanics, and the
+    // authorisation rules have their own coverage in
+    // tests/security/emailSuppressionRemovalScope.test.js.
+    beforeEach(() => {
+      req.user = { ...req.user, role: 'super_admin' };
+    });
+
     it('should remove email from suppression list', async () => {
       req.params = { email: 'test@example.com' };
 
@@ -434,6 +445,16 @@ describe('EmailTrackingController', () => {
       await emailTrackingController.removeSuppression(req, res);
 
       expect(res.statusCode).toBe(404);
+    });
+
+    it('refuses a founder, and does not call the service (#1348)', async () => {
+      req.user = { ...req.user, role: 'founder' };
+      req.params = { email: 'test@example.com' };
+
+      await emailTrackingController.removeSuppression(req, res);
+
+      expect(res.statusCode).toBe(403);
+      expect(emailTrackingService.removeSuppression).not.toHaveBeenCalled();
     });
   });
 

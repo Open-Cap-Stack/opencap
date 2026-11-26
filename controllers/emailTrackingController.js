@@ -35,6 +35,13 @@ const { resolveTargetCompanyId,
   // win the precedence order in requestedCompanyId.
   stripTenancyFields,
   PLATFORM_ROLES,
+  // Issue #1348: the shared casing-normalising predicate, preferred over a
+  // bare PLATFORM_ROLES.has(). Roles read from a DB user record do not
+  // guarantee casing (#1252), and on removeSuppression a casing miss would
+  // lock a real operator out of the ONLY path that can edit the shared
+  // suppression list — failing closed in a direction that breaks deliverability
+  // recovery.
+  isPlatformRole,
 } = require('../middleware/companyScope');
 // Issue #1007/#1008: this file used to define its own
 // `SCOPE_ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
@@ -416,6 +423,51 @@ exports.checkEmailSuppression = async (req, res) => {
  */
 exports.removeSuppression = async (req, res) => {
   try {
+    // Issue #1348: this had no scope check of any kind, and the route admits
+    // founder, manager and service_provider alongside the platform role — so
+    // any caller at any company could un-suppress any address on the platform.
+    //
+    // The suppression list is deliberately GLOBAL: EmailSuppression rows carry
+    // no companyId, and that is correct, since a hard-bounced or
+    // spam-reporting address should not be re-emailed by anyone here. But that
+    // is precisely why REMOVAL has to be privileged — there is no owner to
+    // compare a caller against, so "scope it to the tenant" is not available
+    // as a fix, and global-by-design makes the write more consequential rather
+    // than less.
+    //
+    // Two cross-tenant consequences, both real:
+    //   - Un-suppressing an address another tenant hard-bounced returns it to
+    //     the send pool. Repeated sends to known-bad addresses damage the
+    //     SHARED sending domain's reputation, so one tenant imposes the cost
+    //     on every tenant and on the platform's IP.
+    //   - processWebhook auto-suppresses on `unsubscribe` and `spam_report`,
+    //     so that row IS the enforcement of a recipient's opt-out. Deleting it
+    //     re-enables mail to someone who explicitly opted out — a CAN-SPAM /
+    //     GDPR exposure, not just a hygiene regression.
+    //
+    // Platform-role-only is option 1 of the two #1348 sets out, and it matches
+    // the data model as it stands. Option 2 — give EmailSuppression an owner
+    // and scope removal to it — is the better end state IF tenant-managed
+    // suppression is a requirement, but it is a schema change plus a backfill
+    // AND it must keep the platform-global entries (hard bounces, spam
+    // reports) un-removable by tenants, or it reinstates the deliverability
+    // half of this bug. That is a product decision and is deliberately not
+    // made here; #1348 stays the record for it.
+    //
+    // The check precedes the service call so the existing 404 for an unlisted
+    // address cannot survive as a way for a non-operator to probe whether a
+    // given address is suppressed.
+    if (!isPlatformRole(req.user?.role)) {
+      return res.status(403).json({
+        error: 'Removing an email suppression requires a platform role',
+        details:
+          'The suppression list is platform-global and has no per-company ' +
+          'owner, so it is edited by operators only (issue #1348). Removing ' +
+          'an entry can re-enable mail to an address that hard-bounced or ' +
+          'opted out, which affects every tenant on the shared sending domain.',
+      });
+    }
+
     const { email } = req.params;
     const result = await emailTrackingService.removeSuppression(email);
 
