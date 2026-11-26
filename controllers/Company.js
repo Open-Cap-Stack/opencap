@@ -230,29 +230,68 @@ exports.createCompany = async (req, res) => {
       : savedCompany;
 
     // If the user has no companyId yet (onboarding), link them to the new company and promote to founder
-    if (req.user && !req.user.companyId) {
-      const newCompanyId = company.companyId || resolvedCompanyId;
-      const ADMIN_ROLES = ['founder', 'admin', 'super_admin'];
-      const userUpdate = { companyId: newCompanyId, updatedAt: new Date().toISOString() };
-      if (!ADMIN_ROLES.includes(req.user.role)) {
-        userUpdate.role = 'founder';
-      }
-      try {
-        await zerodbService.updateRows('users', {
-          filter: { _id: req.user.userId },
-          update: userUpdate
-        });
-        emailService.sendOnboardingComplete({
-          to: req.user.email,
-          firstName: req.user.name?.split(' ')[0],
-          companyName: CompanyName
-        }).catch(err => console.error('Failed to send onboarding complete email:', err.message));
-      } catch (userUpdateError) {
-        console.error('Failed to update user after company creation:', userUpdateError.message);
+    //
+    // Issue #1321: this linkage already existed — that issue's table says
+    // "POST /api/v1/companies creates the company row but does not link the
+    // creating user to it", which is the one row of its analysis that is
+    // wrong. The end-to-end property it asks to be asserted (a freshly
+    // registered user can reach a non-null companyId through public API calls
+    // alone) already held. Two narrower defects in HOW it links did not.
+    let companyLinked = false;
+    const linkableUserId = req.user?.userId || req.user?.id || req.user?._id;
+
+    // #1321: refuse to link when there is no id to filter the user row by.
+    // This was `filter: { _id: req.user.userId }` unconditionally, so a token
+    // without a userId produced `{ _id: undefined }` — which serialises away
+    // (#1033) and is a MULTI-ROW update with no WHERE clause, setting this
+    // company and the founder role on every user row the filter reaches. A
+    // mass privilege write is a far worse outcome than a user who has to
+    // re-run onboarding.
+    if (req.user && !req.user.companyId && linkableUserId) {
+      // #1321: link the company that was actually CREATED, never one the
+      // caller named. `resolvedCompanyId` is `body.companyId || COMP-<ts>`, so
+      // a caller supplying `companyId` in the body previously chose their own
+      // tenant id — the exact thing #1197 removed from PUT /auth/profile, and
+      // it would let someone self-assign into a guessed or known existing
+      // tenant id if the duplicate check above were ever relaxed. The id is
+      // taken from the persisted row, and only when it is a company this
+      // request genuinely created.
+      const newCompanyId = company?.companyId;
+      const callerNamedTheId = !!companyId;
+
+      if (newCompanyId && !callerNamedTheId) {
+        const ADMIN_ROLES = ['founder', 'admin', 'super_admin'];
+        const userUpdate = { companyId: newCompanyId, updatedAt: new Date().toISOString() };
+        if (!ADMIN_ROLES.includes(req.user.role)) {
+          userUpdate.role = 'founder';
+        }
+        try {
+          await zerodbService.updateRows('users', {
+            filter: { _id: linkableUserId },
+            update: userUpdate
+          });
+          companyLinked = true;
+          emailService.sendOnboardingComplete({
+            to: req.user.email,
+            firstName: req.user.name?.split(' ')[0],
+            companyName: CompanyName
+          }).catch(err => console.error('Failed to send onboarding complete email:', err.message));
+        } catch (userUpdateError) {
+          // The company row exists, so failing the request would tell the
+          // caller their company was not created when it was — and a retry
+          // would hit the duplicate check. Reported via `companyLinked: false`
+          // instead.
+          console.error('Failed to update user after company creation:', userUpdateError.message);
+        }
       }
     }
 
-    res.status(201).json(company);
+    // #1321: tell the client whether its token is now stale. The caller's JWT
+    // still carries `companyId: null`, so without this signal a client would
+    // create the company, believe it succeeded, and keep making scopeless
+    // calls — the same silently-orphaned-data failure in a new costume. Only
+    // ever true when the write actually succeeded.
+    res.status(201).json({ ...company, companyLinked, tokenRefreshRequired: companyLinked });
   } catch (error) {
     console.error('Error creating company:', error.message);
     res.status(500).json({ message: 'Server error' });
