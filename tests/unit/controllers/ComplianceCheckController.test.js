@@ -23,12 +23,31 @@ const httpMocks = require('node-mocks-http');
 const complianceCheckController = require('../../../controllers/ComplianceCheck');
 const databaseAdapter = require('../../../services/databaseAdapter');
 
+// Issue #1203: this suite drove the handlers with NO req.user at all, so a
+// create path that read `req.user?.companyId || req.body.companyId` — i.e. that
+// let the body name the tenant — passed every test here. The fixture now
+// carries the authenticated, company-scoped caller that any mounted route would
+// supply.
+//
+// (This controller is dead code — no route file requires it, see the fix
+// comment in controllers/ComplianceCheck.js and the assertion in
+// tests/security/companyIdFallbackSweep.test.js. Its tests are kept working
+// rather than deleted, because #1012 proposes deciding the file's fate
+// separately and a red suite would obscure that decision.)
+const TEST_COMPANY = 'ainative-studio';
+
 describe('ComplianceCheck Controller', () => {
   let req, res;
 
   beforeEach(() => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    req.user = {
+      userId: 'u-1',
+      _id: 'u-1',
+      role: 'admin',
+      companyId: TEST_COMPANY,
+    };
     jest.clearAllMocks();
   });
 
@@ -102,7 +121,21 @@ describe('ComplianceCheck Controller', () => {
   });
 
   describe('getComplianceChecks', () => {
-    it('should return all compliance checks', async () => {
+    // Issue #1203: this asserted `find('ComplianceCheck', {})` — an UNSCOPED
+    // query returning every tenant's rows. That assertion only held because
+    // the fixture supplied no req.user, so the handler's
+    // `if (companyId) query.companyId = companyId` took its falsy branch and
+    // dropped the filter entirely — the #845/#846/#848/#849
+    // "absent filter means all tenants" shape, pinned in place by a test
+    // asserting the buggy output.
+    //
+    // With a company-scoped caller the filter is applied, which is the correct
+    // behaviour and what this now asserts. The handler's falsy-fallback is
+    // still wrong for a scopeless caller; it is left alone because this whole
+    // file is unreachable (see the fix comment in
+    // controllers/ComplianceCheck.js) and #1012 proposes deleting it. Noted
+    // rather than fixed, so the dead-code decision stays separable.
+    it('scopes the query to the caller\'s company', async () => {
       const mockChecks = [
         { _id: 'check1', CheckID: 'CHECK001', Status: 'Passed' },
         { _id: 'check2', CheckID: 'CHECK002', Status: 'Failed' }
@@ -111,7 +144,9 @@ describe('ComplianceCheck Controller', () => {
 
       await complianceCheckController.getComplianceChecks(req, res);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith('ComplianceCheck', {});
+      expect(databaseAdapter.find).toHaveBeenCalledWith('ComplianceCheck', {
+        companyId: TEST_COMPANY
+      });
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toEqual({ complianceChecks: mockChecks });
     });

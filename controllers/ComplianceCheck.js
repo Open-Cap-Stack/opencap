@@ -26,6 +26,36 @@ exports.createComplianceCheck = async (req, res) => {
       });
     }
 
+    // Issue #1203: this read `req.user?.companyId || req.body.companyId`.
+    //
+    // INERT — THIS FILE IS DEAD CODE. Recorded here so the next reader does not
+    // mistake it for a live fix, and does not re-file it as one. Confirmed
+    // (and independently in #1012, and by #1203's own second comment): no route
+    // file requires this controller. `git grep "require.*controllers/ComplianceCheck"`
+    // returns only tests/unit/controllers/ComplianceCheckController.test.js.
+    // The live, mounted compliance-check endpoints are written inline in
+    // routes/v1/complianceCheckRoutes.js, which does not reference this file.
+    //
+    // Fixed anyway, for one reason only: if this controller is ever revived and
+    // wired to a route, it should not be revived carrying the exact expression
+    // six issues have already closed elsewhere. The cost is three lines; the
+    // alternative is a dormant landmine with a fix history that skipped it.
+    //
+    // Two further bugs in this same dead file, noted rather than fixed because
+    // fixing unreachable code earns nothing and obscures what this PR did:
+    // getComplianceChecks does `if (companyId) query.companyId = companyId`
+    // (falsy companyId -> no filter -> every tenant's rows, the #845/#846
+    // shape), and deleteComplianceCheck has no ownership check at all. #1012
+    // suggests deleting the file; that is the better end state than fixing it
+    // piecemeal, and is not this PR's call to make.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({
+        message: 'Failed to create compliance check',
+        error: 'Access denied: no company scope',
+      });
+    }
+
     const complianceData = {
       CheckID,
       SPVID,
@@ -34,7 +64,7 @@ exports.createComplianceCheck = async (req, res) => {
       Details,
       Timestamp,
       LastCheckedBy,
-      companyId: req.user?.companyId || req.body.companyId,
+      companyId,
     };
 
     const savedComplianceCheck = await databaseAdapter.create('ComplianceCheck', complianceData);

@@ -29,13 +29,99 @@
  * implement), and it is worse than no comment: it tells the next reader the
  * question has been settled. Those comments are corrected in place by this
  * change rather than left to mislead again.
+ *
+ * ISSUE #1203 UPDATE — THAT COMMENT WAS WRONG ABOUT THE LIST PATH TOO
+ *
+ * #1057 corrected the "write paths were already scoped" half of #847's comment.
+ * Its FIRST clause — "the list path was already scoped" — was also false, and
+ * went uncorrected because #1057 was only looking at writes. Reproduced: with a
+ * token carrying no companyId, `GET /board-resolutions?companyId=<victim>`
+ * queried the victim's company. See requireBoardScope below.
+ *
+ * So one sentence left by #847 contained two false claims, each disproved by a
+ * separate later issue, eleven and now twelve months on. The lesson is not
+ * about board routes: a comment that asserts adjacent code is already correct
+ * costs more than it saves, because each reader who trusts it stops looking.
  */
 
 const databaseAdapter = require('../services/databaseAdapter');
 const {
   assertCompanyOwnership,
   stripTenancyFields,
+  resolveTargetCompanyId,
 } = require('./companyScope');
+
+/**
+ * Issue #1203: the LIST and CREATE handlers in these same three files read
+ *
+ *     const companyId = req.user?.companyId || req.query.companyId;   // GET
+ *     const companyId = req.user?.companyId || req.body.companyId;    // POST
+ *
+ * which is the expression #1203 tracks, and which had already been fixed six
+ * times under six issue numbers (#894, #1065, #1043, #1138, taskController, the
+ * #950 sweep). #1203's own table lists seven CONTROLLER sites and misses these
+ * six, because it grepped `controllers/` — these live in `routes/v1/`. Same
+ * bug, in a directory the sweep did not look at, which is a large part of why
+ * this expression keeps resurfacing under new numbers.
+ *
+ * WHY `||` IS NOT A SENSIBLE DEFAULT
+ *
+ * It reads as "prefer the token, fall back to the body", which sounds safe. It
+ * is not: `||` hands the decision to the CLIENT whenever the JWT carries no
+ * companyId — and this platform really issues scopeless tokens (#996, #1033).
+ * So a scopeless caller holding a board role names the tenant it acts in.
+ *
+ * Reproduced against the pre-fix routers before changing them, with a
+ * `{ userId, role: 'manager' }` token carrying no companyId:
+ *
+ *   GET  /board-resolutions?companyId=spacetime-industries
+ *        -> find('BoardResolution', { companyId: 'spacetime-industries' })
+ *   GET  /board-members?companyId=…    -> find('BoardMember',  { … })
+ *   GET  /board-meetings?companyId=…   -> find('BoardMeeting', { … })
+ *   POST /board-resolutions { companyId: 'spacetime-industries', title: … }
+ *        -> create('BoardResolution', { companyId: 'spacetime-industries' })
+ *   POST /board-members     -> same
+ *   POST /board-meetings    -> same
+ *
+ * So: read another company's governance records, and plant a director, a
+ * meeting, or a resolution inside it. The write half is the serious one — a
+ * planted BoardMember is a fabricated director of record, and a planted
+ * BoardResolution is a fabricated governance decision. Neither is a data leak;
+ * both are forgery of corporate records.
+ *
+ * THE POSTs HAD A LATENT SECOND BUG ON THE SAME LINE
+ *
+ * All three did `{ ...req.body, companyId }`. The spread is evaluated first, so
+ * the explicit key wins and `companyId` itself ended up correct — by key order
+ * alone. Any reordering, or a body carrying one of the five OTHER spellings
+ * resourceCompanyId reads (`company_id`, `ownerCompany`, `ownerCompanyId`,
+ * `ParentCompanyID`, `parentCompanyId`), left a second tenancy field on the row
+ * that the read side honours. stripTenancyFields removes all six, so
+ * correctness stops depending on where a key sits in an object literal.
+ */
+
+/**
+ * Resolve the caller's company scope for a list or create, or send a 403.
+ *
+ * REFUSES rather than falling back — the behavioural change from the old
+ * `if (!companyId) return 400`. It must be a refusal, not a 400, because:
+ *
+ *   - 400 says "your request was malformed". It was not: it was well-formed and
+ *     unauthorised. A client told to supply a companyId will supply one, which
+ *     is precisely how the override gets exercised.
+ *   - resolveTargetCompanyId returns null only when the caller genuinely has no
+ *     usable scope, so there is nothing left to be malformed about.
+ *
+ * @returns {string|null} the company to act in, or null once a 403 was sent
+ */
+const requireBoardScope = (req, res) => {
+  const companyId = resolveTargetCompanyId(req);
+  if (!companyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return null;
+  }
+  return companyId;
+};
 
 /**
  * Resolve a record by id and confirm the caller's company owns it.
@@ -152,4 +238,10 @@ module.exports = {
   resolveOwnedBoardRecord,
   makeBoardUpdateHandler,
   makeBoardDeleteHandler,
+  // Issue #1203: exported so the three routers' GET / and POST / handlers
+  // share one definition of "which company am I acting in", the same way
+  // #1057 made their PUT and DELETE share one. The six copies of
+  // `req.user?.companyId || req.query.companyId` were the drift; one helper is
+  // the fix.
+  requireBoardScope,
 };

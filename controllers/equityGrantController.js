@@ -149,7 +149,29 @@ exports.createEquityGrant = async (req, res) => {
     }
 
     const grantData = {
-      ...req.body,
+      // Issue #1203: the #913/#1313 fix above closed the override — a caller can
+      // no longer NAME the tenant — but left the spread unscrubbed, so the five
+      // non-literal spellings resourceCompanyId reads (company_id,
+      // ownerCompany, ownerCompanyId, ParentCompanyID, parentCompanyId) still
+      // rode onto the row from req.body. The explicit companyId below wins by
+      // key order for the literal spelling only; the others are additional
+      // fields, not overridden ones, and the read side honours any of them. So
+      // a body of { ownerCompany: '<victim>' } produced a grant whose tenancy
+      // resolves to the victim under resourceCompanyId's alias order even
+      // though companyId itself is correct.
+      //
+      // Stripping all six means correctness stops depending on where a key
+      // sits in an object literal. Platform roles keep the ability to move a
+      // record deliberately.
+      //
+      // On the 403 above: #1321 (filed from the #1203 sweep) records that a
+      // self-signup account currently has NO way to acquire a companyId —
+      // #1197 correctly removed the PUT /auth/profile write, POST /companies
+      // does not link its creator, and companyClaimController only links an
+      // email with no existing account. So failing closed here is visible
+      // rather than silent, which is the better of two bad options, but it is
+      // a real cost until #1321 lands. Kept deliberately, not inherited.
+      ...stripTenancyFields(req.body, req.user),
       companyId: targetCompanyId,
       grantId: req.body.grantId || equityGrantService.generateGrantId(),
       status: req.body.status || 'pending'
