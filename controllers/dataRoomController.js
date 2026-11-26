@@ -5,7 +5,12 @@
 
 const DataRoom = require('../models/DataRoom');
 const zerodbService = require('../services/zerodbService');
-const { resolveTargetCompanyId, PLATFORM_ROLES } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  PLATFORM_ROLES,
+  isPlatformRole,
+  isCompanyScopeSatisfied,
+} = require('../middleware/companyScope');
 
 exports.createDataRoom = async (req, res) => {
   try {
@@ -339,7 +344,7 @@ exports.updateDataRoom = async (req, res) => {
   try {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && req.user?.role !== 'admin') return res.status(403).json({ message: 'Admin permission required' });
+    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Admin permission required' });
     const updateData = {};
     if (req.body.name !== undefined) updateData.name = req.body.name;
     if (req.body.description !== undefined) updateData.description = req.body.description;
@@ -366,7 +371,7 @@ exports.deleteDataRoom = async (req, res) => {
   try {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && req.user?.role !== 'admin') return res.status(403).json({ message: 'Admin permission required' });
+    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Admin permission required' });
     await DataRoom.softDelete(req.params.id);
     res.status(200).json({ message: 'Data room deleted successfully' });
   } catch (error) { res.status(500).json({ message: error.message }); }
@@ -378,7 +383,7 @@ exports.addDocument = async (req, res) => {
     if (!documentId) return res.status(400).json({ message: 'documentId is required' });
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'upload') && req.user?.role !== 'admin') return res.status(403).json({ message: 'Upload permission required' });
+    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'upload') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Upload permission required' });
     await DataRoom.addDocument(req.params.id, documentId, req.user?.userId);
     try { await DataRoom.logActivity(req.params.id, { action: 'document_added', userId: req.user?.userId, details: { documentId } }); } catch (e) {}
     res.status(201).json({ message: 'Document added successfully', documentId });
@@ -392,7 +397,7 @@ exports.removeDocument = async (req, res) => {
   try {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && req.user?.role !== 'admin') return res.status(403).json({ message: 'Admin permission required' });
+    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Admin permission required' });
     await DataRoom.removeDocument(req.params.id, req.params.docId);
     try { await DataRoom.logActivity(req.params.id, { action: 'document_removed', userId: req.user?.userId, details: { documentId: req.params.docId } }); } catch (e) {}
     res.status(200).json({ message: 'Document removed successfully' });
@@ -404,7 +409,7 @@ exports.managePermissions = async (req, res) => {
     const { action, userId, email, level, expiresAt } = req.body;
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && req.user?.role !== 'admin') return res.status(403).json({ message: 'Admin permission required' });
+    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Admin permission required' });
     if (!['add', 'remove', 'update'].includes(action)) return res.status(400).json({ message: 'Invalid action. Use add, remove, or update' });
     if ((action === 'add' || action === 'update') && (!level || !DataRoom.permissionLevels.includes(level))) return res.status(400).json({ message: `Invalid permission level. Use: ${DataRoom.permissionLevels.join(', ')}` });
     if (action === 'add' || action === 'update') { const permission = { userId, email, level }; if (expiresAt) permission.expiresAt = expiresAt; await DataRoom.addPermission(req.params.id, permission, req.user?.userId); }
@@ -420,7 +425,17 @@ exports.getActivityLog = async (req, res) => {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
     const hasAccess = DataRoom.hasPermission(dataRoom, req.user?.userId, 'view');
-    if (!hasAccess && dataRoom.ownerCompany !== req.user?.companyId && req.user?.role !== 'admin') return res.status(403).json({ message: 'Access denied' });
+    // Issue #1081: was `!hasAccess && dataRoom.ownerCompany !== req.user?.companyId
+    // && req.user?.role !== 'admin'`. The middle clause IS the tenancy check; the
+    // trailing `role !== 'admin'` meant a plain admin at ANY company made the
+    // whole condition falsy and read this log regardless of ownership. #1007
+    // narrowed the platform tier but missed these, because my grep matched
+    // role-SET usage and these are a bare negated string literal.
+    //
+    // isCompanyScopeSatisfied also resolves the `ownerCompany` alias (#970) —
+    // data_rooms are the exact table where assuming `companyId` left 19 real
+    // spacetime-industries rooms readable by everyone.
+    if (!hasAccess && !isCompanyScopeSatisfied(dataRoom, req.user)) return res.status(403).json({ message: 'Access denied' });
     const { page = 1, limit = 50 } = req.query;
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const activities = await DataRoom.getActivityLog(req.params.id, { skip, limit: parseInt(limit) });
@@ -432,7 +447,7 @@ exports.exportAsZip = async (req, res) => {
   try {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'download') && req.user?.role !== 'admin') return res.status(403).json({ message: 'Download permission required' });
+    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'download') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Download permission required' });
     try { await DataRoom.logActivity(req.params.id, { action: 'zip_export_initiated', userId: req.user?.userId, details: { documentCount: dataRoom.documents.length } }); } catch (e) {}
     res.status(200).json({ message: 'ZIP export initiated', dataRoomId: req.params.id, dataRoomName: dataRoom.name, documentCount: dataRoom.documents.length, status: 'processing', downloadUrl: `/api/v1/data-rooms/${req.params.id}/download` });
   } catch (error) { res.status(500).json({ message: error.message }); }
@@ -442,7 +457,7 @@ exports.generateExternalLink = async (req, res) => {
   try {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && req.user?.role !== 'admin') return res.status(403).json({ message: 'Admin permission required' });
+    if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Admin permission required' });
     const { expiresInHours = 24, maxViews, password } = req.body;
     const accessLink = await DataRoom.generateAccessLink(req.params.id, expiresInHours, { createdBy: req.user?.userId, maxViews });
     // Issue #657: Store password hash if password protection requested
@@ -545,7 +560,17 @@ exports.getAccessLog = async (req, res) => {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
     const hasAccess = DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin');
-    if (!hasAccess && dataRoom.ownerCompany !== req.user?.companyId && req.user?.role !== 'admin') {
+    // Issue #1081: was `!hasAccess && dataRoom.ownerCompany !== req.user?.companyId
+    // && req.user?.role !== 'admin'`. The middle clause IS the tenancy check; the
+    // trailing `role !== 'admin'` meant a plain admin at ANY company made the
+    // whole condition falsy and read this log regardless of ownership. #1007
+    // narrowed the platform tier but missed these, because my grep matched
+    // role-SET usage and these are a bare negated string literal.
+    //
+    // isCompanyScopeSatisfied also resolves the `ownerCompany` alias (#970) —
+    // data_rooms are the exact table where assuming `companyId` left 19 real
+    // spacetime-industries rooms readable by everyone.
+    if (!hasAccess && !isCompanyScopeSatisfied(dataRoom, req.user)) {
       return res.status(403).json({ message: 'Admin permission required to view access log' });
     }
     const accessLog = dataRoom.accessLog || [];
