@@ -1146,6 +1146,11 @@ exports.downloadDocument = async (req, res) => {
                         documentId: document.id || document._id,
                         fileName: fileName,
                         userId: req.user?.userId,
+                        // Issue #1121: event reads are now company-scoped, so
+                        // an event published without attribution is invisible
+                        // to the very tenant it belongs to. Prefer the
+                        // document's own company; fall back to the actor's.
+                        companyId: document.companyId || req.user?.companyId || null,
                         timestamp: new Date().toISOString()
                     },
                     metadata: {
@@ -1407,6 +1412,9 @@ exports.logDocumentAccess = async (req, res) => {
                     fileName: document.fileName || document.name,
                     userId: req.user?.userId,
                     accessType: accessType,
+                    // Issue #1121: see the download-audit site above — an
+                    // unattributed event is hidden from its own tenant.
+                    companyId: document.companyId || req.user?.companyId || null,
                     timestamp: accessLog.accessedAt
                 },
                 metadata: {

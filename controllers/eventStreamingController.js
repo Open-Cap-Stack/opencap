@@ -6,6 +6,61 @@
  */
 
 const eventStreamingService = require('../services/eventStreamingService');
+const { isPlatformRole } = require('../middleware/companyScope');
+
+/**
+ * Issue #1121 — this controller had zero tenancy references in any handler,
+ * and the route gate (routes/v1/eventStreamingRoutes.js) opens the read
+ * endpoints to `founder`, `manager` and `service_provider` — ordinary paying
+ * customers, not platform staff.
+ *
+ * The global `enforceCompanyScope` on /api/v1 does run here (/events is in no
+ * skip list) but was not a mitigation: it only rewrites `req.query.companyId`
+ * when that key is ALREADY present, and these handlers never read it. What it
+ * does provide is `req.resolvedCompanyId`, which is what these helpers consume.
+ *
+ * Three-state contract, per #916:
+ *   concrete id -> confine to that company
+ *   undefined   -> deliberately platform-wide, super_admin only
+ *   null        -> refuse
+ */
+const readScope = (req) => {
+  if (isPlatformRole(req.user?.role)) return undefined;
+  return req.resolvedCompanyId || req.user?.companyId || null;
+};
+
+/**
+ * The write counterpart. A tenant's events are pinned to their own company so
+ * they cannot forge audit history in another tenant's stream — a write-side
+ * cross-tenant injection, which is worse than the read leak #1121 reports.
+ *
+ * All six #970 aliases are stripped from the caller-supplied payload first,
+ * otherwise `company_id` or `ParentCompanyID` would survive into the stored
+ * event and be picked up by the reader's alias resolution.
+ */
+const TENANCY_ALIASES = [
+  'companyId', 'company_id', 'ownerCompany',
+  'ownerCompanyId', 'ParentCompanyID', 'parentCompanyId',
+];
+
+const pinPayloadToCaller = (payload, req) => {
+  const clean = { ...(payload || {}) };
+
+  if (isPlatformRole(req.user?.role)) {
+    // A platform operator may attribute an event to a named company.
+    return clean;
+  }
+
+  for (const alias of TENANCY_ALIASES) delete clean[alias];
+
+  const owner = req.resolvedCompanyId || req.user?.companyId || null;
+  if (!owner) return null;
+
+  clean.companyId = owner;
+  return clean;
+};
+
+const SCOPE_REQUIRED = { success: false, error: 'Company scope is required to publish events' };
 
 exports.publishEvent = async (req, res) => {
   try {
@@ -14,8 +69,11 @@ exports.publishEvent = async (req, res) => {
     if (!topic) return res.status(400).json({ success: false, error: 'topic is required' });
     if (!payload) return res.status(400).json({ success: false, error: 'payload is required' });
 
+    const scopedPayload = pinPayloadToCaller(payload, req);
+    if (!scopedPayload) return res.status(403).json(SCOPE_REQUIRED);
+
     const eventMetadata = { ...metadata, actorId: req.user?.userId || 'anonymous', source: 'api' };
-    const result = await eventStreamingService.publishEvent({ topic, payload, metadata: eventMetadata, notifyUsers });
+    const result = await eventStreamingService.publishEvent({ topic, payload: scopedPayload, metadata: eventMetadata, notifyUsers });
 
     res.status(201).json({ success: true, data: result });
   } catch (error) {
@@ -34,7 +92,7 @@ exports.getEvents = async (req, res) => {
       catch (e) { return res.status(400).json({ success: false, error: 'Invalid filter format. Must be valid JSON.' }); }
     }
 
-    const events = await eventStreamingService.filterEvents({ topic, startDate, endDate, payloadFilter, limit: parseInt(limit, 10), offset: parseInt(offset, 10) });
+    const events = await eventStreamingService.filterEvents({ topic, startDate, endDate, payloadFilter, limit: parseInt(limit, 10), offset: parseInt(offset, 10), companyId: readScope(req) });
     res.status(200).json({ success: true, data: events, pagination: { limit: parseInt(limit, 10), offset: parseInt(offset, 10), count: events.length } });
   } catch (error) {
     console.error('Error getting events:', error);
@@ -48,7 +106,10 @@ exports.publishUserEvent = async (req, res) => {
     if (!action) return res.status(400).json({ success: false, error: 'action is required' });
     if (!userData) return res.status(400).json({ success: false, error: 'userData is required' });
 
-    const result = await eventStreamingService.publishUserEvent(action, userData);
+    const scopedData = pinPayloadToCaller(userData, req);
+    if (!scopedData) return res.status(403).json(SCOPE_REQUIRED);
+
+    const result = await eventStreamingService.publishUserEvent(action, scopedData);
     res.status(201).json({ success: true, data: result });
   } catch (error) {
     console.error('Error publishing user event:', error);
@@ -63,7 +124,10 @@ exports.publishCompanyEvent = async (req, res) => {
     if (!action) return res.status(400).json({ success: false, error: 'action is required' });
     if (!companyData) return res.status(400).json({ success: false, error: 'companyData is required' });
 
-    const result = await eventStreamingService.publishCompanyEvent(action, companyData);
+    const scopedData = pinPayloadToCaller(companyData, req);
+    if (!scopedData) return res.status(403).json(SCOPE_REQUIRED);
+
+    const result = await eventStreamingService.publishCompanyEvent(action, scopedData);
     res.status(201).json({ success: true, data: result });
   } catch (error) {
     console.error('Error publishing company event:', error);
@@ -78,7 +142,10 @@ exports.publishTransactionEvent = async (req, res) => {
     if (!action) return res.status(400).json({ success: false, error: 'action is required' });
     if (!transactionData) return res.status(400).json({ success: false, error: 'transactionData is required' });
 
-    const result = await eventStreamingService.publishTransactionEvent(action, transactionData);
+    const scopedData = pinPayloadToCaller(transactionData, req);
+    if (!scopedData) return res.status(403).json(SCOPE_REQUIRED);
+
+    const result = await eventStreamingService.publishTransactionEvent(action, scopedData);
     res.status(201).json({ success: true, data: result });
   } catch (error) {
     console.error('Error publishing transaction event:', error);
@@ -93,7 +160,10 @@ exports.publishDocumentEvent = async (req, res) => {
     if (!action) return res.status(400).json({ success: false, error: 'action is required' });
     if (!documentData) return res.status(400).json({ success: false, error: 'documentData is required' });
 
-    const result = await eventStreamingService.publishDocumentEvent(action, documentData);
+    const scopedData = pinPayloadToCaller(documentData, req);
+    if (!scopedData) return res.status(403).json(SCOPE_REQUIRED);
+
+    const result = await eventStreamingService.publishDocumentEvent(action, scopedData);
     res.status(201).json({ success: true, data: result });
   } catch (error) {
     console.error('Error publishing document event:', error);
@@ -194,7 +264,7 @@ exports.deleteWebhook = async (req, res) => {
 exports.getAuditLog = async (req, res) => {
   try {
     const { actorId, topic, startDate, endDate, limit = 100, offset = 0 } = req.query;
-    const auditLog = await eventStreamingService.getAuditLog({ actorId, topic, startDate, endDate, limit: parseInt(limit, 10), offset: parseInt(offset, 10) });
+    const auditLog = await eventStreamingService.getAuditLog({ actorId, topic, startDate, endDate, limit: parseInt(limit, 10), offset: parseInt(offset, 10), companyId: readScope(req) });
     res.status(200).json({ success: true, data: auditLog, pagination: { limit: parseInt(limit, 10), offset: parseInt(offset, 10), count: auditLog.length } });
   } catch (error) {
     console.error('Error getting audit log:', error);
@@ -205,7 +275,7 @@ exports.getAuditLog = async (req, res) => {
 exports.getEventStats = async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    const stats = await eventStreamingService.getEventStats({ startDate, endDate });
+    const stats = await eventStreamingService.getEventStats({ startDate, endDate, companyId: readScope(req) });
     res.status(200).json({ success: true, data: stats });
   } catch (error) {
     console.error('Error getting event stats:', error);

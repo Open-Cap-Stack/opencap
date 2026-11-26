@@ -13,6 +13,32 @@ const crypto = require('crypto');
 const zerodbService = require('./zerodbService');
 const websocketService = require('./websocketService');
 
+/**
+ * Issue #1121: events are stored in ZeroDB's dedicated events endpoint, whose
+ * only server-side filter is `topic` (see zerodbService.listEvents) — there is
+ * no arbitrary-field query available. So tenant filtering has to happen here,
+ * in the application layer, against the company stamped on each event payload.
+ *
+ * Events written before this fix carry no company at all and cannot be
+ * attributed retroactively. Per #970 they are treated as indeterminable:
+ * hidden from every tenant, still visible to a platform operator. Hiding is
+ * the conservative direction — an unattributed event is more likely to belong
+ * to another tenant than to the caller.
+ */
+const eventCompanyId = (event) => {
+  if (!event || typeof event !== 'object') return null;
+  const payload = event.event_payload || event.payload || event;
+  return (
+    payload.companyId
+    || payload.company_id
+    || payload.ownerCompany
+    || payload.ownerCompanyId
+    || payload.ParentCompanyID
+    || payload.parentCompanyId
+    || null
+  );
+};
+
 class EventStreamingService {
   constructor() {
     this.topics = {
@@ -75,11 +101,25 @@ class EventStreamingService {
     const eventId = `evt_${uuidv4()}`;
     const timestamp = new Date().toISOString();
 
+    // Issue #1121: stamp the owning company onto the stored event, so the read
+    // paths have something to filter on at all. Before this, events carried no
+    // company field whatsoever, which is why a read-only fix would have been
+    // either vacuous or a total outage (#1188 bucket 3).
+    //
+    // An explicit payload.companyId is PRESERVED: the service is called
+    // directly by documentController.js:1155/:1415 and triggerEngineService,
+    // which supply their own attribution and never go through the controller.
+    // The controller is what pins the value to the authenticated caller, so a
+    // tenant cannot publish into someone else's stream.
+    const resolvedCompanyId = eventCompanyId({ payload: event.payload || {} });
+
     const eventPayload = {
       eventId,
       timestamp,
       ...event.payload
     };
+
+    if (resolvedCompanyId) eventPayload.companyId = resolvedCompanyId;
 
     const result = await zerodbService.publishEvent(event.topic, eventPayload);
 
@@ -88,6 +128,7 @@ class EventStreamingService {
       topic: event.topic,
       actorId: event.metadata?.actorId || 'system',
       action: 'publish',
+      companyId: resolvedCompanyId,
       metadata: event.metadata
     });
 
@@ -311,10 +352,26 @@ class EventStreamingService {
     });
   }
 
+  /**
+   * Issue #1121 — three-state company contract, matching #916:
+   *   a concrete id  -> confine results to that company
+   *   `undefined`    -> deliberately platform-wide (platform roles only)
+   *   `null`         -> refuse, return nothing
+   *
+   * `null` must NOT degrade to "no filter". That is the #1146 shape, where an
+   * absent filter value returned every row instead of none.
+   */
   async filterEvents(criteria) {
-    const { topic, startDate, endDate, payloadFilter, limit = 100, offset = 0 } = criteria;
+    const { topic, startDate, endDate, payloadFilter, limit = 100, offset = 0, companyId } = criteria;
+
+    if (companyId === null) return [];
+
     let events = await zerodbService.listEvents(topic, offset, limit);
     if (!events) return [];
+
+    if (companyId !== undefined) {
+      events = events.filter(event => eventCompanyId(event) === companyId);
+    }
 
     if (topic) events = events.filter(event => event.topic === topic);
 
@@ -340,8 +397,12 @@ class EventStreamingService {
   }
 
   async getAuditLog(criteria = {}) {
-    const { actorId, topic, startDate, endDate, limit = 100, offset = 0 } = criteria;
+    const { actorId, topic, startDate, endDate, limit = 100, offset = 0, companyId } = criteria;
     const filter = {};
+
+    // Issue #1121: same three-state contract as filterEvents.
+    if (companyId === null) return [];
+    if (companyId !== undefined) filter.company_id = companyId;
 
     if (actorId) filter.actor_id = actorId;
     if (topic) filter.topic = topic;
@@ -351,7 +412,15 @@ class EventStreamingService {
       if (endDate) filter.timestamp.$lte = endDate;
     }
 
-    return await zerodbService.queryTable('event_audit_log', { filter, limit, skip: offset, sort: { timestamp: -1 } }) || [];
+    const entries = await zerodbService.queryTable('event_audit_log', { filter, limit, skip: offset, sort: { timestamp: -1 } }) || [];
+
+    // ZeroDB substring-matches JSON string fields and queryTable does NOT
+    // post-filter for exact equality (unlike updateRows/deleteRows, which do).
+    // So the server-side filter above can over-match a company id that is a
+    // substring of another — post-filter here for exact equality rather than
+    // trusting it.
+    if (companyId === undefined) return entries;
+    return entries.filter(entry => entry.company_id === companyId);
   }
 
   async logAuditEntry(entry) {
@@ -361,6 +430,9 @@ class EventStreamingService {
       topic: entry.topic,
       actor_id: entry.actorId,
       action: entry.action,
+      // Issue #1121: the audit log is read by getAuditLog/getEventStats, which
+      // filter on company_id, so the writer has to populate it.
+      company_id: entry.companyId || null,
       metadata: entry.metadata || {},
       timestamp: new Date().toISOString()
     }]);
@@ -376,16 +448,29 @@ class EventStreamingService {
   }
 
   async getEventStats(options = {}) {
-    const { startDate, endDate } = options;
+    const { startDate, endDate, companyId } = options;
     const filter = {};
+
+    // Issue #1121: stats leak less obviously than the raw events but still
+    // disclose another tenant's activity volume and which event types they
+    // use, so they get the same three-state treatment.
+    if (companyId === null) return { totalEvents: 0, eventsByTopic: {} };
+    if (companyId !== undefined) filter.company_id = companyId;
+
     if (startDate || endDate) {
       filter.timestamp = {};
       if (startDate) filter.timestamp.$gte = startDate;
       if (endDate) filter.timestamp.$lte = endDate;
     }
 
-    const stats = await zerodbService.queryTable('event_audit_log', { filter });
+    let stats = await zerodbService.queryTable('event_audit_log', { filter });
     if (!stats || stats.length === 0) return { totalEvents: 0, eventsByTopic: {} };
+
+    // Exact-equality post-filter, for the substring-matching reason above.
+    if (companyId !== undefined) {
+      stats = stats.filter(entry => entry.company_id === companyId);
+      if (stats.length === 0) return { totalEvents: 0, eventsByTopic: {} };
+    }
 
     const eventsByTopic = {};
     for (const entry of stats) {

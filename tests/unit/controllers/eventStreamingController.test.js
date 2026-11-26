@@ -44,7 +44,19 @@ describe('Event Streaming Controller', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockReq = { body: {}, query: {}, params: {}, user: { userId: 'user_123' } };
+    // Issue #1121: a real authenticated request always carries a companyId
+    // (set on the JWT and re-resolved by the global enforceCompanyScope on
+    // /api/v1), and publishing now requires one so events are attributable.
+    // The previous fixture had no company, which made it a scopeless caller —
+    // a state the live request pipeline does not produce. The refusal path for
+    // a genuinely scopeless caller is asserted in
+    // tests/security/eventStreamingTenancy.test.js, so widening this fixture
+    // does not remove that coverage.
+    mockReq = {
+      body: {}, query: {}, params: {},
+      user: { userId: 'user_123', role: 'founder', companyId: 'company_123' },
+      resolvedCompanyId: 'company_123',
+    };
     mockRes = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
 
     mockPublishEvent.mockResolvedValue({ event_id: 'evt_123', topic: 'user.created', published_at: new Date().toISOString() });
