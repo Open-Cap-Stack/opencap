@@ -8,6 +8,68 @@
  */
 
 const fileStorageService = require('../services/fileStorageService');
+const { isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/companyScope');
+
+/**
+ * Issue #1074: every by-ID handler in this file resolved a file by `:id` alone
+ * with no company check — downloadFile (raw bytes via res.send), deleteFile
+ * (destructive), getPresignedUrl, getFileMetadata, updateFileMetadata,
+ * createVersion, getVersionHistory.
+ *
+ * getPresignedUrl deserves separate mention: it returns a SIGNED URL, so a
+ * successful cross-tenant call produced a credential that kept working after
+ * the request ended and outside the scope of any later fix. The others leak or
+ * destroy at request time; that one leaks durably.
+ *
+ * WHERE THE TENANCY LIVES, AND WHY THE OBVIOUS FIX WOULD BREAK EVERYTHING
+ *
+ * Files do carry a company, but not at the top level. fileStorageService
+ * .uploadFile builds `fullMetadata = { ...metadata, companyId, uploadedBy, … }`
+ * and persists it as `file_metadata`; getFileMetadata surfaces that blob as
+ * `metadata`. So the company is `metadata.companyId` — nested.
+ *
+ * Calling isCompanyScopeSatisfied(file, user) directly would therefore find no
+ * tenancy under any #970 alias and, correctly per #970, DENY every file to
+ * everyone. Right default, wrong outcome: that breaks all file access rather
+ * than scoping it — the taxDocumentController/SPV.js trap from #1007, where a
+ * correct-looking narrowing removed legitimate access.
+ *
+ * So the company is lifted out of the nested blob and handed to the shared
+ * predicate, rather than hand-writing a `!==` comparison here (the #984 drift
+ * this codebase has paid for repeatedly). This matches how #856 scoped
+ * listFiles, which filters on `f.metadata.companyId` in the service.
+ *
+ * 404 rather than 403 on a foreign file, so file ids cannot be enumerated.
+ *
+ * @returns {Object|null} the file metadata, or null once a response was sent
+ */
+const resolveOwnedFile = async (req, res, id) => {
+  let metadata;
+  try {
+    metadata = await fileStorageService.getFileMetadata(id);
+  } catch (error) {
+    if (String(error.message || '').includes('not found')) {
+      res.status(404).json({ message: 'File not found' });
+      return null;
+    }
+    throw error;
+  }
+
+  if (!metadata) {
+    res.status(404).json({ message: 'File not found' });
+    return null;
+  }
+
+  // Lift the nested company so the shared predicate can see it. Passing the
+  // raw metadata object would deny every file — see the note above.
+  const tenancy = { companyId: metadata?.metadata?.companyId };
+  if (!isCompanyScopeSatisfied(tenancy, req.user)) {
+    res.status(404).json({ message: 'File not found' });
+    return null;
+  }
+
+  return metadata;
+};
 
 /**
  * Upload a single file
@@ -92,8 +154,10 @@ exports.downloadFile = async (req, res) => {
   try {
     const { id } = req.params;
 
-    // Get file metadata for headers
-    const metadata = await fileStorageService.getFileMetadata(id);
+    // Issue #1074: authorize before streaming the bytes. This fetched metadata
+    // purely for the response headers and never checked ownership.
+    const metadata = await resolveOwnedFile(req, res, id);
+    if (!metadata) return undefined;
 
     // Download file content
     const file = await fileStorageService.downloadFile(id);
@@ -122,6 +186,10 @@ exports.getPresignedUrl = async (req, res) => {
     const { id } = req.params;
     const expiresIn = parseInt(req.query.expiresIn, 10) || 3600;
 
+    // Issue #1074: authorize BEFORE minting a signed URL — the credential
+    // outlives the request, so a cross-tenant mint cannot be walked back.
+    if (!(await resolveOwnedFile(req, res, id))) return undefined;
+
     const result = await fileStorageService.getPresignedUrl(id, { expiresIn });
 
     res.status(200).json(result);
@@ -142,7 +210,9 @@ exports.getFileMetadata = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const metadata = await fileStorageService.getFileMetadata(id);
+    // Issue #1074: resolve and authorize.
+    const metadata = await resolveOwnedFile(req, res, id);
+    if (!metadata) return undefined;
 
     res.status(200).json(metadata);
   } catch (error) {
@@ -162,6 +232,9 @@ exports.updateFileMetadata = async (req, res) => {
   try {
     const { id } = req.params;
     const { metadata, merge = false } = req.body;
+
+    // Issue #1074: authorize before mutating another company's file metadata.
+    if (!(await resolveOwnedFile(req, res, id))) return undefined;
 
     const result = await fileStorageService.updateFileMetadata(id, metadata, { merge });
 
@@ -230,6 +303,9 @@ exports.deleteFile = async (req, res) => {
     const { id } = req.params;
     const soft = req.query.soft === 'true';
 
+    // Issue #1074: authorize before destroying the file.
+    if (!(await resolveOwnedFile(req, res, id))) return undefined;
+
     const result = await fileStorageService.deleteFile(id, { soft });
 
     res.status(200).json(result);
@@ -258,6 +334,9 @@ exports.createVersion = async (req, res) => {
       preserveMetadata: req.body.preserveMetadata !== 'false'
     };
 
+    // Issue #1074: authorize before adding a version to another company's file.
+    if (!(await resolveOwnedFile(req, res, id))) return undefined;
+
     const result = await fileStorageService.createVersion(id, req.file.buffer, options);
 
     res.status(201).json(result);
@@ -277,6 +356,9 @@ exports.createVersion = async (req, res) => {
 exports.getVersionHistory = async (req, res) => {
   try {
     const { id } = req.params;
+
+    // Issue #1074: authorize before disclosing version history.
+    if (!(await resolveOwnedFile(req, res, id))) return undefined;
 
     const history = await fileStorageService.getVersionHistory(id);
 
@@ -302,6 +384,10 @@ exports.restoreVersion = async (req, res) => {
     if (!version) {
       return res.status(400).json({ message: 'Version number required' });
     }
+
+    // Issue #1074: authorize before restoring a version on another company's
+    // file — this mutates the live file content.
+    if (!(await resolveOwnedFile(req, res, id))) return undefined;
 
     const result = await fileStorageService.restoreVersion(id, version);
 
@@ -344,7 +430,32 @@ exports.searchFiles = async (req, res) => {
       return res.status(400).json({ message: 'Search criteria required' });
     }
 
-    const result = await fileStorageService.searchFilesByMetadata(criteria, { skip, limit });
+    // Issue #1074: criteria came straight from the body with NO company
+    // scoping, so a caller could search every tenant's file metadata in bulk —
+    // no id guessing required, which makes it broader than the by-ID gaps this
+    // issue was filed for.
+    //
+    // companyId is pinned server-side and overrides any client-supplied value,
+    // so it cannot be widened by passing `companyId: undefined` or another
+    // tenant's id. Platform roles may search across companies deliberately.
+    const callerCompanyId = req.user?.companyId;
+    const scopedCriteria = { ...criteria };
+
+    if (callerCompanyId) {
+      // Pin server-side. Assigning AFTER the spread means a client-supplied
+      // companyId cannot widen or redirect the search.
+      scopedCriteria.companyId = callerCompanyId;
+    } else if (isPlatformRole(req.user?.role)) {
+      // A platform operator with no company of their own may search across
+      // companies deliberately, so leave the criteria unpinned.
+      delete scopedCriteria.companyId;
+    } else {
+      // No resolvable company and not a platform operator: nothing rather than
+      // everything (#1033 absent-filter shape).
+      return res.status(200).json({ files: [], total: 0 });
+    }
+
+    const result = await fileStorageService.searchFilesByMetadata(scopedCriteria, { skip, limit });
 
     res.status(200).json(result);
   } catch (error) {

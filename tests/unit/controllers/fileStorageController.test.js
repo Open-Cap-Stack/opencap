@@ -25,6 +25,20 @@ describe('FileStorageController', () => {
       companyId: 'company-123',
       role: 'admin'
     };
+
+    // Issue #1074: every by-ID handler now resolves the file and authorizes it
+    // before acting, so getFileMetadata must return something for ANY of them —
+    // not just the handlers that previously needed it for response headers.
+    // File tenancy lives at metadata.companyId (uploadFile persists it into
+    // file_metadata), and an untenanted row is refused under #970. This default
+    // describes a file owned by the caller; individual tests override it.
+    fileStorageService.getFileMetadata.mockResolvedValue({
+      id: 'file-123',
+      fileName: 'document.pdf',
+      contentType: 'application/pdf',
+      size: 1024,
+      metadata: { companyId: 'company-123' }
+    });
   });
 
   describe('uploadFile', () => {
@@ -125,9 +139,14 @@ describe('FileStorageController', () => {
         contentType: 'application/pdf',
         size: fileContent.length
       });
-      fileStorageService.getFileMetadata.mockResolvedValue({
+            // Issue #1074: file tenancy lives at metadata.companyId (uploadFile
+      // persists it into file_metadata). Without it the row is untenanted and
+      // #970 correctly refuses it, so the fixture now describes a real file
+      // belonging to the caller's company.
+fileStorageService.getFileMetadata.mockResolvedValue({
         fileName: 'document.pdf',
-        contentType: 'application/pdf'
+        contentType: 'application/pdf',
+        metadata: { companyId: 'company-123' }
       });
 
       await fileStorageController.downloadFile(req, res);
@@ -188,12 +207,16 @@ describe('FileStorageController', () => {
     it('should retrieve file metadata successfully', async () => {
       req.params = { id: 'file-123' };
 
-      fileStorageService.getFileMetadata.mockResolvedValue({
+            // Issue #1074: file tenancy lives at metadata.companyId (uploadFile
+      // persists it into file_metadata). Without it the row is untenanted and
+      // #970 correctly refuses it, so the fixture now describes a real file
+      // belonging to the caller's company.
+fileStorageService.getFileMetadata.mockResolvedValue({
         id: 'file-123',
         fileName: 'report.pdf',
         contentType: 'application/pdf',
         size: 1024,
-        metadata: { year: 2024 },
+        metadata: { companyId: 'company-123', year: 2024 },
         createdAt: new Date().toISOString()
       });
 
