@@ -78,6 +78,41 @@ const resolveOwnedTrigger = async (req, res) => {
   return trigger;
 };
 
+
+/**
+ * Issue #1194: strip any caller-supplied company from a trigger's stored
+ * recipient config.
+ *
+ * STORED CONFIG IS A DEFERRED PARAMETER. `createTrigger`/`updateTrigger`
+ * accepted `req.body.recipients` verbatim, so a cross-tenant target could be
+ * written once and would then fire repeatedly on every matching business
+ * event — worse than a single unauthorized read, and invisible at fire time
+ * because by then it looks like the trigger's own configuration rather than
+ * something a request supplied.
+ *
+ * The engine now derives the company from the TRIGGER and ignores
+ * recipientConfig.companyId entirely, so this is defence in depth rather than
+ * the only control. It is still worth doing: validating only at resolve leaves
+ * misleading rows in the table, and a future caller of resolveRecipients that
+ * passed recipientConfig.companyId through would silently re-open the hole.
+ * Removing the field means there is nothing to pass.
+ *
+ * Only the company is stripped. `roles`, `specificUsers` and
+ * `dynamicRecipient` are kept: the engine scopes each of them to the trigger's
+ * company at resolve time, so a foreign user id in the list resolves to
+ * nothing rather than needing to be rejected here — and rejecting the whole
+ * trigger because one id looks foreign would break legitimate configuration
+ * against users who simply do not exist yet.
+ */
+const sanitizeRecipientConfig = (recipients) => {
+  if (!recipients || typeof recipients !== 'object' || Array.isArray(recipients)) {
+    return recipients;
+  }
+  const clean = { ...recipients };
+  delete clean.companyId;
+  return clean;
+};
+
 // Initialize trigger engine
 const triggerEngine = new TriggerEngineService();
 
@@ -214,7 +249,7 @@ exports.createTrigger = async (req, res) => {
       messageTemplate: req.body.messageTemplate,
       triggerRules: req.body.triggerRules,
       schedule: req.body.schedule,
-      recipients: req.body.recipients,
+      recipients: sanitizeRecipientConfig(req.body.recipients),
       deliveryChannels: req.body.deliveryChannels || ['in_app'],
       isActive: req.body.isActive !== undefined ? req.body.isActive : true,
       // Issue #988: write-side — companyId came from the body, so a trigger
@@ -331,6 +366,12 @@ exports.updateTrigger = async (req, res) => {
     delete updateData._id;
     delete updateData.row_id;
     delete updateData.companyId;
+
+    // Issue #1194: the same deferred-parameter problem on the update path —
+    // a trigger's recipient config could be rewritten to target another tenant.
+    if (updateData.recipients !== undefined) {
+      updateData.recipients = sanitizeRecipientConfig(updateData.recipients);
+    }
 
     // Validate eventType if provided
     if (updateData.eventType && !VALID_EVENT_TYPES.includes(updateData.eventType)) {
@@ -598,7 +639,16 @@ exports.fireManualTrigger = async (req, res) => {
         });
       }
     } else if (trigger.recipients) {
-      recipients = await triggerEngine.resolveRecipients(trigger.recipients, payload);
+      // Issue #1194: this branch — the one I asserted still WORKED in #1140's
+      // tests without asking whether it was SAFE — resolved the trigger's
+      // stored recipient config with no company term. Passing the trigger's
+      // company makes the manual and automatic paths agree; the engine refuses
+      // outright when it is null.
+      recipients = await triggerEngine.resolveRecipients(
+        trigger.recipients,
+        payload,
+        trigger.companyId
+      );
     }
 
     // Dispatch message

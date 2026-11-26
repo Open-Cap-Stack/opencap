@@ -322,7 +322,7 @@ class TriggerEngineService {
       const message = await this.generateMessage(trigger, payload);
 
       // Resolve recipients
-      const recipients = await this.resolveRecipients(trigger.recipients || {}, payload);
+      const recipients = await this.resolveRecipients(trigger.recipients || {}, payload, trigger.companyId);
 
       // Dispatch message to channels
       await this.dispatchMessage(message, recipients, trigger);
@@ -487,8 +487,49 @@ class TriggerEngineService {
    * @param {Object} payload - Event payload
    * @returns {Promise<Array>} Resolved recipients
    */
-  async resolveRecipients(recipientConfig, payload) {
+  async resolveRecipients(recipientConfig, payload, triggerCompanyId = null) {
     const recipients = [];
+
+    // Issue #1194: THE THIRD LAYER OF THE SAME GAP, and the pattern is the
+    // finding. #1102 scoped WHICH TRIGGER could be fired. #1140 caught that
+    // fireManualTrigger's recipientIds were still unscoped — the subject
+    // guarded, the object not. This is the AUTOMATIC fire path, which has the
+    // identical gap and is the one that actually runs in production: every real
+    // business event matching a rule comes through here, while the manual
+    // endpoint is the rarer case.
+    //
+    // After being told once that I had guarded the subject and not the object,
+    // I fixed exactly the code path I had been shown. resolveRecipients was
+    // literally in the `else` branch of the lines I edited, and I added a test
+    // asserting that branch still WORKED without asking whether it was SAFE.
+    // Testing that the path you are not fixing still functions is not the same
+    // as checking whether it is guarded.
+    //
+    // All three branches were affected, not the two reported:
+    //
+    //   roles          — filtered on recipientConfig.companyId, which is
+    //                    CLIENT-SUPPLIED stored config rather than the
+    //                    trigger's own company. A trigger configured with
+    //                    another tenant's companyId resolved that tenant's
+    //                    users by role.
+    //   specificUsers  — no company term at all.
+    //   dynamicRecipient — findById on a value pulled out of the event
+    //                    payload, with no company term. The subtlest of the
+    //                    three, because the id never appears in the trigger
+    //                    config: it is read from the event at fire time.
+    //
+    // The company is taken from the TRIGGER, passed in by the caller, and never
+    // from recipientConfig — stored config is attacker-controlled input that
+    // happens to be at rest. A null triggerCompanyId means a platform-level
+    // trigger with no tenancy; every branch then refuses rather than resolving
+    // unscoped, because #970's rule applies: tenancy that cannot be established
+    // is denied, not assumed.
+    if (!triggerCompanyId) {
+      return [];
+    }
+
+    const belongsToTrigger = (user) =>
+      user && user.companyId && String(user.companyId) === String(triggerCompanyId);
 
     // Resolve from roles
     if (recipientConfig.roles && recipientConfig.roles.length > 0) {
@@ -496,21 +537,24 @@ class TriggerEngineService {
         'User',
         {
           role: { $in: recipientConfig.roles },
-          companyId: recipientConfig.companyId
+          companyId: triggerCompanyId
         },
         {}
       );
-      recipients.push(...roleUsers);
+      // Equality asserted on the way out as well as in the filter: ZeroDB
+      // substring-matches string fields, so 'COMP-OWN' also matches
+      // 'COMP-OWN-team' (#875).
+      recipients.push(...roleUsers.filter(belongsToTrigger));
     }
 
     // Resolve specific users
     if (recipientConfig.specificUsers && recipientConfig.specificUsers.length > 0) {
       const specificUsers = await databaseAdapter.find(
         'User',
-        { _id: { $in: recipientConfig.specificUsers } },
+        { _id: { $in: recipientConfig.specificUsers }, companyId: triggerCompanyId },
         {}
       );
-      recipients.push(...specificUsers);
+      recipients.push(...specificUsers.filter(belongsToTrigger));
     }
 
     // Resolve dynamic recipient from payload
@@ -518,7 +562,7 @@ class TriggerEngineService {
       const recipientId = this.getNestedValue(payload, recipientConfig.dynamicRecipient);
       if (recipientId) {
         const dynamicUser = await databaseAdapter.findById('User', recipientId);
-        if (dynamicUser) {
+        if (belongsToTrigger(dynamicUser)) {
           recipients.push(dynamicUser);
         }
       }
@@ -533,7 +577,6 @@ class TriggerEngineService {
       return true;
     });
   }
-
   /**
    * Dispatch message to recipients via configured channels
    * @param {Object} message - Message to dispatch

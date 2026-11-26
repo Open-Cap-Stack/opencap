@@ -619,24 +619,29 @@ describe('TriggerEngineService', () => {
   describe('Recipient Resolution', () => {
     it('should resolve recipients from roles', async () => {
       const mockUsers = [
-        { _id: 'user-1', email: 'admin1@test.com', role: 'admin' },
-        { _id: 'user-2', email: 'admin2@test.com', role: 'admin' }
+        { _id: 'user-1', companyId: 'company-001', email: 'admin1@test.com', role: 'admin' },
+        { _id: 'user-2', companyId: 'company-001', email: 'admin2@test.com', role: 'admin' }
       ];
 
       databaseAdapter.find.mockResolvedValue(mockUsers);
 
       const recipients = {
-        roles: ['admin'],
-        companyId: 'company-001'
+        roles: ['admin']
       };
 
-      const resolved = await triggerEngine.resolveRecipients(recipients, {});
+      // Issue #1194: resolveRecipients now takes the TRIGGER's company as a
+      // third argument and scopes every branch to it, refusing outright when
+      // it is absent. The mock users also gained an explicit companyId: they
+      // had none, so under the new rule they are rows whose tenancy cannot be
+      // established, which #970 denies. The fixtures were modelling a user the
+      // system should not produce.
+      const resolved = await triggerEngine.resolveRecipients(recipients, {}, 'company-001');
 
       expect(resolved).toHaveLength(2);
     });
 
     it('should resolve dynamic recipients from payload', async () => {
-      const mockUser = { _id: 'user-123', email: 'user@test.com' };
+      const mockUser = { _id: 'user-123', companyId: 'company-001', email: 'user@test.com' };
       databaseAdapter.findById.mockResolvedValue(mockUser);
 
       const recipients = {
@@ -645,7 +650,13 @@ describe('TriggerEngineService', () => {
 
       const payload = { granteeId: 'user-123' };
 
-      const resolved = await triggerEngine.resolveRecipients(recipients, payload);
+      // Issue #1194: resolveRecipients now takes the TRIGGER's company as a
+      // third argument and scopes every branch to it, refusing outright when
+      // it is absent. The mock users also gained an explicit companyId: they
+      // had none, so under the new rule they are rows whose tenancy cannot be
+      // established, which #970 denies. The fixtures were modelling a user the
+      // system should not produce.
+      const resolved = await triggerEngine.resolveRecipients(recipients, payload, 'company-001');
 
       expect(resolved).toHaveLength(1);
       expect(databaseAdapter.findById).toHaveBeenCalledWith('User', 'user-123');
@@ -653,8 +664,8 @@ describe('TriggerEngineService', () => {
 
     it('should include specific users in recipients', async () => {
       const mockUsers = [
-        { _id: 'user-1', email: 'user1@test.com' },
-        { _id: 'user-2', email: 'user2@test.com' }
+        { _id: 'user-1', companyId: 'company-001', email: 'user1@test.com' },
+        { _id: 'user-2', companyId: 'company-001', email: 'user2@test.com' }
       ];
 
       databaseAdapter.find.mockResolvedValue(mockUsers);
@@ -663,7 +674,13 @@ describe('TriggerEngineService', () => {
         specificUsers: ['user-1', 'user-2']
       };
 
-      const resolved = await triggerEngine.resolveRecipients(recipients, {});
+      // Issue #1194: resolveRecipients now takes the TRIGGER's company as a
+      // third argument and scopes every branch to it, refusing outright when
+      // it is absent. The mock users also gained an explicit companyId: they
+      // had none, so under the new rule they are rows whose tenancy cannot be
+      // established, which #970 denies. The fixtures were modelling a user the
+      // system should not produce.
+      const resolved = await triggerEngine.resolveRecipients(recipients, {}, 'company-001');
 
       expect(resolved).toHaveLength(2);
     });
