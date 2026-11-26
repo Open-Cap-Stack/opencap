@@ -318,7 +318,14 @@ describe('Issue #893 — activity feed company scoping', () => {
 // ───────────────────────────────────────────────────────────────── #891
 describe('Issue #891 — SPV report must not leak co-investors', () => {
   const SPV_ID = '507f1f77bcf86cd799439011';
-  const spv = { _id: SPV_ID, SPVID: 'SPV001', Name: 'Test SPV', Status: 'raising', ComplianceStatus: 'Compliant' };
+  // Issue #1085: the SPV fixture carried no tenancy field, so under #970 it is
+  // refused as indeterminable. SPVs carry tenancy as ParentCompanyID (the #970
+  // alias). These cases are about the report not leaking CO-INVESTORS within
+  // an SPV the caller may reach — company ownership is covered in
+  // tests/security/spvNestedOwnership.test.js — so the callers below are given
+  // the owning company.
+  const SPV_CO = 'COMPANY001';
+  const spv = { _id: SPV_ID, SPVID: 'SPV001', Name: 'Test SPV', ParentCompanyID: SPV_CO, Status: 'raising', ComplianceStatus: 'Compliant' };
 
   const ALICE = {
     _id: 'i-alice', investorId: 'alice-1', investorName: 'Alice Anderson', email: 'alice@example.com',
@@ -346,7 +353,7 @@ describe('Issue #891 — SPV report must not leak co-investors', () => {
   };
 
   const asAlice = {
-    user: { userId: 'alice-1', role: 'investor', email: 'alice@example.com' },
+    user: { userId: 'alice-1', role: 'investor', email: 'alice@example.com', companyId: SPV_CO },
     lpRecord: { _id: 'lp-alice', email: 'alice@example.com' }
   };
 
@@ -389,7 +396,11 @@ describe('Issue #891 — SPV report must not leak co-investors', () => {
     it.each(['super_admin', 'admin', 'founder', 'manager', 'service_provider'])(
       '"%s" still sees every investment',
       async (role) => {
-        const { body } = await call('detailed', { user: { userId: 'u1', role, companyId: 'C1' } });
+        // Issue #1085: was companyId 'C1', which does not own this SPV, so the
+        // company-scoped roles are now refused and only super_admin got
+        // through. These cases assert a company-side role sees the FULL list,
+        // so the caller must own the SPV.
+        const { body } = await call('detailed', { user: { userId: 'u1', role, companyId: SPV_CO } });
 
         expect(body.investments).toHaveLength(3);
         expect(body.summary.totalInvestors).toBe(3);
@@ -418,7 +429,7 @@ describe('Issue #891 — SPV report must not leak co-investors', () => {
     });
 
     it('still gives company-side roles every distribution', async () => {
-      const { body } = await call('tax', { user: { userId: 'u1', role: 'founder', companyId: 'C1' } });
+      const { body } = await call('tax', { user: { userId: 'u1', role: 'founder', companyId: SPV_CO } });
 
       expect(body.investorDistributions).toHaveLength(3);
     });
@@ -443,7 +454,7 @@ describe('Issue #891 — SPV report must not leak co-investors', () => {
     });
 
     it('gives company-side roles the deal-wide totals', async () => {
-      const { body } = await call('summary', { user: { userId: 'u1', role: 'admin', companyId: 'C1' } });
+      const { body } = await call('summary', { user: { userId: 'u1', role: 'admin', companyId: SPV_CO } });
 
       expect(body.summary.totalInvestors).toBe(3);
       expect(body.summary.totalInvested).toBe(1412654);
@@ -465,7 +476,11 @@ describe('Issue #891 — SPV report must not leak co-investors', () => {
 
     it('returns an empty list rather than everyone when the LP matches nothing', async () => {
       const { body } = await call('detailed', {
-        user: { userId: 'stranger', role: 'investor', email: 'stranger@example.com' },
+        // Issue #1085: the stranger must still OWN the SPV to reach it — the
+        // point of this case is that an LP matching no investment row gets an
+        // empty list rather than everyone's, not that they are blocked at the
+        // company boundary (that is spvNestedOwnership's job).
+        user: { userId: 'stranger', role: 'investor', email: 'stranger@example.com', companyId: SPV_CO },
         lpRecord: { _id: 'lp-x', email: 'stranger@example.com' }
       });
 

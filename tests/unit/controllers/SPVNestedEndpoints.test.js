@@ -30,6 +30,18 @@ describe('SPV Nested Endpoints', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+    // Issue #1085: this request had NO `user` at all, so every test exercised
+    // an effectively unauthenticated call. That passed only because the
+    // controller had no company-ownership check — it now correctly refuses a
+    // caller who does not own the SPV. mockSPV carries
+    // ParentCompanyID 'COMPANY001' (SPV tenancy is that field, not companyId —
+    // the #970 alias), so the caller is given that company.
+    //
+    // authenticateToken guarantees req.user on every one of these routes, so a
+    // fixture without it does not describe a reachable request. Cross-company,
+    // scopeless and platform cases live in
+    // tests/security/spvNestedOwnership.test.js.
+    req.user = { userId: 'user_1', role: 'founder', companyId: 'COMPANY001' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
   });

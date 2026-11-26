@@ -40,7 +40,14 @@ const SPV = require('../../models/SPV');
 const SPVInvestment = require('../../models/SPVInvestment');
 
 const SPV_ID = '507f1f77bcf86cd799439011';
-const spv = { _id: SPV_ID, SPVID: 'SPV001', Name: 'Test SPV' };
+// Issue #1085: the SPV fixture carried no tenancy field, so under #970 it is
+// now refused as indeterminable. SPVs carry tenancy as ParentCompanyID (the
+// #970 alias), and the investor fixtures below are given the same company —
+// these cases are about per-LP ROW filtering within an SPV the caller may
+// reach, not about company ownership, which is covered in
+// tests/security/spvNestedOwnership.test.js.
+const SPV_CO = 'COMPANY001';
+const spv = { _id: SPV_ID, SPVID: 'SPV001', Name: 'Test SPV', ParentCompanyID: SPV_CO };
 
 // Three LPs in one deal. ALICE is the caller in the investor cases.
 const ALICE = {
@@ -78,7 +85,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
   describe('investor role', () => {
     it('shows an LP only their own investment (the reported leak)', async () => {
       const { res, body } = await call({
-        user: { userId: 'alice-user-1', role: 'investor', email: 'alice@example.com' },
+        user: { userId: 'alice-user-1', role: 'investor', email: 'alice@example.com', companyId: SPV_CO },
         lpRecord: { _id: 'lp-alice', email: 'alice@example.com', spvId: SPV_ID }
       });
 
@@ -89,7 +96,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
 
     it('does not disclose any co-investor name, amount or equity', async () => {
       const { body } = await call({
-        user: { userId: 'alice-user-1', role: 'investor', email: 'alice@example.com' },
+        user: { userId: 'alice-user-1', role: 'investor', email: 'alice@example.com', companyId: SPV_CO },
         lpRecord: { _id: 'lp-alice', email: 'alice@example.com', spvId: SPV_ID }
       });
 
@@ -101,7 +108,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
 
     it('derives the summary from the caller rows only, and flags the narrowing', async () => {
       const { body } = await call({
-        user: { userId: 'alice-user-1', role: 'investor', email: 'alice@example.com' },
+        user: { userId: 'alice-user-1', role: 'investor', email: 'alice@example.com', companyId: SPV_CO },
         lpRecord: { _id: 'lp-alice', email: 'alice@example.com', spvId: SPV_ID }
       });
 
@@ -117,7 +124,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
     // The two tables do not share one key, so each identity path must work.
     it('matches on req.user.userId', async () => {
       const { body } = await call({
-        user: { userId: 'alice-user-1', role: 'investor' }
+        user: { userId: 'alice-user-1', role: 'investor', companyId: SPV_CO }
       });
       expect(body.investments).toHaveLength(1);
       expect(body.investments[0].investorId).toBe('alice-user-1');
@@ -125,7 +132,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
 
     it('matches on the caller email when the LP record carries no userId', async () => {
       const { body } = await call({
-        user: { userId: 'unrelated-auth-id', role: 'investor', email: 'alice@example.com' },
+        user: { userId: 'unrelated-auth-id', role: 'investor', email: 'alice@example.com', companyId: SPV_CO },
         lpRecord: { _id: 'lp-alice', email: 'alice@example.com', spvId: SPV_ID }
       });
       expect(body.investments).toHaveLength(1);
@@ -134,7 +141,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
 
     it('matches case-insensitively on email', async () => {
       const { body } = await call({
-        user: { userId: 'unrelated', role: 'investor', email: 'ALICE@EXAMPLE.COM' },
+        user: { userId: 'unrelated', role: 'investor', email: 'ALICE@EXAMPLE.COM', companyId: SPV_CO },
         lpRecord: { _id: 'lp-alice', email: 'Alice@Example.com', spvId: SPV_ID }
       });
       expect(body.investments).toHaveLength(1);
@@ -146,7 +153,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
       ]);
 
       const { body } = await call({
-        user: { userId: 'auth-only-id', role: 'investor' },
+        user: { userId: 'auth-only-id', role: 'investor', companyId: SPV_CO },
         lpRecord: { _id: 'lp-alice', spvId: SPV_ID }
       });
 
@@ -160,7 +167,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
       ]);
 
       const { body } = await call({
-        user: { userId: 'alice-user-1', role: 'investor', email: 'alice@example.com' }
+        user: { userId: 'alice-user-1', role: 'investor', email: 'alice@example.com', companyId: SPV_CO }
       });
 
       expect(body.investments).toHaveLength(2);
@@ -169,7 +176,7 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
 
     it('returns an empty list rather than everyone when nothing matches', async () => {
       const { res, body } = await call({
-        user: { userId: 'stranger', role: 'investor', email: 'stranger@example.com' },
+        user: { userId: 'stranger', role: 'investor', email: 'stranger@example.com', companyId: SPV_CO },
         lpRecord: { _id: 'lp-stranger', email: 'stranger@example.com', spvId: SPV_ID }
       });
 
@@ -183,7 +190,12 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
     it.each(['super_admin', 'admin', 'founder', 'manager', 'service_provider'])(
       '"%s" sees every investment',
       async (role) => {
-        const { res, body } = await call({ user: { userId: 'u1', role, companyId: 'COMP-1' } });
+        // Issue #1085: was companyId 'COMP-1', which does not own this SPV —
+        // so the four company-scoped roles are now correctly refused and only
+        // super_admin (platform tier) got through. These cases are about a
+        // company-side role seeing the FULL LP list, so the caller must own
+        // the SPV; cross-company refusal is covered in spvNestedOwnership.
+        const { res, body } = await call({ user: { userId: 'u1', role, companyId: SPV_CO } });
 
         expect(res.statusCode).toBe(200);
         expect(body.investments).toHaveLength(3);
@@ -198,20 +210,20 @@ describe('Issue #883 — SPV investments per-LP scoping', () => {
     it('still 404s an unknown SPV', async () => {
       SPV.findById.mockResolvedValue(null);
       SPV.findOne.mockResolvedValue(null);
-      const { res } = await call({ user: { userId: 'u1', role: 'admin' } });
+      const { res } = await call({ user: { userId: 'u1', role: 'admin', companyId: SPV_CO } });
       expect(res.statusCode).toBe(404);
     });
 
     it('tolerates an empty investments table', async () => {
       SPVInvestment.find.mockResolvedValue([]);
-      const { res, body } = await call({ user: { userId: 'alice-user-1', role: 'investor' } });
+      const { res, body } = await call({ user: { userId: 'alice-user-1', role: 'investor', companyId: SPV_CO } });
       expect(res.statusCode).toBe(200);
       expect(body.investments).toEqual([]);
     });
 
     it('tolerates rows missing numeric fields without producing NaN', async () => {
       SPVInvestment.find.mockResolvedValue([{ investorId: 'alice-user-1', investorName: 'Alice' }]);
-      const { body } = await call({ user: { userId: 'alice-user-1', role: 'investor' } });
+      const { body } = await call({ user: { userId: 'alice-user-1', role: 'investor', companyId: SPV_CO } });
       expect(body.summary.totalInvested).toBe(0);
       expect(body.summary.totalEquityAllocated).toBe(0);
     });

@@ -13,6 +13,7 @@ const SPV = require('../models/SPV');
 const SPVAsset = require('../models/SPVAssetModel');
 const SPVInvestment = require('../models/SPVInvestment');
 const { isValidObjectId: isValidMongoId } = require('../utils/inputSanitizer');
+const { isCompanyScopeSatisfied } = require('../middleware/companyScope');
 
 /**
  * Helper function to find SPV by ID or SPVID
@@ -27,6 +28,51 @@ const findSPVById = async (id) => {
   if (!spv) {
     spv = await SPV.findOne({ SPVID: id });
   }
+  return spv;
+};
+
+/**
+ * Issue #1085: this file had NO company-ownership check anywhere — a grep for
+ * every ownership primitive returned zero across all five handlers.
+ * findSPVById resolves by _id or SPVID alone, so the only thing between a
+ * cross-tenant caller and another company's SPV was guessing an id.
+ *
+ * closeSPV and liquidateSPV are the severe cases: terminal lifecycle
+ * transitions on a fund vehicle, not reversible by the affected company
+ * through the API. Worse, the business-rule checks that precede the write
+ * ("already closed?", "still holds active assets?") are exactly what makes the
+ * write SUCCEED once satisfied — so an attacker who picks a valid, open,
+ * asset-free SPV got a clean 200.
+ *
+ * SPV tenancy is `ParentCompanyID`, not `companyId` — one of the aliases #970
+ * added after production showed that assuming `companyId` left real rows
+ * universally accessible. Hence isCompanyScopeSatisfied rather than a
+ * hand-written field comparison: SPVs are one of the two tables that proved
+ * the alias problem, so assuming the field name here would repeat it exactly.
+ *
+ * NOTE this is a TENANCY check only. It is deliberately NOT combined with a
+ * lifecycle-permission check — SPV.js keeps SPV_LIFECYCLE_ADMIN_ROLES separate
+ * for that question (#1007/#1081), because "may this role close an SPV" and
+ * "does this SPV belong to the caller's company" are different questions and
+ * one predicate answering both is how #1007 broke SPV transitions.
+ *
+ * Answers 404 on a cross-company SPV so SPVIDs cannot be enumerated.
+ *
+ * @returns {Object|null} the SPV, or null once a response has been sent
+ */
+const resolveOwnedSPV = async (req, res, id) => {
+  const spv = await findSPVById(id);
+
+  if (!spv) {
+    res.status(404).json({ message: 'SPV not found' });
+    return null;
+  }
+
+  if (!isCompanyScopeSatisfied(spv, req.user)) {
+    res.status(404).json({ message: 'SPV not found' });
+    return null;
+  }
+
   return spv;
 };
 
@@ -88,10 +134,10 @@ exports.getSPVInvestments = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV ID format' });
     }
 
-    const spv = await findSPVById(id);
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    // Issue #1085: resolve AND authorize. Previously this only checked the SPV
+    // existed, so a cross-tenant caller with a valid id reached the handler.
+    const spv = await resolveOwnedSPV(req, res, id);
+    if (!spv) return undefined;
 
     const allInvestments = await SPVInvestment.find({ spvId: spv._id });
 
@@ -147,10 +193,10 @@ exports.getSPVPerformance = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV ID format' });
     }
 
-    const spv = await findSPVById(id);
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    // Issue #1085: resolve AND authorize. Previously this only checked the SPV
+    // existed, so a cross-tenant caller with a valid id reached the handler.
+    const spv = await resolveOwnedSPV(req, res, id);
+    if (!spv) return undefined;
 
     const assets = await SPVAsset.find({ spvId: spv._id });
 
@@ -211,10 +257,10 @@ exports.getSPVReport = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV ID format' });
     }
 
-    const spv = await findSPVById(id);
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    // Issue #1085: resolve AND authorize. Previously this only checked the SPV
+    // existed, so a cross-tenant caller with a valid id reached the handler.
+    const spv = await resolveOwnedSPV(req, res, id);
+    if (!spv) return undefined;
 
     const assets = await SPVAsset.find({ spvId: spv._id });
     const allInvestments = await SPVInvestment.find({ spvId: spv._id });
@@ -345,10 +391,10 @@ exports.closeSPV = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV ID format' });
     }
 
-    const spv = await findSPVById(id);
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    // Issue #1085: resolve AND authorize. Previously this only checked the SPV
+    // existed, so a cross-tenant caller with a valid id reached the handler.
+    const spv = await resolveOwnedSPV(req, res, id);
+    if (!spv) return undefined;
 
     // Check if already closed
     if (spv.Status === 'Closed') {
@@ -413,10 +459,10 @@ exports.liquidateSPV = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV ID format' });
     }
 
-    const spv = await findSPVById(id);
-    if (!spv) {
-      return res.status(404).json({ message: 'SPV not found' });
-    }
+    // Issue #1085: resolve AND authorize. Previously this only checked the SPV
+    // existed, so a cross-tenant caller with a valid id reached the handler.
+    const spv = await resolveOwnedSPV(req, res, id);
+    if (!spv) return undefined;
 
     // Check if already closed
     if (spv.Status === 'Closed') {
