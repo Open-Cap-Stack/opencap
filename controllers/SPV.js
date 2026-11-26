@@ -390,6 +390,114 @@ function withFounderLedShape(spv) {
 }
 
 /**
+ * Issue #1388: LP statuses that represent real money in the deal.
+ *
+ * `invited` and `applied` are not commitments and `declined` is explicitly not
+ * one. Including `applied` would overstate a raise by the full requested
+ * allocation of anyone who merely asked, and including `declined` by the
+ * allocation of someone who said no — the wrong-headline-number problem this
+ * issue is about, in the other direction.
+ */
+const COMMITTED_LP_STATUSES = ['committed', 'wired'];
+
+/**
+ * Issue #1388: compute `totalRaised` and `lpCount` from the real LP rows.
+ *
+ * THE BUG. Both are declared as stored fields on models/SPV.js and sit in this
+ * file's `numericFields` allowlist, so their ONLY write path was whatever an
+ * admin or founder typed into the SPV edit form. No handler in
+ * controllers/SPVInvestor.js — not `updateMyInvestorRecord`, not
+ * `submitCommitment`, not the admin-side allocation update — ever recomputed
+ * them when an LP's `committedAmount` or `status` changed. So the sponsor's
+ * Overview tab could show one number while the LPs tab showed another, both
+ * claiming to be the same thing.
+ *
+ * COMPUTED ON READ RATHER THAN RECOMPUTED ON WRITE, which is #1388's own second
+ * option, chosen for two reasons.
+ *
+ * First, it is the convention everywhere else in this codebase — every other
+ * `totalRaised` is a reduce over source rows, never a stored field:
+ * investorPortalController.js:130 (SAFEs), valuation409AExportController.js:339
+ * and fundraisingAnalyticsService.js:86 (rounds). The stored SPV field is the
+ * outlier. The frontend's LPs tab already sums the LP rows independently
+ * (opencap-frontend#395), so "computed from LP rows" is already the de facto
+ * definition on the same page.
+ *
+ * Second, it cannot rot. Adding a recompute to each of the several LP write
+ * paths relies on the next path remembering to call it; computing on read
+ * removes the drift by construction.
+ *
+ * THE MANUAL ESCAPE HATCH #1388 ASKS ABOUT IS PRESERVED. Nothing is written
+ * here, and the stored values are still returned under `storedTotalRaised` /
+ * `storedLpCount`, with `totalsDiverge` set when they disagree. So an
+ * off-platform wire a sponsor deliberately entered is neither overwritten nor
+ * hidden — the divergence is reported rather than resolved by guessing which
+ * number is right.
+ *
+ * A FAILED LP LOOKUP FALLS BACK TO THE STORED VALUE rather than reporting 0.
+ * A confident `totalRaised: 0` over a real raise is the #1080 shape; a stale
+ * number a human once entered is at least attributable, and `totalsComputed:
+ * false` says which one the caller is looking at.
+ *
+ * @param {Object} spv - an SPV row whose tenancy has ALREADY been checked
+ * @returns {Object} the row with computed totals and provenance flags
+ */
+async function withComputedTotals(spv) {
+  if (!spv || typeof spv !== 'object') return spv;
+
+  const spvId = spv.SPVID || spv.spvId;
+  const storedTotalRaised = Number(spv.totalRaised || 0);
+  const storedLpCount = Number(spv.lpCount || 0);
+
+  let rows;
+  try {
+    rows = await SPVInvestor.findBySPV(spvId, {});
+  } catch (err) {
+    console.error('[SPV #1388] LP rollup failed, reporting stored totals:', err.message);
+    return {
+      ...spv,
+      totalRaised: storedTotalRaised,
+      lpCount: storedLpCount,
+      storedTotalRaised,
+      storedLpCount,
+      totalsComputed: false,
+      totalsDiverge: false
+    };
+  }
+
+  // The spvId filter is not a guarantee: ZeroDB substring-matches JSON string
+  // fields on reads (#979), so `SPV-1` can return rows for `SPV-12`. Compared
+  // exactly here.
+  const mine = (Array.isArray(rows) ? rows : []).filter(
+    (lp) => String(lp?.spvId ?? '') === String(spvId)
+  );
+
+  const counted = mine.filter((lp) =>
+    COMMITTED_LP_STATUSES.includes(String(lp?.status ?? '').toLowerCase())
+  );
+
+  const totalRaised = counted.reduce((sum, lp) => {
+    const amount = Number(lp?.committedAmount);
+    // A non-numeric or absent amount contributes nothing. NaN must never
+    // propagate into a financial figure — one bad row would turn the whole
+    // total into NaN and render as "NaN" on the sponsor's dashboard.
+    return sum + (Number.isFinite(amount) ? amount : 0);
+  }, 0);
+
+  const lpCount = counted.length;
+
+  return {
+    ...spv,
+    totalRaised,
+    lpCount,
+    storedTotalRaised,
+    storedLpCount,
+    totalsComputed: true,
+    totalsDiverge: storedTotalRaised !== totalRaised || storedLpCount !== lpCount
+  };
+}
+
+/**
  * Get all SPVs
  * @route GET /api/spvs
  * @returns {Object} JSON response with array of SPVs or error message
@@ -549,7 +657,12 @@ exports.getSPVById = async (req, res) => {
     const { spv, error } = await resolveSPVForLPOrStaff(req, res, id);
     if (error) return;
 
-    res.status(200).json(withFounderLedShape(spv));
+    // Issue #1388: totals are computed from the real LP rows here, AFTER the
+    // tenancy check above has passed. Deliberately not before — the rollup is
+    // an extra read keyed on spvId, and performing it ahead of the ownership
+    // decision would make the raise size of another company's SPV observable
+    // through timing even though the response is a 403.
+    res.status(200).json(await withComputedTotals(withFounderLedShape(spv)));
   } catch (error) {
     res.status(500).json({ message: 'Failed to retrieve SPV', error: error.message });
   }
