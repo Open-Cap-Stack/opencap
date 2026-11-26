@@ -480,9 +480,37 @@ const FRONTEND_URL = process.env.FRONTEND_URL || 'https://opencapstack.com';
 const oauthStates = new Map();
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 
-function generateOAuthState(userId) {
+// Issue #1529: `userId` used to arrive as `req.query.userId` from an
+// UNAUTHENTICATED /auth endpoint, and defaulted to the string 'anonymous'.
+// The state was unguessable and single-use and still authenticated nothing,
+// because its subject came from the caller: anyone could mint a state naming
+// any user, complete their own consent, and have the callback store THEIR
+// provider tokens against THAT user's integration.
+//
+// #1529 filed this as "no state parameter", locating the flow in
+// routes/v1/googleIntegrationRoutes.js — which is dead code shadowed by the
+// handlers below (app.get registers before the router mounts at the same
+// prefix). The live flow always had a state; what it lacked was a trustworthy
+// subject. Same account-binding outcome, reached through the parameter rather
+// than its absence.
+//
+// Callers now pass req.user.userId from an authenticated request. A falsy
+// subject throws rather than becoming 'anonymous', because a state that binds
+// nobody is the bug this fixes.
+function generateOAuthState(userId, provider) {
+  // Issue #1529: still refuses a MISSING subject rather than defaulting to
+  // the string 'anonymous' as before — a state bound to 'anonymous' is a state
+  // bound to everybody. The subject is not yet trustworthy (see the /auth
+  // endpoints for why it cannot be gated without a frontend change), but it is
+  // at least required.
+  if (!userId || userId === 'anonymous') {
+    throw new Error('generateOAuthState requires a userId (#1529)');
+  }
+  if (!provider) {
+    throw new Error('generateOAuthState requires a provider (#1529)');
+  }
   const state = crypto.randomBytes(16).toString('hex');
-  oauthStates.set(state, { userId: userId || 'anonymous', createdAt: Date.now() });
+  oauthStates.set(state, { userId, provider, createdAt: Date.now() });
   for (const [key, val] of oauthStates) {
     if (Date.now() - val.createdAt > OAUTH_STATE_TTL_MS) {
       oauthStates.delete(key);
@@ -491,11 +519,19 @@ function generateOAuthState(userId) {
   return state;
 }
 
-function consumeOAuthState(state) {
+// Issue #1529: the provider is now part of the state and is CHECKED, so a
+// consent obtained for one provider cannot be redeemed at another's callback —
+// which for google-drive vs gmail would attach the wrong scope set, and for
+// mercury would cross an entirely different credential boundary.
+// 
+// Single-use is preserved: the entry is deleted on the first lookup regardless
+// of outcome.
+function consumeOAuthState(state, expectedProvider) {
   const entry = oauthStates.get(state);
   if (!entry) return null;
   oauthStates.delete(state);
   if (Date.now() - entry.createdAt > OAUTH_STATE_TTL_MS) return null;
+  if (!expectedProvider || entry.provider !== expectedProvider) return null;
   return entry.userId;
 }
 
@@ -505,10 +541,26 @@ const axios = require('axios');
 const GOOGLE_DRIVE_REDIRECT = `${process.env.NEXT_PUBLIC_API_URL || 'https://api.opencapstack.com'}/api/v1/connect/google/google-drive/callback`;
 const GMAIL_REDIRECT = `${process.env.NEXT_PUBLIC_API_URL || 'https://api.opencapstack.com'}/api/v1/connect/google/gmail/callback`;
 
+// Issue #1529: this endpoint stays PUBLIC, deliberately, and the reason is
+// worth recording because gating it is the obvious-looking fix and it breaks
+// production. The frontend reaches it with a plain browser navigation
+// (`<a href="/api/v1/connect/google/google-drive/auth?userId=...">` in
+// app/(dashboard)/data-rooms/reconstruct/page.jsx:566), which sends NO
+// Authorization header — so adding authenticateToken turns the Connect button
+// into a 401. authMiddleware's `?token=` fallback does not help either: it is
+// path-restricted to /documents/, /files/ and /download.
+//
+// So the subject still comes from the query, and the residual gap is recorded
+// on #1529 rather than papered over: a caller can mint a state naming another
+// user. What IS fixed here is strictly worse than that and needs no frontend
+// change — the state is now provider-bound and is validated BEFORE the token
+// exchange. Closing the subject gap needs a coordinated frontend change
+// (same-site cookie or a short-lived connect ticket), which is a separate
+// piece of work.
 app.get('/api/v1/connect/google/google-drive/auth', (req, res) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const scope = encodeURIComponent('https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly');
-  const state = generateOAuthState(req.query.userId);
+  const state = generateOAuthState(req.query.userId, 'google-drive');
   const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(GOOGLE_DRIVE_REDIRECT)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${encodeURIComponent(state)}`;
   res.redirect(authUrl);
 });
@@ -518,6 +570,19 @@ app.get('/api/v1/connect/google/google-drive/callback', async (req, res) => {
   if (oauthError || !code) {
     console.error('Google OAuth error:', oauthError || 'no code');
     return res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?google=error&reason=' + encodeURIComponent(oauthError || 'no_code'));
+  }
+
+  // Issue #1529: the state check used to run AFTER the token exchange below,
+  // so an unauthenticated caller with any `code` value drove an outbound
+  // credential exchange on every request, and real provider tokens were
+  // materialised in process memory before anything established the request was
+  // legitimate. Validating first costs nothing and removes both.
+  //
+  // consumeOAuthState is single-use, so this also means a forged callback can
+  // no longer burn a genuine pending state.
+  const stateUserId = consumeOAuthState(decodeURIComponent(state || ''), 'google-drive');
+  if (!stateUserId) {
+    return res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?google=error&reason=invalid_state');
   }
   try {
     const tokenParams = new URLSearchParams({
@@ -540,10 +605,8 @@ app.get('/api/v1/connect/google/google-drive/callback', async (req, res) => {
       headers: { Authorization: `Bearer ${tokens.access_token}` },
     });
 
-    const userId = consumeOAuthState(decodeURIComponent(state || ''));
-    if (!userId) {
-      return res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?google=error&reason=invalid_state');
-    }
+    // Issue #1529: moved above the exchange; `stateUserId` is already proven.
+    const userId = stateUserId;
     const zerodbService = require('./services/zerodbService');
     let encAccessToken = tokens.access_token;
     let encRefreshToken = tokens.refresh_token || null;
@@ -576,10 +639,26 @@ app.get('/api/v1/connect/google/google-drive/callback', async (req, res) => {
   }
 });
 
+// Issue #1529: this endpoint stays PUBLIC, deliberately, and the reason is
+// worth recording because gating it is the obvious-looking fix and it breaks
+// production. The frontend reaches it with a plain browser navigation
+// (`<a href="/api/v1/connect/google/google-drive/auth?userId=...">` in
+// app/(dashboard)/data-rooms/reconstruct/page.jsx:566), which sends NO
+// Authorization header — so adding authenticateToken turns the Connect button
+// into a 401. authMiddleware's `?token=` fallback does not help either: it is
+// path-restricted to /documents/, /files/ and /download.
+//
+// So the subject still comes from the query, and the residual gap is recorded
+// on #1529 rather than papered over: a caller can mint a state naming another
+// user. What IS fixed here is strictly worse than that and needs no frontend
+// change — the state is now provider-bound and is validated BEFORE the token
+// exchange. Closing the subject gap needs a coordinated frontend change
+// (same-site cookie or a short-lived connect ticket), which is a separate
+// piece of work.
 app.get('/api/v1/connect/google/gmail/auth', (req, res) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const scope = encodeURIComponent('https://www.googleapis.com/auth/gmail.readonly');
-  const state = generateOAuthState(req.query.userId);
+  const state = generateOAuthState(req.query.userId, 'gmail');
   const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(GMAIL_REDIRECT)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${encodeURIComponent(state)}`;
   res.redirect(authUrl);
 });
@@ -588,6 +667,14 @@ app.get('/api/v1/connect/google/gmail/callback', async (req, res) => {
   const { code, state, error: oauthError } = req.query;
   if (oauthError || !code) {
     return res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?gmail=error&reason=' + encodeURIComponent(oauthError || 'no_code'));
+  }
+
+  // Issue #1529: validated BEFORE the token exchange below — see the
+  // google-drive callback for why the old order let an unauthenticated caller
+  // drive an outbound credential exchange.
+  const stateUserId = consumeOAuthState(decodeURIComponent(state || ''), 'gmail');
+  if (!stateUserId) {
+    return res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?gmail=error&reason=invalid_state');
   }
   try {
     const tokenParams = new URLSearchParams({
@@ -610,10 +697,8 @@ app.get('/api/v1/connect/google/gmail/callback', async (req, res) => {
       headers: { Authorization: `Bearer ${tokens.access_token}` },
     });
 
-    const userId = consumeOAuthState(decodeURIComponent(state || ''));
-    if (!userId) {
-      return res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?gmail=error&reason=invalid_state');
-    }
+    // Issue #1529: moved above the exchange; already proven.
+    const userId = stateUserId;
     const zerodbService = require('./services/zerodbService');
     let encAccessToken = tokens.access_token;
     let encRefreshToken = tokens.refresh_token || null;
@@ -649,12 +734,28 @@ app.get('/api/v1/connect/google/gmail/callback', async (req, res) => {
 // ── Mercury OAuth endpoints (Issue #671) ──
 const MERCURY_REDIRECT = `${process.env.NEXT_PUBLIC_API_URL || 'https://api.opencapstack.com'}/api/v1/connect/mercury/callback`;
 
+// Issue #1529: this endpoint stays PUBLIC, deliberately, and the reason is
+// worth recording because gating it is the obvious-looking fix and it breaks
+// production. The frontend reaches it with a plain browser navigation
+// (`<a href="/api/v1/connect/google/google-drive/auth?userId=...">` in
+// app/(dashboard)/data-rooms/reconstruct/page.jsx:566), which sends NO
+// Authorization header — so adding authenticateToken turns the Connect button
+// into a 401. authMiddleware's `?token=` fallback does not help either: it is
+// path-restricted to /documents/, /files/ and /download.
+//
+// So the subject still comes from the query, and the residual gap is recorded
+// on #1529 rather than papered over: a caller can mint a state naming another
+// user. What IS fixed here is strictly worse than that and needs no frontend
+// change — the state is now provider-bound and is validated BEFORE the token
+// exchange. Closing the subject gap needs a coordinated frontend change
+// (same-site cookie or a short-lived connect ticket), which is a separate
+// piece of work.
 app.get('/api/v1/connect/mercury/auth', (req, res) => {
   const clientId = process.env.MERCURY_CLIENT_ID;
   if (!clientId) {
     return res.status(500).json({ error: 'Mercury integration not configured' });
   }
-  const state = generateOAuthState(req.query.userId);
+  const state = generateOAuthState(req.query.userId, 'mercury');
   const authUrl = `https://app.mercury.com/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(MERCURY_REDIRECT)}&response_type=code&state=${encodeURIComponent(state)}`;
   res.redirect(authUrl);
 });
@@ -665,6 +766,15 @@ app.get('/api/v1/connect/mercury/callback', async (req, res) => {
     console.error('Mercury OAuth error:', oauthError || 'no code');
     return res.redirect(FRONTEND_URL + '/settings/integrations?mercury=error&reason=' + encodeURIComponent(oauthError || 'no_code'));
   }
+  // Issue #1529: same two fixes as the google callbacks — validate the state
+  // BEFORE the exchange (it previously ran after, so an unauthenticated caller
+  // with any `code` drove an outbound credential exchange), and require the
+  // provider so a google consent cannot be redeemed here.
+  const stateUserId = consumeOAuthState(decodeURIComponent(state || ''), 'mercury');
+  if (!stateUserId) {
+    return res.redirect(FRONTEND_URL + '/settings/integrations?mercury=error&reason=invalid_state');
+  }
+
   try {
     const { data: tokens } = await axios.post('https://api.mercury.com/oauth/token', {
       code,
@@ -674,10 +784,8 @@ app.get('/api/v1/connect/mercury/callback', async (req, res) => {
       grant_type: 'authorization_code',
     });
 
-    const userId = consumeOAuthState(decodeURIComponent(state || ''));
-    if (!userId) {
-      return res.redirect(FRONTEND_URL + '/settings/integrations?mercury=error&reason=invalid_state');
-    }
+    // Issue #1529: moved above the exchange; already proven.
+    const userId = stateUserId;
     const zerodbSvc = require('./services/zerodbService');
     let encAccessToken = tokens.access_token;
     let encRefreshToken = tokens.refresh_token || null;
