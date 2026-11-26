@@ -298,3 +298,108 @@ describe('accessPolicyController by-ID handlers are company-scoped (#960)', () =
     expect(res.status).toHaveBeenCalledWith(200);
   });
 });
+
+/**
+ * Issue #1255: the LIST endpoint #960 asserted was already safe.
+ *
+ * #960's summary states that "getAllAccessGroups/createAccessGroup and
+ * getAllAccessPolicies/createAccessPolicy all do this correctly". That is true
+ * of accessGroupController.getAllAccessGroups, which guards the falsy case
+ * explicitly. It was NOT true of accessPolicyController.getAllAccessPolicies,
+ * which built `companyId ? { companyId } : {}` — and an empty filter is
+ * "match everything" to zerodbService.queryTable (#834/#1033). A scopeless
+ * caller in one of the five route-admitted roles got every tenant's
+ * access-policy configuration in one call.
+ *
+ * NOTE on the fix shape: #1255's suggested `if (!companyId) return []` would
+ * ALSO have cut off a legitimate super_admin, whose platform-wide view is a
+ * real two-tier feature here — the by-ID handlers in this same file grant it
+ * via assertCompanyOwnership's isPlatformRole bypass. So the predicate is
+ * "platform role OR has a companyId", not "has a companyId".
+ */
+describe('getAllAccessPolicies does not fall back to an unconstrained read (#1255)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    // The store holds a row belonging to the VICTIM, reachable only by an
+    // unconstrained read.
+    zerodbService.queryTable.mockResolvedValue({
+      data: [
+        {
+          policyId: 'POL-VICTIM',
+          companyId: VICTIM,
+          name: 'Victim Document Policy',
+          resourceType: 'document',
+          actions: [VICTIM_MARKER]
+        }
+      ]
+    });
+  });
+
+  // Every non-platform role the route admits. A scopeless token for any of
+  // them used to produce the platform-wide list.
+  const SCOPELESS_ROLES = ['founder', 'manager', 'service_provider', 'admin'];
+
+  SCOPELESS_ROLES.forEach((role) => {
+    it(`does not return another tenant's policies to a scopeless ${role}`, async () => {
+      const res = makeRes();
+      await policyController.getAllAccessPolicies(req(role, { companyId: null }), res);
+
+      // The victim's configuration must not appear in the response...
+      expect(sent(res)).not.toContain(VICTIM_MARKER);
+      expect(sent(res)).not.toContain('POL-VICTIM');
+    });
+
+    it(`never issues an empty (match-everything) filter for a scopeless ${role}`, async () => {
+      // Asserted at the QUERY level as well as the response level: a handler
+      // that reads every tenant's rows and then filters them in JS has still
+      // pulled them over the wire, and the next refactor drops the JS filter.
+      await policyController.getAllAccessPolicies(
+        req(role, { companyId: null }),
+        makeRes()
+      );
+
+      zerodbService.queryTable.mock.calls.forEach(([, options]) => {
+        const filter = options?.filter;
+        expect(filter).toBeDefined();
+        expect(Object.keys(filter)).not.toHaveLength(0);
+      });
+    });
+  });
+
+  it('still scopes a normal caller to their own company', async () => {
+    await policyController.getAllAccessPolicies(req('manager'), makeRes());
+
+    expect(zerodbService.queryTable).toHaveBeenCalledWith(
+      'access_policies',
+      expect.objectContaining({ filter: { companyId: OWN } })
+    );
+  });
+
+  it('preserves the super_admin platform-wide view', async () => {
+    // The two-tier feature: a platform role legitimately sees every tenant,
+    // exactly as the by-ID handlers in this file already allow via
+    // isPlatformRole. A fix that denied on `!companyId` alone would have
+    // broken this, since a super_admin need not belong to a company.
+    const res = makeRes();
+    await policyController.getAllAccessPolicies(
+      req('super_admin', { companyId: null }),
+      res
+    );
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(sent(res)).toContain('POL-VICTIM');
+  });
+
+  it('is case-insensitive about the platform role (#1007)', async () => {
+    // Roles come from a stored user record, not a validated enum, so casing is
+    // whatever was written. A bare Set.has() would deny this caller.
+    const res = makeRes();
+    await policyController.getAllAccessPolicies(
+      req('Super_Admin', { companyId: null }),
+      res
+    );
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(sent(res)).toContain('POL-VICTIM');
+  });
+});

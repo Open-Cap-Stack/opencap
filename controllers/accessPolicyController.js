@@ -13,7 +13,7 @@ const { v4: uuidv4 } = require('uuid');
 
 const TABLE_NAME = 'access_policies';
 
-const { assertCompanyOwnership } = require('../middleware/companyScope');
+const { assertCompanyOwnership, isPlatformRole } = require('../middleware/companyScope');
 
 /**
  * Resolve the access policy named by :id and confirm the caller's company owns
@@ -160,7 +160,29 @@ exports.getAllAccessPolicies = async (req, res) => {
   try {
     const companyId = req.user?.companyId;
 
-    // Build query filter
+    // Issue #1255: this was `companyId ? { companyId } : {}`, and an empty
+    // filter is "match everything" to zerodbService.queryTable (#834/#1033).
+    // So a scopeless caller in any of the five route-admitted roles received
+    // every tenant's access-policy configuration — resourceType, actions,
+    // conditions — in one call. That is reconnaissance against access-control
+    // infrastructure itself, the severity class #960 assigned to the by-ID
+    // IDORs it fixed in this same file. #960 asserted this list handler was
+    // already safe; its sibling accessGroupController.getAllAccessGroups is,
+    // this one was not.
+    //
+    // The predicate is "platform role OR has a companyId", NOT simply "has a
+    // companyId": a super_admin's platform-wide view is a real two-tier
+    // feature here, granted by assertCompanyOwnership's isPlatformRole bypass
+    // on every by-ID handler in this file. Denying on a falsy companyId alone
+    // would have cut off a legitimate super_admin, who need not belong to any
+    // company. isPlatformRole (not a bare Set.has) because role casing comes
+    // from a stored user record rather than a validated enum (#1007).
+    if (!companyId && !isPlatformRole(req.user?.role)) {
+      return res.status(200).json([]);
+    }
+
+    // A platform caller reads unconstrained by design; everyone else is pinned
+    // to their own company.
     const filter = companyId ? { companyId } : {};
 
     const result = await zerodbService.queryTable(TABLE_NAME, {
