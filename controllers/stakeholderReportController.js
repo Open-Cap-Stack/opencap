@@ -11,6 +11,22 @@
  */
 
 const stakeholderReportService = require('../services/stakeholderReportService');
+const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
+
+/**
+ * Resolve the company these report endpoints may act for (issue #930).
+ *
+ * Five generators took `companyId` from req.body and checked only that it was
+ * PRESENT — the same shape as #1034 and #989: a presence check reads like
+ * authorization and provides none. Stakeholder reports are holdings,
+ * transaction history, valuations and tax documents for a named individual, so
+ * this is both commercially sensitive and personal.
+ *
+ * Returns null when no company resolves; callers must refuse rather than pass
+ * it on, since a falsy company reaching a report service produces an unscoped
+ * read (the #1030 class).
+ */
+const scopedCompanyId = (req) => resolveTargetCompanyId(req);
 
 /**
  * Sanitize input string to prevent XSS
@@ -45,14 +61,33 @@ exports.getStakeholderReports = async (req, res) => {
       filters.status = sanitizeInput(req.query.status);
     }
 
+    // Issue #930: this listed a stakeholder's reports keyed purely on
+    // stakeholderId with no company term, so any privileged caller could
+    // enumerate another tenant's stakeholder's report history. The service
+    // takes no company parameter, so the result is filtered to the caller's
+    // own company rather than changing its signature.
+    const callerCompanyId = scopedCompanyId(req);
+    const isAdminTier = ['admin', 'superadmin', 'super_admin']
+      .includes(String(req.user?.role || '').toLowerCase());
+    if (!callerCompanyId && !isAdminTier) {
+      return res.status(200).json({ success: true, data: [] });
+    }
+
     const reports = await stakeholderReportService.getStakeholderReports(
       stakeholderId,
       filters
     );
 
+    // Filter to the caller's own company. Reports with no companyId are
+    // excluded for a scoped caller rather than shared: an unattributed report
+    // cannot be proven to be theirs, and withholding is the safe direction.
+    const scoped = isAdminTier
+      ? reports
+      : (reports || []).filter((r) => r && r.companyId === callerCompanyId);
+
     res.status(200).json({
       success: true,
-      data: reports
+      data: scoped
     });
   } catch (error) {
     res.status(500).json({
@@ -69,7 +104,8 @@ exports.getStakeholderReports = async (req, res) => {
 exports.generateHoldingsReport = async (req, res) => {
   try {
     const stakeholderId = sanitizeInput(req.params.id);
-    const { companyId, format } = req.body;
+    const { format } = req.body;
+    const companyId = scopedCompanyId(req);
 
     if (!stakeholderId) {
       return res.status(400).json({
@@ -78,10 +114,14 @@ exports.generateHoldingsReport = async (req, res) => {
       });
     }
 
+    // Issue #930: companyId came from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // stakeholder's report. Resolved server-side now; a falsy company is
+    // refused rather than passed on (the #1030 unscoped-read class).
     if (!companyId) {
-      return res.status(400).json({
+      return res.status(403).json({
         success: false,
-        error: 'Company ID is required'
+        error: 'Access denied: no company scope'
       });
     }
 
@@ -118,7 +158,8 @@ exports.generateHoldingsReport = async (req, res) => {
 exports.generateTransactionsReport = async (req, res) => {
   try {
     const stakeholderId = sanitizeInput(req.params.id);
-    const { companyId, startDate, endDate, format } = req.body;
+    const { startDate, endDate, format } = req.body;
+    const companyId = scopedCompanyId(req);
 
     if (!stakeholderId) {
       return res.status(400).json({
@@ -127,10 +168,14 @@ exports.generateTransactionsReport = async (req, res) => {
       });
     }
 
+    // Issue #930: companyId came from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // stakeholder's report. Resolved server-side now; a falsy company is
+    // refused rather than passed on (the #1030 unscoped-read class).
     if (!companyId) {
-      return res.status(400).json({
+      return res.status(403).json({
         success: false,
-        error: 'Company ID is required'
+        error: 'Access denied: no company scope'
       });
     }
 
@@ -174,7 +219,8 @@ exports.generateTransactionsReport = async (req, res) => {
 exports.generateValuationsReport = async (req, res) => {
   try {
     const stakeholderId = sanitizeInput(req.params.id);
-    const { companyId, format } = req.body;
+    const { format } = req.body;
+    const companyId = scopedCompanyId(req);
 
     if (!stakeholderId) {
       return res.status(400).json({
@@ -183,10 +229,14 @@ exports.generateValuationsReport = async (req, res) => {
       });
     }
 
+    // Issue #930: companyId came from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // stakeholder's report. Resolved server-side now; a falsy company is
+    // refused rather than passed on (the #1030 unscoped-read class).
     if (!companyId) {
-      return res.status(400).json({
+      return res.status(403).json({
         success: false,
-        error: 'Company ID is required'
+        error: 'Access denied: no company scope'
       });
     }
 
@@ -223,7 +273,8 @@ exports.generateValuationsReport = async (req, res) => {
 exports.generateTaxReport = async (req, res) => {
   try {
     const stakeholderId = sanitizeInput(req.params.id);
-    const { companyId, taxYear, format } = req.body;
+    const { taxYear, format } = req.body;
+    const companyId = scopedCompanyId(req);
 
     if (!stakeholderId) {
       return res.status(400).json({
@@ -232,10 +283,14 @@ exports.generateTaxReport = async (req, res) => {
       });
     }
 
+    // Issue #930: companyId came from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // stakeholder's report. Resolved server-side now; a falsy company is
+    // refused rather than passed on (the #1030 unscoped-read class).
     if (!companyId) {
-      return res.status(400).json({
+      return res.status(403).json({
         success: false,
-        error: 'Company ID is required'
+        error: 'Access denied: no company scope'
       });
     }
 
@@ -324,6 +379,26 @@ exports.emailReport = async (req, res) => {
       });
     }
 
+    // Issue #930: the report was resolved by id and acted on with no check of
+    // whose it was.
+    //
+    // On emailReport specifically: it does NOT send anything today — the
+    // handler echoes `to`/`subject`/`message` back, its own comment says
+    // sending is future work, and there is no send path in the service either.
+    // So it currently discloses a report's existence, type and status rather
+    // than exfiltrating contents. Recorded precisely, because the stronger
+    // claim is wrong today and would become true the moment someone implements
+    // that TODO — which is why the ownership check belongs here NOW rather
+    // than when the send path lands.
+    //
+    // The trap worth naming: the response echoes `status: 'sent'` while
+    // sending nothing. So whoever wires a real send will be doing it under a
+    // handler whose payload already claims to have mailed the report, and will
+    // reasonably assume it was authorised. A convincing-looking lie in the
+    // response is what makes the unimplemented TODO dangerous rather than
+    // merely incomplete.
+    if (!assertCompanyOwnership(req, res, report)) return;
+
     if (report.status !== 'completed' && report.status !== 'delivered') {
       return res.status(400).json({
         success: false,
@@ -383,6 +458,26 @@ exports.getReportById = async (req, res) => {
       });
     }
 
+    // Issue #930: the report was resolved by id and acted on with no check of
+    // whose it was.
+    //
+    // On emailReport specifically: it does NOT send anything today — the
+    // handler echoes `to`/`subject`/`message` back, its own comment says
+    // sending is future work, and there is no send path in the service either.
+    // So it currently discloses a report's existence, type and status rather
+    // than exfiltrating contents. Recorded precisely, because the stronger
+    // claim is wrong today and would become true the moment someone implements
+    // that TODO — which is why the ownership check belongs here NOW rather
+    // than when the send path lands.
+    //
+    // The trap worth naming: the response echoes `status: 'sent'` while
+    // sending nothing. So whoever wires a real send will be doing it under a
+    // handler whose payload already claims to have mailed the report, and will
+    // reasonably assume it was authorised. A convincing-looking lie in the
+    // response is what makes the unimplemented TODO dangerous rather than
+    // merely incomplete.
+    if (!assertCompanyOwnership(req, res, report)) return;
+
     res.status(200).json({
       success: true,
       data: report
@@ -417,6 +512,18 @@ exports.downloadReport = async (req, res) => {
         error: 'Report ID is required'
       });
     }
+
+    // Issue #930: this handed out the report file keyed purely on reportId,
+    // with no ownership check anywhere. Resolve the report first and confirm
+    // it is the caller's before producing a download.
+    const report = await stakeholderReportService.getReportById(reportId);
+    if (!report) {
+      return res.status(404).json({
+        success: false,
+        error: 'Report not found'
+      });
+    }
+    if (!assertCompanyOwnership(req, res, report)) return;
 
     const downloadInfo = await stakeholderReportService.downloadReport(reportId);
 
@@ -453,7 +560,8 @@ exports.downloadReport = async (req, res) => {
 exports.scheduleAutomatedDelivery = async (req, res) => {
   try {
     const stakeholderId = sanitizeInput(req.params.id);
-    const { companyId, reportType, schedule, recipients, format } = req.body;
+    const { reportType, schedule, recipients, format } = req.body;
+    const companyId = scopedCompanyId(req);
 
     if (!stakeholderId) {
       return res.status(400).json({
@@ -462,10 +570,14 @@ exports.scheduleAutomatedDelivery = async (req, res) => {
       });
     }
 
+    // Issue #930: companyId came from req.body and was only checked for
+    // PRESENCE, never ownership — so naming another tenant generated their
+    // stakeholder's report. Resolved server-side now; a falsy company is
+    // refused rather than passed on (the #1030 unscoped-read class).
     if (!companyId) {
-      return res.status(400).json({
+      return res.status(403).json({
         success: false,
-        error: 'Company ID is required'
+        error: 'Access denied: no company scope'
       });
     }
 

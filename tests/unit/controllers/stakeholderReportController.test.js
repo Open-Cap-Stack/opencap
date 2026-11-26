@@ -18,10 +18,16 @@ describe('StakeholderReportController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
 
+    // Issue #930: companyId is resolved from the JWT now rather than taken
+    // from req.body with a presence-only check, and the by-ID handlers check
+    // ownership. A request with no `user` cannot occur behind
+    // authenticateToken, and that absence is why a client-supplied companyId
+    // went unnoticed. The fixtures below use 'COMP-001'.
     mockReq = {
       params: {},
       body: {},
-      query: {}
+      query: {},
+      user: { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'COMP-001' }
     };
 
     mockRes = {
@@ -33,8 +39,8 @@ describe('StakeholderReportController', () => {
   describe('getStakeholderReports', () => {
     it('should return all reports for a stakeholder', async () => {
       const mockReports = [
-        { reportId: 'SR-001', reportType: 'holdings' },
-        { reportId: 'SR-002', reportType: 'transactions' }
+        { companyId: 'COMP-001', reportId: 'SR-001', reportType: 'holdings' },
+        { companyId: 'COMP-001', reportId: 'SR-002', reportType: 'transactions' }
       ];
 
       mockReq.params.id = 'STK-001';
@@ -53,7 +59,7 @@ describe('StakeholderReportController', () => {
       mockReq.params.id = 'STK-001';
       mockReq.query.reportType = 'holdings';
       stakeholderReportService.getStakeholderReports.mockResolvedValue([
-        { reportId: 'SR-001', reportType: 'holdings' }
+        { companyId: 'COMP-001', reportId: 'SR-001', reportType: 'holdings' }
       ]);
 
       await stakeholderReportController.getStakeholderReports(mockReq, mockRes);
@@ -95,6 +101,7 @@ describe('StakeholderReportController', () => {
   describe('generateHoldingsReport', () => {
     it('should generate a holdings report successfully', async () => {
       const mockReport = {
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         reportType: 'holdings',
         status: 'completed'
@@ -114,15 +121,18 @@ describe('StakeholderReportController', () => {
     });
 
     it('should return 400 if companyId is missing', async () => {
+      // Issue #930: the body value is ignored now, so this case means the
+      // CALLER has no company — a 403, not a 400.
+      mockReq.user = { _id: 'u1', userId: 'u1', role: 'founder' };
       mockReq.params.id = 'STK-001';
       mockReq.body = {};
 
       await stakeholderReportController.generateHoldingsReport(mockReq, mockRes);
 
-      expect(mockRes.status).toHaveBeenCalledWith(400);
+      expect(mockRes.status).toHaveBeenCalledWith(403);
       expect(mockRes.json).toHaveBeenCalledWith({
         success: false,
-        error: 'Company ID is required'
+        error: 'Access denied: no company scope'
       });
     });
 
@@ -146,6 +156,7 @@ describe('StakeholderReportController', () => {
   describe('generateTransactionsReport', () => {
     it('should generate a transactions report successfully', async () => {
       const mockReport = {
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         reportType: 'transactions',
         status: 'completed'
@@ -177,18 +188,22 @@ describe('StakeholderReportController', () => {
     });
 
     it('should return 400 if companyId is missing', async () => {
+      // Issue #930: the body value is ignored now, so this case means the
+      // CALLER has no company — a 403, not a 400.
+      mockReq.user = { _id: 'u1', userId: 'u1', role: 'founder' };
       mockReq.params.id = 'STK-001';
       mockReq.body = { startDate: '2023-01-01' };
 
       await stakeholderReportController.generateTransactionsReport(mockReq, mockRes);
 
-      expect(mockRes.status).toHaveBeenCalledWith(400);
+      expect(mockRes.status).toHaveBeenCalledWith(403);
     });
   });
 
   describe('generateValuationsReport', () => {
     it('should generate a valuations report successfully', async () => {
       const mockReport = {
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         reportType: 'valuations',
         status: 'completed'
@@ -211,6 +226,7 @@ describe('StakeholderReportController', () => {
   describe('generateTaxReport', () => {
     it('should generate a tax report successfully', async () => {
       const mockReport = {
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         reportType: 'tax',
         status: 'completed'
@@ -258,6 +274,7 @@ describe('StakeholderReportController', () => {
   describe('downloadReport', () => {
     it('should return download URL for completed report', async () => {
       const mockDownload = {
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         fileUrl: '/files/reports/SR-12345678.pdf',
         format: 'pdf'
@@ -265,6 +282,10 @@ describe('StakeholderReportController', () => {
 
       mockReq.params.id = 'STK-001';
       mockReq.params.reportId = 'SR-12345678';
+      // Issue #930: download resolves and authorizes the report first.
+      stakeholderReportService.getReportById.mockResolvedValue({
+        reportId: 'SR-12345678', companyId: 'COMP-001', status: 'completed'
+      });
       stakeholderReportService.downloadReport.mockResolvedValue(mockDownload);
 
       await stakeholderReportController.downloadReport(mockReq, mockRes);
@@ -321,6 +342,7 @@ describe('StakeholderReportController', () => {
   describe('scheduleAutomatedDelivery', () => {
     it('should create an automated delivery schedule', async () => {
       const mockSchedule = {
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         stakeholderId: 'STK-001',
         schedule: '0 9 1 * *',
@@ -393,6 +415,7 @@ describe('StakeholderReportController', () => {
   describe('emailReport', () => {
     it('should email a report successfully', async () => {
       const mockReport = {
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         status: 'completed',
         reportType: 'holdings'
@@ -454,6 +477,7 @@ describe('StakeholderReportController', () => {
       mockReq.params.reportId = 'SR-12345678';
       mockReq.body = { to: 'investor@example.com' };
       stakeholderReportService.getReportById.mockResolvedValue({
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         status: 'pending'
       });
@@ -471,6 +495,7 @@ describe('StakeholderReportController', () => {
   describe('getReportById', () => {
     it('should return a report by ID', async () => {
       const mockReport = {
+        companyId: 'COMP-001',
         reportId: 'SR-12345678',
         stakeholderId: 'STK-001',
         reportType: 'holdings',
