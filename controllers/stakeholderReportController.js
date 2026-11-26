@@ -11,7 +11,7 @@
  */
 
 const stakeholderReportService = require('../services/stakeholderReportService');
-const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, assertCompanyOwnership, isCompanyScopeSatisfied } = require('../middleware/companyScope');
 
 /**
  * Resolve the company these report endpoints may act for (issue #930).
@@ -63,19 +63,28 @@ exports.getStakeholderReports = async (req, res) => {
 
     // Issue #930: this listed a stakeholder's reports keyed purely on
     // stakeholderId with no company term, so any privileged caller could
-    // enumerate another tenant's stakeholder's report history. The service
-    // takes no company parameter, so the result is filtered to the caller's
-    // own company rather than changing its signature.
+    // enumerate another tenant's stakeholder's report history.
+    //
+    // Issue #1068: the original fix post-filtered HERE and left the service's
+    // contract unscoped — its comment even said "the service takes no company
+    // parameter". That is the same label-not-filter weakness that let the
+    // generate* paths return a foreign stakeholder's name and email. The
+    // service now takes the company and enforces it; the filter below is kept
+    // as a second line rather than removed, because the service's parameter is
+    // optional for back-compat and a future caller could omit it.
     const callerCompanyId = scopedCompanyId(req);
-    const isAdminTier = ['admin', 'superadmin', 'super_admin']
-      .includes(String(req.user?.role || '').toLowerCase());
+
+    // Asks the shared helper rather than keeping a local role list, so the
+    // #1007/#1008 admin decision propagates here with no second edit (#984).
+    const isAdminTier = isCompanyScopeSatisfied({ companyId: ' __scope_probe__' }, req.user);
     if (!callerCompanyId && !isAdminTier) {
       return res.status(200).json({ success: true, data: [] });
     }
 
     const reports = await stakeholderReportService.getStakeholderReports(
       stakeholderId,
-      filters
+      filters,
+      isAdminTier ? null : callerCompanyId
     );
 
     // Filter to the caller's own company. Reports with no companyId are

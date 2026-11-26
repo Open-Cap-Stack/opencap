@@ -297,14 +297,59 @@ const renderTaxTemplate = (data, stakeholder, taxYear) => {
 };
 
 /**
- * Safely look up a stakeholder, throwing 'Stakeholder not found' for any failure
+ * Safely look up a stakeholder WITHIN a company, throwing 'Stakeholder not
+ * found' for any failure.
+ *
+ * Issue #1068: this took only a stakeholderId. #930/#1039 fixed the controller
+ * so `companyId` is resolved server-side and a falsy one is refused — that part
+ * is correct — but the resolved company was then used only as a LABEL: it goes
+ * into the report's metadata and is passed to the aggregators, while the
+ * stakeholder lookup itself matched on id alone. So a caller naming another
+ * company's `:id` got that stakeholder's name, email and type rendered into the
+ * report body and persisted as a report row, even though the aggregators
+ * correctly returned no holdings or transactions for them.
+ *
+ * The lesson, which is the same one as #1050 in a different disguise: **a
+ * control that references the right value is not a control that enforces it.**
+ * On #1050 the field was read too early in the stack to be populated; here it
+ * was passed down but never used as a filter. Both read as correct to someone
+ * auditing the controller. Caught by the companyScopingRouteGuard ratchet, not
+ * by me — which is the argument for that guard existing.
+ *
+ * Enforcing here rather than at the four call sites so there is exactly one
+ * comparison; four copies is how #984's drift happened, where a corrected rule
+ * reached the shared helper and none of the inline copies.
+ *
+ * A stakeholder in another company is reported as not-found, identically to a
+ * genuinely missing one, so stakeholder ids cannot be enumerated across
+ * tenants. The controller already maps that message to a 404.
  */
-const findStakeholder = async (stakeholderId) => {
+const findStakeholder = async (stakeholderId, companyId) => {
   try {
     const stakeholder = await Stakeholder.findOne({ stakeholderId });
     if (!stakeholder) {
       throw new Error('Stakeholder not found');
     }
+
+    // A caller with no resolved company must not reach a comparison against
+    // undefined — the controllers refuse that case before calling in, and this
+    // is the backstop for any other caller (#1030: pinning the company and
+    // refusing a falsy company are two separate requirements).
+    if (!companyId) {
+      throw new Error('Stakeholder not found');
+    }
+
+    // Issue #970: tenancy that cannot be established is denied, not assumed. A
+    // stakeholder row with no companyId is refused rather than treated as
+    // belonging to everyone.
+    //
+    // Issue #875: ZeroDB substring-matches string fields, so equality is
+    // asserted here rather than trusted from a filter — 'ainative-studio' is a
+    // substring of 'ainative-studio-team'.
+    if (!stakeholder.companyId || String(stakeholder.companyId) !== String(companyId)) {
+      throw new Error('Stakeholder not found');
+    }
+
     return stakeholder;
   } catch (err) {
     if (err.message === 'Stakeholder not found') throw err;
@@ -315,14 +360,36 @@ const findStakeholder = async (stakeholderId) => {
 
 class StakeholderReportService {
   /**
-   * Get all reports for a stakeholder with optional filters
+   * Get all reports for a stakeholder with optional filters.
+   *
+   * Issue #1068: #930 scoped this by post-filtering in the controller and its
+   * comment there said "the service takes no company parameter, so the result
+   * is filtered to the caller's own company rather than changing its
+   * signature". That worked, but it left the enforcement outside the service
+   * and made the service's own contract unsafe for any other caller — the same
+   * weakness that let the generate* paths leak. The company term belongs here.
+   *
+   * `companyId` is optional so existing callers keep working; when it is
+   * supplied the result is confined to that company, with equality asserted
+   * rather than trusted from a filter (#875) and unattributed rows excluded
+   * rather than shared (#970).
+   *
    * @param {string} stakeholderId - Stakeholder ID
    * @param {Object} filters - Filter options
+   * @param {string} [companyId] - Confine results to this company
    * @returns {Promise<Array>} Array of reports
    */
-  async getStakeholderReports(stakeholderId, filters = {}) {
+  async getStakeholderReports(stakeholderId, filters = {}, companyId = null) {
     await ensureTables();
-    return StakeholderReport.getStakeholderReports(stakeholderId, filters);
+    const reports = await StakeholderReport.getStakeholderReports(stakeholderId, filters);
+
+    if (!companyId) {
+      return reports;
+    }
+
+    return (reports || []).filter(
+      (r) => r && r.companyId && String(r.companyId) === String(companyId)
+    );
   }
 
   /**
@@ -345,7 +412,7 @@ class StakeholderReportService {
     await ensureTables();
 
     // Verify stakeholder exists
-    const stakeholder = await findStakeholder(stakeholderId);
+    const stakeholder = await findStakeholder(stakeholderId, companyId);
 
     // Aggregate holdings data
     const holdingsData = await aggregateHoldingsData(stakeholderId, companyId);
@@ -393,7 +460,7 @@ class StakeholderReportService {
     await ensureTables();
 
     // Verify stakeholder exists
-    const stakeholder = await findStakeholder(stakeholderId);
+    const stakeholder = await findStakeholder(stakeholderId, companyId);
 
     // Aggregate transaction data
     const dateRange = {
@@ -444,7 +511,7 @@ class StakeholderReportService {
     await ensureTables();
 
     // Verify stakeholder exists
-    const stakeholder = await findStakeholder(stakeholderId);
+    const stakeholder = await findStakeholder(stakeholderId, companyId);
 
     // Get valuations for the company
     let valuations = [];
@@ -538,7 +605,7 @@ class StakeholderReportService {
     await ensureTables();
 
     // Verify stakeholder exists
-    const stakeholder = await findStakeholder(stakeholderId);
+    const stakeholder = await findStakeholder(stakeholderId, companyId);
 
     // Get transactions for the tax year
     const startDate = `${taxYear}-01-01`;
@@ -628,6 +695,16 @@ class StakeholderReportService {
     if (!validateCronExpression(schedule)) {
       throw new Error('Invalid schedule format');
     }
+
+    // Issue #1068: this route was not flagged by the route guard — the guard
+    // probes what it probes, and absence from its output is not evidence of
+    // scoping — but it has the same `:id` shape and took the stakeholder on
+    // trust. It is arguably the worst of the set: it does not just read a
+    // foreign stakeholder once, it schedules RECURRING email delivery of their
+    // reports to recipients the caller chooses. Validated after the cron and
+    // before the recipient loop so a malformed schedule still reports as
+    // malformed.
+    await findStakeholder(stakeholderId, companyId);
 
     // Validate recipients
     if (!recipients || !Array.isArray(recipients) || recipients.length === 0) {

@@ -90,6 +90,7 @@ describe('StakeholderReportService', () => {
   describe('generateHoldingsReport', () => {
     const mockStakeholder = {
       stakeholderId: 'STK-001',
+      companyId: 'COMP-001',
       name: 'John Doe',
       email: 'john@example.com',
       type: 'investor'
@@ -185,6 +186,7 @@ describe('StakeholderReportService', () => {
   describe('generateTransactionsReport', () => {
     const mockStakeholder = {
       stakeholderId: 'STK-001',
+      companyId: 'COMP-001',
       name: 'John Doe',
       email: 'john@example.com'
     };
@@ -272,6 +274,7 @@ describe('StakeholderReportService', () => {
   describe('generateValuationsReport', () => {
     const mockStakeholder = {
       stakeholderId: 'STK-001',
+      companyId: 'COMP-001',
       name: 'John Doe',
       email: 'john@example.com'
     };
@@ -361,6 +364,7 @@ describe('StakeholderReportService', () => {
   describe('generateTaxReport', () => {
     const mockStakeholder = {
       stakeholderId: 'STK-001',
+      companyId: 'COMP-001',
       name: 'John Doe',
       email: 'john@example.com'
     };
@@ -651,7 +655,7 @@ describe('StakeholderReportService', () => {
 
   describe('ensureTables', () => {
     it('should call createTable for equity_grants and stakeholder_reports', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockResolvedValue([]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -662,7 +666,7 @@ describe('StakeholderReportService', () => {
     });
 
     it('should only call createTable once across multiple report generations', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockResolvedValue([]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -675,7 +679,7 @@ describe('StakeholderReportService', () => {
 
     it('should handle table already exists error gracefully', async () => {
       zerodbService.createTable.mockRejectedValue(new Error('Table already exists'));
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockResolvedValue([]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -687,7 +691,7 @@ describe('StakeholderReportService', () => {
       const err409 = new Error('Conflict');
       err409.response = { status: 409 };
       zerodbService.createTable.mockRejectedValue(err409);
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockResolvedValue([]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -698,7 +702,7 @@ describe('StakeholderReportService', () => {
     it('should retry ensureTables on next call if previous call failed', async () => {
       // First call: createTable fails with a non-409 error
       zerodbService.createTable.mockRejectedValue(new Error('Network error'));
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockResolvedValue([]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -709,7 +713,7 @@ describe('StakeholderReportService', () => {
       // Second call: createTable succeeds now
       zerodbService.createTable.mockResolvedValue({ success: true });
       jest.clearAllMocks();
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockResolvedValue([]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -721,7 +725,7 @@ describe('StakeholderReportService', () => {
 
   describe('empty equity grants handling', () => {
     it('should generate holdings report with empty holdings when no equity grants exist', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockResolvedValue([]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -733,7 +737,7 @@ describe('StakeholderReportService', () => {
     });
 
     it('should generate valuations report with zero value when no equity grants exist', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       EquityGrant.find.mockResolvedValue([]);
       Valuation409A.find.mockResolvedValue([{ pricePerShare: 10, valuationDate: '2023-01-01', totalValuation: 100000, type: '409A' }]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
@@ -747,7 +751,7 @@ describe('StakeholderReportService', () => {
 
   describe('EquityGrant.find error resilience', () => {
     it('should generate holdings report with empty holdings when EquityGrant.find throws', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockRejectedValue(new Error('Table not found'));
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -760,7 +764,7 @@ describe('StakeholderReportService', () => {
     });
 
     it('should generate valuations report with zero equity value when EquityGrant.find throws', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       EquityGrant.find.mockRejectedValue(new Error('Table not found'));
       Valuation409A.find.mockResolvedValue([{ pricePerShare: 10, valuationDate: '2023-01-01', totalValuation: 100000, type: '409A' }]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
@@ -775,7 +779,7 @@ describe('StakeholderReportService', () => {
 
   describe('Activity.find error resilience', () => {
     it('should generate transactions report with empty transactions when Activity.find throws', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       Activity.find.mockRejectedValue(new Error('Table not found'));
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -787,7 +791,7 @@ describe('StakeholderReportService', () => {
     });
 
     it('should generate tax report with empty transactions when Activity.find throws', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       Activity.find.mockRejectedValue(new Error('Network error'));
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
@@ -801,7 +805,7 @@ describe('StakeholderReportService', () => {
 
   describe('Valuation409A.find error resilience', () => {
     it('should generate valuations report with empty valuations when Valuation409A.find throws', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       EquityGrant.find.mockResolvedValue([{ shares: 1000 }]);
       Valuation409A.find.mockRejectedValue(new Error('Table not found'));
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
@@ -816,7 +820,7 @@ describe('StakeholderReportService', () => {
 
   describe('StakeholderReport.create error resilience', () => {
     it('should return report data even when StakeholderReport.create fails for holdings', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com', type: 'investor' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com', type: 'investor' });
       EquityGrant.find.mockResolvedValue([]);
       StakeholderReport.create.mockRejectedValue(new Error('Insert failed'));
 
@@ -829,7 +833,7 @@ describe('StakeholderReportService', () => {
     });
 
     it('should return report data even when StakeholderReport.create fails for transactions', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       Activity.find.mockResolvedValue([]);
       StakeholderReport.create.mockRejectedValue(new Error('Insert failed'));
 
@@ -841,7 +845,7 @@ describe('StakeholderReportService', () => {
     });
 
     it('should return report data even when StakeholderReport.create fails for valuations', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       EquityGrant.find.mockResolvedValue([]);
       Valuation409A.find.mockResolvedValue([]);
       StakeholderReport.create.mockRejectedValue(new Error('Insert failed'));
@@ -854,7 +858,7 @@ describe('StakeholderReportService', () => {
     });
 
     it('should return report data even when StakeholderReport.create fails for tax', async () => {
-      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', name: 'Test', email: 'test@test.com' });
+      Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       Activity.find.mockResolvedValue([]);
       StakeholderReport.create.mockRejectedValue(new Error('Insert failed'));
 

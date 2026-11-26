@@ -64,9 +64,16 @@ describe('StakeholderReportController', () => {
 
       await stakeholderReportController.getStakeholderReports(mockReq, mockRes);
 
+      // Issue #1068: the caller's company is now PASSED to the service rather
+      // than only post-filtered here. #930 scoped this endpoint by filtering
+      // the service's result in the controller and left the service's own
+      // contract unscoped — the same label-not-filter weakness that let the
+      // generate* paths return a foreign stakeholder's name and email. The
+      // third argument is that company.
       expect(stakeholderReportService.getStakeholderReports).toHaveBeenCalledWith(
         'STK-001',
-        { reportType: 'holdings' }
+        { reportType: 'holdings' },
+        'COMP-001'
       );
     });
 
