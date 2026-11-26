@@ -148,7 +148,17 @@ describe('AuditLogController', () => {
 
   describe('getAuditLogById', () => {
     it('should return 200 with the log when found', async () => {
-      const fakeLog = { logId: 'log-abc', action: 'login', outcome: 'success' };
+      // Issue #1015: this handler now confirms the log belongs to the caller's
+      // company, mirroring the rule getAuditLogs has had since #1029. The
+      // fixture gained an explicit companyId matching the caller's `co-1`,
+      // because a row whose tenancy cannot be established is now withheld
+      // rather than shared (#970).
+      const fakeLog = {
+        logId: 'log-abc',
+        companyId: 'co-1',
+        action: 'login',
+        outcome: 'success'
+      };
       auditLogService.getAuditLogById.mockResolvedValue(fakeLog);
 
       const req = makeReq({ params: { id: 'log-abc' } });
@@ -161,6 +171,45 @@ describe('AuditLogController', () => {
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({ log: fakeLog })
       );
+    });
+
+    it("returns 404 for a log belonging to another company", async () => {
+      // The #1015 bug: any log could be read by id. 404 rather than 403, and
+      // identical to the genuinely-missing response below, so logIds cannot be
+      // enumerated across tenants.
+      auditLogService.getAuditLogById.mockResolvedValue({
+        logId: 'log-other',
+        companyId: 'co-2',
+        action: 'login',
+        userId: 'someone-elses-actor'
+      });
+
+      const req = makeReq({ params: { id: 'log-other' } });
+      const res = makeRes();
+      const next = jest.fn();
+
+      await auditLogController.getAuditLogById(req, res, next);
+
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(JSON.stringify(res.json.mock.calls)).not.toContain('someone-elses-actor');
+    });
+
+    it('lets super_admin read any company\'s log, matching the list endpoint', async () => {
+      auditLogService.getAuditLogById.mockResolvedValue({
+        logId: 'log-other',
+        companyId: 'co-2',
+        action: 'login'
+      });
+
+      const req = makeReq({
+        params: { id: 'log-other' },
+        user: { userId: 'su', role: 'super_admin' }
+      });
+      const res = makeRes();
+
+      await auditLogController.getAuditLogById(req, res, jest.fn());
+
+      expect(res.status).toHaveBeenCalledWith(200);
     });
 
     it('should return 404 when log is not found', async () => {

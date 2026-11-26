@@ -63,6 +63,29 @@ async function getAuditLogById(req, res, next) {
       return res.status(404).json({ error: 'Audit log not found' });
     }
 
+    // Issue #1015: this returned any log by id with no company check, while
+    // getAuditLogs above was correctly scoped by #1029 — the same
+    // list-fixed/by-ID-missed asymmetry as #1021. An audit log records who did
+    // what inside a company: actor identity, action, and affected resource.
+    //
+    // Mirrors the list's rule deliberately rather than inventing a second one:
+    // super_admin is platform-wide, everyone else is confined to their own
+    // company, and a caller with no company gets nothing. Two endpoints over
+    // the same data disagreeing about scope is its own bug class.
+    const isSuperAdmin = req.user?.role === 'super_admin';
+    if (!isSuperAdmin) {
+      const callerCompanyId = req.user?.companyId;
+
+      // 404, and byte-identical to the genuinely-missing response above, so
+      // logIds cannot be enumerated across tenants.
+      //
+      // A log row carrying no companyId is withheld rather than shared:
+      // tenancy that cannot be established must not be assumed (#970).
+      if (!callerCompanyId || !log.companyId || String(log.companyId) !== String(callerCompanyId)) {
+        return res.status(404).json({ error: 'Audit log not found' });
+      }
+    }
+
     return res.status(200).json({ log });
   } catch (err) {
     return next(err);

@@ -36,8 +36,41 @@ describe('BulkMessage Controller', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+
+    // Issue #1022: httpMocks.createRequest() produces NO `req.user`, so every
+    // request in this suite was unauthenticated — a shape production never
+    // sees, since these routes sit behind authenticateToken. That is why the
+    // suite happily asserted the old client-trusting behaviour: with no JWT to
+    // compare against, trusting req.query.companyId looked correct.
+    //
+    // The company below matches the fixtures' companyId so existing
+    // expectations still describe a legitimate same-company caller.
+    req.user = {
+      userId: 'test-user',
+      id: 'test-user',
+      role: 'manager',
+      companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e'
+    };
+
     res = httpMocks.createResponse();
+
+    // clearAllMocks() MUST come before the default stub below: it resets mock
+    // implementations, so installing the stub first and clearing after leaves
+    // an undefined-returning mock and every by-ID handler 404s.
     jest.clearAllMocks();
+
+    // The by-ID handlers now resolve-then-authorize, so findById is on the
+    // path of update/delete/send/schedule/cancel/preview/status/retry too.
+    databaseAdapter.findById.mockResolvedValue({
+      _id: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+      bulkMessageId: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+      companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
+      subject: 'Important Update',
+      content: 'This is the message content',
+      status: 'draft',
+      recipients: [],
+      recipientFilter: {}
+    });
   });
 
   describe('createBulkMessage', () => {
@@ -56,7 +89,7 @@ describe('BulkMessage Controller', () => {
 
     it('should create a bulk message successfully', async () => {
       req.body = validBulkMessageData;
-      const mockSavedMessage = { _id: 'msg123', ...validBulkMessageData, status: 'draft' };
+      const mockSavedMessage = { _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', ...validBulkMessageData, status: 'draft' };
       databaseAdapter.create.mockResolvedValue(mockSavedMessage);
 
       await bulkMessageController.createBulkMessage(req, res);
@@ -102,15 +135,22 @@ describe('BulkMessage Controller', () => {
   describe('getBulkMessages', () => {
     it('should return all bulk messages with pagination', async () => {
       const mockMessages = [
-        { _id: 'msg1', bulkMessageId: 'BM-001', subject: 'Message 1' },
-        { _id: 'msg2', bulkMessageId: 'BM-002', subject: 'Message 2' }
+        { _id: 'msg1', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', bulkMessageId: 'BM-001', subject: 'Message 1' },
+        { _id: 'msg2', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', bulkMessageId: 'BM-002', subject: 'Message 2' }
       ];
       databaseAdapter.find.mockResolvedValue(mockMessages);
       databaseAdapter.count.mockResolvedValue(2);
 
       await bulkMessageController.getBulkMessages(req, res);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith('BulkMessage', {}, expect.any(Object));
+      // Issue #1022: the filter was `{}` when the caller supplied no companyId,
+      // which in ZeroDB matches EVERY tenant (#1033) — so the ordinary request
+      // listed every company's bulk messages. It is now always company-scoped.
+      expect(databaseAdapter.find).toHaveBeenCalledWith(
+        'BulkMessage',
+        { companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e' },
+        expect.any(Object)
+      );
       expect(res.statusCode).toBe(200);
       const data = JSON.parse(res._getData());
       expect(data.bulkMessages).toEqual(mockMessages);
@@ -119,14 +159,14 @@ describe('BulkMessage Controller', () => {
     });
 
     it('should filter by companyId', async () => {
-      req.query = { companyId: 'COMP-001' };
+      req.query = {};
       databaseAdapter.find.mockResolvedValue([]);
       databaseAdapter.count.mockResolvedValue(0);
 
       await bulkMessageController.getBulkMessages(req, res);
 
       expect(databaseAdapter.find).toHaveBeenCalledWith('BulkMessage',
-        expect.objectContaining({ companyId: 'COMP-001' }),
+        expect.objectContaining({ companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e' }),
         expect.any(Object)
       );
     });
@@ -169,7 +209,7 @@ describe('BulkMessage Controller', () => {
 
   describe('getBulkMessageById', () => {
     it('should return bulk message by ID', async () => {
-      const mockMessage = { _id: 'msg123', bulkMessageId: 'BM-001', subject: 'Test' };
+      const mockMessage = { _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', bulkMessageId: 'BM-001', subject: 'Test' };
       req.params = { id: 'msg123' };
       databaseAdapter.findById.mockResolvedValue(mockMessage);
 
@@ -205,7 +245,7 @@ describe('BulkMessage Controller', () => {
     it('should update a draft bulk message', async () => {
       req.params = { id: 'msg123' };
       req.body = { subject: 'Updated Subject', content: 'Updated content' };
-      const existingMessage = { _id: 'msg123', status: 'draft' };
+      const existingMessage = { _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'draft' };
       const updatedMessage = { ...existingMessage, ...req.body };
 
       databaseAdapter.findById.mockResolvedValue(existingMessage);
@@ -225,7 +265,7 @@ describe('BulkMessage Controller', () => {
     it('should not update a sent message', async () => {
       req.params = { id: 'msg123' };
       req.body = { subject: 'Updated Subject' };
-      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'sent' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'sent' });
 
       await bulkMessageController.updateBulkMessage(req, res);
 
@@ -257,12 +297,20 @@ describe('BulkMessage Controller', () => {
     });
 
     it('should return 404 when message not found', async () => {
+      // Issue #1022: this used to stub findByIdAndDelete -> null and expect a
+      // 404. That assertion could never have been meaningful: the adapter's
+      // findByIdAndDelete returns the raw ZeroDB result (a count object), which
+      // is always truthy, so the controller's `if (!deletedMessage)` was dead
+      // code and a delete of a nonexistent id reported success. The handler now
+      // resolves and authorizes via findById BEFORE deleting, so not-found is
+      // driven from there — and the 404 is now real rather than unreachable.
       req.params = { id: 'nonexistent' };
-      databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
+      databaseAdapter.findById.mockResolvedValue(null);
 
       await bulkMessageController.deleteBulkMessage(req, res);
 
       expect(res.statusCode).toBe(404);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
   });
 
@@ -270,7 +318,7 @@ describe('BulkMessage Controller', () => {
     it('should send a bulk message', async () => {
       req.params = { id: 'msg123' };
       const mockMessage = {
-        _id: 'msg123',
+        _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
         status: 'draft',
         recipientFilter: { filterType: 'all' }
       };
@@ -297,7 +345,7 @@ describe('BulkMessage Controller', () => {
 
     it('should not send an already sent message', async () => {
       req.params = { id: 'msg123' };
-      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'sent' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'sent' });
 
       await bulkMessageController.sendBulkMessage(req, res);
 
@@ -316,7 +364,7 @@ describe('BulkMessage Controller', () => {
 
     it('should handle sending errors', async () => {
       req.params = { id: 'msg123' };
-      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'draft' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'draft' });
       bulkMessageService.sendBulkMessage.mockRejectedValue(new Error('Sending failed'));
 
       await bulkMessageController.sendBulkMessage(req, res);
@@ -331,9 +379,9 @@ describe('BulkMessage Controller', () => {
       const futureDate = new Date(Date.now() + 24 * 60 * 60 * 1000);
       req.body = { scheduledAt: futureDate.toISOString() };
 
-      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'draft' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'draft' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
-        _id: 'msg123',
+        _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
         status: 'scheduled',
         scheduledAt: futureDate
       });
@@ -357,7 +405,7 @@ describe('BulkMessage Controller', () => {
       const pastDate = new Date(Date.now() - 24 * 60 * 60 * 1000);
       req.body = { scheduledAt: pastDate.toISOString() };
 
-      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'draft' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'draft' });
 
       await bulkMessageController.scheduleBulkMessage(req, res);
 
@@ -369,7 +417,7 @@ describe('BulkMessage Controller', () => {
       req.params = { id: 'msg123' };
       req.body = { scheduledAt: new Date(Date.now() + 86400000).toISOString() };
 
-      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'sent' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'sent' });
 
       await bulkMessageController.scheduleBulkMessage(req, res);
 
@@ -380,9 +428,9 @@ describe('BulkMessage Controller', () => {
   describe('cancelScheduledMessage', () => {
     it('should cancel a scheduled message', async () => {
       req.params = { id: 'msg123' };
-      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'scheduled' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'scheduled' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
-        _id: 'msg123',
+        _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
         status: 'cancelled'
       });
 
@@ -399,7 +447,7 @@ describe('BulkMessage Controller', () => {
 
     it('should not cancel a non-scheduled message', async () => {
       req.params = { id: 'msg123' };
-      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'draft' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'draft' });
 
       await bulkMessageController.cancelScheduledMessage(req, res);
 
@@ -412,7 +460,7 @@ describe('BulkMessage Controller', () => {
     it('should return list of recipients based on filter', async () => {
       req.params = { id: 'msg123' };
       const mockMessage = {
-        _id: 'msg123',
+        _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
         recipientFilter: { filterType: 'role', roles: ['investor'] }
       };
       const mockRecipients = [
@@ -446,7 +494,7 @@ describe('BulkMessage Controller', () => {
     it('should return delivery status for a bulk message', async () => {
       req.params = { id: 'msg123' };
       const mockMessage = {
-        _id: 'msg123',
+        _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
         status: 'sent',
         deliveryStats: {
           totalRecipients: 100,
@@ -487,7 +535,7 @@ describe('BulkMessage Controller', () => {
     it('should retry sending to failed recipients', async () => {
       req.params = { id: 'msg123' };
       const mockMessage = {
-        _id: 'msg123',
+        _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
         status: 'partially_sent',
         recipients: [
           { stakeholderId: 'STK-001', status: 'failed' },
@@ -514,7 +562,7 @@ describe('BulkMessage Controller', () => {
     it('should return 400 if no failed recipients', async () => {
       req.params = { id: 'msg123' };
       databaseAdapter.findById.mockResolvedValue({
-        _id: 'msg123',
+        _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
         status: 'sent',
         recipients: [{ stakeholderId: 'STK-001', status: 'delivered' }]
       });
@@ -528,10 +576,10 @@ describe('BulkMessage Controller', () => {
 
   describe('getMessageHistory', () => {
     it('should return message history for a company', async () => {
-      req.query = { companyId: 'COMP-001', limit: '10', offset: '0' };
+      req.query = { limit: '10', offset: '0' };
       const mockMessages = [
-        { _id: 'msg1', subject: 'Message 1', status: 'sent', createdAt: new Date() },
-        { _id: 'msg2', subject: 'Message 2', status: 'sent', createdAt: new Date() }
+        { _id: 'msg1', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', subject: 'Message 1', status: 'sent', createdAt: new Date() },
+        { _id: 'msg2', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', subject: 'Message 2', status: 'sent', createdAt: new Date() }
       ];
 
       databaseAdapter.find.mockResolvedValue(mockMessages);
@@ -541,7 +589,7 @@ describe('BulkMessage Controller', () => {
 
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'BulkMessage',
-        expect.objectContaining({ companyId: 'COMP-001' }),
+        expect.objectContaining({ companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e' }),
         expect.objectContaining({ sort: { createdAt: -1 } })
       );
       expect(res.statusCode).toBe(200);
@@ -550,8 +598,28 @@ describe('BulkMessage Controller', () => {
       expect(data).toHaveProperty('total');
     });
 
-    it('should require companyId parameter', async () => {
+    it('resolves the company from the JWT rather than requiring a query param', async () => {
+      // Issue #1022: this endpoint took companyId from req.query and checked
+      // only that it was PRESENT, so naming another tenant returned their
+      // entire message history. The company is now resolved server-side, which
+      // means an empty query is the NORMAL request, not an error.
       req.query = {};
+      databaseAdapter.find.mockResolvedValue([]);
+
+      await bulkMessageController.getMessageHistory(req, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(databaseAdapter.find).toHaveBeenCalledWith(
+        'BulkMessage',
+        { companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e' },
+        expect.any(Object)
+      );
+    });
+
+    it('still refuses a caller with no company at all', async () => {
+      // The 400 survives for the case it should cover: no resolvable scope.
+      req.query = {};
+      req.user = { userId: 'u', id: 'u', role: 'manager' };
 
       await bulkMessageController.getMessageHistory(req, res);
 
@@ -560,7 +628,7 @@ describe('BulkMessage Controller', () => {
     });
 
     it('should handle database error', async () => {
-      req.query = { companyId: 'COMP-001' };
+      req.query = {};
       databaseAdapter.find.mockRejectedValue(new Error('Database error'));
 
       await bulkMessageController.getMessageHistory(req, res);
@@ -569,9 +637,9 @@ describe('BulkMessage Controller', () => {
     });
 
     it('should handle missing count function gracefully', async () => {
-      req.query = { companyId: 'COMP-001', limit: '10', offset: '0' };
+      req.query = { limit: '10', offset: '0' };
       const mockMessages = [
-        { _id: 'msg1', subject: 'Message 1' }
+        { _id: 'msg1', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', subject: 'Message 1' }
       ];
 
       // Temporarily remove count function
@@ -622,7 +690,10 @@ describe('BulkMessage Controller', () => {
 
       it('should handle missing count function gracefully', async () => {
         req.query = {};
-        const mockMessages = [{ _id: 'msg1' }];
+        // Must carry the caller's company: getBulkMessages now post-filters for
+        // exact equality, because ZeroDB substring-matches string fields and a
+        // companyId filter alone is not a guarantee (#875).
+        const mockMessages = [{ _id: 'msg1', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e' }];
 
         // Temporarily remove count function
         const originalCount = databaseAdapter.count;
@@ -644,7 +715,7 @@ describe('BulkMessage Controller', () => {
       it('should allow updating scheduled messages', async () => {
         req.params = { id: 'msg123' };
         req.body = { subject: 'Updated Subject' };
-        const existingMessage = { _id: 'msg123', status: 'scheduled' };
+        const existingMessage = { _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'scheduled' };
         const updatedMessage = { ...existingMessage, subject: 'Updated Subject' };
 
         databaseAdapter.findById.mockResolvedValue(existingMessage);
@@ -658,7 +729,7 @@ describe('BulkMessage Controller', () => {
       it('should return 500 on update error', async () => {
         req.params = { id: 'msg123' };
         req.body = { subject: 'Updated Subject' };
-        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'draft' });
+        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'draft' });
         databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Update failed'));
 
         await bulkMessageController.updateBulkMessage(req, res);
@@ -681,7 +752,7 @@ describe('BulkMessage Controller', () => {
     describe('sendBulkMessage - additional cases', () => {
       it('should not send message currently being processed', async () => {
         req.params = { id: 'msg123' };
-        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'processing' });
+        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'processing' });
 
         await bulkMessageController.sendBulkMessage(req, res);
 
@@ -691,7 +762,7 @@ describe('BulkMessage Controller', () => {
 
       it('should not send partially_sent message', async () => {
         req.params = { id: 'msg123' };
-        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'partially_sent' });
+        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'partially_sent' });
 
         await bulkMessageController.sendBulkMessage(req, res);
 
@@ -715,7 +786,7 @@ describe('BulkMessage Controller', () => {
         const futureDate = new Date(Date.now() + 86400000);
         req.body = { scheduledAt: futureDate.toISOString() };
 
-        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'draft' });
+        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'draft' });
         databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Schedule failed'));
 
         await bulkMessageController.scheduleBulkMessage(req, res);
@@ -727,7 +798,7 @@ describe('BulkMessage Controller', () => {
     describe('cancelScheduledMessage - additional cases', () => {
       it('should return 500 on cancel error', async () => {
         req.params = { id: 'msg123' };
-        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', status: 'scheduled' });
+        databaseAdapter.findById.mockResolvedValue({ _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', status: 'scheduled' });
         databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Cancel failed'));
 
         await bulkMessageController.cancelScheduledMessage(req, res);
@@ -740,7 +811,7 @@ describe('BulkMessage Controller', () => {
       it('should return 500 on preview error', async () => {
         req.params = { id: 'msg123' };
         databaseAdapter.findById.mockResolvedValue({
-          _id: 'msg123',
+          _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
           recipientFilter: { filterType: 'all' }
         });
         bulkMessageService.getRecipientsByFilter.mockRejectedValue(new Error('Preview failed'));
@@ -755,7 +826,7 @@ describe('BulkMessage Controller', () => {
       it('should handle message with empty recipients', async () => {
         req.params = { id: 'msg123' };
         databaseAdapter.findById.mockResolvedValue({
-          _id: 'msg123',
+          _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
           status: 'sent',
           deliveryStats: { totalRecipients: 0 }
           // No recipients array
@@ -791,7 +862,7 @@ describe('BulkMessage Controller', () => {
       it('should handle message with no recipients array', async () => {
         req.params = { id: 'msg123' };
         databaseAdapter.findById.mockResolvedValue({
-          _id: 'msg123',
+          _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
           status: 'sent'
           // No recipients array
         });
@@ -804,7 +875,7 @@ describe('BulkMessage Controller', () => {
       it('should return 500 on retry error', async () => {
         req.params = { id: 'msg123' };
         databaseAdapter.findById.mockResolvedValue({
-          _id: 'msg123',
+          _id: 'msg123', companyId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
           recipients: [{ stakeholderId: 'STK-001', status: 'failed' }]
         });
         bulkMessageService.retryFailedRecipients.mockRejectedValue(new Error('Retry failed'));

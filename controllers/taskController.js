@@ -9,7 +9,59 @@
 
 const Task = require('../models/Task');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  isCompanyScopeSatisfied,
+  isPlatformRole
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #1021: resolve a task by id and confirm the caller's company owns it.
+ *
+ * The four by-ID handlers in this file (getTaskById, updateTask, deleteTask,
+ * addComment) had NO company check, while the list and analytics handlers in
+ * the same file were correctly hardened by #856/#950/#916. That asymmetry is
+ * the most common shape in this audit: a file everyone reasonably assumes is
+ * fixed, with the by-ID paths untouched.
+ *
+ * Reachable by `manager` and `service_provider` — the lowest-privilege roles on
+ * `taskRoutes`' hasRole list — with no further gate downstream.
+ *
+ * Reproduced against the real verifyCompanyAccess rather than reasoning about
+ * it, since reading that middleware is how I mis-assessed four issues earlier
+ * today. As a manager at COMP-ATTACKER, all four reached the handler:
+ *
+ *   GET    /api/v1/tasks/TASK-VICTIM            -> 200
+ *   PUT    /api/v1/tasks/TASK-VICTIM            -> 200
+ *   DELETE /api/v1/tasks/TASK-VICTIM            -> 200
+ *   POST   /api/v1/tasks/TASK-VICTIM/comments   -> 200
+ *
+ * The global gate reads body.companyId, so volunteering the VICTIM's company is
+ * a 403 — but that is the one request an attacker has no reason to send, and
+ * the natural request carries no companyId at all.
+ *
+ * Answers 404 rather than 403 for a foreign task so ids cannot be enumerated,
+ * matching the "not found" the handlers already return for a missing task.
+ */
+const resolveOwnedTask = async (req, res) => {
+  const task = await Task.findById(req.params.id);
+
+  if (!task) {
+    res.status(404).json({ message: 'Task not found' });
+    return null;
+  }
+
+  // isCompanyScopeSatisfied is the single shared decision (#984), and it reads
+  // the #970 tenancy aliases and denies when tenancy is indeterminable. Asking
+  // it rather than comparing inline means the #1007 admin narrowing already
+  // applies here with no local role list to go stale.
+  if (!isCompanyScopeSatisfied(task, req.user)) {
+    res.status(404).json({ message: 'Task not found' });
+    return null;
+  }
+
+  return task;
+};
 /**
  * Create a new task
  * @param {Object} req - Express request object
@@ -17,7 +69,24 @@ const { resolveTargetCompanyId } = require('../middleware/companyScope');
  */
 exports.createTask = async (req, res) => {
   try {
-    req.body.companyId = req.user?.companyId || req.body.companyId;
+    // Issue #1021 (not in the report; found by auditing the whole file rather
+    // than the four named handlers). This read
+    //   req.user?.companyId || req.body.companyId
+    // which pins the company for a normal caller but FALLS BACK to the
+    // client-supplied value for a caller with no company of their own — so a
+    // scopeless token could create a task inside any company it named. The
+    // global gate does not catch it: body.companyId matching nothing in the
+    // JWT takes its "user has no companyId" branch, which only blocks
+    // mutations when the request also carries no company.
+    //
+    // resolveTargetCompanyId honours a client-supplied target for platform
+    // callers only, and returns the JWT company otherwise.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+    req.body.companyId = companyId;
+
     const task = await Task.create(req.body);
     res.status(201).json(task);
   } catch (error) {
@@ -76,10 +145,9 @@ exports.getTasks = async (req, res) => {
  */
 exports.getTaskById = async (req, res) => {
   try {
-    const task = await Task.findById(req.params.id);
-    if (!task) {
-      return res.status(404).json({ message: 'Task not found' });
-    }
+    const task = await resolveOwnedTask(req, res);
+    if (!task) return undefined;
+
     res.status(200).json(task);
   } catch (error) {
     res.status(500).json({ error: 'Error fetching task' });
@@ -93,9 +161,28 @@ exports.getTaskById = async (req, res) => {
  */
 exports.updateTask = async (req, res) => {
   try {
+    // Resolve and authorize BEFORE mutating. The old code wrote first and then
+    // checked the return value for existence, which could not express ownership
+    // at all — by the time it had a task to inspect, the write had happened.
+    const existing = await resolveOwnedTask(req, res);
+    if (!existing) return undefined;
+
+    // Issue #1021: `req.body` went straight through, so `companyId` was
+    // writable. That made this a tenancy-REASSIGNMENT primitive, not just an
+    // unguarded edit: a manager could move another company's task into their
+    // own. Confirmed against the real gate — it blocks `companyId: VICTIM`
+    // (which an attacker has no reason to send) but ALLOWS
+    // `companyId: ATTACKER`, since that matches the caller, so the theft
+    // direction was the one left open.
+    //
+    // Stripped rather than validated: there is no legitimate reason for this
+    // endpoint to move a task between companies, and a field that cannot be
+    // set cannot be set wrongly.
+    const { companyId, _id, row_id: rowId, ...updates } = req.body || {};
+
     const task = await Task.findByIdAndUpdate(
       req.params.id,
-      req.body,
+      updates,
       { new: true }
     );
     if (!task) {
@@ -118,6 +205,11 @@ exports.updateTask = async (req, res) => {
  */
 exports.deleteTask = async (req, res) => {
   try {
+    // Authorize before destroying. Checking the delete's return value, as the
+    // old code did, is too late to deny.
+    const existing = await resolveOwnedTask(req, res);
+    if (!existing) return undefined;
+
     const task = await Task.findByIdAndDelete(req.params.id);
     if (!task) {
       return res.status(404).json({ message: 'Task not found' });
@@ -145,6 +237,13 @@ exports.addComment = async (req, res) => {
     if (!authorId) {
       return res.status(400).json({ error: 'Author ID is required' });
     }
+
+    // Validation above runs FIRST so a malformed comment still answers 400
+    // rather than having the scope check turn it into a 404. Ordering a scope
+    // refusal before validation broke legitimate SPV creation earlier in this
+    // sweep, and it also misreports genuine 400s to the client.
+    const existing = await resolveOwnedTask(req, res);
+    if (!existing) return undefined;
 
     const task = await Task.addComment(req.params.id, { text, authorId });
     res.status(201).json(task);
@@ -175,10 +274,20 @@ exports.getAnalytics = async (req, res) => {
     // company's id read theirs. Worse than the `||` form swept in #950, and
     // invisible to that pass because of the if/else spelling. Found by widening
     // the override guard's pattern in this commit.
+    // Issue #1021: this carried a LOCAL `['admin','superadmin','super_admin']`
+    // literal — a stale copy of the platform tier, left behind when the
+    // decision was centralised. #1007 (d29647d) then narrowed `admin` to its
+    // own company centrally, and this copy did not change, so a plain admin
+    // kept an unfiltered cross-tenant read of every company's tasks. That is
+    // the #984 drift pattern exactly, and it is why the structural test in
+    // tests/security/byIdOwnershipTaskAuditBulk.test.js matches the role
+    // literal by VALUE rather than by variable name.
+    //
+    // Now asks the shared predicate, so the next change to the platform tier
+    // reaches this handler with no edit here.
     const companyId = resolveTargetCompanyId(req);
-    const isAdmin = ['admin', 'superadmin', 'super_admin']
-      .includes(String(req.user?.role || '').toLowerCase());
-    if (!companyId && !isAdmin) {
+    const isPlatformCaller = isPlatformRole(req.user?.role);
+    if (!companyId && !isPlatformCaller) {
       return res.status(403).json({ error: 'Access denied: no company scope' });
     }
     if (companyId) {

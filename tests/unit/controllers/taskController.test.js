@@ -36,6 +36,28 @@ describe('TaskController', () => {
     // shared fixture carried neither, which stopped reflecting reality once
     // getAnalytics was scoped — it previously read every tenant's tasks.
     req.user = { userId: 'test-user', role: 'admin', companyId: 'test-company' };
+
+    // Issue #1021: the by-ID handlers now RESOLVE the task and check ownership
+    // before acting, so findById is on the path of update/delete/addComment
+    // too, not only getTaskById. Default it to a task in the fixture user's
+    // own company; tests that need a different shape override it.
+    //
+    // Note the mock tasks also gained an explicit companyId. They had none,
+    // and companyId is NOT required on the Task schema — so a row without one
+    // is genuinely possible. #970 settled that case on production evidence (48
+    // real null-companyId rows audited; the alias lookup resolves 44, the rest
+    // are test artifacts) and DENIES indeterminable tenancy to non-platform
+    // callers. The fixtures were modelling a row that real tasks created
+    // through this controller can no longer be, since createTask now always
+    // stamps the company.
+    Task.findById.mockResolvedValue({
+      _id: 'task_123',
+      companyId: 'test-company',
+      title: 'Test Task',
+      status: 'pending',
+      comments: []
+    });
+
     res = httpMocks.createResponse();
   });
 
@@ -56,6 +78,7 @@ describe('TaskController', () => {
 
       const mockCreatedTask = {
         _id: 'task_123',
+        companyId: 'test-company',
         ...taskData,
         comments: [],
         createdAt: new Date().toISOString(),
@@ -127,6 +150,7 @@ describe('TaskController', () => {
 
       const mockCreatedTask = {
         _id: 'task_123',
+        companyId: 'test-company',
         title: 'Test task',
         status: 'pending',
         companyId: 'company-001',
@@ -245,6 +269,7 @@ describe('TaskController', () => {
       req.params = { id: 'task_123' };
       const mockTask = {
         _id: 'task_123',
+        companyId: 'test-company',
         title: 'Test Task',
         status: 'pending',
         comments: []
@@ -289,6 +314,7 @@ describe('TaskController', () => {
 
       const mockUpdatedTask = {
         _id: 'task_123',
+        companyId: 'test-company',
         title: 'Updated Title',
         status: 'in_progress'
       };
@@ -333,6 +359,7 @@ describe('TaskController', () => {
 
       const mockUpdatedTask = {
         _id: 'task_123',
+        companyId: 'test-company',
         title: 'Test Task',
         status: 'completed'
       };
@@ -353,6 +380,7 @@ describe('TaskController', () => {
 
       const mockUpdatedTask = {
         _id: 'task_123',
+        companyId: 'test-company',
         title: 'Test Task',
         priority: 'urgent'
       };
@@ -369,7 +397,7 @@ describe('TaskController', () => {
     it('should delete a task successfully', async () => {
       req.params = { id: 'task_123' };
 
-      Task.findByIdAndDelete.mockResolvedValue({ _id: 'task_123' });
+      Task.findByIdAndDelete.mockResolvedValue({ _id: 'task_123', companyId: 'test-company' });
 
       await taskController.deleteTask(req, res);
 
@@ -408,6 +436,7 @@ describe('TaskController', () => {
 
       const mockUpdatedTask = {
         _id: 'task_123',
+        companyId: 'test-company',
         title: 'Test Task',
         comments: [{
           _id: 'comment_1',
@@ -572,6 +601,7 @@ describe('TaskController', () => {
 
       const parallelResult = {
         _id: 'task_123',
+        companyId: 'test-company',
         title: 'Test Task',
         status: 'pending'
       };

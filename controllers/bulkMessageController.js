@@ -9,8 +9,49 @@ const databaseAdapter = require('../services/databaseAdapter');
 const bulkMessageService = require('../services/bulkMessageService');
 const { sanitizeString, isValidObjectId } = require('../utils/inputSanitizer');
 
+const { resolveTargetCompanyId, isCompanyScopeSatisfied } = require('../middleware/companyScope');
+
 const VALID_MESSAGE_TYPES = ['email', 'sms', 'notification', 'in-app'];
 const VALID_STATUSES = ['draft', 'scheduled', 'processing', 'sent', 'partially_sent', 'failed', 'cancelled'];
+
+/**
+ * Issue #1022: resolve a bulk message by id and confirm the caller's company
+ * owns it.
+ *
+ * NINE handlers in this file fetched by `req.params.id` with no company check:
+ * getBulkMessageById, updateBulkMessage, deleteBulkMessage, sendBulkMessage,
+ * scheduleBulkMessage, cancelScheduledMessage, previewRecipients,
+ * getDeliveryStatus and retryFailedRecipients. The issue named the file rather
+ * than the handlers; auditing every `exports.*` is what produced that count.
+ *
+ * The write side is the serious half, because this controller SENDS MESSAGES.
+ * sendBulkMessage and retryFailedRecipients dispatch another company's drafted
+ * communication to its recipient list; cancelScheduledMessage suppresses a send
+ * they were relying on. So this is not only a cross-tenant read of recipient
+ * lists and message bodies — it is the ability to transmit or withhold mail on
+ * another tenant's behalf, under their name.
+ *
+ * Answers 404 rather than 403 for a foreign message, identical to the
+ * not-found these handlers already return, so ids cannot be enumerated.
+ */
+const resolveOwnedMessage = async (req, res) => {
+  const message = await databaseAdapter.findById('BulkMessage', req.params.id);
+
+  if (!message) {
+    res.status(404).json({ message: 'Bulk message not found' });
+    return null;
+  }
+
+  // One shared decision (#984), which reads the #970 tenancy aliases, denies
+  // when tenancy is indeterminable, and already reflects #1007's narrowing of
+  // `admin` — with no local role list here to go stale.
+  if (!isCompanyScopeSatisfied(message, req.user)) {
+    res.status(404).json({ message: 'Bulk message not found' });
+    return null;
+  }
+
+  return message;
+};
 
 /**
  * Sanitize bulk message input to prevent XSS and injection attacks
@@ -46,12 +87,16 @@ const sanitizeBulkMessageInput = (data) => {
  * @param {Object} query - Request query parameters
  * @returns {Object} MongoDB-style query filter
  */
-const buildBulkMessageFilter = (query) => {
+const buildBulkMessageFilter = (query, scopedCompanyId) => {
   const filter = {};
 
-  if (query.companyId) {
-    filter.companyId = query.companyId;
-  }
+  // Issue #1022: the filter used to take `query.companyId` and apply it only
+  // when the CALLER supplied one — so the ordinary request (no query params)
+  // built an unconstrained `{}` and listed every tenant's bulk messages. The
+  // company is now resolved server-side and always applied; an absent value is
+  // a refusal at the call site rather than a missing filter key, because an
+  // undefined value in a ZeroDB filter matches everything (#1033).
+  filter.companyId = scopedCompanyId;
 
   if (query.status) {
     const statuses = query.status.split(',').map(s => s.trim());
@@ -87,9 +132,13 @@ exports.createBulkMessage = async (req, res) => {
       return res.status(400).json({ message: sanitizeError.message });
     }
 
+    // Issue #1022: companyId came from the request body, so a caller could
+    // create a bulk message inside another company — which then becomes a
+    // sendable message attributed to that tenant. Resolved server-side.
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+
     const {
       bulkMessageId,
-      companyId,
       senderId,
       subject,
       content,
@@ -102,8 +151,14 @@ exports.createBulkMessage = async (req, res) => {
     } = sanitizedData;
 
     // Validate required fields
-    if (!bulkMessageId || !companyId || !senderId || !subject || !content || !messageType || !recipientFilter) {
+    if (!bulkMessageId || !senderId || !subject || !content || !messageType || !recipientFilter) {
       return res.status(400).json({ message: 'Missing required fields' });
+    }
+
+    // Validation above runs first, so a malformed body still answers 400
+    // rather than being reported as an authorization failure.
+    if (!resolvedCompanyId) {
+      return res.status(403).json({ message: 'Access denied: no company scope' });
     }
 
     // Validate messageType
@@ -115,7 +170,7 @@ exports.createBulkMessage = async (req, res) => {
 
     const bulkMessageData = {
       bulkMessageId,
-      companyId,
+      companyId: resolvedCompanyId,
       senderId,
       subject,
       content,
@@ -142,15 +197,31 @@ exports.createBulkMessage = async (req, res) => {
  */
 exports.getBulkMessages = async (req, res) => {
   try {
-    const filter = buildBulkMessageFilter(req.query);
+    // A falsy company must mean "return nothing", not "return everything"
+    // (#850/#1033). Answered as an empty page rather than an error, matching
+    // the convention the other list endpoints in this codebase settled on.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId) {
+      return res.status(200).json({ bulkMessages: [], total: 0, hasMore: false });
+    }
+
+    const filter = buildBulkMessageFilter(req.query, scopedCompanyId);
     const limit = Math.max(parseInt(req.query.limit) || 50, 1);
     const skip = Math.max(parseInt(req.query.offset) || 0, 0);
 
-    const bulkMessages = await databaseAdapter.find('BulkMessage', filter, {
+    const found = await databaseAdapter.find('BulkMessage', filter, {
       skip,
       limit,
       sort: { createdAt: -1 }
     });
+
+    // ZeroDB substring-matches string fields, so a companyId filter alone is
+    // not a guarantee of an exact match: 'ainative-studio' also matches
+    // 'ainative-studio-team' rows, and those are real neighbouring tenants in
+    // production (#875). Assert equality on the way out.
+    const bulkMessages = (found || []).filter(
+      (m) => m && String(m.companyId) === String(scopedCompanyId)
+    );
 
     let total = 0;
     if (databaseAdapter.count) {
@@ -178,11 +249,8 @@ exports.getBulkMessages = async (req, res) => {
  */
 exports.getBulkMessageById = async (req, res) => {
   try {
-    const bulkMessage = await databaseAdapter.findById('BulkMessage', req.params.id);
-
-    if (!bulkMessage) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    const bulkMessage = await resolveOwnedMessage(req, res);
+    if (!bulkMessage) return undefined;
 
     res.status(200).json({ bulkMessage });
   } catch (error) {
@@ -197,11 +265,8 @@ exports.getBulkMessageById = async (req, res) => {
  */
 exports.updateBulkMessage = async (req, res) => {
   try {
-    const existingMessage = await databaseAdapter.findById('BulkMessage', req.params.id);
-
-    if (!existingMessage) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    const existingMessage = await resolveOwnedMessage(req, res);
+    if (!existingMessage) return undefined;
 
     // Only allow updates to draft messages
     if (existingMessage.status !== 'draft' && existingMessage.status !== 'scheduled') {
@@ -240,11 +305,22 @@ exports.updateBulkMessage = async (req, res) => {
  */
 exports.deleteBulkMessage = async (req, res) => {
   try {
-    const deletedMessage = await databaseAdapter.findByIdAndDelete('BulkMessage', req.params.id);
+    // Issue #1022: this deleted FIRST and then inspected the return value for
+    // existence — so by the time it had anything to check, the row was gone.
+    //
+    // And the check was dead code regardless: databaseAdapter's
+    // findByIdAndDelete returns the raw ZeroDB result, a count object, which is
+    // always truthy. So `if (!deletedMessage)` could never fire and a delete of
+    // a nonexistent id reported success. Same trap as #940/#975.
+    //
+    // Note Task's model-level findByIdAndDelete DOES return the document (it
+    // re-fetches), which is why #1021's equivalent guard in taskController was
+    // live while this one was not. The two layers differ, so each needs
+    // checking rather than assuming.
+    const existing = await resolveOwnedMessage(req, res);
+    if (!existing) return undefined;
 
-    if (!deletedMessage) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    await databaseAdapter.findByIdAndDelete('BulkMessage', req.params.id);
 
     res.status(200).json({ message: 'Bulk message deleted' });
   } catch (error) {
@@ -259,11 +335,8 @@ exports.deleteBulkMessage = async (req, res) => {
  */
 exports.sendBulkMessage = async (req, res) => {
   try {
-    const message = await databaseAdapter.findById('BulkMessage', req.params.id);
-
-    if (!message) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    const message = await resolveOwnedMessage(req, res);
+    if (!message) return undefined;
 
     // Check if message has already been sent
     if (message.status === 'sent' || message.status === 'partially_sent') {
@@ -308,11 +381,8 @@ exports.scheduleBulkMessage = async (req, res) => {
       return res.status(400).json({ message: 'Scheduled time must be in the future' });
     }
 
-    const message = await databaseAdapter.findById('BulkMessage', req.params.id);
-
-    if (!message) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    const message = await resolveOwnedMessage(req, res);
+    if (!message) return undefined;
 
     // Only draft messages can be scheduled
     if (message.status !== 'draft') {
@@ -345,11 +415,8 @@ exports.scheduleBulkMessage = async (req, res) => {
  */
 exports.cancelScheduledMessage = async (req, res) => {
   try {
-    const message = await databaseAdapter.findById('BulkMessage', req.params.id);
-
-    if (!message) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    const message = await resolveOwnedMessage(req, res);
+    if (!message) return undefined;
 
     if (message.status !== 'scheduled') {
       return res.status(400).json({ message: 'Only scheduled messages can be cancelled' });
@@ -381,11 +448,8 @@ exports.cancelScheduledMessage = async (req, res) => {
  */
 exports.previewRecipients = async (req, res) => {
   try {
-    const message = await databaseAdapter.findById('BulkMessage', req.params.id);
-
-    if (!message) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    const message = await resolveOwnedMessage(req, res);
+    if (!message) return undefined;
 
     const recipients = await bulkMessageService.getRecipientsByFilter(message.recipientFilter);
 
@@ -405,11 +469,8 @@ exports.previewRecipients = async (req, res) => {
  */
 exports.getDeliveryStatus = async (req, res) => {
   try {
-    const message = await databaseAdapter.findById('BulkMessage', req.params.id);
-
-    if (!message) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    const message = await resolveOwnedMessage(req, res);
+    if (!message) return undefined;
 
     const failedRecipients = (message.recipients || []).filter(r => r.status === 'failed');
 
@@ -432,11 +493,8 @@ exports.getDeliveryStatus = async (req, res) => {
  */
 exports.retryFailedRecipients = async (req, res) => {
   try {
-    const message = await databaseAdapter.findById('BulkMessage', req.params.id);
-
-    if (!message) {
-      return res.status(404).json({ message: 'Bulk message not found' });
-    }
+    const message = await resolveOwnedMessage(req, res);
+    if (!message) return undefined;
 
     const failedRecipients = (message.recipients || []).filter(r => r.status === 'failed');
 
@@ -464,8 +522,19 @@ exports.retryFailedRecipients = async (req, res) => {
  */
 exports.getMessageHistory = async (req, res) => {
   try {
-    const { companyId, limit = 50, offset = 0 } = req.query;
+    const { limit = 50, offset = 0 } = req.query;
 
+    // Issue #1022: this took `companyId` straight from req.query and checked
+    // only that it was PRESENT — a presence check reads like authorization and
+    // provides none (the #1034/#989 shape). Naming another tenant returned
+    // their entire bulk-message history: subjects, bodies and recipient lists.
+    //
+    // resolveTargetCompanyId honours a client-supplied target for platform
+    // callers only and otherwise returns the JWT's company. A falsy resolution
+    // must mean "nothing", not "no filter" — an absent companyId in a ZeroDB
+    // filter matches every tenant (#1033), which is how several of these
+    // became whole-table reads.
+    const companyId = resolveTargetCompanyId(req);
     if (!companyId) {
       return res.status(400).json({ message: 'companyId is required' });
     }
