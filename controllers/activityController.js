@@ -10,7 +10,12 @@
  */
 
 const databaseAdapter = require('../services/databaseAdapter');
-const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../middleware/companyScope');
+const {
+  isCompanyScopeSatisfied,
+  ADMIN_ROLES,
+  resolveTargetCompanyId,
+  stripTenancyFields,
+} = require('../middleware/companyScope');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
@@ -108,7 +113,41 @@ const buildActivityFilter = (query, user) => {
  */
 exports.createActivity = async (req, res) => {
   try {
-    const activity = await databaseAdapter.create('Activity', req.body);
+    // Issue #1305: this was `create('Activity', req.body)` — the caller named
+    // the tenant their activity was written into. Cross-tenant activity-feed
+    // injection, and an activity feed is audit-adjacent: a planted row is a
+    // fabricated record of something having happened in another company.
+    //
+    // THE LAST UNHARDENED HANDLER IN THIS FILE. #893 scoped the reads, #904
+    // scoped update and delete — and #904's own comment says it "fixed the
+    // reads in this file but left these two write handlers unprotected",
+    // having found two of the three. Create was the third.
+    //
+    // resolveTargetCompanyId: a platform role may name a target company (that
+    // is how an operator acts on another company's behalf, and #1003 records a
+    // blanket "ignore the body" fix silently removing it); everyone else is
+    // pinned to their JWT.
+    const companyId = resolveTargetCompanyId(req);
+
+    // Refused, not defaulted. The platform really issues scopeless tokens
+    // (#996/#1033), and an untenanted row is invisible to every scoped read
+    // (#970 denies rows with no resolvable tenancy) — so it would be written
+    // and then lost. `|| 'default'` is worse still: #996 found it manufactures
+    // a REAL shared tenant that looks correctly scoped because it genuinely
+    // is, to a company nobody owns.
+    if (!companyId) {
+      return res.status(403).send({ message: 'Access denied: no company scope' });
+    }
+
+    // stripTenancyFields, not `{ ...req.body, companyId }`. The latter is
+    // correct only by key ORDER: a body carrying company_id, ownerCompany,
+    // ownerCompanyId, ParentCompanyID or parentCompanyId would leave a second
+    // tenancy field on the row, which resourceCompanyId honours on read — so
+    // the row would be pinned to the caller under one name and to the victim
+    // under another (#1203).
+    const payload = { ...stripTenancyFields(req.body, req.user), companyId };
+
+    const activity = await databaseAdapter.create('Activity', payload);
     res.status(201).send(activity);
   } catch (error) {
     res.status(400).send(error);
@@ -233,8 +272,14 @@ exports.updateActivity = async (req, res) => {
 
     // companyId is the tenant boundary — letting a caller set it would allow
     // moving an activity into their own company and defeat the check above.
-    const updates = { ...req.body };
-    if (!isAdminRole(req.user?.role)) delete updates.companyId;
+    // Issue #1305: this deleted the LITERAL `companyId` only, leaving the same
+    // alias hole createActivity had — a non-admin could move an activity into
+    // their own company via company_id/ownerCompany/ParentCompanyID etc.
+    // stripTenancyFields removes every spelling and passes platform roles
+    // through, so the two write paths in this file now agree on what counts as
+    // a tenancy field. Two write handlers disagreeing about that is how the
+    // next sweep misses one.
+    const updates = stripTenancyFields(req.body, req.user);
 
     const activity = await databaseAdapter.findByIdAndUpdate(
       'Activity',

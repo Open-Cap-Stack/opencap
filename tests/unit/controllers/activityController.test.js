@@ -51,6 +51,12 @@ describe('ActivityController', () => {
       };
 
       req.body = activityData;
+      // Issue #1305: this fixture carried NO req.user, so it was asserting
+      // that an unauthenticated caller may write an activity naming any
+      // tenant — the exact defect #1305 reports. createActivity now pins
+      // companyId from the JWT and refuses a caller with no company scope, so
+      // the test needs an authenticated caller to exercise the happy path.
+      req.user = { userId: 'USER-001', role: 'founder', companyId: 'COMP-001' };
 
       const mockCreatedActivity = {
         _id: 'mongo_123',
@@ -62,11 +68,30 @@ describe('ActivityController', () => {
       await activityController.createActivity(req, res);
 
       expect(res.statusCode).toBe(201);
-      expect(databaseAdapter.create).toHaveBeenCalledWith('Activity', activityData);
+      // Issue #1305: `companyId` is now pinned from the JWT rather than taken
+      // from the body. Asserted with objectContaining plus an explicit
+      // companyId check rather than a verbatim payload match, so the
+      // assertion is about the TENANCY contract and does not re-break on the
+      // next unrelated field added to an activity.
+      //
+      // Note `CompanyId` (capital C) survives: it is NOT one of
+      // COMPANY_ID_ALIASES and resourceCompanyId returns null for it, so it is
+      // an inert field in this fixture rather than a tenancy spelling. Left
+      // through deliberately — stripping it would be the over-broad removal
+      // that silently drops real payload.
+      expect(databaseAdapter.create).toHaveBeenCalledWith(
+        'Activity',
+        expect.objectContaining({ ...activityData, companyId: 'COMP-001' })
+      );
     });
 
     it('should return 400 when activity data is invalid', async () => {
       req.body = {}; // Empty body
+      // Issue #1305: an authenticated caller, so this still reaches the data
+      // layer and exercises the 400 path. Without a user it would now answer
+      // 403 before validation ever ran, and this case would be testing the
+      // scope gate instead of the validation it is named for.
+      req.user = { userId: 'USER-001', role: 'founder', companyId: 'COMP-001' };
 
       databaseAdapter.create.mockRejectedValue(new Error('Validation error'));
 

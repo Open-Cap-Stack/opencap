@@ -41,6 +41,13 @@ describe('ActivityController', () => {
       };
 
       req.body = activityData;
+      // Issue #1305: this fixture carried NO req.user, so it asserted that an
+      // unauthenticated caller may write an activity naming any tenant — the
+      // defect #1305 reports. createActivity now pins companyId from the JWT.
+      // (Near-duplicate of the same case in activityController.test.js; both
+      // needed the same correction, which is itself why the original defect
+      // survived two suites.)
+      req.user = { userId: 'USER-001', role: 'founder', companyId: 'COMP-001' };
 
       const mockCreatedActivity = {
         _id: 'mongo_123',
@@ -52,11 +59,23 @@ describe('ActivityController', () => {
       await activityController.createActivity(req, res);
 
       expect(res.statusCode).toBe(201);
-      expect(databaseAdapter.create).toHaveBeenCalledWith('Activity', activityData);
+      // objectContaining plus an explicit companyId check: the assertion is
+      // about the TENANCY contract, not a verbatim payload, so it does not
+      // re-break on the next field added to an activity. `CompanyId` (capital
+      // C) survives because it is not one of COMPANY_ID_ALIASES and
+      // resourceCompanyId returns null for it — an inert fixture field, not a
+      // tenancy spelling.
+      expect(databaseAdapter.create).toHaveBeenCalledWith(
+        'Activity',
+        expect.objectContaining({ ...activityData, companyId: 'COMP-001' })
+      );
     });
 
     it('should return 400 when activity data is invalid', async () => {
       req.body = {}; // Empty body
+      // Issue #1305: authenticated, so this still reaches the data layer and
+      // tests the validation path it is named for rather than the scope gate.
+      req.user = { userId: 'USER-001', role: 'founder', companyId: 'COMP-001' };
 
       databaseAdapter.create.mockRejectedValue(new Error('Validation error'));
 
