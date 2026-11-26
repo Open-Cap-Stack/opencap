@@ -3,6 +3,58 @@
  *
  * Fine-grained permissions and access control service
  * Handles resource-level permissions, session management, permission auditing
+ *
+ * ============================================================================
+ * ISSUE #1284 — DO NOT USE THIS FOR AUTHORIZATION. IT HAS NO TENANT BOUNDARY.
+ * ============================================================================
+ *
+ * THIS MODULE IS NOT WIRED IN. It has zero production callers:
+ *
+ *     grep -rln "services/security" controllers/ services/ routes/ \
+ *         middleware/ app.js        ->  (nothing)
+ *
+ * The only references anywhere are its own test files. That is the state as of
+ * #1284, verified independently rather than taken on report.
+ *
+ * THE REASON THIS WARNING EXISTS, rather than just a "dead code" note:
+ *
+ *     grep -ci companyid services/security/accessControlService.js  ->  0
+ *
+ * `hasPermission(userId, permission, options)` decides access from a
+ * user -> role -> permission map. There is no company in the signature, none
+ * in the body, and none in the policy evaluation. The only gesture toward
+ * tenancy is the comment "Check for wildcard permission (admin)" — and `admin`
+ * is a PER-COMPANY role in this product (#1007/#1008); only `super_admin`
+ * crosses companies.
+ *
+ * So wiring this in as an authorization layer would authorize with NO tenant
+ * boundary, silently undoing the #970 / #984 / #1007 / #1008 / #1060 work for
+ * every resource it covered. That is a one-commit path, and the file does not
+ * look dangerous: it has a confident name, 671 lines, and four passing test
+ * suites. Those tests pass because they test this module's own model, in which
+ * tenancy does not exist — the #1147 shape, where green tests read as
+ * "reviewed".
+ *
+ * IF YOU NEED AUTHORIZATION, the live owners are:
+ *
+ *     company scope  ->  middleware/companyScope.js
+ *                        (assertCompanyOwnership, resourceCompanyId,
+ *                         isServiceScopeSatisfied, PLATFORM_ROLES)
+ *     roles          ->  middleware/rbacMiddleware.js
+ *     auth           ->  middleware/authMiddleware.js
+ *
+ * All three are tenancy-aware and under active test. Nothing here is missing
+ * from them; this is a parallel implementation, not a half-finished
+ * replacement.
+ *
+ * ALSO: state is in-memory. The Map/Set stores below mean grants and sessions
+ * vanish on restart and are never shared across instances — so even setting
+ * tenancy aside, this cannot back authorization for a multi-instance deploy.
+ *
+ * The keep-or-delete decision is open on #1284 and is a product call. This note
+ * is correct either way: if the answer is delete it costs nothing, and if the
+ * answer is keep it is the only thing between the next reader and the above.
+ * ============================================================================
  */
 
 const crypto = require('crypto');
