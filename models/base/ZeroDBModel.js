@@ -9,6 +9,102 @@ const zerodbService = require('../../services/zerodbService');
 const { v4: uuidv4 } = require('uuid');
 const logger = require('../../utils/logger');
 
+/**
+ * Issue #1189: schema enforcement for ZeroDBModel.
+ *
+ * THE GAP
+ *
+ * Every model is built by `createModel(tableName, schema)`, and the constructor
+ * stores `this.schema` — then nothing ever reads it. 115 models declare 595
+ * `required: true` fields and 107 declare `enum` constraints, and none of that
+ * metadata was ever checked. `create(data)` passed `data` straight through.
+ *
+ * WHY IT IS A SECURITY GAP AND NOT JUST DATA HYGIENE
+ *
+ * #1178: a grant created with no `employeeId`/`userId` bypasses
+ * `assertUserOwnership`'s employee self-service check, because that function
+ * reads an unset ownership field as "no constraint" rather than "deny". The
+ * missing validation is why such a record can exist at all. #164 (SAFE), #166
+ * (VestingSchedule) and #168 (MaterialEvent) each hand-fixed this for ONE model;
+ * this is the shared root cause behind that family, and nothing stopped an Nth
+ * recurrence in any of the other ~112 models.
+ *
+ * WHY ENFORCEMENT IS OPT-IN PER MODEL
+ *
+ * #1189 is explicit that this "should not be a flag-day change across all 118
+ * models", because callers may currently rely on partial data succeeding. That
+ * is not hypothetical caution — it is exactly how #1007 broke SPV lifecycle
+ * transitions and taxDocumentController's same-company access: a narrowing that
+ * looked obviously-correct and failed closed on legitimate traffic. "It fails
+ * closed so it must be safe" is the reasoning to avoid.
+ *
+ * So the mechanism ships complete, and the DEFAULT is report-only: a violation
+ * logs loudly, naming table and fields, and the write proceeds. A model opts
+ * into rejection by declaring `enforceSchema: true` in its schema options.
+ * Turning a model on is then a small, reviewable, independently-revertable
+ * change with its own regression test, which is the rollout #1189 asks for.
+ *
+ * This mirrors the convention already established in this codebase for exactly
+ * this situation: #1033's vanished-filter detector and #1082's queryFailed
+ * marker are both measure-first for the same reason.
+ */
+
+/** Fields the adapter synthesises; never caller-supplied, never validated. */
+const SYNTHESISED_FIELDS = new Set(['_id', '__v', 'row_id', 'createdAt', 'updatedAt']);
+
+/**
+ * Does `value` satisfy the declared `type`?
+ *
+ * Deliberately permissive about numeric strings: row_data is JSON text and a
+ * numeric 7 legitimately arrives as '7' through several paths (the same reason
+ * zerodbService's exact-match post-filter compares with String() on both
+ * sides). Rejecting those would fail real traffic for no integrity gain.
+ */
+function typeMatches(value, declaredType) {
+    if (!declaredType) return true;
+    const t = String(declaredType).toLowerCase();
+    switch (t) {
+        case 'string':
+            return typeof value === 'string';
+        case 'number':
+            // '7' is acceptable; 'abc' is not.
+            return typeof value === 'number'
+                ? Number.isFinite(value)
+                : (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)));
+        case 'boolean':
+            return typeof value === 'boolean' || value === 'true' || value === 'false';
+        case 'array':
+            return Array.isArray(value);
+        case 'object':
+            return value !== null && typeof value === 'object' && !Array.isArray(value);
+        case 'date':
+            if (value instanceof Date) return !Number.isNaN(value.getTime());
+            if (typeof value === 'string' || typeof value === 'number') {
+                return !Number.isNaN(new Date(value).getTime());
+            }
+            return false;
+        default:
+            // An unrecognised type declaration is not the caller's fault. Pass
+            // rather than inventing a failure — a validator that rejects what
+            // it does not understand is how a hardening change becomes an
+            // outage.
+            return true;
+    }
+}
+
+/**
+ * A field is "missing" if absent, null, or an empty/whitespace-only string.
+ *
+ * `false` and `0` are PRESENT. Treating them as missing is the classic
+ * falsy-check bug, and it would reject every legitimate `required` boolean
+ * (e.g. a declared-false flag) and every legitimate zero amount.
+ */
+function isMissing(value) {
+    if (value === undefined || value === null) return true;
+    if (typeof value === 'string' && value.trim() === '') return true;
+    return false;
+}
+
 class ZeroDBModel {
     constructor(tableName, schema = {}) {
         this.tableName = tableName;
@@ -37,6 +133,128 @@ class ZeroDBModel {
     }
 
     /**
+     * Issue #1189: check `data` against the declared schema.
+     *
+     * Pure and side-effect free, so a controller can call it to pre-validate
+     * and shape its own 400 without attempting the write. Returns the list of
+     * violations rather than throwing — the decision to reject belongs to
+     * `_applySchemaValidation`, which knows whether this model is enforcing.
+     *
+     * @param {Object} data - the document as the caller supplied it
+     * @param {Object} [options]
+     * @param {boolean} [options.partial] - an UPDATE: a field simply absent is
+     *   not a violation (the stored row supplies it), but a field explicitly
+     *   set to null/'' IS, because that removes a required value. Without this
+     *   distinction, validating updates at all would reject every legitimate
+     *   partial update.
+     * @returns {Array<{field: string, rule: string, message: string}>}
+     */
+    validateSchema(data, options = {}) {
+        const violations = [];
+        if (!this.schema || typeof this.schema !== 'object') return violations;
+        if (!data || typeof data !== 'object') return violations;
+
+        const partial = options.partial === true;
+
+        for (const [field, rawDef] of Object.entries(this.schema)) {
+            if (SYNTHESISED_FIELDS.has(field)) continue;
+            // A schema entry may be a bare type (`{ name: 'string' }`) rather
+            // than a descriptor object; such an entry declares no constraints.
+            if (!rawDef || typeof rawDef !== 'object' || Array.isArray(rawDef)) continue;
+
+            const supplied = Object.prototype.hasOwnProperty.call(data, field);
+            const value = data[field];
+
+            // --- required ---
+            if (rawDef.required === true) {
+                // On a partial update, only an EXPLICIT erasure is a violation.
+                const erased = supplied && isMissing(value);
+                const absent = !supplied && isMissing(value);
+                if (erased || (!partial && absent)) {
+                    violations.push({
+                        field,
+                        rule: 'required',
+                        message: `'${field}' is required`,
+                    });
+                    continue; // no point type-checking a missing value
+                }
+            }
+
+            // Nothing further to check for a value that is not present.
+            if (!supplied || isMissing(value)) continue;
+
+            // --- type ---
+            if (rawDef.type && !typeMatches(value, rawDef.type)) {
+                violations.push({
+                    field,
+                    rule: 'type',
+                    message: `'${field}' must be of type ${rawDef.type}`,
+                });
+                continue;
+            }
+
+            // --- enum ---
+            if (Array.isArray(rawDef.enum) && rawDef.enum.length) {
+                const candidates = Array.isArray(value) ? value : [value];
+                const bad = candidates.filter((v) => !rawDef.enum.includes(v));
+                if (bad.length) {
+                    violations.push({
+                        field,
+                        rule: 'enum',
+                        message: `'${field}' must be one of [${rawDef.enum.join(', ')}]`
+                            + ` (received ${JSON.stringify(bad.length === 1 ? bad[0] : bad)})`,
+                    });
+                }
+            }
+        }
+
+        return violations;
+    }
+
+    /**
+     * Issue #1189: is this model opted into REJECTING violations?
+     *
+     * Opt-in, not opt-out, per #1189's "should not be a flag-day change across
+     * all 118 models". A model declares `enforceSchema: true` alongside its
+     * fields to switch from report-only to rejection.
+     */
+    _schemaEnforcementEnabled() {
+        return this.schema && this.schema.enforceSchema === true;
+    }
+
+    /**
+     * Issue #1189: run validation and either reject or report.
+     *
+     * Throws a 400-shaped error for an enforcing model, so controllers' existing
+     * `catch` blocks surface it correctly with no per-controller change. For
+     * every other model it logs loudly and returns, leaving behaviour
+     * bit-for-bit as it was — which is what makes enabling a model a reviewable
+     * one-line change rather than a leap.
+     */
+    _applySchemaValidation(data, options = {}) {
+        const violations = this.validateSchema(data, options);
+        if (!violations.length) return;
+
+        const detail = violations.map((v) => v.message).join('; ');
+
+        if (this._schemaEnforcementEnabled()) {
+            const error = new Error(`Validation failed for ${this.tableName}: ${detail}`);
+            error.name = 'SchemaValidationError';
+            error.code = 'SCHEMA_VALIDATION_FAILED';
+            error.statusCode = 400;
+            error.table = this.tableName;
+            error.violations = violations;
+            throw error;
+        }
+
+        logger.warn(
+            `[ZeroDBModel #1189] ${this.tableName}: ${violations.length} schema `
+            + `violation(s) NOT enforced — ${detail}. This write proceeded. `
+            + `Add 'enforceSchema: true' to this model's schema to reject instead.`
+        );
+    }
+
+    /**
      * Add timestamps to document
      */
     _addTimestamps(doc, isNew = true) {
@@ -55,6 +273,12 @@ class ZeroDBModel {
      */
     async create(data) {
         await this._ensureInitialized();
+
+        // Issue #1189: validate the CALLER's data, before _id/__v/timestamps
+        // are merged in. Validating `doc` instead would be wrong in a subtle
+        // way — the synthesised fields would satisfy required checks the caller
+        // never actually met.
+        this._applySchemaValidation(data);
 
         const doc = {
             _id: this._generateId(),
@@ -140,6 +364,14 @@ class ZeroDBModel {
      */
     async insertMany(dataArray) {
         await this._ensureInitialized();
+
+        // Issue #1189: a bulk insert is still a create path. Validate every row
+        // BEFORE inserting any of them — a partial bulk insert that persists
+        // rows 1..n-1 and then rejects row n leaves the caller with no clean
+        // way to retry, and ZeroDB gives us no transaction to roll back.
+        if (Array.isArray(dataArray)) {
+            dataArray.forEach((data) => this._applySchemaValidation(data));
+        }
 
         const docs = dataArray.map(data => {
             const doc = {
@@ -259,6 +491,16 @@ class ZeroDBModel {
 
         // Handle $set operator or direct updates
         const updateData = update.$set || update;
+
+        // Issue #1189: validate as a PARTIAL. A required field simply absent
+        // from an update is fine — the stored row still supplies it. A required
+        // field explicitly set to null or '' is NOT: that erases a value the
+        // schema says must exist, which is the update-path half of the gap
+        // #1178 exploits (an unset ownership field reads as "no constraint"
+        // rather than "deny"). Validated before updatedAt/__v are merged in so
+        // those never mask a caller's omission.
+        this._applySchemaValidation(updateData, { partial: true });
+
         updateData.updatedAt = new Date().toISOString();
 
         // T0-6: Optimistic locking - check version and increment
