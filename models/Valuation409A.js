@@ -39,6 +39,59 @@ const resolveStoredFairMarketValue = (valuation) => {
     return null;
 };
 
+/**
+ * Issue #1394: statuses at or past accountant sign-off, where #1108 now
+ * requires a usable FMV. A record sitting in one of these WITHOUT one is a
+ * defective record, not a workflow still in progress.
+ */
+const POST_APPROVAL_STATUSES = ['accountant_approved', 'released', 'completed', 'approved'];
+
+/**
+ * Issue #1394: say WHY a fair market value is missing, instead of leaving an
+ * unexplained gap.
+ *
+ * #1108 closed the hole going forward — no valuation can reach sign-off or
+ * release without a usable per-share FMV. It deliberately did not backfill
+ * records already `released`, because inventing a number for a signed 409A is
+ * its own compliance problem. So those records stay unplottable, and a consumer
+ * could not tell "this valuation has not been valued yet" from "this valuation
+ * was released without its FMV ever being persisted".
+ *
+ * Collapsing those two into a bare absence is what made #1216 read as a filter
+ * bug: the history chart correctly rendered its empty state while the list
+ * beside it showed two real valuations, with nothing explaining the difference.
+ *
+ * Audited the production record this was filed against (`val_353464ca-…`,
+ * ainative-studio, `released`): `fairMarketValue`, `postMoneyValuation`,
+ * `amount`, `aiReconciliation`, `aiReport`, `aiDCFResult`, `aiOPMResult` and
+ * `financialInputs` are ALL absent, `documents` is empty, and `statusHistory`
+ * holds only the `requested` entry while `status` reads `released` — it was
+ * advanced by direct writes (`accountantSignatureRecord.userAgent` is
+ * `curl/8.7.1`). There is genuinely no stored figure to recover, so the #1216
+ * recovery path finds nothing either and a targeted repair is not available.
+ *
+ * Three states, so a consumer can be honest about each:
+ *   'recorded'     — a usable FMV exists (on the field, or recovered per #1216)
+ *   'pending'      — no FMV yet and the workflow has not reached sign-off.
+ *                    Correct and expected; nothing to report.
+ *   'not_recorded' — at or past sign-off with no FMV. The defect this issue is
+ *                    about. A consumer should say "FMV not recorded" rather
+ *                    than silently contribute nothing to a chart.
+ *
+ * Deliberately NOT done, per the issue's own out-of-scope note: no caller is
+ * invited to plot null or zero. A flat $0.00/share line for a released 409A is
+ * worse than an honest empty state — the same reason #1108 rejects zero.
+ *
+ * @param {Object} valuation - a valuation row
+ * @param {number|null} fmv - the result of resolveStoredFairMarketValue
+ * @returns {'recorded'|'pending'|'not_recorded'}
+ */
+const resolveFmvStatus = (valuation, fmv) => {
+    if (fmv !== null && fmv > 0) return 'recorded';
+    const status = String(valuation?.status || '').toLowerCase();
+    return POST_APPROVAL_STATUSES.includes(status) ? 'not_recorded' : 'pending';
+};
+
 // Schema definition (for documentation and validation reference)
 const schema = {
     // Unique identifier
@@ -606,6 +659,9 @@ const Valuation409A = {
             valuationId: v.valuationId,
             status: v.status,
             fairMarketValue: resolveStoredFairMarketValue(v),
+            // Issue #1394: why the FMV is absent, so a consumer can distinguish
+            // "not valued yet" from "released without its FMV persisted".
+            fmvStatus: resolveFmvStatus(v, resolveStoredFairMarketValue(v)),
             effectiveDate: v.effectiveDate,
             expirationDate: v.expirationDate,
             reason: v.reason,
