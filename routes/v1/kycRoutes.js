@@ -14,19 +14,54 @@ const { hasRole } = require('../../middleware/rbacMiddleware');
 // All KYC routes require authentication
 router.use(authenticateToken);
 
-// Company-side roles (super_admin/admin/founder/manager) legitimately review
-// any investor's KYC status within their remit — only the `investor` role
-// itself must be confined to its own record. Without this, an investor could
-// read another investor's accreditation status and verification history by
-// substituting a different id in the URL.
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+/**
+ * Gate for the :investorId variants of /status and /history.
+ *
+ * Two different callers reach these routes and need different rules:
+ *
+ *   - role 'investor' may only ever read its OWN record.
+ *   - company-side roles (founder/manager, and admins) legitimately review any
+ *     investor's KYC **within their own company**. That remit is enforced in the
+ *     controller, which is the only place the target investor's companyId is
+ *     known — it takes a DB read to discover, so it cannot be checked here.
+ *
+ * Issue #878: this used to `return next()` for every role that was not the
+ * literal string 'investor', with no company check anywhere downstream. A
+ * founder at company A could read a company B investor's complete KYC file —
+ * document types, self-certification basis, reviewer identity, review notes,
+ * rejection reasons — by substituting the investorId in the URL. Reproduced
+ * live against production before fixing.
+ *
+ * What this guard still does is refuse a company-side caller that has NO
+ * company at all. Such a token cannot have a remit to review anyone, so it is
+ * rejected here rather than being handed to a controller that would then have
+ * no companyId to filter by. This matches the pattern used for the other
+ * cross-tenant read fixes this session (#845/#846/#847/#848).
+ */
 const requireOwnInvestorId = (req, res, next) => {
-  if (req.user?.role !== 'investor') {
+  const role = req.user?.role;
+
+  if (role === 'investor') {
+    const ownInvestorId = req.user?.userId || req.user?.id;
+    if (req.params.investorId !== ownInvestorId) {
+      return res.status(403).json({ success: false, error: 'Access denied: you may only access your own KYC records' });
+    }
     return next();
   }
-  const ownInvestorId = req.user?.userId || req.user?.id;
-  if (req.params.investorId !== ownInvestorId) {
-    return res.status(403).json({ success: false, error: 'Access denied: you may only access your own KYC records' });
+
+  // Admins have platform-wide review access and are deliberately exempt from
+  // the company-scope requirement, consistent with middleware/companyScope.js.
+  if (ADMIN_ROLES.has((role || '').toLowerCase())) {
+    return next();
   }
+
+  // Any other company-side role must actually belong to a company.
+  if (!req.user?.companyId) {
+    return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+  }
+
   return next();
 };
 

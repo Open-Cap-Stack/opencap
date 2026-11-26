@@ -83,6 +83,31 @@ describe('KYC Routes - investor ownership scoping (#793)', () => {
       expect(res.status).toBe(200);
       expect(kycController.getVerificationStatus).toHaveBeenCalled();
     });
+
+    // Issue #878: a company-side role with no company has no remit to review
+    // anyone, and must not reach a controller that would have no companyId to
+    // filter by. The controller enforces the company match itself; this guard
+    // stops the scopeless case at the door.
+    it.each([null, undefined, ''])(
+      'rejects a founder whose companyId is %p',
+      async (companyId) => {
+        mockCurrentUser = { userId: 'scopeless-1', role: 'founder', companyId };
+
+        const res = await request(app).get('/api/v1/kyc/status/investor-B');
+
+        expect(res.status).toBe(403);
+        expect(kycController.getVerificationStatus).not.toHaveBeenCalled();
+      }
+    );
+
+    it('rejects a scopeless manager reading another investor\'s history', async () => {
+      mockCurrentUser = { userId: 'scopeless-2', role: 'manager', companyId: null };
+
+      const res = await request(app).get('/api/v1/kyc/history/investor-B');
+
+      expect(res.status).toBe(403);
+      expect(kycController.getVerificationHistory).not.toHaveBeenCalled();
+    });
   });
 
   describe('GET /history/:investorId', () => {
