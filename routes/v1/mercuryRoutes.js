@@ -16,7 +16,19 @@ const mercuryImportController = require('../../controllers/mercuryImportControll
 const mercuryController = require('../../controllers/mercuryController');
 const mercuryPaymentController = require('../../controllers/mercuryPaymentController');
 
-const ALLOWED_ROLES = ['super_admin', 'admin', 'founder'];
+// STOPGAP for #853: 'founder' removed.
+//
+// Every route below touches real banking data — balances, ACH recipients with
+// unmasked account and routing numbers, and payment initiation. 'founder' is
+// also the default role assigned to a brand-new self-registered account
+// (#851), which arrives with companyId: null. Combined with
+// mercuryService._getToken returning the global MERCURY_API_KEY for any
+// caller, that let an anonymous signup read a real production bank connection.
+//
+// Narrowing the allow-list blocks the documented exploit path immediately
+// without disabling the integration for legitimate admin-tier users. The root
+// cause in _getToken is fixed separately.
+const ALLOWED_ROLES = ['super_admin', 'admin'];
 
 // All Mercury routes require authentication
 router.use(authenticateToken);
