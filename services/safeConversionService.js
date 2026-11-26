@@ -1,30 +1,38 @@
 /**
  * SAFE Conversion Service
  * Feature: Issue #68 - SAFE Conversion Engine
- * [Issue #175] ZeroDB Migration - Conditional MongoDB Loading
  *
- * This service uses MongoDB transactions when available (mongodb-only or parallel mode).
- * In zerodb-only mode, transactions are not available but operations still work.
+ * ZeroDB-only. ZeroDB has no multi-row transaction primitive, so the round
+ * workflows below are sequential and each write stands on its own; a failure
+ * part-way through a round leaves the conversions created so far in place,
+ * which is why createRoundConversions reports a count rather than claiming
+ * atomicity.
+ *
+ * Issue #931: this file previously carried a `getMongoose()` lazy-require and
+ * a MongoDB-transaction branch, which was the FOURTH independent 500 in the
+ * conversion feature:
+ *
+ *   const migrationMode = process.env.MIGRATION_MODE || 'mongodb-only';
+ *   const isMongoDBRequired = migrationMode !== 'zerodb-only';
+ *   ...
+ *   mongoose = require('mongoose');   // <-- threw
+ *
+ * `mongoose` was removed as a dependency in Phase 6 (Issue #32) — it is not in
+ * package.json and not installed — while `MIGRATION_MODE` is set in no env
+ * file, so it defaulted to `'mongodb-only'`, `isMongoDBRequired` was `true`,
+ * and `getMongoose()` threw `Cannot find module 'mongoose'` on every
+ * `createRoundConversions` call. The default pointed at the one mode that
+ * could not work, so the "conditional loading" guard protected the mode nobody
+ * runs and broke the mode everybody runs.
+ *
+ * Removed outright rather than flipped to default `'zerodb-only'`: a
+ * never-taken branch that requires an absent module is a latent crash, and
+ * keeping it would leave the next reader believing transactions are available
+ * here. They are not.
  */
 const SAFE = require('../models/SAFE');
 const SAFEConversion = require('../models/SAFEConversion');
 const databaseAdapter = require('./databaseAdapter');
-
-// Determine if MongoDB is required based on migration mode
-const migrationMode = process.env.MIGRATION_MODE || 'mongodb-only';
-const isMongoDBRequired = migrationMode !== 'zerodb-only';
-
-// Lazy load mongoose only when needed (for transactions)
-let mongoose = null;
-function getMongoose() {
-  if (!mongoose) {
-    if (!isMongoDBRequired) {
-      return null; // Transactions not available in zerodb-only mode
-    }
-    mongoose = require('mongoose');
-  }
-  return mongoose;
-}
 
 class SAFEConversionService {
   /**
@@ -38,11 +46,26 @@ class SAFEConversionService {
    * Preview conversions for all eligible SAFEs in a funding round
    */
   static async previewRoundConversions(companyId, roundTerms) {
-    // Find all funded SAFEs eligible for conversion
+    // Find all funded SAFEs eligible for conversion.
+    //
+    // Issue #931: this used to chain `.populate('investorId', 'name email')`.
+    // `.populate()` is a Mongoose query-builder method, and `models/SAFE` is a
+    // ZeroDB model whose `find()` resolves to a plain array — so there was no
+    // `.populate` to call and this threw
+    // `SAFE.find(...).populate is not a function` for EVERY caller, including
+    // super_admin. That made `conversion/preview` and, because
+    // `createRoundConversions` calls through here, `conversion/create` return
+    // 500 unconditionally: no SAFE conversion could be previewed or created
+    // through the API at all. MongoDB-era leftover, not introduced by #898.
+    //
+    // The populate is also dead weight, not just broken: `investorName` is
+    // already denormalised onto the SAFE row (`models/SAFE.js:19`, required),
+    // so nothing downstream ever needed the joined investor document. Dropping
+    // it needs no replacement lookup.
     const eligibleSAFEs = await SAFE.find({
       companyId,
       status: 'funded'
-    }).populate('investorId', 'name email');
+    });
 
     const previews = [];
     let totalShares = 0;
@@ -59,9 +82,22 @@ class SAFEConversionService {
       const calculation = this.calculateConversion(safeTerms, roundTerms);
 
       previews.push({
-        safeId: safe._id,
+        // Issue #931: was `safe._id`. ZeroDB rows carry `row_id` and never
+        // `_id` (databaseAdapter flattens a row as `{...row_data, row_id}`), so
+        // this was always `undefined` — and it is written straight into
+        // `SAFEConversion.safeId`, a REQUIRED field that `executeConversion`
+        // later resolves the SAFE by. `safeId` is the business key the rest of
+        // the codebase keys SAFEs on, so it is what belongs here; `row_id` is a
+        // storage detail that should not leak into a conversion record.
+        safeId: safe.safeId,
         safeIdentifier: safe.safeId,
-        investorId: safe.investorId._id,
+        // Issue #931: was `safe.investorId._id`. `investorId` is declared
+        // `'string'` on the model (`models/SAFE.js:18`) — the `._id`
+        // dereference only ever worked against the populated Mongoose document
+        // the line above pretended to produce. On a real row it is `undefined`,
+        // and on a row with no investorId at all it throws TypeError, which
+        // would have been the NEXT 500 after the populate was removed.
+        investorId: safe.investorId ?? null,
         investorName: safe.investorName,
         investmentAmount: safe.investmentAmount,
         safeType: safe.safeType,
@@ -78,9 +114,18 @@ class SAFEConversionService {
       totalInvestment += safe.investmentAmount;
     }
 
-    // Calculate dilution impact
-    const postConversionShares = roundTerms.fullyDilutedShares + totalShares;
-    const dilutionFromSAFEs = (totalShares / postConversionShares) * 100;
+    // Calculate dilution impact.
+    //
+    // Issue #931: guarded against a zero denominator. With no eligible SAFEs
+    // and a `fullyDilutedShares` of 0 (or absent from the body — the route does
+    // not require it), `0 / 0 * 100` is NaN, which serialises to `null` in the
+    // JSON response and renders as a blank dilution figure rather than "0%".
+    // A preview is the number a founder reads before signing a round, so an
+    // empty-but-valid preview must report 0, not nothing.
+    const postConversionShares = (roundTerms.fullyDilutedShares || 0) + totalShares;
+    const dilutionFromSAFEs = postConversionShares > 0
+      ? (totalShares / postConversionShares) * 100
+      : 0;
 
     return {
       eligibleSAFEsCount: eligibleSAFEs.length,
@@ -93,89 +138,83 @@ class SAFEConversionService {
   }
 
   /**
-   * Create conversion records for a funding round
-   * Uses MongoDB transactions when available, falls back to non-transactional in zerodb-only mode
+   * Create conversion records for a funding round.
+   *
+   * Issue #931: not transactional. ZeroDB has no multi-row transaction, and the
+   * `getMongoose()`/`startSession()` scaffolding that claimed otherwise threw
+   * `Cannot find module 'mongoose'` on every call (see the file header), so no
+   * caller ever reached the body. Conversions are created one at a time and a
+   * mid-round failure leaves the earlier ones persisted — hence the returned
+   * `conversionsCreated` count, which the caller should compare against the
+   * preview's `eligibleSAFEsCount`.
    */
   static async createRoundConversions(companyId, fundingRoundId, roundTerms, shareClassId, userId) {
-    const mongooseInstance = getMongoose();
-    const useTransactions = mongooseInstance && isMongoDBRequired;
+    // Get preview data
+    const preview = await this.previewRoundConversions(companyId, roundTerms);
 
-    let session = null;
-    if (useTransactions) {
-      session = await mongooseInstance.startSession();
-      session.startTransaction();
+    const conversions = [];
+
+    for (const previewItem of preview.previews) {
+      // Issue #931: was `new SAFEConversion({...})` followed by
+      // `conversion.save()`. `models/SAFEConversion.js` exports an OBJECT
+      // LITERAL of statics (line 109), not a class or a Mongoose model, so
+      // `new SAFEConversion(...)` throws `SAFEConversion is not a
+      // constructor` and there is no `.save()` to follow it with. This is a
+      // second, independent 500 in `conversion/create` beyond the
+      // `.populate()` one in the preview it calls — which is why the issue's
+      // "no SAFE conversion can be created through the API at all" held even
+      // after the preview was fixed.
+      //
+      // `SAFEConversion.create` generates the `conversionId` and defaults
+      // `status`/`calculatedAt`/`metadata`, so it replaces both the
+      // construction and the save.
+      const conversion = await SAFEConversion.create({
+        safeId: previewItem.safeId,
+        companyId,
+        fundingRoundId,
+        investorId: previewItem.investorId,
+        investorName: previewItem.investorName,
+        safeTerms: {
+          safeType: previewItem.safeType,
+          investmentAmount: previewItem.investmentAmount,
+          valuationCap: previewItem.valuationCap,
+          discountRate: previewItem.discountRate,
+          proRataRights: previewItem.proRataEligible
+        },
+        roundTerms: {
+          roundName: roundTerms.roundName,
+          roundType: roundTerms.roundType,
+          preMoneyValuation: roundTerms.preMoneyValuation,
+          pricePerShare: roundTerms.pricePerShare,
+          fullyDilutedShares: roundTerms.fullyDilutedShares,
+          totalRoundSize: roundTerms.totalRoundSize
+        },
+        calculation: previewItem.calculation,
+        shareClassId,
+        shareClassName: roundTerms.shareClassName,
+        sharesIssued: previewItem.sharesIssued,
+        pricePerShare: previewItem.effectivePrice,
+        proRata: {
+          eligible: previewItem.proRataEligible,
+          allocationAmount: previewItem.proRataEligible
+            ? this.calculateProRataAllocation(previewItem, roundTerms)
+            : null
+        },
+        createdBy: userId
+      });
+
+      // Issue #931: the `session ? save({session}) : save()` branch is gone
+      // along with the Mongoose document — the `SAFEConversion.create` above
+      // IS the write.
+      conversions.push(conversion);
     }
 
-    try {
-      // Get preview data
-      const preview = await this.previewRoundConversions(companyId, roundTerms);
-
-      const conversions = [];
-
-      for (const previewItem of preview.previews) {
-        const conversion = new SAFEConversion({
-          safeId: previewItem.safeId,
-          companyId,
-          fundingRoundId,
-          investorId: previewItem.investorId,
-          investorName: previewItem.investorName,
-          safeTerms: {
-            safeType: previewItem.safeType,
-            investmentAmount: previewItem.investmentAmount,
-            valuationCap: previewItem.valuationCap,
-            discountRate: previewItem.discountRate,
-            proRataRights: previewItem.proRataEligible
-          },
-          roundTerms: {
-            roundName: roundTerms.roundName,
-            roundType: roundTerms.roundType,
-            preMoneyValuation: roundTerms.preMoneyValuation,
-            pricePerShare: roundTerms.pricePerShare,
-            fullyDilutedShares: roundTerms.fullyDilutedShares,
-            totalRoundSize: roundTerms.totalRoundSize
-          },
-          calculation: previewItem.calculation,
-          shareClassId,
-          shareClassName: roundTerms.shareClassName,
-          sharesIssued: previewItem.sharesIssued,
-          pricePerShare: previewItem.effectivePrice,
-          proRata: {
-            eligible: previewItem.proRataEligible,
-            allocationAmount: previewItem.proRataEligible
-              ? this.calculateProRataAllocation(previewItem, roundTerms)
-              : null
-          },
-          createdBy: userId
-        });
-
-        if (session) {
-          await conversion.save({ session });
-        } else {
-          await conversion.save();
-        }
-        conversions.push(conversion);
-      }
-
-      if (session) {
-        await session.commitTransaction();
-      }
-
-      return {
-        conversionsCreated: conversions.length,
-        totalShares: preview.totalSharesFromConversion,
-        totalInvestment: preview.totalInvestment,
-        conversions
-      };
-    } catch (error) {
-      if (session) {
-        await session.abortTransaction();
-      }
-      throw error;
-    } finally {
-      if (session) {
-        session.endSession();
-      }
-    }
+    return {
+      conversionsCreated: conversions.length,
+      totalShares: preview.totalSharesFromConversion,
+      totalInvestment: preview.totalInvestment,
+      conversions
+    };
   }
 
   /**
@@ -200,7 +239,15 @@ class SAFEConversionService {
 
     const results = [];
     for (const conversion of pendingConversions) {
-      await conversion.approve(userId);
+      // Issue #931: was `conversion.approve(userId)` — the same
+      // instance-method-on-a-plain-row mistake as executeConversion below.
+      // `approve` is a static with the id first: `approve(conversionId, userId)`
+      // (models/SAFEConversion.js:134). Called the old way it threw
+      // `conversion.approve is not a function`, so the approve step of the
+      // round workflow was 500 too — a conversion could never advance from
+      // `pending` to `approved`, which is itself a precondition of
+      // `executeConversion`.
+      await SAFEConversion.approve(conversion.conversionId, userId);
       results.push({
         conversionId: conversion.conversionId,
         investorName: conversion.investorName,
@@ -242,24 +289,66 @@ class SAFEConversionService {
       throw new Error('Conversion not found');
     }
 
-    // Execute the conversion
-    await conversion.execute(userId, equityGrantId);
+    // Execute the conversion.
+    //
+    // Issue #931: was `conversion.execute(userId, equityGrantId)`. Two separate
+    // MongoDB-era mistakes in one line, both of which threw:
+    //
+    //  1. `conversion` is a PLAIN ROW. `SAFEConversion.findOne` resolves to the
+    //     flattened ZeroDB object, and `models/SAFEConversion.js` is an object
+    //     literal of statics (line 109) with no document class and no
+    //     prototype methods — so `conversion.execute` is `undefined` and this
+    //     threw `conversion.execute is not a function`.
+    //  2. Even reached correctly, the signature is
+    //     `execute(conversionId, userId, equityGrantId)` — id FIRST. The old
+    //     call passed `userId` where `conversionId` was expected, so it would
+    //     have looked up a conversion by the user's id.
+    //
+    // Same cause as the `.populate()` in previewRoundConversions above: this
+    // file was written against Mongoose documents and never retested after the
+    // ZeroDB migration, which is why the whole conversion feature was 500 end
+    // to end rather than just at preview.
+    const executed = await SAFEConversion.execute(conversionId, userId, equityGrantId);
 
-    // Update the SAFE status
-    const safe = await SAFE.findById(conversion.safeId);
+    // Update the SAFE status.
+    //
+    // Issue #931: was `SAFE.findById(conversion.safeId)`.
+    // `ZeroDBModel.findById` filters on `{ _id: id }` and falls back to
+    // `item._id === id` — and ZeroDB rows have no `_id` under any path, so this
+    // resolved to `null` for every conversion that has ever run. Because the
+    // result is consumed under `if (safe)`, the failure was SILENT: the
+    // conversion flipped to `executed` while the SAFE it converted stayed
+    // `funded` forever, leaving the two records permanently disagreeing about
+    // whether the investor's SAFE had converted.
+    //
+    // `conversion.safeId` holds the SAFE's business key (`safeId`), so look it
+    // up by that field. Note this only started holding a real value with the
+    // `safe._id` -> `safe.safeId` fix in previewRoundConversions above; before
+    // that it was `undefined`, so this lookup had two independent reasons to
+    // miss.
+    const safe = conversion.safeId
+      ? await SAFE.findOne({ safeId: conversion.safeId })
+      : null;
     if (safe) {
-      await safe.recordConversion({
+      // Issue #931: `recordConversion` is likewise a static with the id first —
+      // `recordConversion(safeId, conversionData, userId)` (models/SAFE.js:299).
+      // The old `safe.recordConversion(data, userId)` both called a method the
+      // row does not have and omitted the id argument.
+      await SAFE.recordConversion(conversion.safeId, {
         fundingRoundId: conversion.fundingRoundId,
         shareClassId: conversion.shareClassId,
         shares: conversion.sharesIssued,
         pricePerShare: conversion.pricePerShare,
-        methodUsed: conversion.calculation.methodUsed,
-        effectivePrice: conversion.calculation.effectivePrice,
+        methodUsed: conversion.calculation?.methodUsed,
+        effectivePrice: conversion.calculation?.effectivePrice,
         calculationDetails: conversion.calculation
       }, userId);
     }
 
-    return conversion;
+    // Return the post-execution row rather than the pre-execution snapshot, so
+    // the caller sees status 'executed'/executedAt rather than the 'approved'
+    // state read before the write.
+    return executed || conversion;
   }
 
   /**
