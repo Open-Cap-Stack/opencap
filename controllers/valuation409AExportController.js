@@ -17,6 +17,85 @@ const MaterialEvent = require('../models/MaterialEvent');
 const Valuation409A = require('../models/Valuation409A');
 
 // Export log storage (in production, this would be a database table)
+const {
+  isCompanyScopeSatisfied,
+  isPlatformRole,
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #1156: this controller had NO company-ownership check anywhere — a grep
+ * for every ownership primitive returned zero across all 8 export handlers.
+ * They read ShareClass, EquityGrant, FundraisingRound, MaterialEvent and
+ * Valuation409A for a companyId taken straight from the request, so a caller
+ * could assemble another company's complete cap table and 409A history into a
+ * downloadable artifact — the most sensitive aggregate this product holds.
+ *
+ * A SECOND DEFECT, NOT IN THE REPORT, THAT A NAIVE FIX WOULD HAVE LEFT BEHIND
+ *
+ * Three sites did `ShareClass.find({})` — an UNFILTERED find (:153, :498,
+ * :676). So the export did not merely serve the wrong company when the path
+ * param was forged: it included EVERY company's share classes in EVERY export,
+ * including ones a caller was legitimately entitled to run. Adding a check on
+ * `:companyId` alone would have closed the forged-param case and left this one,
+ * producing a fix that looks complete while still leaking on the happy path.
+ *
+ * ShareClass already has findByCompany() (models/ShareClass.js:158) — the
+ * controller simply never used it.
+ *
+ * Note this controller imports models/ShareClass directly, which declares
+ * createModel('securities'), while the mounted write path uses the adapter's
+ * 'share_classes' (#1026). That split is tracked there and is not changed
+ * here; what matters for THIS fix is that the read is company-constrained
+ * whichever table it lands on.
+ *
+ * @returns {string|null} the company to export, or null once a response is sent
+ */
+const resolveExportCompany = (req, res, requested, fieldName = 'companyId') => {
+  if (!requested) {
+    // The field name is passed in rather than hard-coded: the path-param
+    // handlers answer 'companyId is required' and the body-based ones
+    // 'company_id is required'. Those strings are an existing contract that
+    // tests and clients depend on, so this fix must not silently change them.
+    res.status(400).json({ success: false, error: `${fieldName} is required` });
+    return null;
+  }
+
+  const callerCompanyId = req.user?.companyId;
+
+  // Platform operators may export any company, deliberately.
+  if (isPlatformRole(req.user?.role)) return requested;
+
+  if (!callerCompanyId) {
+    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    return null;
+  }
+
+  if (String(requested) !== String(callerCompanyId)) {
+    // 404 rather than 403 so company ids cannot be probed through this surface.
+    res.status(404).json({ success: false, error: 'Company not found' });
+    return null;
+  }
+
+  return callerCompanyId;
+};
+
+/**
+ * Authorize a stored export artifact. The log records `company_id` (a #970
+ * alias), so isCompanyScopeSatisfied resolves it without a hand-written
+ * comparison.
+ */
+const assertExportAccess = (req, res, exportLog) => {
+  if (!exportLog) {
+    res.status(404).json({ success: false, error: 'Export not found' });
+    return false;
+  }
+  if (!isCompanyScopeSatisfied(exportLog, req.user)) {
+    res.status(404).json({ success: false, error: 'Export not found' });
+    return false;
+  }
+  return true;
+};
+
 const exportLogs = new Map();
 
 /**
@@ -137,7 +216,9 @@ function calculateCompleteness(data) {
  */
 exports.exportCapTable = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #1156: companyId came straight from the path with no comparison.
+    const companyId = resolveExportCompany(req, res, req.params.companyId);
+    if (!companyId) return undefined;
     const { effectiveDate } = req.query;
 
     // Get company
@@ -150,7 +231,9 @@ exports.exportCapTable = async (req, res) => {
     }
 
     // Get share classes
-    const shareClasses = await ShareClass.find({});
+    // Issue #1156: was ShareClass.find({}) — unfiltered, so every export
+    // included every company's share classes. findByCompany already existed.
+    const shareClasses = await ShareClass.findByCompany(companyId);
 
     // Get equity grants
     const equityGrants = await EquityGrant.findByCompany(companyId);
@@ -233,7 +316,9 @@ exports.exportCapTable = async (req, res) => {
  */
 exports.exportFinancials = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #1156: companyId came straight from the path with no comparison.
+    const companyId = resolveExportCompany(req, res, req.params.companyId);
+    if (!companyId) return undefined;
     const { fiscalYear } = req.query;
 
     // Get company
@@ -320,7 +405,9 @@ exports.exportFinancials = async (req, res) => {
  */
 exports.exportTransactions = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #1156: companyId came straight from the path with no comparison.
+    const companyId = resolveExportCompany(req, res, req.params.companyId);
+    if (!companyId) return undefined;
     const { startDate, endDate } = req.query;
 
     // Get company
@@ -438,6 +525,9 @@ exports.exportFullPackage = async (req, res) => {
       password_protect = false
     } = req.body;
 
+    // Issue #1156: company_id came from the body with no comparison.
+    if (!resolveExportCompany(req, res, company_id, 'company_id')) return undefined;
+
     if (!company_id) {
       return res.status(400).json({
         success: false,
@@ -495,7 +585,9 @@ exports.exportFullPackage = async (req, res) => {
     };
 
     // Get share classes
-    const shareClasses = await ShareClass.find({});
+    // Issue #1156: was ShareClass.find({}) — unfiltered, so every export
+    // included every company's share classes. findByCompany already existed.
+    const shareClasses = await ShareClass.findByCompany(company_id);
     exportPackage.capTable = {
       shareClasses: shareClasses.map(sc => ({
         shareClassId: sc.shareClassId,
@@ -628,7 +720,10 @@ exports.getExport = async (req, res) => {
   try {
     const { exportId } = req.params;
 
+    // Issue #1156: the artifact was resolved by id alone, so a stored export
+    // of another company's cap table was retrievable by whoever guessed its id.
     const exportLog = exportLogs.get(exportId);
+    if (!assertExportAccess(req, res, exportLog)) return undefined;
     if (!exportLog) {
       return res.status(404).json({
         success: false,
@@ -656,6 +751,10 @@ exports.validateExportData = async (req, res) => {
   try {
     const { company_id } = req.body;
 
+    // Issue #1156: validateExportData reads the same cap-table sources, so it
+    // discloses the same data in aggregate form.
+    if (!resolveExportCompany(req, res, company_id, 'company_id')) return undefined;
+
     if (!company_id) {
       return res.status(400).json({
         success: false,
@@ -673,7 +772,9 @@ exports.validateExportData = async (req, res) => {
     }
 
     // Build minimal export data for validation
-    const shareClasses = await ShareClass.find({});
+    // Issue #1156: was ShareClass.find({}) — unfiltered, so every export
+    // included every company's share classes. findByCompany already existed.
+    const shareClasses = await ShareClass.findByCompany(company_id);
     const equityGrants = await EquityGrant.findByCompany(company_id);
     const rounds = await FundraisingRound.findByCompany(company_id);
     const materialEvents = await MaterialEvent.findByCompany(company_id);
@@ -804,7 +905,10 @@ exports.downloadExport = async (req, res) => {
   try {
     const { exportId } = req.params;
 
+    // Issue #1156: the artifact was resolved by id alone, so a stored export
+    // of another company's cap table was retrievable by whoever guessed its id.
     const exportLog = exportLogs.get(exportId);
+    if (!assertExportAccess(req, res, exportLog)) return undefined;
     if (!exportLog) {
       return res.status(404).json({
         success: false,

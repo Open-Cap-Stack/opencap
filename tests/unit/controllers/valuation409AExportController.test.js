@@ -204,12 +204,24 @@ describe('Valuation409A Export Controller', () => {
     }
   ];
 
+    // Issue #1156: the controller now calls ShareClass.findByCompany(companyId)
+    // instead of the unfiltered ShareClass.find({}), which was returning every
+    // company's share classes in every export. These mocks follow.
   beforeEach(() => {
     mockReq = {
       body: {},
       params: {},
       query: {},
-      user: { _id: 'user_123' }
+      // Issue #1156: this caller had NO companyId, so every test exercised an
+      // effectively scopeless request. That passed only because the controller
+      // had no company check at all — exports now resolve the target company
+      // against the caller. The fixtures all export 'company_123', so the
+      // caller belongs to it. authMiddleware resolves companyId from the DB
+      // user record, so a real caller reaching these routes always has one.
+      //
+      // Cross-company, scopeless and platform cases live in
+      // tests/security/valuation409AExportOwnership.test.js.
+      user: { _id: 'user_123', userId: 'user_123', role: 'founder', companyId: 'company_123' }
     };
     mockRes = {
       status: jest.fn().mockReturnThis(),
@@ -223,7 +235,7 @@ describe('Valuation409A Export Controller', () => {
       mockReq.params = { companyId: 'company_123' };
 
       Company.findByCompanyId.mockResolvedValue(mockCompany);
-      ShareClass.find.mockResolvedValue(mockShareClasses);
+      ShareClass.findByCompany.mockResolvedValue(mockShareClasses);
       EquityGrant.findByCompany.mockResolvedValue(mockEquityGrants);
 
       await valuation409AExportController.exportCapTable(mockReq, mockRes);
@@ -270,7 +282,7 @@ describe('Valuation409A Export Controller', () => {
       mockReq.params = { companyId: 'company_123' };
 
       Company.findByCompanyId.mockResolvedValue(mockCompany);
-      ShareClass.find.mockResolvedValue(mockShareClasses);
+      ShareClass.findByCompany.mockResolvedValue(mockShareClasses);
       EquityGrant.findByCompany.mockResolvedValue(mockEquityGrants);
 
       await valuation409AExportController.exportCapTable(mockReq, mockRes);
@@ -397,7 +409,7 @@ describe('Valuation409A Export Controller', () => {
       };
 
       Company.findByCompanyId.mockResolvedValue(mockCompany);
-      ShareClass.find.mockResolvedValue(mockShareClasses);
+      ShareClass.findByCompany.mockResolvedValue(mockShareClasses);
       EquityGrant.findByCompany.mockResolvedValue(mockEquityGrants);
       FundraisingRound.findByCompany.mockResolvedValue(mockFundraisingRounds);
       MaterialEvent.findByCompany.mockResolvedValue(mockMaterialEvents);
@@ -475,7 +487,7 @@ describe('Valuation409A Export Controller', () => {
       mockReq.body = { company_id: 'company_123' };
 
       Company.findByCompanyId.mockResolvedValue(incompleteCompany);
-      ShareClass.find.mockResolvedValue([]);
+      ShareClass.findByCompany.mockResolvedValue([]);
       EquityGrant.findByCompany.mockResolvedValue([]);
       FundraisingRound.findByCompany.mockResolvedValue([]);
       MaterialEvent.findByCompany.mockResolvedValue([]);
@@ -494,7 +506,7 @@ describe('Valuation409A Export Controller', () => {
       mockReq.body = { company_id: 'company_123' };
 
       Company.findByCompanyId.mockResolvedValue(mockCompany);
-      ShareClass.find.mockResolvedValue(mockShareClasses);
+      ShareClass.findByCompany.mockResolvedValue(mockShareClasses);
       EquityGrant.findByCompany.mockResolvedValue(mockEquityGrants);
       FundraisingRound.findByCompany.mockResolvedValue(mockFundraisingRounds);
       MaterialEvent.findByCompany.mockResolvedValue(mockMaterialEvents);
@@ -543,7 +555,7 @@ describe('Valuation409A Export Controller', () => {
       mockReq.body = { company_id: 'company_123' };
 
       Company.findByCompanyId.mockResolvedValue(mockCompany);
-      ShareClass.find.mockResolvedValue(mockShareClasses);
+      ShareClass.findByCompany.mockResolvedValue(mockShareClasses);
       EquityGrant.findByCompany.mockResolvedValue([]);
       FundraisingRound.findByCompany.mockResolvedValue([]);
       MaterialEvent.findByCompany.mockResolvedValue(unresolvedEvents);
