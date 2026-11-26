@@ -32,7 +32,12 @@ const CONFIG = {
   DEFAULT_LIMIT: 10,
   MAX_LIMIT: 50,
   DEFAULT_OFFSET: 0,
-  SEARCH_TIMEOUT_MS: 5000, // 5 second timeout
+  SEARCH_TIMEOUT_MS: 5000, // 5 second overall budget
+  // Issue #1106: per-category budget. The overall budget alone was the bug —
+  // see the note on `settleWithinBudget` below. Deliberately under the overall
+  // figure so one slow collection cannot consume the whole request, while
+  // still leaving room for a slow-but-finishing collection to return.
+  CATEGORY_TIMEOUT_MS: 4000,
   VALID_ENTITY_TYPES: [
     'stakeholders',
     'documents',
@@ -102,6 +107,67 @@ const calculateCombinedRelevance = (entity, fields, query) => {
 
   // Return the highest score among all fields
   return Math.max(...scores, 0);
+};
+
+/**
+ * Issue #1106: give one category its own time budget, so a slow collection
+ * cannot starve the fast ones.
+ *
+ * THE BUG THIS REPLACES
+ *
+ * globalSearch raced `Promise.all(searchPromises)` against a single 5s timer.
+ * `Promise.all` is all-or-nothing: when the timer won, the race rejected and
+ * the handler moved straight to building the response. Categories that had
+ * ALREADY resolved had assigned into `results`, but every category still
+ * in flight never did — so one slow collection silently blanked the others.
+ *
+ * That is exactly the reported symptom: `GET /search?q=Toby` returned
+ * `stakeholders: []` with `timedOut: true` while a real "Toby Morning"
+ * existed, yet `q=Karsten` returned that stakeholder in 2.1s. Nothing is
+ * slow about the stakeholders collection; it was collateral.
+ *
+ * Why "Toby" and not "Karsten": every category here fetches the WHOLE
+ * collection and filters in JS (`Stakeholder.find(filter)` then
+ * `.map().filter().sort()`), so cost scales with how many rows a term
+ * matches, not with how many are returned. A common term matches far more
+ * rows in the 13k-row investor-database, and that one category then spent the
+ * shared budget on everyone's behalf.
+ *
+ * Making the underlying searches cheap means real indexed text search across
+ * seven collections — a much larger change than this issue scopes, and one
+ * that would still leave the starvation bug in place for whatever remained
+ * slow. This fixes the starvation directly: each category settles on its own,
+ * returning [] only for the category that actually ran out of time.
+ *
+ * Resolves rather than rejects on timeout, so callers need no catch and a
+ * slow category simply contributes no rows.
+ *
+ * @param {string} name - Category name, for the timeout log line.
+ * @param {Promise<Array>} promise - The category search already in flight.
+ * @param {number} budgetMs - Milliseconds this category may take.
+ * @returns {Promise<{rows: Array, timedOut: boolean}>}
+ */
+const settleWithinBudget = (name, promise, budgetMs) => {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      console.warn(`[search] category '${name}' exceeded ${budgetMs}ms budget`);
+      resolve({ rows: [], timedOut: true });
+    }, budgetMs);
+  });
+
+  return Promise.race([
+    promise
+      // A category that THROWS must also not take the request down. Before
+      // this, a rejection inside Promise.all rejected the race the same way a
+      // timeout did, producing the identical silent-blanking behaviour.
+      .then((rows) => ({ rows: Array.isArray(rows) ? rows : [], timedOut: false }))
+      .catch((error) => {
+        console.error(`[search] category '${name}' failed:`, error.message);
+        return { rows: [], timedOut: false, failed: true };
+      }),
+    timeout
+  ]).finally(() => clearTimeout(timer));
 };
 
 /**
@@ -479,76 +545,52 @@ const globalSearch = async (req, res) => {
           limit: resultLimit,
           offset: resultOffset,
           searchTimeMs: Date.now() - startTime,
-          timedOut: false
+          timedOut: false,
+          // #1106: keep the metadata shape identical on every path, so a
+          // caller reading `timedOutCategories` never finds it undefined.
+          timedOutCategories: []
         }
       });
     }
 
-    // Perform searches for each entity type with timeout protection
-    const searchPromises = [];
+    // Perform searches for each entity type.
+    //
+    // Issue #1106: each category now gets its OWN budget via
+    // settleWithinBudget, instead of all seven racing one shared 5s timer
+    // through Promise.all. See that helper for why the shared timer silently
+    // blanked the fast categories.
     const results = {};
+    const timedOutCategories = [];
 
-    if (entityTypes.includes('stakeholders')) {
-      searchPromises.push(
-        searchStakeholders(sanitizedQuery, resultLimit, companyId)
-          .then(r => { results.stakeholders = r; })
-      );
-    }
+    const page = Math.floor(resultOffset / resultLimit) + 1;
 
-    if (entityTypes.includes('documents')) {
-      const page = Math.floor(resultOffset / resultLimit) + 1;
-      searchPromises.push(
-        searchDocuments(sanitizedQuery, page, resultLimit, companyId)
-          .then(r => { results.documents = r; })
-      );
-    }
+    // One table: the category name, and how to start its search. Replaces
+    // seven near-identical if/push blocks, so the budget cannot be applied to
+    // six of them and forgotten on the seventh — the drift #984 documents.
+    const CATEGORY_SEARCHES = {
+      stakeholders: () => searchStakeholders(sanitizedQuery, resultLimit, companyId),
+      documents: () => searchDocuments(sanitizedQuery, page, resultLimit, companyId),
+      tasks: () => searchTasks(sanitizedQuery, resultLimit, companyId),
+      companies: () => searchCompanies(sanitizedQuery, resultLimit, companyId),
+      share_classes: () => searchShareClasses(sanitizedQuery, resultLimit, companyId),
+      valuations: () => searchValuations(sanitizedQuery, resultLimit, companyId),
+      messages: () => searchMessages(sanitizedQuery, resultLimit, companyId)
+    };
 
-    if (entityTypes.includes('tasks')) {
-      searchPromises.push(
-        searchTasks(sanitizedQuery, resultLimit, companyId)
-          .then(r => { results.tasks = r; })
-      );
-    }
+    const requested = entityTypes.filter((t) => CATEGORY_SEARCHES[t]);
 
-    if (entityTypes.includes('companies')) {
-      searchPromises.push(
-        searchCompanies(sanitizedQuery, resultLimit, companyId)
-          .then(r => { results.companies = r; })
-      );
-    }
-
-    if (entityTypes.includes('share_classes')) {
-      searchPromises.push(
-        searchShareClasses(sanitizedQuery, resultLimit, companyId)
-          .then(r => { results.share_classes = r; })
-      );
-    }
-
-    if (entityTypes.includes('valuations')) {
-      searchPromises.push(
-        searchValuations(sanitizedQuery, resultLimit, companyId)
-          .then(r => { results.valuations = r; })
-      );
-    }
-
-    if (entityTypes.includes('messages')) {
-      searchPromises.push(
-        searchMessages(sanitizedQuery, resultLimit, companyId)
-          .then(r => { results.messages = r; })
-      );
-    }
-
-    // Wait for all searches to complete with timeout
-    await Promise.race([
-      Promise.all(searchPromises),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Search timeout')), CONFIG.SEARCH_TIMEOUT_MS)
+    // Still started concurrently — the fix is to the WAITING, not the issuing.
+    const settled = await Promise.all(
+      requested.map((name) =>
+        settleWithinBudget(name, CATEGORY_SEARCHES[name](), CONFIG.CATEGORY_TIMEOUT_MS)
+          .then((outcome) => ({ name, ...outcome }))
       )
-    ]).catch(error => {
-      if (error.message === 'Search timeout') {
-        console.warn('Search timed out after 5 seconds');
-      }
-    });
+    );
+
+    for (const { name, rows, timedOut } of settled) {
+      results[name] = rows;
+      if (timedOut) timedOutCategories.push(name);
+    }
 
     // Calculate total results
     const totalResults = Object.values(results).reduce(
@@ -572,7 +614,16 @@ const globalSearch = async (req, res) => {
         limit: resultLimit,
         offset: resultOffset,
         searchTimeMs,
-        timedOut: searchTimeMs >= CONFIG.SEARCH_TIMEOUT_MS
+        // Issue #1106: derived from what ACTUALLY timed out, not from elapsed
+        // wall time. The old `searchTimeMs >= SEARCH_TIMEOUT_MS` was both
+        // over- and under-inclusive: a request finishing in 5001ms with every
+        // category complete was flagged as timed out, while a request where a
+        // category was starved but the whole thing came back in 4.9s was not.
+        timedOut: timedOutCategories.length > 0,
+        // Which ones, so a caller can say "documents may be incomplete"
+        // rather than distrusting the whole result set. The frontend banner
+        // this issue mentions can now name the affected category.
+        timedOutCategories
       }
     });
 
