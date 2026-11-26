@@ -56,7 +56,20 @@ const KNOWN_MISMATCHES = new Set([
   'DigitalSignature', 'DilutionCalculation', 'DilutionScenario', 'DocumentAccessModel',
   'DocumentAuditTrail', 'DocumentEmbeddingModel', 'DocumentTemplate', 'EquityPlanModel',
   'FinancialForecast', 'FinancialMetrics', 'FundraisingModel', 'FundraisingRoundModel',
-  'IncomeStatement', 'Investor', 'InvestorCommunication', 'Invoice', 'KYCAuditLog',
+  // 'Investor' REMOVED from this ledger by #1302. The ratchet worked exactly as
+  // designed: it failed the moment the mapping was corrected and demanded this
+  // line be deleted, rather than quietly re-authorising the old behaviour.
+  // The adapter now resolves it to 'stakeholders', which is what
+  // models/Investor.js:106 (`createModel('stakeholders', investorSchema)`)
+  // actually writes to.
+  //
+  // Worth recording why this entry mattered more than its one line suggested:
+  // the mismatch meant all four `databaseAdapter.find('Investor', ...)` call
+  // sites read a table nothing writes and returned NOTHING. So it was also the
+  // direct cause of #1080 ("totalRaised: 0 despite real SAFE investments"), and
+  // it was MASKING #1302's cross-tenant segmentation leak — correcting this
+  // mapping alone would have made that leak live.
+  'IncomeStatement', 'InvestorCommunication', 'Invoice', 'KYCAuditLog',
   'KYCVerification', 'MaterialEvent', 'MessageTrigger', 'Migration', 'ModelScenario',
   'Payment', 'PaymentMethod', 'PendingExtraction', 'ReconstructionJob', 'ReportFilter',
   'RiskFactors', 'Rule701Disclosure', 'SAFE', 'SAFEConversion', 'SPVDocument',

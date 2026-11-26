@@ -603,6 +603,29 @@ class DatabaseAdapter {
       'Document': 'documents',
       'Company': 'companies',
       'Stakeholder': 'stakeholders',
+      // Issue #1302 (#1023's class, and `Investor` was NOT in #1023's list):
+      // models/Investor.js:106 is `createModel('stakeholders', investorSchema)`
+      // — investors are stakeholder rows behind a `_type: 'investor'`
+      // discriminator, which is why every accessor on that model carries it
+      // (findByCompany, findAccredited, findBoardMembers, ...).
+      //
+      // Without this entry `_modelToTableName('Investor')` fell through to the
+      // pluraliser, which does not pluralise, and returned the SINGULAR
+      // `investor` — a table nothing writes. So all four
+      // `databaseAdapter.find('Investor', ...)` call sites read an empty table
+      // and returned nothing:
+      //
+      //   services/investorCommunicationService.js:70  (segmentation + sends)
+      //   services/fundraisingAnalyticsService.js:199  (already passes
+      //        companyId AND _type:'investor' — the stakeholders shape — and is
+      //        the direct cause of #1080 "totalRaised: 0 despite real SAFEs")
+      //   controllers/investorController.js:218, :354
+      //
+      // Correcting the mapping is what makes those paths return rows at all,
+      // and is therefore also what would have made #1302's cross-tenant leak
+      // LIVE — which is why the company filter in investorCommunicationService
+      // is fixed in the same change rather than after it.
+      'Investor': 'stakeholders',
       'Transaction': 'transactions',
       'Security': 'securities',
       'Valuation': 'valuations',

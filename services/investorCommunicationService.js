@@ -11,7 +11,50 @@
  */
 const databaseAdapter = require('./databaseAdapter');
 
+// Issue #1302: the shared tenancy reader rather than a local `row.companyId`.
+// Production rows carry tenancy under six spellings (COMPANY_ID_ALIASES), and
+// #970 found 48 rows across 16 tables with no literal `companyId` — a
+// hand-rolled comparison here is how the next spelling gets missed.
+const { resourceCompanyId } = require('../middleware/companyScope');
+
 class InvestorCommunicationService {
+  /**
+   * Issue #1302: the id an investor row is addressed by.
+   *
+   * ZeroDB rows carry `row_id`, not `_id` (#1178), but the Investor model also
+   * has its own business id (`investorId`), and callers may hold either. All
+   * three are accepted so an id criterion does not silently match nothing.
+   */
+  investorKey(investor) {
+    return investor?.investorId
+      ?? investor?.row_id
+      ?? investor?._id
+      ?? investor?.id
+      ?? null;
+  }
+
+  /**
+   * Issue #1302: keep only rows that exactly belong to `companyId` and are
+   * actually investors.
+   *
+   * Exact string comparison, because ZeroDB substring-matches JSON fields on
+   * reads (#979) — 'ainative-studio' matches 'ainative-studio-team', and both
+   * are live tenants. Indeterminable tenancy is denied rather than allowed
+   * (#970).
+   */
+  restrictToCompany(rows, companyId) {
+    const want = String(companyId);
+    return (Array.isArray(rows) ? rows : []).filter((row) => {
+      const owner = resourceCompanyId(row);
+      if (!owner || String(owner) !== want) return false;
+      // The stakeholders table is shared with founders and employees. An absent
+      // `_type` is tolerated for rows written before the discriminator existed;
+      // a present-but-different one is not an investor.
+      const type = row?._type;
+      return type === undefined || type === null || String(type).toLowerCase() === 'investor';
+    });
+  }
+
   /**
    * Segment investors based on criteria
    * @param {Object} criteria - Segmentation criteria
@@ -20,10 +63,46 @@ class InvestorCommunicationService {
   async segmentInvestors(criteria) {
     const query = {};
 
-    // Filter by company (via fundraising round)
-    if (criteria.companyId) {
-      query.relatedFundraisingRound = { $exists: true };
+    // Issue #1302: this was
+    //
+    //     // Filter by company (via fundraising round)
+    //     if (criteria.companyId) {
+    //       query.relatedFundraisingRound = { $exists: true };
+    //     }
+    //
+    // The comment claimed a company filter; the code tested only that a field
+    // EXISTS. `criteria.companyId` was read, found truthy, and discarded — its
+    // sole effect was to switch on a predicate satisfied by every investor
+    // attached to any fundraising round at any company. The #1002 shape: a
+    // comment asserting a scope the adjacent code does not implement, which is
+    // worse than no comment because it tells the next reader the question has
+    // already been settled. #1004 fixed the controller half and correctly
+    // passes the caller's own companyId in here, so that fix read as complete
+    // while the leak survived it.
+    //
+    // The issue's sub-question 1 — direct company field, or only reachable via
+    // relatedFundraisingRound? — is answered from the model, not assumed:
+    // models/Investor.js:39 declares `companyId` REQUIRED, and :233
+    // findByCompany already filters on it directly. The round indirection the
+    // old comment imagined was never needed.
+    //
+    // NO SCOPE MEANS NO ROWS, NEVER ALL ROWS — the rule
+    // investorController:214 already applies. Throwing rather than returning []
+    // because every caller reaches this with a companyId resolved from a JWT,
+    // so arriving without one is a programming error at the call site, and a
+    // silent empty segment would read as "this company has no investors".
+    if (!criteria.companyId) {
+      throw new Error(
+        'segmentInvestors requires a companyId: refusing to segment across every company'
+      );
     }
+    query.companyId = criteria.companyId;
+
+    // Issue #1302: investors live in the `stakeholders` table behind this
+    // discriminator (models/Investor.js:106), alongside founders and employees.
+    // Without it an "investor segment" would include every employee, and a
+    // quarterly investor update would be delivered to staff.
+    query._type = 'investor';
 
     // Filter by investor types
     if (criteria.investorTypes && criteria.investorTypes.length > 0) {
@@ -67,9 +146,53 @@ class InvestorCommunicationService {
     }
 
     // Get investors matching the criteria
-    let investors = await databaseAdapter.find('Investor', query, {});
+    const rows = await databaseAdapter.find('Investor', query, {});
 
-    // Filter by preferences if requested
+    // Issue #1302: the company term in the filter above is NOT the boundary.
+    // ZeroDB substring-matches JSON string fields on reads (#979/#1071), so a
+    // filter for 'ainative-studio' also returns 'ainative-studio-team' rows —
+    // both are real sibling tenants here. An exact in-memory comparison is what
+    // actually enforces tenancy, and it also re-applies the `_type`
+    // discriminator for the same reason.
+    //
+    // A row carrying no resolvable company is DROPPED, not treated as
+    // ownerless (#970): on a send path an unattributable recipient is one this
+    // company cannot show it is entitled to contact.
+    let investors = this.restrictToCompany(rows, criteria.companyId);
+
+    // Issue #1302: the client-supplied id criteria are applied here too. They
+    // are selections WITHIN the segment, never scopes — naming another
+    // company's investor id must not pull that row in, so they are intersected
+    // with the company-restricted set rather than trusted as a filter.
+    if (criteria.investorIds && criteria.investorIds.length > 0) {
+      const wanted = new Set(criteria.investorIds.map(String));
+      investors = investors.filter((inv) => wanted.has(String(this.investorKey(inv))));
+    }
+    if (criteria.excludeInvestorIds && criteria.excludeInvestorIds.length > 0) {
+      const excluded = new Set(criteria.excludeInvestorIds.map(String));
+      investors = investors.filter((inv) => !excluded.has(String(this.investorKey(inv))));
+    }
+
+    // Issue #1302: `investorTypes` is likewise re-applied in memory. The
+    // `{ $in: [...] }` predicate built above is a Mongo operator, and
+    // zerodbService.queryTable supports NO query operators (#972 implemented
+    // UPDATE operators only), so it cannot be relied on to have narrowed
+    // anything — the same defect #1185 found on the export filters. Scoping is
+    // the subject of this issue, so only the type criterion is corrected here;
+    // the amount and date-range predicates have the same weakness and are
+    // flagged on the issue rather than silently half-fixed.
+    if (criteria.investorTypes && criteria.investorTypes.length > 0) {
+      const types = new Set(criteria.investorTypes.map((t) => String(t).toLowerCase()));
+      investors = investors.filter((inv) => types.has(String(inv?.investorType ?? '').toLowerCase()));
+    }
+
+    // Filter by preferences if requested.
+    //
+    // Issue #1302: this runs AFTER the company restriction, deliberately.
+    // filterByPreferences looks preferences up under the SENDER's companyId, so
+    // a foreign investor has no preference row there and would fall through
+    // every opt-out check as though they had consented. Scoping first means
+    // consent is only ever evaluated for recipients this company may contact.
     if (criteria.respectPreferences && criteria.communicationType) {
       investors = await this.filterByPreferences(investors, criteria.companyId, criteria.communicationType);
     }

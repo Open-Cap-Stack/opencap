@@ -24,20 +24,37 @@ describe('InvestorCommunication Service', () => {
   });
 
   describe('segmentInvestors', () => {
+    // Issue #1302: four fixtures in this block carried NO `companyId` on any
+    // mock row, so they implicitly asserted that tenancy-less rows are returned
+    // to a company-scoped segment — exactly the leak #1302 reports, encoded as
+    // an expectation. They passed against a function whose only "company
+    // filter" was `relatedFundraisingRound: { $exists: true }`.
+    //
+    // Corrected rather than deleted: each one's INTENT (type filter, amount
+    // range, id selection, no-criteria default) is still worth asserting. The
+    // rows now carry the company being segmented, which is what a real
+    // stakeholders-table row looks like — models/Investor.js:39 declares
+    // `companyId` required.
+    const COMPANY = '507f1f77bcf86cd799439011';
+
     it('should segment investors by type', async () => {
       const criteria = {
-        companyId: '507f1f77bcf86cd799439011',
+        companyId: COMPANY,
         investorTypes: ['Angel', 'Venture Capital']
       };
       const mockInvestors = [
-        { _id: 'inv1', investorType: 'Angel', investmentAmount: 100000 },
-        { _id: 'inv2', investorType: 'Venture Capital', investmentAmount: 500000 }
+        { _id: 'inv1', companyId: COMPANY, _type: 'investor', investorType: 'Angel', investmentAmount: 100000 },
+        { _id: 'inv2', companyId: COMPANY, _type: 'investor', investorType: 'Venture Capital', investmentAmount: 500000 }
       ];
       databaseAdapter.find.mockResolvedValue(mockInvestors);
 
       const result = await investorCommunicationService.segmentInvestors(criteria);
 
+      // The company term and the stakeholders discriminator are part of the
+      // contract now, so assert them alongside the type predicate.
       expect(databaseAdapter.find).toHaveBeenCalledWith('Investor', expect.objectContaining({
+        companyId: COMPANY,
+        _type: 'investor',
         investorType: { $in: ['Angel', 'Venture Capital'] }
       }), expect.any(Object));
       expect(result).toHaveLength(2);
@@ -45,18 +62,19 @@ describe('InvestorCommunication Service', () => {
 
     it('should segment investors by investment amount range', async () => {
       const criteria = {
-        companyId: '507f1f77bcf86cd799439011',
+        companyId: COMPANY,
         minInvestmentAmount: 50000,
         maxInvestmentAmount: 200000
       };
       const mockInvestors = [
-        { _id: 'inv1', investorType: 'Angel', investmentAmount: 100000 }
+        { _id: 'inv1', companyId: COMPANY, _type: 'investor', investorType: 'Angel', investmentAmount: 100000 }
       ];
       databaseAdapter.find.mockResolvedValue(mockInvestors);
 
       const result = await investorCommunicationService.segmentInvestors(criteria);
 
       expect(databaseAdapter.find).toHaveBeenCalledWith('Investor', expect.objectContaining({
+        companyId: COMPANY,
         investmentAmount: { $gte: 50000, $lte: 200000 }
       }), expect.any(Object));
       expect(result).toHaveLength(1);
@@ -64,7 +82,7 @@ describe('InvestorCommunication Service', () => {
 
     it('should segment investors by investment date range', async () => {
       const criteria = {
-        companyId: '507f1f77bcf86cd799439011',
+        companyId: COMPANY,
         investmentDateFrom: '2024-01-01',
         investmentDateTo: '2024-12-31'
       };
@@ -82,18 +100,19 @@ describe('InvestorCommunication Service', () => {
 
     it('should segment by specific investor IDs', async () => {
       const criteria = {
-        companyId: '507f1f77bcf86cd799439011',
+        companyId: COMPANY,
         investorIds: ['inv1', 'inv2', 'inv3']
       };
       const mockInvestors = [
-        { _id: 'inv1', investorType: 'Angel' },
-        { _id: 'inv2', investorType: 'Venture Capital' }
+        { _id: 'inv1', companyId: COMPANY, _type: 'investor', investorType: 'Angel' },
+        { _id: 'inv2', companyId: COMPANY, _type: 'investor', investorType: 'Venture Capital' }
       ];
       databaseAdapter.find.mockResolvedValue(mockInvestors);
 
       const result = await investorCommunicationService.segmentInvestors(criteria);
 
       expect(databaseAdapter.find).toHaveBeenCalledWith('Investor', expect.objectContaining({
+        companyId: COMPANY,
         _id: { $in: ['inv1', 'inv2', 'inv3'] }
       }), expect.any(Object));
       expect(result).toHaveLength(2);
@@ -101,12 +120,12 @@ describe('InvestorCommunication Service', () => {
 
     it('should return all investors when no criteria specified', async () => {
       const criteria = {
-        companyId: '507f1f77bcf86cd799439011'
+        companyId: COMPANY
       };
       const mockInvestors = [
-        { _id: 'inv1' },
-        { _id: 'inv2' },
-        { _id: 'inv3' }
+        { _id: 'inv1', companyId: COMPANY, _type: 'investor' },
+        { _id: 'inv2', companyId: COMPANY, _type: 'investor' },
+        { _id: 'inv3', companyId: COMPANY, _type: 'investor' }
       ];
       databaseAdapter.find.mockResolvedValue(mockInvestors);
 
@@ -117,12 +136,12 @@ describe('InvestorCommunication Service', () => {
 
     it('should respect investor communication preferences', async () => {
       const criteria = {
-        companyId: '507f1f77bcf86cd799439011',
+        companyId: COMPANY,
         respectPreferences: true,
         communicationType: 'quarterly_update'
       };
       const mockInvestors = [
-        { _id: 'inv1', investorType: 'Angel' }
+        { _id: 'inv1', companyId: COMPANY, _type: 'investor', investorType: 'Angel' }
       ];
       databaseAdapter.find.mockResolvedValue(mockInvestors);
 
@@ -130,6 +149,15 @@ describe('InvestorCommunication Service', () => {
 
       // Should filter out investors who have opted out of quarterly updates
       expect(databaseAdapter.find).toHaveBeenCalled();
+      // Issue #1302: `expect(find).toHaveBeenCalled()` alone passes whatever
+      // the scoping does, so it could not have caught this issue's leak. The
+      // preference path is the MIS-DELIVERY half — filterByPreferences looks
+      // preferences up under the SENDER's companyId, so a foreign investor has
+      // no row there and falls through every opt-out check as though they had
+      // consented. Assert the company term actually reached the query.
+      const [, query] = databaseAdapter.find.mock.calls[0];
+      expect(query.companyId).toBe(COMPANY);
+      expect(JSON.stringify(query)).not.toMatch(/relatedFundraisingRound.*\$exists/);
     });
   });
 
