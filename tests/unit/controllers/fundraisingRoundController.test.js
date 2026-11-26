@@ -20,6 +20,10 @@ describe('FundraisingRoundController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
+    // Requests reaching this controller are always authenticated and
+    // company-scoped. Without a companyId the list handler now correctly
+    // returns nothing rather than querying every company (#834).
+    req.user = { userId: 'test-user', role: 'admin', companyId: 'test-company' };
     res = httpMocks.createResponse();
   });
 
@@ -87,7 +91,7 @@ describe('FundraisingRoundController', () => {
       await fundraisingRoundController.getFundraisingRounds(req, res);
 
       expect(res.statusCode).toBe(200);
-      expect(databaseAdapter.find).toHaveBeenCalledWith('FundraisingRound', {}, expect.any(Object));
+      expect(databaseAdapter.find).toHaveBeenCalledWith('FundraisingRound', { companyId: 'test-company' }, expect.any(Object));
     });
 
     it('should return empty array when no rounds exist', async () => {

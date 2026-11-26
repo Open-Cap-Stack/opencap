@@ -118,7 +118,17 @@ exports.getCompanySAFEs = async (req, res) => {
       });
     }
 
-    const query = companyId ? { companyId } : {};
+    // A falsy companyId must mean "return nothing" — an empty filter here
+    // produced an unconstrained read across every company (see #834).
+    if (!companyId) {
+      return res.json({
+        success: true,
+        data: [],
+        pagination: { page: parseInt(page), limit: parseInt(limit), total: 0, pages: 0 }
+      });
+    }
+
+    const query = { companyId };
     if (status) query.status = status;
 
     const pageNum = parseInt(page);

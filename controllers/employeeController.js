@@ -72,8 +72,11 @@ exports.getEmployees = async (req, res) => {
     const skip = (page - 1) * limit;
 
     const query = {};
+    // A falsy companyId must mean "return nothing" — leaving it off the query
+    // produced an unconstrained read across every company (see #834).
     const companyId = req.query.companyId || req.user?.companyId;
-    if (companyId) query.companyId = companyId;
+    if (!companyId) return res.status(200).json([]);
+    query.companyId = companyId;
 
     const employees = await databaseAdapter.find('Employee', query, { skip, limit });
 

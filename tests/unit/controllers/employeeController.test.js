@@ -28,6 +28,11 @@ describe('EmployeeController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
+    // Requests reaching this controller are always authenticated and
+    // company-scoped. Without a companyId the list handler now correctly
+    // returns nothing rather than querying every company (#834), so these
+    // tests must model a real caller.
+    req.user = { userId: 'test-user', role: 'admin', companyId: 'test-company' };
     res = httpMocks.createResponse();
   });
 
@@ -170,7 +175,7 @@ describe('EmployeeController', () => {
       expect(res.statusCode).toBe(200);
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'Employee',
-        {},
+        { companyId: 'test-company' },
         expect.objectContaining({ skip: 0, limit: 10 })
       );
     });
@@ -183,7 +188,7 @@ describe('EmployeeController', () => {
 
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'Employee',
-        {},
+        { companyId: 'test-company' },
         expect.objectContaining({ skip: 0, limit: 10 })
       );
     });
@@ -196,7 +201,7 @@ describe('EmployeeController', () => {
 
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'Employee',
-        {},
+        { companyId: 'test-company' },
         expect.objectContaining({ skip: 10, limit: 10 })
       );
     });

@@ -437,6 +437,7 @@ const globalSearch = async (req, res) => {
       });
     }
 
+
     // Parse and validate entity types
     let entityTypes = CONFIG.VALID_ENTITY_TYPES;
     if (types) {
@@ -459,6 +460,28 @@ const globalSearch = async (req, res) => {
       CONFIG.MAX_LIMIT
     );
     const resultOffset = parseInt(offset, 10) || CONFIG.DEFAULT_OFFSET;
+
+    // A caller with no company scope must match nothing. Each per-entity search
+    // below builds its filter as `if (companyId) filter.companyId = companyId`,
+    // so a falsy companyId there produced an UNCONSTRAINED search across every
+    // company — confirmed live returning another tenant's stakeholders and
+    // their email addresses to a newly self-registered account (see #834).
+    // Placed after request validation so malformed requests still get their
+    // 400, and the response mirrors the normal empty-result shape.
+    if (!companyId) {
+      return res.status(200).json({
+        success: true,
+        query: sanitizedQuery,
+        results: entityTypes.reduce((acc, t) => ({ ...acc, [t]: [] }), {}),
+        totalResults: 0,
+        metadata: {
+          limit: resultLimit,
+          offset: resultOffset,
+          searchTimeMs: Date.now() - startTime,
+          timedOut: false
+        }
+      });
+    }
 
     // Perform searches for each entity type with timeout protection
     const searchPromises = [];
@@ -590,7 +613,13 @@ const getSearchSuggestions = async (req, res) => {
     const companyId = req.query.companyId || req.user?.companyId;
     const limit = 10; // Fixed limit for suggestions
 
-    const companyFilter = companyId ? { companyId } : {};
+    // A caller with no company scope must match nothing — an empty filter here
+    // searched every company and leaked other tenants' stakeholder names (#834).
+    if (!companyId) {
+      return res.status(200).json({ success: true, suggestions: [] });
+    }
+
+    const companyFilter = { companyId };
 
     // Get suggestions from multiple sources
     const [stakeholders, companies, tasks, documents] = await Promise.all([

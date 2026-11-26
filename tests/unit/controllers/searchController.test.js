@@ -71,10 +71,12 @@ describe('searchController', () => {
       set: mockSet
     };
 
-    // Setup mock request
+    // Setup mock request. Search is always company-scoped: a caller with no
+    // companyId now correctly matches nothing rather than searching every
+    // company (#834), so the mock must model a real authenticated caller.
     mockReq = {
       query: {},
-      user: { id: 'user123' }
+      user: { id: 'user123', userId: 'user123', companyId: 'test-company' }
     };
   });
 

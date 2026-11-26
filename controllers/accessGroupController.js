@@ -49,8 +49,16 @@ exports.getAllAccessGroups = async (req, res) => {
   try {
     const companyId = req.user?.companyId;
 
+    // A falsy companyId must mean "no company's groups" — an empty filter here
+    // produced an unconstrained read across every company (see #834). Fall back
+    // to the predefined defaults, matching what this endpoint already returns
+    // when a company has no groups of its own.
+    if (!companyId) {
+      return res.status(200).json(getDefaultAccessGroups(companyId));
+    }
+
     // Build query filter
-    const filter = companyId ? { companyId } : {};
+    const filter = { companyId };
 
     const result = await zerodbService.queryTable(TABLE_NAME, {
       filter,
