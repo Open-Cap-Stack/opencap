@@ -362,6 +362,24 @@ class ZeroDBService {
         );
       }
 
+      // Fast path: if filtering by row_id directly, fetch that row and update
+      // it. row_id is a top-level ZeroDB column, not inside row_data, so
+      // queryTable can't match on it — without this, an update targeting a
+      // row_id found nothing and silently reported 0 modified (#829).
+      // Mirrors the equivalent fast path in deleteRows below.
+      if (filter && filter.row_id && Object.keys(filter).length === 1) {
+        const existing = await this._withRetry(() => this.client.get(
+          `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`
+        ));
+        const currentData = existing?.data?.row_data || existing?.data || {};
+        const updateData = update.$set || update;
+        await this._withRetry(() => this.client.put(
+          `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`,
+          { row_data: { ...currentData, ...updateData } }
+        ));
+        return { modified_count: 1, matched_count: 1 };
+      }
+
       // First, find matching rows to get their row_ids
       const queryResult = await this.queryTable(tableName, { filter });
       let rows = queryResult.data || queryResult || [];

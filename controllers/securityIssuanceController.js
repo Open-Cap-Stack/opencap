@@ -357,11 +357,12 @@ const updateSecurityIssuanceById = async (req, res) => {
       });
     }
 
-    // ZeroDB: Use direct update without MongoDB $set operator
+    // updateRows takes (tableName, { filter, update }) — this was previously
+    // called with three positional args, so `options.filter` was undefined and
+    // the no-constraint guard threw, surfacing as a 500 (#829).
     const result = await zerodbService.updateRows(
       TABLE_NAME,
-      { row_id: resolved.row_id },
-      updateData
+      { filter: { row_id: resolved.row_id }, update: updateData }
     );
 
     // zerodbService returns snake_case counts (modified_count); the camelCase

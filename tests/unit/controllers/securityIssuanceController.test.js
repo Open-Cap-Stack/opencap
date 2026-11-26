@@ -403,11 +403,13 @@ describe('SecurityIssuance Controller', () => {
 
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'security_issuances',
-        { row_id: issuanceId },
-        expect.objectContaining({
-          status: 'transferred',
-          complianceNotes: 'Transfer completed'
-        })
+        {
+          filter: { row_id: issuanceId },
+          update: expect.objectContaining({
+            status: 'transferred',
+            complianceNotes: 'Transfer completed'
+          })
+        }
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -927,9 +929,12 @@ describe('SecurityIssuance id resolution and result counts (#829)', () => {
       await securityIssuanceController.updateSecurityIssuanceById(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
-      const filter = zerodbService.updateRows.mock.calls[0][1];
-      expect(filter).toEqual({ row_id: req.params.id });
-      expect(filter).not.toHaveProperty('id');
+      // updateRows takes (tableName, { filter, update }) — not three
+      // positional args, which is what made this 500 (#829).
+      const opts = zerodbService.updateRows.mock.calls[0][1];
+      expect(opts.filter).toEqual({ row_id: req.params.id });
+      expect(opts.filter).not.toHaveProperty('id');
+      expect(opts.update).toBeDefined();
     });
 
     it('accepts a snake_case modified_count as success', async () => {
@@ -954,7 +959,7 @@ describe('SecurityIssuance id resolution and result counts (#829)', () => {
 
       await securityIssuanceController.updateSecurityIssuanceById(req, res);
 
-      expect(zerodbService.updateRows.mock.calls[0][1]).toEqual({ row_id: 'real-row-99' });
+      expect(zerodbService.updateRows.mock.calls[0][1].filter).toEqual({ row_id: 'real-row-99' });
     });
 
     it('404s and never writes when the id resolves to nothing', async () => {
