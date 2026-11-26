@@ -10,7 +10,60 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const { isValidObjectId } = require('../utils/inputSanitizer');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  isCompanyScopeSatisfied,
+  isPlatformRole,
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #1065: getEmployees was scoped previously; the four by-ID and create
+ * handlers were left open. getEmployeeById returned the record outright, and
+ * employee rows carry PII and compensation — a direct disclosure, not a
+ * metadata leak.
+ *
+ * ON THE #1023 TABLE DRIFT, CHECKED BEFORE FIXING
+ *
+ * models/employeeModel.js declares createModel('employees') while the adapter
+ * resolves 'Employee' -> 'employee'; employeeModel is in #1024's ledger. A
+ * correct ownership check pointed at the wrong table is worse than none,
+ * because it looks done — so this needed verifying, not assuming.
+ *
+ * It is safe here: nothing imports models/employeeModel.js, and this
+ * controller is the ONLY module reaching 'Employee' through the adapter. Every
+ * read and write it performs hits the same 'employee' table, so comparing a
+ * row it read against a row it writes is meaningful. That is the opposite of
+ * #1026's ShareClass, where six modules read one table while the mounted route
+ * wrote another and a fix could not be verified.
+ *
+ * SELF-ACCESS IS NOT AFFECTED
+ *
+ * An employee reading their own record goes through
+ * controllers/employeeSelfServiceController.js, a separate module. So a
+ * company-only check here does not remove a legitimate self-access path —
+ * which is the #1074/#1007 trap where a correct-looking narrowing broke real
+ * users.
+ *
+ * 404 rather than 403 on a cross-company record, so employee ids cannot be
+ * enumerated.
+ *
+ * @returns {Object|null} the employee, or null once a response has been sent
+ */
+const resolveOwnedEmployee = async (req, res, id) => {
+  const employee = await databaseAdapter.findById('Employee', id);
+
+  if (!employee) {
+    res.status(404).json({ error: 'Not found', message: 'Employee not found' });
+    return null;
+  }
+
+  if (!isCompanyScopeSatisfied(employee, req.user)) {
+    res.status(404).json({ error: 'Not found', message: 'Employee not found' });
+    return null;
+  }
+
+  return employee;
+};
 /**
  * Create a new employee
  * @param {Object} req - Express request object
@@ -27,7 +80,18 @@ exports.createEmployee = async (req, res) => {
       });
     }
 
-    req.body.companyId = req.user?.companyId || req.body.companyId;
+    // Issue #1065: this was `req.user?.companyId || req.body.companyId`, so a
+    // scopeless caller's body value won — the #950 override shape on a create
+    // path. resolveTargetCompanyId honours a client value for platform tiers
+    // only and pins everyone else to their JWT company.
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+    if (!resolvedCompanyId) {
+      return res.status(403).json({
+        error: 'Access denied',
+        message: 'No company scope'
+      });
+    }
+    req.body.companyId = resolvedCompanyId;
 
     // Check for existing employee with same EmployeeID (explicit duplicate check)
     const existingEmployee = await databaseAdapter.findOne('Employee', { EmployeeID });
@@ -104,13 +168,10 @@ exports.getEmployeeById = async (req, res) => {
       });
     }
 
-    const employee = await databaseAdapter.findById('Employee', req.params.id);
-    if (!employee) {
-      return res.status(404).json({
-        error: 'Not found',
-        message: 'Employee not found'
-      });
-    }
+    // Issue #1065: resolved by id alone and returned PII/compensation outright.
+    const employee = await resolveOwnedEmployee(req, res, req.params.id);
+    if (!employee) return undefined;
+
     res.status(200).json(employee);
   } catch (error) {
     res.status(500).json({
@@ -163,6 +224,16 @@ exports.updateEmployee = async (req, res) => {
     }
 
     // Perform update using DatabaseAdapter
+    // Issue #1065: resolve AND authorize before mutating. This validated the
+    // payload thoroughly and never checked who owned the record.
+    if (!(await resolveOwnedEmployee(req, res, req.params.id))) return undefined;
+
+    // Reassigning tenancy through an update body would defeat the read-side
+    // check entirely, so only platform roles may change it.
+    if (!isPlatformRole(req.user?.role)) {
+      delete req.body.companyId;
+    }
+
     const updatedEmployee = await databaseAdapter.findByIdAndUpdate(
       'Employee',
       req.params.id,
@@ -211,6 +282,11 @@ exports.deleteEmployee = async (req, res) => {
         message: 'Invalid employee ID format'
       });
     }
+
+    // Issue #1065: this called findByIdAndDelete FIRST and only then checked
+    // whether the row existed, so the record was already gone before anything
+    // could refuse — the #985 shape. Resolve and authorize, then delete.
+    if (!(await resolveOwnedEmployee(req, res, req.params.id))) return undefined;
 
     const deletedEmployee = await databaseAdapter.findByIdAndDelete('Employee', req.params.id);
     if (!deletedEmployee) {

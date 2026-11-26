@@ -34,6 +34,22 @@ describe('EmployeeController', () => {
     // tests must model a real caller.
     req.user = { userId: 'test-user', role: 'admin', companyId: 'test-company' };
     res = httpMocks.createResponse();
+
+    // Issue #1065: the by-ID handlers now RESOLVE the record and authorize it
+    // against the caller's company before acting, so findById must return
+    // something for update/delete too — not just for getEmployeeById, which
+    // previously was the only handler that read it.
+    //
+    // An untenanted record is refused under #970, so this default belongs to
+    // the caller's company. Individual tests override it (e.g. to null, for
+    // the 404 cases). Cross-company and untenanted behaviour is covered in
+    // tests/security/employeeOwnership.test.js.
+    databaseAdapter.findById.mockResolvedValue({
+      _id: '507f1f77bcf86cd799439011',
+      EmployeeID: 'EMP-001',
+      Name: 'Default Owned Employee',
+      companyId: 'test-company'
+    });
   });
 
   describe('createEmployee', () => {
@@ -222,10 +238,13 @@ describe('EmployeeController', () => {
       const validId = generateObjectId();
       req.params = { id: validId };
 
+      // Issue #1065: needs companyId — an untenanted record is refused
+      // under #970, so this fixture belongs to the caller's company.
       const mockEmployee = {
         _id: validId,
         EmployeeID: 'EMP-001',
-        Name: 'John Employee'
+        Name: 'John Employee',
+        companyId: 'test-company'
       };
 
       databaseAdapter.findById.mockResolvedValue(mockEmployee);
@@ -442,10 +461,13 @@ describe('EmployeeController', () => {
       const validId = generateObjectId();
       req.params = { id: validId };
 
+      // Issue #1065: needs companyId — an untenanted record is refused
+      // under #970, so this fixture belongs to the caller's company.
       const parallelResult = {
         _id: validId,
         EmployeeID: 'EMP-001',
-        Name: 'Parallel Employee'
+        Name: 'Parallel Employee',
+        companyId: 'test-company'
       };
 
       databaseAdapter.findById.mockResolvedValue(parallelResult);
