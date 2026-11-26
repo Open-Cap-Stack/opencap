@@ -198,6 +198,77 @@ exports.createEquityGrant = async (req, res) => {
 };
 
 /**
+ * Issue #903: attach the employee's NAME to each grant.
+ *
+ * THE BUG. The admin Employee Equity list showed a raw UUID instead of a name
+ * for most rows, and `getEquityGrants` was simply
+ *
+ *     const grants = await databaseAdapter.find('EquityGrant', query);
+ *     res.status(200).json(grants);
+ *
+ * with no name resolution anywhere, and `createEquityGrant` never denormalising
+ * one onto the row either. So the response carried `employeeId` and nothing
+ * else identifying a person, for EVERY row.
+ *
+ * That explains the part of #903 that looked like a data defect — "it's
+ * inconsistent, 4 of 6 rows are broken". A freshly-created grant rendered as
+ * "Karsten Wade" only because the browser still held the name from the dropdown
+ * it had just submitted; a reload would have shown a UUID there too. The
+ * "broken" rows were the normal case.
+ *
+ * `employeeId` holds a STAKEHOLDER id — that is #687's own finding ("Karsten
+ * Wade's equity grant used employeeId=f321a619, his stakeholder id, not his
+ * userId"), and createEquityGrant already looks stakeholders up that way.
+ *
+ * RESOLVED ON READ, not denormalised onto the grant. A name copied at grant
+ * time goes stale the moment someone is renamed, and an equity grant is a
+ * record people keep for a decade.
+ *
+ * ONE scoped read plus an in-memory index, not a lookup per grant: N+1 on a
+ * cap-table list is how a page that works at 6 rows times out at 600.
+ *
+ * NEVER FAILS THE REQUEST. The grants are the data; names are an enrichment.
+ * Returning no names beats taking the cap table offline because a secondary
+ * lookup failed — and beats returning a WRONG name, so a row whose employee
+ * cannot be resolved is returned with no `employeeName` rather than dropped or
+ * guessed at. Dropping it would make an equity grant vanish from the cap table
+ * to fix a display problem.
+ *
+ * @param {Array}  grants    - rows already scoped to `companyId`
+ * @param {string} companyId - the caller's resolved company
+ */
+async function withEmployeeNames(grants, companyId) {
+  const rows = Array.isArray(grants) ? grants : [];
+  if (rows.length === 0 || !companyId) return rows;
+
+  let stakeholders = [];
+  try {
+    stakeholders = await databaseAdapter.find('Stakeholder', { companyId });
+  } catch (error) {
+    console.error('[equityGrant #903] name resolution failed:', error.message);
+    return rows;
+  }
+
+  // Exact comparison on both the id AND the company. ZeroDB substring-matches
+  // string fields on reads (#979), so 'orphan-id' would otherwise be satisfied
+  // by another company's 'orphan-id-extra' — which would print a rival's
+  // employee names onto this company's cap table.
+  const nameById = new Map();
+  for (const s of (Array.isArray(stakeholders) ? stakeholders : [])) {
+    if (!s?.stakeholderId || !s?.name) continue;
+    if (String(s.companyId ?? '') !== String(companyId)) continue;
+    nameById.set(String(s.stakeholderId), s.name);
+  }
+
+  return rows.map((grant) => {
+    const name = nameById.get(String(grant?.employeeId ?? ''));
+    // Only the name. An email is extra PII this list does not render, so it is
+    // not added to a payload that never carried it.
+    return name ? { ...grant, employeeName: name } : grant;
+  });
+}
+
+/**
  * Get all equity grants with optional filtering
  */
 exports.getEquityGrants = async (req, res) => {
@@ -224,7 +295,7 @@ exports.getEquityGrants = async (req, res) => {
     }
 
     const grants = await databaseAdapter.find('EquityGrant', query);
-    res.status(200).json(grants);
+    res.status(200).json(await withEmployeeNames(grants, companyId));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
