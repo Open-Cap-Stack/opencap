@@ -324,11 +324,45 @@ class DatabaseAdapter {
   }
 
   /**
-   * Update a single document by ID
+   * Update a single document by ID and return the updated row.
+   *
+   * Issue #1452: this used to return ZeroDB's modified-count object
+   * (`{ modified_count, matched_count }`) while accepting an `options` argument
+   * it ignored entirely — so `{ new: true }` did nothing, and the docstring's
+   * "@returns Updated document" described behaviour the function did not have.
+   * That claim is a large part of why it survived: 26 controller handlers
+   * assigned the result and sent it to the client as the updated record, so a
+   * successful update answered 200 with a count object and any client reading a
+   * field off the response got undefined.
+   *
+   * Worse, 12 of those handlers guard with `if (!row) return 404`, which could
+   * never fire because a count object is truthy even when `modified_count` is
+   * 0 — an update that matched NOTHING reported 200 success. That is the
+   * #818/#913 shape: a silent no-op reported as done.
+   *
+   * Fixed here rather than at 26 call sites (the #984 argument): every caller's
+   * existing `const row = await findByIdAndUpdate(...)` becomes correct as
+   * written, and the dead 404s start working, instead of 25 near-identical
+   * edits with nothing stopping the 27th call site reintroducing it.
+   *
+   * Safe because NO caller reads a count off THIS method. Every site that
+   * inspects `modified_count`/`modifiedCount` gets it from a different one —
+   * `zerodbService.updateRows` (accessGroup, accessPolicy, securityIssuance,
+   * subscriptionTier), `updateOne` (dilution, fundraiseModel,
+   * companyClaimService) or `databaseAdapter.update` (Notification) — none of
+   * which this changes. Verified across controllers and services before
+   * choosing this over per-site re-reads.
+   *
+   * Returns the row regardless of whether `{ new: true }` was passed: there is
+   * no pre-update snapshot to return instead, and honouring the flag only when
+   * present would keep the defect alive for the callers that omit it.
+   *
    * @param {string} modelName - Name of the model
-   * @param {string} id - Document ID
+   * @param {string} id - Document ID (internal `_id`/`row_id`, or a business id)
    * @param {Object} update - Update data
-   * @returns {Object} Updated document
+   * @param {Object} [options] - Accepted for call-site compatibility; the row is
+   *   always returned, so `{ new: true }` is the implied and only behaviour.
+   * @returns {Object|null} the updated row, or null when nothing matched
    */
   async findByIdAndUpdate(modelName, id, update, options = {}) {
     await this._ensureInitialized();
@@ -366,7 +400,20 @@ class DatabaseAdapter {
       }
 
       this._recordMetric(Date.now() - startTime, true);
-      return result;
+
+      // Issue #1452: nothing matched. Report that as null so a caller's
+      // `if (!row) return 404` fires, instead of handing back a truthy count
+      // object that made a no-op look like a success.
+      if (!result || result.modified_count === 0) {
+        return null;
+      }
+
+      // Re-read and return the row the caller actually asked for. A re-read
+      // rather than merging `update` onto a snapshot: the stored row is the
+      // only thing that reflects operator semantics ($set/$inc/$push are
+      // applied inside zerodbService), server-side defaults, and any
+      // concurrent write that landed alongside this one.
+      return await this.findById(modelName, id);
     } catch (error) {
       this._recordMetric(0, false);
       console.error(`ZeroDB findByIdAndUpdate error for ${modelName}:`, error);

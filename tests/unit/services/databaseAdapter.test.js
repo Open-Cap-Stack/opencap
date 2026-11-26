@@ -357,9 +357,20 @@ describe('Database Adapter Service', () => {
     });
 
     describe('findByIdAndUpdate', () => {
-      it('should update a document by ID', async () => {
-        const mockResult = { _id: '123', name: 'Updated' };
-        zerodbService.updateRows.mockResolvedValue(mockResult);
+      // Issue #1452: this case used to mock `updateRows` as RESOLVING A
+      // DOCUMENT and then assert the adapter passed it straight through. That
+      // is a shape production never produces — updateRows always resolves
+      // `{ modified_count, matched_count }` — so the test was encoding the
+      // pass-through defect behind an unrealistic mock, which is part of why
+      // 26 handlers shipped sending a count object to clients as the record.
+      // Mocked with the real shapes now.
+      it('returns the updated row, not the count object', async () => {
+        zerodbService.updateRows.mockResolvedValue({ modified_count: 1, matched_count: 1 });
+        // The re-read the adapter now performs to answer with the real row.
+        zerodbService.queryTable.mockResolvedValue({
+          data: [{ row_id: '123', row_data: { _id: '123', name: 'Updated' } }],
+          total: 1
+        });
 
         const result = await databaseAdapter.findByIdAndUpdate('User', '123', { name: 'Updated' });
 
@@ -367,7 +378,17 @@ describe('Database Adapter Service', () => {
           filter: { _id: '123' },
           update: { name: 'Updated' }
         });
-        expect(result).toEqual(mockResult);
+        expect(result).toMatchObject({ _id: '123', name: 'Updated' });
+        expect(result).not.toHaveProperty('modified_count');
+      });
+
+      it('returns null when nothing matched, so caller 404 guards fire', async () => {
+        zerodbService.updateRows.mockResolvedValue({ modified_count: 0, matched_count: 0 });
+        zerodbService.queryTable.mockResolvedValue({ data: [], total: 0 });
+
+        const result = await databaseAdapter.findByIdAndUpdate('User', 'missing', { name: 'x' });
+
+        expect(result).toBeNull();
       });
     });
 
