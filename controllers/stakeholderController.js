@@ -350,13 +350,51 @@ exports.deleteStakeholderById = async (req, res) => {
 
     if (!assertCompanyOwnership(req, res, existing)) return;
 
-    let stakeholder = await Stakeholder.findByIdAndDelete(req.params.id);
-    if (!stakeholder) {
-      stakeholder = await Stakeholder.findOneAndDelete({ stakeholderId: req.params.id });
+    /**
+     * Issue #1142: delete by the RESOLVED row's own keys, not by re-resolving
+     * the request param.
+     *
+     * The lookup above tries three tiers (`_id`, then `stakeholderId`, then
+     * `row_id`) and `assertCompanyOwnership` then authorises whichever record
+     * it found. But the delete only tried the first two, so a record reachable
+     * ONLY by `row_id` passed authorisation and then fell through to a 404 —
+     * after a real, authorised record had just been located.
+     *
+     * That is the worst shape for a destructive endpoint: the caller is told
+     * "not found" about a record that exists and that they own, and a retry
+     * produces the same answer forever. Equally, had the final guard been
+     * removed instead, it would have reported success while deleting nothing.
+     *
+     * Using `existing`'s own identifiers rather than adding a third
+     * `req.params.id` attempt also closes the resolve/delete divergence at the
+     * root: the row authorised is by construction the row deleted. #1202 is
+     * this repo's cautionary case for a read and a write that re-resolve
+     * independently and can disagree about which row they mean.
+     */
+    let stakeholder = null;
+
+    // Prefer the ZeroDB primary key when the resolved row carries one.
+    if (existing.row_id) {
+      stakeholder = await Stakeholder.findOneAndDelete({ row_id: existing.row_id });
+    }
+    if (!stakeholder && existing._id) {
+      stakeholder = await Stakeholder.findByIdAndDelete(existing._id);
+    }
+    if (!stakeholder && existing.stakeholderId) {
+      stakeholder = await Stakeholder.findOneAndDelete({ stakeholderId: existing.stakeholderId });
     }
 
     if (!stakeholder) {
-      return res.status(404).json({ error: 'Stakeholder not found' });
+      // A genuine failure now: the record was found and authorised, but the
+      // delete did not take. Reported as a server-side failure rather than a
+      // 404, because "not found" is demonstrably false at this point and would
+      // send the caller looking in the wrong place.
+      logger.error('Stakeholder delete resolved a record but deleted nothing', {
+        id: req.params.id,
+        row_id: existing.row_id,
+        stakeholderId: existing.stakeholderId,
+      });
+      return res.status(500).json({ error: 'Error deleting stakeholder' });
     }
 
     res.status(200).json({ message: 'Stakeholder deleted' });

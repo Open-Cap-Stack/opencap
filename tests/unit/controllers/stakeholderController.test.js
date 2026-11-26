@@ -739,8 +739,13 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       await stakeholderController.deleteStakeholderById(mockReq, mockRes);
 
       expect(Stakeholder.findById).toHaveBeenCalledWith('STK-001');
-      expect(Stakeholder.findByIdAndDelete).toHaveBeenCalledWith('STK-001');
-      expect(Stakeholder.findOneAndDelete).toHaveBeenCalledWith({ stakeholderId: 'STK-001' });
+      // Issue #1142: the delete now targets the RESOLVED row's own key rather
+      // than re-resolving the request param. That is the point of the fix —
+      // the row authorised is by construction the row deleted, so a resolve
+      // and a delete cannot disagree about which record they mean (#1202).
+      // Here the row resolved by stakeholderId carries _id 'zerodb-id-123',
+      // so that is what gets deleted.
+      expect(Stakeholder.findByIdAndDelete).toHaveBeenCalledWith('zerodb-id-123');
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({ message: 'Stakeholder deleted' });
     });
