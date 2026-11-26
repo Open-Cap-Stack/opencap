@@ -18,6 +18,33 @@ class SimilarityService {
     this.companyNamespace = 'companies';
   }
 
+  /**
+   * Issue #1109: withhold vectors that do not belong to `companyId`.
+   *
+   * Both namespaces here are SHARED across tenants — 'stakeholders' and
+   * 'companies', with no per-company partition — so every vector search in
+   * this file searched every tenant's embeddings and returned their metadata
+   * (names, roles, equity holdings, industries, company types) ordered by
+   * similarity. The same shape #959 fixed in investmentSimilarityService.
+   *
+   * A vector carrying NO company is withheld from a scoped caller rather than
+   * treated as shared: an unattributable record cannot be proven to be the
+   * caller's, and withholding is the safe direction for something unprovable.
+   * That matches the decision #959 recorded for investments and #970's general
+   * rule. A platform caller (companyId null) still sees everything, which is
+   * the escape hatch for any legacy unindexed row.
+   *
+   * @param {Array} vectors - raw vectors from ZeroDB
+   * @param {string|null} companyId - the caller's company, or null for platform
+   * @returns {Array} vectors the caller may see
+   */
+  filterVectorsByCompany(vectors, companyId) {
+    if (!companyId) return vectors || [];
+    return (vectors || []).filter(
+      (v) => v?.vector_metadata?.company_id && String(v.vector_metadata.company_id) === String(companyId)
+    );
+  }
+
   // =====================
   // STAKEHOLDER SIMILARITY
   // =====================
@@ -76,8 +103,21 @@ class SimilarityService {
   async indexStakeholder(stakeholder) {
     const embeddingResult = await this.generateStakeholderEmbedding(stakeholder);
 
+    // Issue #1109: company_id was NOT written here, only on company vectors.
+    // So filtering stakeholder search results by company — the #959 pattern —
+    // would have matched nothing: the field it filters on did not exist on
+    // these vectors. That fails closed, so it would not have leaked; it would
+    // have silently broken the feature while LOOKING fixed, and the leak would
+    // return the moment somebody "fixed" the empty results by dropping the
+    // filter. Stakeholder.companyId is `required: true` in the model, so the
+    // data was always available — it was simply never indexed.
+    if (!stakeholder.companyId) {
+      throw new Error('Stakeholder companyId is required to index a stakeholder vector');
+    }
+
     const metadata = {
       stakeholder_id: stakeholder.stakeholderId,
+      company_id: stakeholder.companyId,
       name: stakeholder.name,
       role: stakeholder.role,
       project_id: stakeholder.projectId,
@@ -113,17 +153,25 @@ class SimilarityService {
    * @param {number} limit - Maximum results
    * @returns {Object} Similar stakeholders
    */
-  async findSimilarStakeholders(sourceStakeholder, limit = 5) {
+  async findSimilarStakeholders(sourceStakeholder, limit = 5, companyId = null) {
     const embeddingResult = await this.generateStakeholderEmbedding(sourceStakeholder);
+
+    // Over-fetch before filtering: the namespace is shared, so the top-N by
+    // similarity can be entirely another tenant's. Taking `limit + 1` and then
+    // filtering would return almost nothing for a small company.
+    const fetchLimit = companyId ? Math.max((limit + 1) * 10, 50) : limit + 1;
 
     const searchResults = await zerodbService.searchVectors(
       embeddingResult.embedding,
-      limit + 1, // +1 to account for potential self-match
+      fetchLimit,
       this.stakeholderNamespace
     );
 
+    // Issue #1109: company filter first, then drop the self-match.
+    const scoped = this.filterVectorsByCompany(searchResults.vectors, companyId);
+
     // Filter out the source stakeholder from results
-    const similarStakeholders = (searchResults.vectors || []).filter(
+    const similarStakeholders = scoped.filter(
       v => v.vector_metadata?.stakeholder_id !== sourceStakeholder.stakeholderId
     );
 
@@ -141,14 +189,21 @@ class SimilarityService {
    * @param {number} limit - Maximum results
    * @returns {Object} Similar stakeholders
    */
-  async findSimilarStakeholdersById(stakeholderId, limit = 5) {
-    const stakeholder = await Stakeholder.findOne({ stakeholderId });
+  async findSimilarStakeholdersById(stakeholderId, limit = 5, companyId = null) {
+    // Issue #1109: resolved by stakeholderId ALONE, so any caller could use
+    // any company's stakeholder as the search source — which both reads that
+    // stakeholder's own profile and seeds a search of the shared namespace
+    // with their embedding.
+    const query = companyId ? { stakeholderId, companyId } : { stakeholderId };
+    const stakeholder = await Stakeholder.findOne(query);
 
     if (!stakeholder) {
+      // Same error for absent and not-yours, so stakeholderIds cannot be
+      // enumerated by distinguishing the two.
       throw new Error('Stakeholder not found');
     }
 
-    return this.findSimilarStakeholders(stakeholder, limit);
+    return this.findSimilarStakeholders(stakeholder, limit, companyId);
   }
 
   /**
@@ -158,16 +213,19 @@ class SimilarityService {
    * @param {Object} filters - Optional filters (role, industry, etc.)
    * @returns {Object} Search results
    */
-  async searchStakeholdersByRole(query, limit = 10, filters = {}) {
+  async searchStakeholdersByRole(query, limit = 10, filters = {}, companyId = null) {
     const queryEmbedding = await vectorService.generateEmbedding(query);
 
     const searchResults = await zerodbService.searchVectors(
       queryEmbedding,
-      limit * 2, // Fetch extra for filtering
+      companyId ? Math.max(limit * 20, 50) : limit * 2, // over-fetch before the company filter
       this.stakeholderNamespace
     );
 
-    let filteredResults = searchResults.vectors || [];
+    // Issue #1109: free-text search over the shared namespace. The company
+    // filter runs before the role/industry filters, so those narrow within the
+    // caller's tenant rather than across all of them.
+    let filteredResults = this.filterVectorsByCompany(searchResults.vectors, companyId);
 
     if (filters.role) {
       filteredResults = filteredResults.filter(
@@ -288,7 +346,7 @@ class SimilarityService {
    * @param {number} limit - Maximum results
    * @returns {Object} Similar companies
    */
-  async findSimilarCompanies(sourceCompany, limit = 5) {
+  async findSimilarCompanies(sourceCompany, limit = 5, companyId = null) {
     const embeddingResult = await this.generateCompanyEmbedding(sourceCompany);
 
     const searchResults = await zerodbService.searchVectors(
@@ -297,8 +355,19 @@ class SimilarityService {
       this.companyNamespace
     );
 
-    // Filter out the source company from results
-    const similarCompanies = (searchResults.vectors || []).filter(
+    // Issue #1109: company filter first, then drop the self-match.
+    //
+    // Worth noting what scoping means HERE specifically: for a company-to-
+    // company search, confining results to the caller's own company reduces
+    // the result set to (at most) their own other company records. That is the
+    // correct tenant boundary and not a useful discovery feature — but
+    // "similar companies across the platform" is a product decision about
+    // deliberately sharing data between tenants, and it is not one a security
+    // fix gets to make silently. A platform role retains the cross-company
+    // view, so the capability is not destroyed, just no longer available to
+    // every founder by default.
+    const scopedCompanies = this.filterVectorsByCompany(searchResults.vectors, companyId);
+    const similarCompanies = scopedCompanies.filter(
       v => v.vector_metadata?.company_id !== sourceCompany.companyId
     );
 
@@ -316,14 +385,21 @@ class SimilarityService {
    * @param {number} limit - Maximum results
    * @returns {Object} Similar companies
    */
-  async findSimilarCompaniesById(companyId, limit = 5) {
+  async findSimilarCompaniesById(targetCompanyId, limit = 5, callerCompanyId = null) {
+    // Issue #1109: resolved by companyId alone. Here the id IS the tenancy
+    // field, so the check is a direct comparison rather than an extra filter:
+    // a non-platform caller may only use their own company as the source.
+    if (callerCompanyId && String(targetCompanyId) !== String(callerCompanyId)) {
+      throw new Error('Company not found');
+    }
+    const companyId = targetCompanyId;
     const company = await Company.findOne({ companyId });
 
     if (!company) {
       throw new Error('Company not found');
     }
 
-    return this.findSimilarCompanies(company, limit);
+    return this.findSimilarCompanies(company, limit, callerCompanyId);
   }
 
   /**
@@ -333,16 +409,17 @@ class SimilarityService {
    * @param {Object} filters - Optional filters (companyType, industry, etc.)
    * @returns {Object} Search results
    */
-  async searchCompaniesByType(query, limit = 10, filters = {}) {
+  async searchCompaniesByType(query, limit = 10, filters = {}, companyId = null) {
     const queryEmbedding = await vectorService.generateEmbedding(query);
 
     const searchResults = await zerodbService.searchVectors(
       queryEmbedding,
-      limit * 2, // Fetch extra for filtering
+      companyId ? Math.max(limit * 20, 50) : limit * 2, // over-fetch before the company filter
       this.companyNamespace
     );
 
-    let filteredResults = searchResults.vectors || [];
+    // Issue #1109: company filter before the type/industry filters.
+    let filteredResults = this.filterVectorsByCompany(searchResults.vectors, companyId);
 
     if (filters.companyType) {
       filteredResults = filteredResults.filter(
@@ -378,8 +455,12 @@ class SimilarityService {
    * Index all stakeholders from database
    * @returns {Object} Batch index result
    */
-  async indexAllStakeholders() {
-    const stakeholders = await Stakeholder.find();
+  // Issue #1109: `Stakeholder.find()` took NO arguments, so this iterated
+  // every tenant's stakeholders and re-embedded them on demand — a
+  // cross-tenant write, and a free compute-amplification primitive any
+  // founder could trigger repeatedly.
+  async indexAllStakeholders(companyId = null) {
+    const stakeholders = await Stakeholder.find(companyId ? { companyId } : {});
     let indexedCount = 0;
     let failedCount = 0;
     const errors = [];
@@ -409,8 +490,8 @@ class SimilarityService {
    * Index all companies from database
    * @returns {Object} Batch index result
    */
-  async indexAllCompanies() {
-    const companies = await Company.find();
+  async indexAllCompanies(companyId = null) {
+    const companies = await Company.find(companyId ? { companyId } : {});
     let indexedCount = 0;
     let failedCount = 0;
     const errors = [];
@@ -446,19 +527,23 @@ class SimilarityService {
    * @param {number} limit - Maximum results
    * @returns {Object} Network connection recommendations
    */
-  async findNetworkConnections(stakeholder, limit = 10) {
-    // Generate embedding for the stakeholder
+  async findNetworkConnections(stakeholder, limit = 10, companyId = null) {
+    // Issue #1109: not named in the issue's evidence list but the same gap —
+    // it searches the shared stakeholders namespace and returns other
+    // tenants' stakeholders as suggested "network connections", which is a
+    // people-directory leak dressed as a recommendation.
     const embeddingResult = await this.generateStakeholderEmbedding(stakeholder);
 
-    // Search for similar stakeholders
     const searchResults = await zerodbService.searchVectors(
       embeddingResult.embedding,
-      limit * 2,
+      companyId ? Math.max(limit * 20, 50) : limit * 2,
       this.stakeholderNamespace
     );
 
+    const scopedVectors = this.filterVectorsByCompany(searchResults.vectors, companyId);
+
     // Filter out self and prioritize complementary roles
-    let recommendations = (searchResults.vectors || []).filter(
+    let recommendations = scopedVectors.filter(
       v => v.vector_metadata?.stakeholder_id !== stakeholder.stakeholderId
     );
 
@@ -507,7 +592,8 @@ class SimilarityService {
    * @param {number} limit - Maximum results
    * @returns {Object} Matched companies
    */
-  async findCompaniesForStakeholder(stakeholder, limit = 10) {
+  async findCompaniesForStakeholder(stakeholder, limit = 10, companyId = null) {
+    // Issue #1109: same gap, over the companies namespace.
     // Build query from stakeholder's investment preferences
     const queryParts = [];
 
@@ -533,14 +619,21 @@ class SimilarityService {
 
     const searchResults = await zerodbService.searchVectors(
       queryEmbedding,
-      limit,
+      companyId ? Math.max(limit * 20, 50) : limit,
       this.companyNamespace
     );
 
+    // Filter the RETURNED list, not just the count. An earlier pass of this
+    // fix scoped total_count while leaving matched_companies unfiltered, which
+    // would have been the worst of both: a response still carrying every
+    // tenant's companies, alongside a count asserting there were fewer.
+    const matchedCompanies = this.filterVectorsByCompany(searchResults.vectors, companyId)
+      .slice(0, limit);
+
     return {
       source_stakeholder_id: stakeholder.stakeholderId,
-      matched_companies: searchResults.vectors || [],
-      total_count: (searchResults.vectors || []).length,
+      matched_companies: matchedCompanies,
+      total_count: matchedCompanies.length,
       search_time_ms: searchResults.search_time_ms || 0
     };
   }
@@ -553,10 +646,19 @@ class SimilarityService {
    * Get analytics for similarity operations
    * @returns {Object} Analytics data
    */
-  async getSimilarityAnalytics() {
-    // Get all indexed vectors
-    const stakeholderVectors = await zerodbService.listVectors(this.stakeholderNamespace, 0, 10000);
-    const companyVectors = await zerodbService.listVectors(this.companyNamespace, 0, 10000);
+  async getSimilarityAnalytics(companyId = null) {
+    // Issue #1109: this listed BOTH namespaces in full and returned global
+    // counts plus role and company-type distributions to any caller.
+    // Aggregate but not anonymous — a role distribution discloses the shape of
+    // another tenant's cap table, and company_type_distribution the makeup of
+    // the platform's customer base. Filtered before the aggregation runs,
+    // since an aggregate computed over another tenant's vectors has already
+    // read them.
+    const rawStakeholderVectors = await zerodbService.listVectors(this.stakeholderNamespace, 0, 10000);
+    const rawCompanyVectors = await zerodbService.listVectors(this.companyNamespace, 0, 10000);
+
+    const stakeholderVectors = this.filterVectorsByCompany(rawStakeholderVectors, companyId);
+    const companyVectors = this.filterVectorsByCompany(rawCompanyVectors, companyId);
 
     const allVectors = [...(stakeholderVectors || []), ...(companyVectors || [])];
 

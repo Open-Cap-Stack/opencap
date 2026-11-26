@@ -15,13 +15,22 @@ describe('Similarity Controller', () => {
   let mockReq;
   let mockRes;
 
+  const TEST_COMPANY = 'COMP-TEST';
+
   beforeEach(() => {
     jest.clearAllMocks();
 
     mockReq = {
       body: {},
       params: {},
-      query: {}
+      query: {},
+      // Issue #1109: this suite had NO req.user at all, which is why it passed
+      // against a controller with no company scoping — it was implicitly
+      // asserting that an identity-less caller may search every tenant's
+      // stakeholder and company embeddings and reindex the whole platform. A
+      // scoped caller is injected; the authorisation rules get their own
+      // coverage in tests/security/similarityCompanyScope.test.js.
+      user: { userId: 'U1', role: 'founder', companyId: TEST_COMPANY }
     };
 
     mockRes = {
@@ -111,7 +120,7 @@ describe('Similarity Controller', () => {
       await similarityController.findSimilarStakeholdersById(mockReq, mockRes);
 
       expect(mockRes.status).toHaveBeenCalledWith(200);
-      expect(similarityService.findSimilarStakeholdersById).toHaveBeenCalledWith('SH001', 5);
+      expect(similarityService.findSimilarStakeholdersById).toHaveBeenCalledWith('SH001', 5, TEST_COMPANY);
     });
 
     it('should return 400 when ID is missing', async () => {
@@ -155,7 +164,8 @@ describe('Similarity Controller', () => {
       expect(similarityService.searchStakeholdersByRole).toHaveBeenCalledWith(
         'technology founder',
         10,
-        { role: 'Founder' }
+        { role: 'Founder' },
+        TEST_COMPANY
       );
     });
 
@@ -256,7 +266,7 @@ describe('Similarity Controller', () => {
       await similarityController.findSimilarCompaniesById(mockReq, mockRes);
 
       expect(mockRes.status).toHaveBeenCalledWith(200);
-      expect(similarityService.findSimilarCompaniesById).toHaveBeenCalledWith('COMP001', 5);
+      expect(similarityService.findSimilarCompaniesById).toHaveBeenCalledWith('COMP001', 5, TEST_COMPANY);
     });
 
     it('should return 404 when company not found', async () => {
@@ -292,7 +302,8 @@ describe('Similarity Controller', () => {
       expect(similarityService.searchCompaniesByType).toHaveBeenCalledWith(
         'technology startup',
         10,
-        { companyType: 'startup' }
+        { companyType: 'startup' },
+        TEST_COMPANY
       );
     });
 

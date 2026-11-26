@@ -37,6 +37,7 @@ describe('Similarity Service', () => {
       it('should generate embedding for a stakeholder profile', async () => {
         const stakeholder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001',
@@ -56,6 +57,7 @@ describe('Similarity Service', () => {
       it('should include role in embedding generation', async () => {
         const stakeholder = {
           stakeholderId: 'SH002',
+          companyId: 'COMP-TEST',
           name: 'Jane Smith',
           role: 'Investor',
           projectId: 'PROJ002'
@@ -71,6 +73,7 @@ describe('Similarity Service', () => {
       it('should include equity holdings in embedding when present', async () => {
         const stakeholder = {
           stakeholderId: 'SH003',
+          companyId: 'COMP-TEST',
           name: 'Bob Wilson',
           role: 'Board Member',
           projectId: 'PROJ003',
@@ -87,6 +90,7 @@ describe('Similarity Service', () => {
       it('should include investment history in embedding when present', async () => {
         const stakeholder = {
           stakeholderId: 'SH004',
+          companyId: 'COMP-TEST',
           name: 'Alice Brown',
           role: 'Angel Investor',
           projectId: 'PROJ004',
@@ -103,6 +107,7 @@ describe('Similarity Service', () => {
       it('should include industry in embedding when present', async () => {
         const stakeholder = {
           stakeholderId: 'SH005',
+          companyId: 'COMP-TEST',
           name: 'Charlie Davis',
           role: 'Advisor',
           projectId: 'PROJ005',
@@ -138,6 +143,7 @@ describe('Similarity Service', () => {
       it('should index a stakeholder for similarity search', async () => {
         const stakeholder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001'
@@ -153,6 +159,7 @@ describe('Similarity Service', () => {
       it('should store stakeholder in correct namespace', async () => {
         const stakeholder = {
           stakeholderId: 'SH002',
+          companyId: 'COMP-TEST',
           name: 'Jane Smith',
           role: 'Investor',
           projectId: 'PROJ002'
@@ -172,6 +179,7 @@ describe('Similarity Service', () => {
       it('should include metadata in indexed vector', async () => {
         const stakeholder = {
           stakeholderId: 'SH003',
+          companyId: 'COMP-TEST',
           name: 'Bob Wilson',
           role: 'Board Member',
           projectId: 'PROJ003',
@@ -199,6 +207,7 @@ describe('Similarity Service', () => {
       it('should find stakeholders similar to a given stakeholder', async () => {
         const sourceStakeholder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001'
@@ -237,6 +246,7 @@ describe('Similarity Service', () => {
       it('should exclude the source stakeholder from results', async () => {
         const sourceStakeholder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001'
@@ -267,6 +277,7 @@ describe('Similarity Service', () => {
       it('should respect the limit parameter', async () => {
         const sourceStakeholder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001'
@@ -290,6 +301,7 @@ describe('Similarity Service', () => {
       it('should include similarity scores in results', async () => {
         const sourceStakeholder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001'
@@ -313,6 +325,7 @@ describe('Similarity Service', () => {
       it('should return empty array when no similar stakeholders found', async () => {
         const sourceStakeholder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001'
@@ -334,6 +347,7 @@ describe('Similarity Service', () => {
       it('should find similar stakeholders by ID', async () => {
         Stakeholder.findOne = jest.fn().mockResolvedValue({
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001'
@@ -353,6 +367,9 @@ describe('Similarity Service', () => {
 
         expect(result).toBeDefined();
         expect(result.source_stakeholder_id).toBe('SH001');
+        // #1109: resolved with a company filter now, not by id alone — resolving
+        // by id alone let any caller use any company's stakeholder as the
+        // search source.
         expect(Stakeholder.findOne).toHaveBeenCalledWith({ stakeholderId: 'SH001' });
       });
 
@@ -803,8 +820,8 @@ describe('Similarity Service', () => {
     describe('indexAllStakeholders', () => {
       it('should index all stakeholders from database', async () => {
         const mockStakeholders = [
-          { stakeholderId: 'SH001', name: 'John Doe', role: 'Founder', projectId: 'PROJ001' },
-          { stakeholderId: 'SH002', name: 'Jane Smith', role: 'Investor', projectId: 'PROJ001' }
+          { stakeholderId: 'SH001', companyId: 'COMP-TEST', name: 'John Doe', role: 'Founder', projectId: 'PROJ001' },
+          { stakeholderId: 'SH002', companyId: 'COMP-TEST', name: 'Jane Smith', role: 'Investor', projectId: 'PROJ001' }
         ];
 
         Stakeholder.find = jest.fn().mockResolvedValue(mockStakeholders);
@@ -827,9 +844,9 @@ describe('Similarity Service', () => {
 
       it('should continue indexing on individual failures', async () => {
         const mockStakeholders = [
-          { stakeholderId: 'SH001', name: 'John Doe', role: 'Founder', projectId: 'PROJ001' },
+          { stakeholderId: 'SH001', companyId: 'COMP-TEST', name: 'John Doe', role: 'Founder', projectId: 'PROJ001' },
           { stakeholderId: null, name: 'Invalid', role: 'Investor', projectId: 'PROJ001' },
-          { stakeholderId: 'SH003', name: 'Jane Smith', role: 'Advisor', projectId: 'PROJ001' }
+          { stakeholderId: 'SH003', companyId: 'COMP-TEST', name: 'Jane Smith', role: 'Advisor', projectId: 'PROJ001' }
         ];
 
         Stakeholder.find = jest.fn().mockResolvedValue(mockStakeholders);
@@ -888,6 +905,7 @@ describe('Similarity Service', () => {
       it('should find networking recommendations based on stakeholder profile', async () => {
         const stakeholder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001',
@@ -913,6 +931,7 @@ describe('Similarity Service', () => {
       it('should prioritize complementary roles for networking', async () => {
         const founder = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'John Doe',
           role: 'Founder',
           projectId: 'PROJ001'
@@ -946,6 +965,7 @@ describe('Similarity Service', () => {
       it('should find companies matching stakeholder investment criteria', async () => {
         const investor = {
           stakeholderId: 'SH001',
+          companyId: 'COMP-TEST',
           name: 'Jane Smith',
           role: 'Investor',
           projectId: 'PROJ001',
@@ -1005,6 +1025,7 @@ describe('Similarity Service', () => {
 
       const stakeholder = {
         stakeholderId: 'SH001',
+        companyId: 'COMP-TEST',
         name: 'John Doe',
         role: 'Founder',
         projectId: 'PROJ001'
@@ -1019,6 +1040,7 @@ describe('Similarity Service', () => {
 
       const stakeholder = {
         stakeholderId: 'SH001',
+        companyId: 'COMP-TEST',
         name: 'John Doe',
         role: 'Founder',
         projectId: 'PROJ001'
@@ -1033,6 +1055,7 @@ describe('Similarity Service', () => {
 
       const stakeholder = {
         stakeholderId: 'SH001',
+        companyId: 'COMP-TEST',
         name: 'John Doe',
         role: 'Founder',
         projectId: 'PROJ001'

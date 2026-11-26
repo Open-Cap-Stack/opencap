@@ -7,6 +7,50 @@
  */
 
 const similarityService = require('../services/similarityService');
+const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
+
+/**
+ * Issue #1109: neither this file nor services/similarityService.js contained a
+ * single company comparison — `companyId` appeared only as a data field.
+ *
+ * Both vector namespaces ('stakeholders' and 'companies') are SHARED across
+ * tenants with no per-company partition, so every search in the service
+ * searched every tenant's embeddings and returned their metadata — names,
+ * roles, equity holdings, industries, company types — ordered by similarity.
+ * Same shape #959 fixed in investmentSimilarityService.
+ *
+ * Checked before porting that fix: these two files are NOT duplicates of each
+ * other, which the issue's first comment raised as a possibility.
+ * investmentSimilarityService operates on investments; this one on
+ * stakeholders and companies, with no method in common. Same pattern,
+ * different data — so there is no dead-code fork to collapse, and #959's
+ * approach is the right model rather than a second copy of the same feature.
+ *
+ * Routes are gated hasRole(['super_admin','admin','founder','manager',
+ * 'service_provider']) — five roles, four company-scoped. A role gate proves
+ * the caller is a founder SOMEWHERE, never HERE.
+ *
+ * Dead code today: routes/v1/similarityRoutes.js is referenced by nothing, and
+ * app.js has no "similarity" anywhere. No route is added here; a test asserts
+ * that, so wiring it up stays a deliberate separate decision.
+ */
+
+/**
+ * The company a non-platform caller is confined to, or null for a platform
+ * role — meaning "no filter", deliberately cross-tenant.
+ *
+ * Returns undefined when the caller has no usable scope, which every handler
+ * refuses: null means "no company filter" in the service, so passing a
+ * scopeless caller through would reinstate the exact leak (#1033/#1146). On
+ * the index-all endpoints that is also the difference between reindexing your
+ * own data and reindexing the entire platform.
+ */
+const similarityScopeFor = (req) => {
+  if (isPlatformRole(req.user?.role)) return null;
+  return resolveTargetCompanyId(req) || undefined;
+};
+
+const SCOPE_DENIED = { error: 'Access denied: no company scope for this request' };
 
 /**
  * Find similar stakeholders to a given stakeholder
@@ -28,7 +72,10 @@ exports.findSimilarStakeholders = async (req, res) => {
       });
     }
 
-    const result = await similarityService.findSimilarStakeholders(stakeholder, limit);
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.findSimilarStakeholders(stakeholder, limit, scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -55,7 +102,10 @@ exports.findSimilarStakeholdersById = async (req, res) => {
       });
     }
 
-    const result = await similarityService.findSimilarStakeholdersById(id, limit);
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.findSimilarStakeholdersById(id, limit, scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -91,10 +141,14 @@ exports.searchStakeholdersByRole = async (req, res) => {
     if (role) filters.role = role;
     if (industry) filters.industry = industry;
 
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
     const result = await similarityService.searchStakeholdersByRole(
       query,
       parseInt(limit),
-      filters
+      filters,
+      scope
     );
 
     res.status(200).json(result);
@@ -121,7 +175,14 @@ exports.indexStakeholder = async (req, res) => {
       });
     }
 
-    const result = await similarityService.indexStakeholder(stakeholder);
+    // Pin the company server-side: a body-supplied companyId would choose
+    // whose namespace the vector is indexed into.
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+    const result = await similarityService.indexStakeholder({
+      ...stakeholder,
+      companyId: scope || stakeholder.companyId,
+    });
 
     res.status(201).json(result);
   } catch (error) {
@@ -153,7 +214,10 @@ exports.findSimilarCompanies = async (req, res) => {
       });
     }
 
-    const result = await similarityService.findSimilarCompanies(company, limit);
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.findSimilarCompanies(company, limit, scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -180,7 +244,10 @@ exports.findSimilarCompaniesById = async (req, res) => {
       });
     }
 
-    const result = await similarityService.findSimilarCompaniesById(id, limit);
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.findSimilarCompaniesById(id, limit, scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -217,10 +284,14 @@ exports.searchCompaniesByType = async (req, res) => {
     if (industry) filters.industry = industry;
     if (stage) filters.stage = stage;
 
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
     const result = await similarityService.searchCompaniesByType(
       query,
       parseInt(limit),
-      filters
+      filters,
+      scope
     );
 
     res.status(200).json(result);
@@ -247,7 +318,12 @@ exports.indexCompany = async (req, res) => {
       });
     }
 
-    const result = await similarityService.indexCompany(company);
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+    const result = await similarityService.indexCompany({
+      ...company,
+      companyId: scope || company.companyId,
+    });
 
     res.status(201).json(result);
   } catch (error) {
@@ -265,7 +341,10 @@ exports.indexCompany = async (req, res) => {
  */
 exports.indexAllStakeholders = async (req, res) => {
   try {
-    const result = await similarityService.indexAllStakeholders();
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.indexAllStakeholders(scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -283,7 +362,10 @@ exports.indexAllStakeholders = async (req, res) => {
  */
 exports.indexAllCompanies = async (req, res) => {
   try {
-    const result = await similarityService.indexAllCompanies();
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.indexAllCompanies(scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -315,7 +397,10 @@ exports.findNetworkConnections = async (req, res) => {
       });
     }
 
-    const result = await similarityService.findNetworkConnections(stakeholder, limit);
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.findNetworkConnections(stakeholder, limit, scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -347,7 +432,10 @@ exports.findCompaniesForStakeholder = async (req, res) => {
       });
     }
 
-    const result = await similarityService.findCompaniesForStakeholder(stakeholder, limit);
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.findCompaniesForStakeholder(stakeholder, limit, scope);
 
     res.status(200).json(result);
   } catch (error) {
@@ -365,7 +453,10 @@ exports.findCompaniesForStakeholder = async (req, res) => {
  */
 exports.getAnalytics = async (req, res) => {
   try {
-    const result = await similarityService.getSimilarityAnalytics();
+    const scope = similarityScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const result = await similarityService.getSimilarityAnalytics(scope);
 
     res.status(200).json(result);
   } catch (error) {
