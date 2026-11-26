@@ -40,8 +40,18 @@ jest.mock('../../services/documentTemplateService', () => ({
   generateDocument: jest.fn().mockResolvedValue({ content: '', htmlContent: '' })
 }));
 
+// #1261 moved exerciseGrant's ledger write into the model (see the note on the
+// exerciseGrant describe block below). Mocked so these cases stay
+// controller-level; the model's own behaviour is covered by
+// tests/security/exerciseLedgerLostUpdate.test.js and
+// tests/security/exercisePriceIntegrity.test.js.
+jest.mock('../../models/EquityGrant', () => ({
+  recordExercise: jest.fn()
+}));
+
 const controller = require('../../controllers/equityGrantController');
 const databaseAdapter = require('../../services/databaseAdapter');
+const EquityGrant = require('../../models/EquityGrant');
 const equityGrantService = require('../../services/equityGrantService');
 
 const VICTIM_CO = 'victim-company';
@@ -279,12 +289,30 @@ describe('#913 follow-up — getEmployeeGrantSummary is company-scoped', () => {
 });
 
 describe('#913 follow-up — exerciseGrant writes to the resolved row', () => {
+  // REPAIRED after #1261. These three cases were left broken on main: #1261's
+  // fix moved the ledger write out of this handler and into
+  // `EquityGrant.recordExercise`, so `databaseAdapter.findByIdAndUpdate` is
+  // never called here any more. Two of them died on
+  // `const [, writeId] = ...mock.calls[0]` with "undefined is not iterable",
+  // and the third ("does not report success when the write records nothing")
+  // was passing only by accident — it stubbed a function the handler no longer
+  // calls, and the 500 it asserted came from an unrelated path.
+  //
+  // The #913 guarantee they exist to protect is unchanged and still
+  // load-bearing: the write must target the grant that authorization RESOLVED,
+  // never the raw `req.params.id`. That property now manifests as
+  // `recordExercise` being keyed on the resolved grant's own `grantId`, which
+  // is a STRONGER form of it — the handler can no longer pass an id of its own
+  // choosing at all. Asserted that way below rather than through a call shape
+  // that no longer exists.
+  //
+  // Rewritten rather than deleted: a security guard that stops executing is
+  // worse than one that fails, because the suite still reports 14 passing
+  // cases and nobody notices the coverage left.
   beforeEach(() => {
     jest.clearAllMocks();
     databaseAdapter.findById.mockResolvedValue(victimGrant());
-    databaseAdapter.findByIdAndUpdate.mockImplementation(async (m, id) => (
-      id === GRANT_ROW ? { ...victimGrant(), exercisedShares: 100 } : null
-    ));
+    EquityGrant.recordExercise.mockResolvedValue({ acknowledged: true, modifiedCount: 1 });
     // resolveGrantId looks a GRANT- prefixed id up by grantId.
     databaseAdapter.find.mockResolvedValue([victimGrant()]);
   });
@@ -298,20 +326,24 @@ describe('#913 follow-up — exerciseGrant writes to the resolved row', () => {
 
     await controller.exerciseGrant(req, res);
 
-    // Pre-fix the read went through the resolved row id and the write passed
-    // the raw `req.params.id`. For a grantId those differ, so the write
+    // Pre-#1307 the read went through the resolved row id while the write
+    // passed the raw `req.params.id`. For a grantId those differ, so the write
     // targeted an id that is not a row key.
-    const [, writeId] = databaseAdapter.findByIdAndUpdate.mock.calls[0];
-    expect(writeId).toBe(GRANT_ROW);
+    expect(EquityGrant.recordExercise).toHaveBeenCalledWith(
+      victimGrant().grantId,
+      expect.objectContaining({ sharesExercised: 100 })
+    );
     expect(res.statusCode).toBe(200);
   });
 
-  it('does not report success when the write records nothing', async () => {
-    // The silent-failure half: findByIdAndUpdate returning null was never
-    // inspected, so the handler answered 200 with a null body while
-    // exercisedShares and exerciseHistory never moved. An optionholder is told
-    // the exercise succeeded and the ledger disagrees.
-    databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
+  it('does not report success when the write cannot be read back', async () => {
+    // The silent-failure half: a write whose effect never landed was reported
+    // as a completed exercise — 200 with a null body while exercisedShares and
+    // exerciseHistory never moved. An optionholder is told the exercise
+    // succeeded and the ledger disagrees.
+    databaseAdapter.findById
+      .mockResolvedValueOnce(victimGrant())   // authorization read
+      .mockResolvedValueOnce(null);           // post-write re-read
     const req = mkReq(OWNER, { body: { sharesToExercise: 100 } });
     const res = mkRes();
 
@@ -322,15 +354,33 @@ describe('#913 follow-up — exerciseGrant writes to the resolved row', () => {
   });
 
   it('records the exercise normally by row id', async () => {
+    databaseAdapter.findById
+      .mockResolvedValueOnce(victimGrant())
+      .mockResolvedValueOnce({ ...victimGrant(), exercisedShares: 100 });
+
     const req = mkReq(OWNER, { body: { sharesToExercise: 100 } });
     const res = mkRes();
 
     await controller.exerciseGrant(req, res);
 
     expect(res.statusCode).toBe(200);
-    const [, writeId, update] = databaseAdapter.findByIdAndUpdate.mock.calls[0];
-    expect(writeId).toBe(GRANT_ROW);
-    expect(update.exercisedShares).toBe(100);
-    expect(update.exerciseHistory).toHaveLength(1);
+    expect(EquityGrant.recordExercise).toHaveBeenCalledWith(
+      victimGrant().grantId,
+      expect.objectContaining({ sharesExercised: 100 })
+    );
+    expect(res.body.exercisedShares).toBe(100);
+  });
+
+  it('never reaches the ledger write for a grant the caller does not own', async () => {
+    // The actual #913 property, now asserted directly instead of only via the
+    // id the write used: an unauthorized caller must not get as far as a write
+    // at all. This case did not exist before and is the one worth having.
+    const req = mkReq(ATTACKER_FOUNDER, { body: { sharesToExercise: 100 } });
+    const res = mkRes();
+
+    await controller.exerciseGrant(req, res);
+
+    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(EquityGrant.recordExercise).not.toHaveBeenCalled();
   });
 });
