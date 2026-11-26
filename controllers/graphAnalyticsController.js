@@ -62,6 +62,20 @@ const SCOPE_DENIED = { error: 'Access denied: no company scope for this request'
  * caller unable to tell refusal from breakage — but would also hide a real
  * fault from operators.
  */
+/**
+ * Issue #1147: raw Cypher execution is off unless an operator has explicitly
+ * turned it on.
+ *
+ * Affirmative values only. A bare truthiness check would treat
+ * ALLOW_RAW_CYPHER_QUERY='false' — the most likely spelling of "I turned this
+ * off" — as enabled, which is the classic fail-open on a fail-closed-looking
+ * flag.
+ */
+const isRawCypherExplicitlyEnabled = () => {
+  const value = String(process.env.ALLOW_RAW_CYPHER_QUERY || '').trim().toLowerCase();
+  return value === 'true' || value === '1' || value === 'yes' || value === 'on';
+};
+
 const isLabelValidationError = (error) =>
   error?.isValidationError === true || /Invalid node label/.test(error?.message || '');
 
@@ -351,6 +365,49 @@ const getRelatedNodes = async (req, res) => {
  */
 const runCypherQuery = async (req, res) => {
   try {
+    // Issue #1147: this executed a caller-supplied Cypher string verbatim,
+    // behind a role gate admitting founder, manager and service_provider —
+    // ordinary per-company roles.
+    //
+    // NO AMOUNT OF SCOPING FIXES IT. Every sibling gap in this file is "a
+    // handler reads a record without checking whose it is", closable with an
+    // ownership comparison. This one is categorically different: a caller who
+    // writes their own Cypher is not constrained by a filter applied in a
+    // sibling handler. There is no record to compare, no id to validate and no
+    // result set to post-filter. The query IS the request. #1103/#1131 scoping
+    // the neighbouring endpoints (PR #1399) makes this file READ as hardened,
+    // which is precisely the #1094 shape #1147 warned about — a visible
+    // control that stops a reviewer looking further.
+    //
+    // #1147's recommendation is to delete the whole graph stack, and the
+    // reasoning is sound: nothing mounts it, it cannot load at all (Phase 6
+    // removed Neo4j and neo4j-driver is absent), and deletion is the only
+    // outcome that cannot be reactivated by accident. That issue declined to
+    // make the call unilaterally because whether this feature is abandoned or
+    // merely paused is a product decision, and the same applies here — so this
+    // deletes nothing and the recommendation stands.
+    //
+    // What it does is make the endpoint fail CLOSED, because the landmine is
+    // that the hole activates on a one-line change: add the route to app.js
+    // and the driver to package.json and an arbitrary-query console becomes
+    // live for `manager`, with no further review. The guard below is
+    // deliberately NOT keyed on "is the route mounted" or "is the driver
+    // installed" — those are exactly the conditions that change when that
+    // happens. It refuses unconditionally unless an operator opts in.
+    //
+    // The opt-in is platform-role-only even when enabled: it re-enables an
+    // operator tool, never a tenant-facing capability.
+    if (!isRawCypherExplicitlyEnabled() || !isPlatformRole(req.user?.role)) {
+      return res.status(403).json({
+        error: 'Raw Cypher execution is disabled',
+        details:
+          'This endpoint executed caller-supplied Cypher, which no tenant ' +
+          'boundary can constrain (issue #1147). It is disabled by default. ' +
+          'Use named, parameterised queries instead; see #1147 for the ' +
+          'outstanding decision on whether this graph feature should exist.',
+      });
+    }
+
     const { query, params } = req.body;
 
     if (!query || query.trim() === '') {

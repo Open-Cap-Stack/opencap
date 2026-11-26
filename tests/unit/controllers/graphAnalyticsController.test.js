@@ -312,28 +312,63 @@ describe('Graph Analytics Controller', () => {
 
   describe('Cypher Query Execution', () => {
     describe('POST /api/v1/graph/query', () => {
-      it('should execute a Cypher query', async () => {
+      // Issue #1147: these two cases asserted that a `founder` — an ordinary
+      // per-company role — may execute arbitrary caller-supplied Cypher. That
+      // is the bug #1147 reports, not a contract worth preserving: no tenant
+      // boundary can constrain a query the caller writes. The endpoint now
+      // fails closed unless an operator sets ALLOW_RAW_CYPHER_QUERY, and even
+      // then only for a platform role.
+      it('refuses raw Cypher execution by default, and runs nothing', async () => {
         mockReq.body = {
           query: 'MATCH (n:Company) RETURN n LIMIT 10',
           params: {}
         };
+
+        await graphAnalyticsController.runCypherQuery(mockReq, mockRes);
+
+        expect(mockRes.status).toHaveBeenCalledWith(403);
+        expect(graphDatabaseService.runCypherQuery).not.toHaveBeenCalled();
+      });
+
+      it('refuses before validating the query, so an empty body is also 403', async () => {
+        // The pre-existing 400 must not survive as a way to learn whether the
+        // endpoint is live.
+        mockReq.body = { query: '' };
+
+        await graphAnalyticsController.runCypherQuery(mockReq, mockRes);
+
+        expect(mockRes.status).toHaveBeenCalledWith(403);
+      });
+
+      it('still executes for a platform role when an operator opts in', async () => {
+        process.env.ALLOW_RAW_CYPHER_QUERY = 'true';
+        mockReq.user = { ...mockReq.user, role: 'super_admin' };
+        mockReq.body = { query: 'MATCH (n:Company) RETURN n LIMIT 10', params: {} };
 
         graphDatabaseService.runCypherQuery.mockResolvedValue({
           records: [{ get: () => ({ id: 'COMP001' }) }],
           executionTime: 15
         });
 
-        await graphAnalyticsController.runCypherQuery(mockReq, mockRes);
-
-        expect(mockRes.status).toHaveBeenCalledWith(200);
+        try {
+          await graphAnalyticsController.runCypherQuery(mockReq, mockRes);
+          expect(mockRes.status).toHaveBeenCalledWith(200);
+        } finally {
+          delete process.env.ALLOW_RAW_CYPHER_QUERY;
+        }
       });
 
-      it('should return 400 for empty query', async () => {
-        mockReq.body = { query: '' };
+      it('still refuses a company-scoped role even when an operator opts in', async () => {
+        process.env.ALLOW_RAW_CYPHER_QUERY = 'true';
+        mockReq.body = { query: 'MATCH (n) RETURN n' };
 
-        await graphAnalyticsController.runCypherQuery(mockReq, mockRes);
-
-        expect(mockRes.status).toHaveBeenCalledWith(400);
+        try {
+          await graphAnalyticsController.runCypherQuery(mockReq, mockRes);
+          expect(mockRes.status).toHaveBeenCalledWith(403);
+          expect(graphDatabaseService.runCypherQuery).not.toHaveBeenCalled();
+        } finally {
+          delete process.env.ALLOW_RAW_CYPHER_QUERY;
+        }
       });
     });
   });
