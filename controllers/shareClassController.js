@@ -10,27 +10,51 @@ const { assertCompanyOwnership } = require('../middleware/companyScope');
 
 const MODEL_NAME = 'ShareClass';
 
+/**
+ * Fields accepted when creating a share class.
+ *
+ * Single source of truth, deliberately. This was previously a hand-written
+ * destructure inside createShareClass that omitted `issuedShares` and
+ * `totalInvested`, so values the form submitted were silently dropped on
+ * create — while updateShareClassById, which passes the whole body through,
+ * persisted them correctly. That asymmetry produced quietly wrong cap table
+ * data behind a 201 success response, with no error signal (#826).
+ *
+ * Add new fields here, not in the handler.
+ */
+const SHARE_CLASS_FIELDS = [
+  'name', 'description', 'shareClassId', 'amountRaised', 'ownershipPercentage',
+  'dilutedShares', 'authorizedShares', 'issuedShares', 'totalInvested',
+  'conversionRate', 'classType', 'parValue', 'pricePerShare',
+  'liquidationPreference', 'votingRights', 'antiDilutionRights',
+  'conversionRatio', 'votesPerShare', 'conversionRights', 'subType',
+  'antidilutionProtection', 'seniorityRank', 'pariPassuGroup',
+];
+
 const createShareClass = async (req, res) => {
   // Accept `type` as an alias for `classType` (frontend sends `type`)
   const body = { ...req.body };
   if (body.type && !body.classType) body.classType = body.type;
 
-  const { name, description, shareClassId, amountRaised, ownershipPercentage, dilutedShares, authorizedShares, conversionRate, classType, parValue, pricePerShare, liquidationPreference, votingRights, antiDilutionRights, conversionRatio, votesPerShare, conversionRights, subType, antidilutionProtection, seniorityRank, pariPassuGroup } = body;
-
-  if (!name) {
+  if (!body.name) {
     return errorResponse(res, 400, 'Name is required');
   }
 
   const companyId = body.companyId || req.user?.companyId || null;
 
   try {
+    // Build the record from the shared field list rather than a hand-written
+    // destructure, so a field can't silently fall out of sync between create
+    // and update again (#826).
+    const record = {};
+    for (const field of SHARE_CLASS_FIELDS) {
+      if (body[field] !== undefined) record[field] = body[field];
+    }
+
     const shareClass = await databaseAdapter.create(MODEL_NAME, {
-      name, description, shareClassId, amountRaised, ownershipPercentage, dilutedShares,
-      authorizedShares, conversionRate, classType, parValue, pricePerShare,
-      liquidationPreference, votingRights, antiDilutionRights, conversionRatio,
-      votesPerShare, conversionRights, subType, antidilutionProtection, seniorityRank, pariPassuGroup,
+      ...record,
       // Also store `type` for frontend compatibility
-      type: classType || body.type,
+      type: body.classType || body.type,
       ...(companyId ? { companyId } : {})
     });
     res.status(201).json({ shareClass });

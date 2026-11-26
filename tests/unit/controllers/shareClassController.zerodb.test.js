@@ -419,3 +419,94 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #826 — create silently dropped issuedShares and totalInvested
+// ---------------------------------------------------------------------------
+
+/**
+ * createShareClass destructured an explicit field allowlist that omitted
+ * `issuedShares` and `totalInvested`, so values the form submitted were
+ * silently discarded — 201 success, no error, field simply absent from the
+ * stored record. updateShareClassById passes the whole body through, so
+ * editing the same record afterwards persisted them fine. That asymmetry is
+ * the bug: it produced quietly wrong cap table data (shares issued empty),
+ * which downstream dilution and ownership maths depend on.
+ */
+describe('createShareClass field persistence (#826)', () => {
+  let req, res;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    req = { body: {}, params: {}, query: {}, user: { userId: 'u1', companyId: 'comp-1' } };
+    res = {
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn().mockReturnThis(),
+    };
+  });
+
+  it('persists issuedShares and totalInvested submitted on create', async () => {
+    req.body = {
+      name: 'QA Test Class Delta',
+      authorizedShares: '1000000',
+      issuedShares: '250000',
+      totalInvested: '500000',
+    };
+    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1', ...req.body });
+
+    await createShareClass(req, res);
+
+    expect(res.status).toHaveBeenCalledWith(201);
+    const stored = databaseAdapter.create.mock.calls[0][1];
+    expect(stored.issuedShares).toBe('250000');
+    expect(stored.totalInvested).toBe('500000');
+  });
+
+  it.each([
+    'name', 'description', 'shareClassId', 'amountRaised', 'ownershipPercentage',
+    'dilutedShares', 'authorizedShares', 'issuedShares', 'totalInvested',
+    'conversionRate', 'classType', 'parValue', 'pricePerShare',
+    'liquidationPreference', 'votingRights', 'antiDilutionRights',
+    'conversionRatio', 'votesPerShare', 'conversionRights', 'subType',
+    'antidilutionProtection', 'seniorityRank', 'pariPassuGroup',
+  ])('persists the %s field on create', async (field) => {
+    req.body = { name: 'Class A', [field]: 'test-value' };
+    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1' });
+
+    await createShareClass(req, res);
+
+    const stored = databaseAdapter.create.mock.calls[0][1];
+    expect(stored[field]).toBe('test-value');
+  });
+
+  it('omits fields the caller did not supply rather than writing undefined', async () => {
+    req.body = { name: 'Class A' };
+    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1' });
+
+    await createShareClass(req, res);
+
+    const stored = databaseAdapter.create.mock.calls[0][1];
+    expect(Object.prototype.hasOwnProperty.call(stored, 'issuedShares')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(stored, 'parValue')).toBe(false);
+  });
+
+  it('still requires a name', async () => {
+    req.body = { issuedShares: '250000' };
+
+    await createShareClass(req, res);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(databaseAdapter.create).not.toHaveBeenCalled();
+  });
+
+  it('still maps the type/classType alias', async () => {
+    req.body = { name: 'Class A', type: 'preferred' };
+    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1' });
+
+    await createShareClass(req, res);
+
+    const stored = databaseAdapter.create.mock.calls[0][1];
+    expect(stored.classType).toBe('preferred');
+    expect(stored.type).toBe('preferred');
+  });
+});
