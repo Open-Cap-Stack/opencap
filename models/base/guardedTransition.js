@@ -170,4 +170,114 @@ async function guardedTransition({
   return model.findOne(filter);
 }
 
-module.exports = { guardedTransition, TransitionConflictError };
+/**
+ * Issue #1361: a version-asserted read-modify-write WITH RETRY, for updates
+ * that merge into existing data rather than flipping a status.
+ *
+ * ## Why `guardedTransition` above does not cover this
+ *
+ * That helper is for state machines: it refuses when the precondition no longer
+ * holds, and refusing is the correct answer there — of N callers trying to
+ * execute one SAFE conversion, exactly one SHOULD win and the rest genuinely
+ * lost.
+ *
+ * Merging is the opposite. When two directors vote on the same board approval,
+ * both votes are legitimate and both must survive. Refusing one of them is not
+ * a correct outcome, it is just a politer bug. So the loser must re-read and
+ * re-apply its change to the fresh state instead of being rejected.
+ *
+ * ## Why a retry is sound here and is not elsewhere
+ *
+ * A retry is only safe when re-applying the change to newer data is
+ * meaningful. That holds for a keyed merge — "set this member's vote" is
+ * idempotent and order-independent with respect to other members' votes — and
+ * it does NOT hold for a blind delta like `total = total + n`, which is why
+ * `EquityGrant.recordExercise` (#1261) derives its counter from the ledger
+ * rather than retrying an increment.
+ *
+ * The caller therefore supplies `merge`, which receives the FRESHLY READ row
+ * each attempt and returns the fields to write. It must recompute everything
+ * it writes from that row — never close over a snapshot taken before the call.
+ * That is the whole contract, and it is why the fields a caller derives
+ * (vote tallies, flags) come out consistent with the array they summarise.
+ *
+ * ZeroDB has no compare-and-swap, so the version assertion rests on
+ * `ZeroDBModel.updateOne`'s `expectedVersion` plus the write-identity token
+ * added for #1264 — before that token, two writers that both read version N
+ * both expected N+1 and both believed they had won, which made the assertion
+ * useless for exactly this purpose.
+ *
+ * @param {Object} params
+ * @param {Object} params.model   - a ZeroDBModel-backed model
+ * @param {Object} params.filter  - business-key filter identifying the row
+ * @param {function(Object): (string|null)} [params.precondition]
+ *        Given the freshly-read row, return null to allow or a message to
+ *        refuse. Re-evaluated on every attempt, so a row finalized mid-retry
+ *        is refused rather than written.
+ * @param {function(Object): Object} params.merge
+ *        Receives the fresh row; returns the fields to write.
+ * @param {number} [params.maxAttempts]
+ * @param {string} [params.notFoundMessage]
+ * @returns {Promise<Object>} the row after the merge
+ */
+async function guardedMerge({
+  model,
+  filter,
+  precondition,
+  merge,
+  maxAttempts = 5,
+  notFoundMessage = 'Record not found'
+}) {
+  let lastConflict = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    // Fresh read every attempt. On a retry this is the whole point: the
+    // caller's `merge` must see the winner's write so it can merge onto it
+    // rather than over it.
+    const current = await model.findOne(filter);
+    if (!current) {
+      throw new Error(notFoundMessage);
+    }
+
+    if (typeof precondition === 'function') {
+      const refusal = precondition(current);
+      if (refusal) {
+        // A genuine precondition failure, not a race — do not retry it.
+        throw new Error(refusal);
+      }
+    }
+
+    try {
+      const result = await model.updateOne(
+        filter,
+        { $set: merge(current) },
+        { expectedVersion: current.__v }
+      );
+
+      if (!result || result.modifiedCount === 0) {
+        lastConflict = new TransitionConflictError(
+          'The record changed concurrently'
+        );
+      } else {
+        return model.findOne(filter);
+      }
+    } catch (err) {
+      if (!err || err.code !== 'VERSION_CONFLICT') {
+        throw err;
+      }
+      lastConflict = err;
+    }
+    // Lost this round: loop, re-read, re-merge onto the newer row.
+  }
+
+  // Exhausting the retries is reported, never swallowed. A caller told its
+  // write succeeded when it did not is the failure this helper exists to
+  // prevent, and that applies to the retry budget too.
+  throw new TransitionConflictError(
+    `Could not apply the update after ${maxAttempts} attempts because the `
+    + 'record kept changing concurrently — retry the request',
+    { attempts: maxAttempts, cause: lastConflict && lastConflict.message }
+  );
+}
+
+module.exports = { guardedTransition, guardedMerge, TransitionConflictError };

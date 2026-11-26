@@ -8,6 +8,7 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+const { guardedMerge } = require('./base/guardedTransition');
 const { v4: uuidv4 } = require('uuid');
 
 // Enum definitions
@@ -334,47 +335,99 @@ const BoardApproval = {
      * @returns {Object} Updated approval
      */
     async recordVote(approvalId, voteData) {
-        const approval = await this.findByApprovalId(approvalId);
-
-        if (!approval) {
-            throw new Error('Approval not found');
-        }
-
-        if (approval.status === 'approved' || approval.status === 'rejected') {
-            throw new Error('Cannot modify votes on finalized approval');
-        }
-
+        // Validated before touching the row: a malformed vote is the caller's
+        // error regardless of what the record looks like.
         if (!VOTE_TYPES.includes(voteData.vote)) {
             throw new Error(`Invalid vote. Must be one of: ${VOTE_TYPES.join(', ')}`);
         }
 
-        const boardMembers = [...(approval.boardMembers || [])];
-        const memberIndex = boardMembers.findIndex(m => m.memberId === voteData.memberId);
+        // Issue #1361: this was read-modify-write over the ENTIRE boardMembers
+        // array with no version guard — the array was copied from a snapshot,
+        // this member's entry pushed onto the copy, and the whole copy written
+        // back filtered only by { approvalId }. Two directors voting at once
+        // both read the same array, both appended to their own copy, and
+        // whichever wrote second REPLACED the array. The first director's vote
+        // was gone from the record, not merely miscounted, and both callers
+        // were told they succeeded. Reproduced in test: five concurrent votes,
+        // five reported successes, ONE vote stored.
+        //
+        // This is the highest-consequence instance of the race class
+        // (#1261/#1263/#1264/#1289/#1334) because the derived fields here are
+        // the 409A governance ones. `unanimousApproval` is
+        // `against === 0 && abstain === 0 && for > 0`, so dropping a DISSENTING
+        // vote flips it to true — the record then asserts a unanimous board
+        // approval that never happened, on the document trail supporting a
+        // 409A valuation. `independentDirectorsApproved` (marked "Key for 409A"
+        // in the schema) is recomputed from the truncated list the same way.
+        //
+        // Deriving the tallies does NOT fix this, which is worth stating since
+        // "derive instead of increment" is what fixed the sibling counters
+        // (#974, #1261) and reads like it applies here. It removes the race on
+        // the counter and leaves the race on the ARRAY the counter is derived
+        // from — strictly worse, because `calculateVoteCounts` then faithfully
+        // recomputes a tally from an array that has already lost an entry. The
+        // result is internally consistent and externally wrong, which is the
+        // failure mode that does not look like a bug.
+        //
+        // Uses `guardedMerge` rather than `guardedTransition` (#1264) because
+        // this is a merge, not a state transition: when two directors vote,
+        // both votes are legitimate and both must survive, so the loser of a
+        // race must RE-READ and re-apply onto the winner's write rather than be
+        // refused. Refusing one of two valid votes would be a politer bug, not
+        // a fix.
+        //
+        // The retry is sound here specifically because the merge is keyed on
+        // memberId: "set this member's vote" is idempotent and order-
+        // independent with respect to other members' votes, so replaying it
+        // against newer data is meaningful. That is not true of a blind delta,
+        // which is why #1261 derives its counter instead of retrying.
+        //
+        // Also note `findOneAndUpdate` — which this used to call — DISCARDS its
+        // options when it delegates to `updateOne`, so passing
+        // `expectedVersion` through it (as the issue suggested) would have been
+        // silently ignored and looked correct. The write goes through
+        // `updateOne` via the helper for that reason.
+        return guardedMerge({
+            model: baseModel,
+            filter: { approvalId },
+            notFoundMessage: 'Approval not found',
+            // Re-checked on every attempt, so an approval finalized by a
+            // concurrent finalize() mid-retry is refused rather than written.
+            precondition: (approval) => (
+                approval.status === 'approved' || approval.status === 'rejected'
+                    ? 'Cannot modify votes on finalized approval'
+                    : null
+            ),
+            // Everything written is recomputed from the FRESHLY READ row, never
+            // from a snapshot captured before the call. That is what keeps the
+            // tallies and the 409A flags consistent with the array they
+            // summarise even on a second attempt.
+            merge: (approval) => {
+                const boardMembers = [...(approval.boardMembers || [])];
+                const memberIndex = boardMembers.findIndex(m => m.memberId === voteData.memberId);
 
-        if (memberIndex >= 0) {
-            boardMembers[memberIndex] = { ...boardMembers[memberIndex], ...voteData };
-        } else {
-            boardMembers.push(voteData);
-        }
+                if (memberIndex >= 0) {
+                    boardMembers[memberIndex] = { ...boardMembers[memberIndex], ...voteData };
+                } else {
+                    boardMembers.push(voteData);
+                }
 
-        // Recalculate vote counts
-        const voteCounts = this.calculateVoteCounts(boardMembers);
-        const unanimousApproval = voteCounts.against === 0 && voteCounts.abstain === 0 && voteCounts.for > 0;
-        const independentDirectorsApproved = this.checkIndependentDirectorsApproval({ boardMembers });
+                const voteCounts = this.calculateVoteCounts(boardMembers);
 
-        return baseModel.findOneAndUpdate.call(baseModel,
-            { approvalId },
-            {
-                boardMembers,
-                totalBoardMembers: boardMembers.length,
-                votesFor: voteCounts.for,
-                votesAgainst: voteCounts.against,
-                votesAbstained: voteCounts.abstain,
-                unanimousApproval,
-                independentDirectorsApproved,
-                updatedAt: new Date()
+                return {
+                    boardMembers,
+                    totalBoardMembers: boardMembers.length,
+                    votesFor: voteCounts.for,
+                    votesAgainst: voteCounts.against,
+                    votesAbstained: voteCounts.abstain,
+                    unanimousApproval:
+                        voteCounts.against === 0 && voteCounts.abstain === 0 && voteCounts.for > 0,
+                    independentDirectorsApproved:
+                        this.checkIndependentDirectorsApproval({ boardMembers }),
+                    updatedAt: new Date()
+                };
             }
-        );
+        });
     },
 
     /**
