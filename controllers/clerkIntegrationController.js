@@ -390,9 +390,41 @@ exports.importUsers = async (req, res) => {
   const total = counts.created + counts.updated + counts.errors;
   const now = new Date().toISOString();
 
-  // Update integration record with last import stats
+  // Update integration record with last import stats.
+  //
+  // Issue #1177: this filtered on `{ companyId, provider: 'clerk' }`, where
+  // companyId was recomputed as `req.user?.companyId || null` rather than
+  // reusing the `scope` resolved above. For a pre-company user — the exact case
+  // getScope's userId fallback exists for, so Clerk can be connected before a
+  // company exists — that filter becomes `{ companyId: null, provider: 'clerk' }`.
+  //
+  // That is NOT a harmless no-match. Traced through zerodbService.updateRows:
+  //
+  //   1. The #818 unconstrained-update guard asks
+  //      `Object.values(filter).some(v => v !== null && v !== undefined)`.
+  //      `provider` is non-null, so hasAnyConstraint is TRUE and the call is
+  //      not refused.
+  //   2. The client-side post-filter then does
+  //      `if (val === null || val === undefined) return true` — a null-valued
+  //      entry means "skip this field", not "require it absent".
+  //
+  // So the companyId term constrained nothing, the only enforced term was
+  // `provider: 'clerk'`, and this write landed on EVERY Clerk integration row —
+  // overwriting every other user's and company's lastImportAt/lastImportCount
+  // with this caller's numbers. The trailing `.catch(() => {})` made it silent.
+  //
+  // The #818 guard is not at fault and is unchanged: it correctly refuses a
+  // filter with NO non-null constraint. This call slipped past because it had
+  // exactly one, which satisfies the guard while being nowhere near enough to
+  // identify a single row. The fix belongs at the call site — use the scope
+  // already in hand, which is what connect/disconnect/getStatus all key on, so
+  // the row this updates is the row it read.
+  //
+  // `companyId` above is deliberately left in place: upsertClerkUser
+  // legitimately uses it to stamp the imported users. Only this filter was
+  // wrong.
   await zerodbService.updateRows(INTEGRATIONS_TABLE, {
-    filter: { companyId, provider: 'clerk' },
+    filter: { [scope.field]: scope.id, provider: 'clerk' },
     update: { lastImportAt: now, lastImportCount: total, updatedAt: now },
   }).catch(() => {});
 
