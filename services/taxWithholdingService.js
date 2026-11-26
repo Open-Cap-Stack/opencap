@@ -350,7 +350,20 @@ class TaxWithholdingService {
         result = this.calculateWithholding(calculationParams);
     }
 
-    const withholding = new TaxWithholding({
+    // Issue #1487: same Mongoose-pattern leftover as financialDataService's
+    // two import paths. `models/TaxWithholding.js` is built by
+    // `createModel(...)`, which returns a plain object with `.create()`, not a
+    // class — verified: `new TaxWithholding({})` throws
+    // "TaxWithholding is not a constructor".
+    //
+    // DEAD TODAY: `createWithholdingRecord` has no callers (the reachable
+    // paths use the pure `calculate*` / `getWithholdingEstimate` functions,
+    // which do not persist). Fixed anyway because this is the only write path
+    // on an otherwise live service, so the first caller to wire it up would
+    // inherit a function that cannot persist anything — and unlike the import
+    // paths, where a per-row catch turned the throw into a silent
+    // all-rows-failed, here it would surface as an unhandled 500.
+    const withholding = await TaxWithholding.create({
       companyId,
       employeeId,
       eventType,
@@ -366,7 +379,6 @@ class TaxWithholdingService {
       createdBy: userId
     });
 
-    await withholding.save();
     return withholding;
   }
 
