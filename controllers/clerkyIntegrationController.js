@@ -226,7 +226,64 @@ exports.sync = async (req, res) => {
     const documents = [];
 
     // Mock fetch from Clerky API — create Document records for each type
+    //
+    // Issue #1555: this loop used to call insertRow UNCONDITIONALLY, so every
+    // call created another 7 documents — 14 after two calls, 7N after N. A
+    // double-clicked "Sync" button, a frontend retry after a slow response, or
+    // a user re-triggering sync to check for new documents each multiplied the
+    // company's data room with duplicate rows carrying `size: 0` and no file
+    // content.
+    //
+    // The sibling integration was already correct: clerkIntegrationController's
+    // bulk sync calls `upsertClerkUser`, a genuine match-then-update, so
+    // re-running it is safe. This endpoint was the outlier.
+    //
+    // DEDUP KEY IS (ownerCompany, name). `documentId` is a fresh randomUUID per
+    // call so it cannot be the key, and all seven CLERKY_DOCUMENT_TYPES names
+    // are distinct. Verified that nothing legitimately needs two
+    // Clerky-sourced documents of the same type for one company — the list is
+    // a fixed hardcoded set — because enforcing uniqueness on a key that CAN
+    // repeat would turn a duplicate bug into a data-loss bug.
+    //
+    // COMPANY-SCOPED, so one company's documents can never suppress another's
+    // first sync. Without `ownerCompany` in the filter, company B's rows would
+    // make company A's data room silently never populate, which reads as "the
+    // integration does not work" rather than as a bug.
+    //
+    // NO HAND-ROLLED EXACT-MATCH POST-FILTER NEEDED, and that is worth saying
+    // because #979 found ZeroDB compares JSON fields by SUBSTRING — which would
+    // make `'Bylaws'` match `'Bylaws Amendment'` and silently skip a document
+    // that was never synced. `queryTable` applies `_applyReadExactMatch`, so
+    // reads are already exact (verified against the real service:
+    // `_rowMatchesFilterExactly({name:'Bylaws Amendment'}, {name:'Bylaws'})`
+    // returns false). The Mercury webhook fix (#947) did need its own
+    // post-filter; the difference is that #979's read-path extension has since
+    // landed.
+    const skipped = [];
+
     for (const docType of CLERKY_DOCUMENT_TYPES) {
+      // Partial syncs must be completable: a per-type check rather than a
+      // blunt "any documents exist? skip everything", which would leave a sync
+      // interrupted halfway permanently incomplete.
+      const existingDoc = unwrapRows(
+        await zerodbService.queryTable(DOCUMENTS_TABLE, {
+          filter: { ownerCompany: companyId, name: docType.name },
+          limit: 1,
+        })
+      );
+
+      if (existingDoc.length > 0) {
+        skipped.push(docType.name);
+        documents.push({
+          documentId: existingDoc[0].documentId,
+          name: docType.name,
+          category: docType.category,
+          mimeType: docType.mimeType,
+          status: existingDoc[0].status || 'active',
+        });
+        continue;
+      }
+
       const documentId = crypto.randomUUID();
       const docRecord = {
         documentId,
@@ -271,8 +328,24 @@ exports.sync = async (req, res) => {
       update: { lastSyncedAt: now, updatedAt: now },
     });
 
+    // Issue #1555: `synced` used to be `documents.length`, which after the
+    // idempotency fix would report 7 on a repeat sync that created nothing —
+    // technically "documents in your data room" but read by any caller as
+    // "documents I just synced". A UI showing "Synced 7 documents" when it
+    // created none is the kind of confidently-wrong number this codebase keeps
+    // finding (#1080's `totalRaised: 0` over real investments, inverted).
+    //
+    // `created` and `skipped` are reported separately so the response says
+    // what actually happened. `synced` is kept for backward compatibility with
+    // any existing caller, but now means created — which is what it was before
+    // this endpoint became idempotent, so no client changes meaning.
+    const created = documents.length - skipped.length;
+
     return res.status(200).json({
-      synced: documents.length,
+      synced: created,
+      created,
+      skipped: skipped.length,
+      skippedNames: skipped,
       documents,
     });
   } catch (err) {
