@@ -13,8 +13,89 @@
 
 const crypto = require('crypto');
 const zerodbService = require('../services/zerodbService');
+const User = require('../models/User');
 
 const MERCURY_EVENTS_TABLE = 'mercury_events';
+
+/** SAFE statuses that an incoming credit is allowed to be attributed to. */
+const FUNDABLE_SAFE_STATUSES = ['fully_signed', 'pending', 'awaiting_funding'];
+
+/** Dollar tolerance when matching a credit amount to a SAFE's investment amount. */
+const AMOUNT_TOLERANCE = 1;
+
+/**
+ * Resolve the company whose Mercury connection received this event.
+ *
+ * The webhook is unauthenticated by design — Mercury posts to it directly — so
+ * there is no `req.user` to scope against. The receiving tenant has to come
+ * from the Mercury connection itself.
+ *
+ * Today the only Mercury connection in production is the shared API key, which
+ * #853 bound to a single owning user via MERCURY_OWNER_USER_ID; that user's
+ * company is the tenant that owns the account the money landed in. An unbound
+ * key (no MERCURY_OWNER_USER_ID) is deliberately not resolvable here, exactly
+ * as `mercuryService._getToken` refuses to use it: credentials that cannot be
+ * attributed to anyone must not be used to attribute anything.
+ *
+ * Returns null when the company cannot be established. Callers must then skip
+ * attribution rather than guess — see `findMatchingSafe`.
+ *
+ * @returns {Promise<string|null>} companyId, or null if unresolvable
+ */
+async function resolveReceivingCompanyId() {
+  const ownerUserId = process.env.MERCURY_OWNER_USER_ID;
+  if (!ownerUserId) {
+    return null;
+  }
+
+  const owner = await User.findByUserId(ownerUserId);
+  return owner?.companyId || null;
+}
+
+/**
+ * Find a SAFE in `companyId` that this credit plausibly funds.
+ *
+ * Issue #947: this previously read `queryRows('safes', {}, { limit: 100 })` —
+ * an empty filter, so every tenant's SAFEs — and matched on amount and status
+ * alone. A $250k credit into one company's account was therefore attributed to
+ * whichever company's $250k SAFE happened to sort first in that platform-wide
+ * page, and round-number raises make that collision routine rather than exotic.
+ * The result was a cross-tenant financial misattribution written to the audit
+ * trail, which the affected company would have no reason to go looking for.
+ *
+ * The query is now filtered by companyId, and every candidate is re-checked
+ * against that companyId in memory as well. The second check is not redundant:
+ * ZeroDB filters are substring-style rather than exact (#979), so a filtered
+ * read can still return neighbouring tenants' rows, and an exact-match
+ * post-filter is what actually enforces the boundary.
+ *
+ * @param {string} companyId - the company whose account received the credit
+ * @param {number} amount - absolute credit amount
+ * @returns {Promise<Object|null>} the matching SAFE, or null
+ */
+async function findMatchingSafe(companyId, amount) {
+  if (!companyId) {
+    return null;
+  }
+
+  const safeResults = await zerodbService.queryRows('safes', { companyId }, { limit: 100 });
+  const safes = (safeResults?.data || []).map((r) => r.row_data || r);
+
+  return (
+    safes.find((s) => {
+      // Exact-match post-filter: a SAFE from any other tenant is never a match,
+      // however it ended up in the result set.
+      if (String(s.companyId || '') !== String(companyId)) {
+        return false;
+      }
+      const safeAmount = s.investmentAmount || s.amount || 0;
+      return (
+        Math.abs(safeAmount - amount) <= AMOUNT_TOLERANCE &&
+        FUNDABLE_SAFE_STATUSES.includes(s.status)
+      );
+    }) || null
+  );
+}
 
 /**
  * Ensure the mercury_events table exists in ZeroDB.
@@ -29,6 +110,7 @@ async function ensureMercuryEventsTable() {
         direction: { type: 'string' },
         amount: { type: 'number' },
         transactionId: { type: 'string' },
+        companyId: { type: 'string' },
         matchedSafeId: { type: 'string' },
         processedAt: { type: 'string' },
       },
@@ -81,6 +163,20 @@ async function handleWebhook(req, res) {
       transactionId: data.id || data.transactionId || null,
     });
 
+    // Resolve the tenant that owns the Mercury account this event came from, so
+    // the event row is attributable and SAFE-matching has a boundary to respect.
+    // A failure here must not fail the webhook — Mercury would retry a non-2xx
+    // indefinitely — so it degrades to "company unknown, attribute nothing".
+    let receivingCompanyId = null;
+    try {
+      receivingCompanyId = await resolveReceivingCompanyId();
+    } catch (companyErr) {
+      console.error(
+        '[Mercury Webhook] Could not resolve receiving company:',
+        companyErr.message
+      );
+    }
+
     // Store event in ZeroDB for audit trail
     const eventRecord = {
       eventId: event.id || `evt_${Date.now()}`,
@@ -89,6 +185,7 @@ async function handleWebhook(req, res) {
       direction: data.direction || null,
       amount: data.amount ? Math.abs(data.amount) : null,
       transactionId: data.id || data.transactionId || null,
+      companyId: receivingCompanyId,
       matchedSafeId: null,
       processedAt: new Date().toISOString(),
     };
@@ -101,24 +198,28 @@ async function handleWebhook(req, res) {
           const amount = Math.abs(data.amount);
           console.log(`[Mercury Webhook] Incoming credit: $${amount} — checking SAFE matches`);
 
-          try {
-            // Search for SAFEs with matching investment amounts in pending/signed status
-            const safeResults = await zerodbService.queryRows('safes', {}, { limit: 100 });
-            const safes = (safeResults?.data || []).map(r => r.row_data || r);
-            const matchingSafe = safes.find(s => {
-              const safeAmount = s.investmentAmount || s.amount || 0;
-              return (
-                Math.abs(safeAmount - amount) <= 1 &&
-                ['fully_signed', 'pending', 'awaiting_funding'].includes(s.status)
-              );
-            });
+          if (!receivingCompanyId) {
+            // No tenant to scope the search to. Leaving the event unattributed
+            // is recoverable by hand; attributing a real funding event to the
+            // wrong company's SAFE is not, so this path stays unmatched.
+            console.warn(
+              '[Mercury Webhook] Receiving company unresolved — skipping SAFE match ' +
+                'rather than searching across tenants'
+            );
+          } else {
+            try {
+              // Search this company's SAFEs only (#947).
+              const matchingSafe = await findMatchingSafe(receivingCompanyId, amount);
 
-            if (matchingSafe) {
-              eventRecord.matchedSafeId = matchingSafe.safeId || matchingSafe._id;
-              console.log(`[Mercury Webhook] Matched SAFE: ${eventRecord.matchedSafeId}`);
+              if (matchingSafe) {
+                // ZeroDB rows carry row_id, not _id (#1178) — the SAFE's own
+                // business key is safeId, which is what consumers read.
+                eventRecord.matchedSafeId = matchingSafe.safeId || null;
+                console.log(`[Mercury Webhook] Matched SAFE: ${eventRecord.matchedSafeId}`);
+              }
+            } catch (safeErr) {
+              console.error('[Mercury Webhook] SAFE lookup failed:', safeErr.message);
             }
-          } catch (safeErr) {
-            console.error('[Mercury Webhook] SAFE lookup failed:', safeErr.message);
           }
         }
         break;

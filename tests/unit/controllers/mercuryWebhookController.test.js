@@ -10,9 +10,20 @@ jest.mock('../../../services/zerodbService', () => ({
   queryRows: jest.fn(),
 }));
 
+jest.mock('../../../models/User', () => ({
+  findByUserId: jest.fn(),
+}));
+
 const httpMocks = require('node-mocks-http');
 const zerodbService = require('../../../services/zerodbService');
+const User = require('../../../models/User');
 const controller = require('../../../controllers/mercuryWebhookController');
+
+// #947: SAFE-matching is now scoped to the company that owns the Mercury
+// connection the event arrived on, resolved from MERCURY_OWNER_USER_ID. Without
+// that binding nothing is attributable, so these tests establish it.
+const OWNER_USER_ID = 'webhook-owner';
+const OWNER_COMPANY = 'webhook-company';
 
 describe('MercuryWebhookController', () => {
   let req, res;
@@ -22,6 +33,12 @@ describe('MercuryWebhookController', () => {
     res = httpMocks.createResponse();
     jest.clearAllMocks();
     zerodbService.insertRow.mockResolvedValue({ row_id: 'evt-1' });
+    process.env.MERCURY_OWNER_USER_ID = OWNER_USER_ID;
+    User.findByUserId.mockResolvedValue({ userId: OWNER_USER_ID, companyId: OWNER_COMPANY });
+  });
+
+  afterEach(() => {
+    delete process.env.MERCURY_OWNER_USER_ID;
   });
 
   describe('handleWebhook', () => {
@@ -63,6 +80,8 @@ describe('MercuryWebhookController', () => {
         data: [{
           row_data: {
             safeId: 'safe_match',
+            // The SAFE must belong to the receiving company to be matched (#947).
+            companyId: OWNER_COMPANY,
             investmentAmount: 250000,
             status: 'fully_signed',
           },
@@ -76,6 +95,12 @@ describe('MercuryWebhookController', () => {
         expect.objectContaining({
           matchedSafeId: 'safe_match',
         })
+      );
+      // The SAFE read is filtered by the receiving company, not platform-wide.
+      expect(zerodbService.queryRows).toHaveBeenCalledWith(
+        'safes',
+        { companyId: OWNER_COMPANY },
+        expect.any(Object)
       );
     });
 
