@@ -78,8 +78,27 @@ const SCAN_DIRS = ['controllers', 'routes', 'services'];
  * shape. A legitimate use pairs the param with a role check instead, which does
  * not match either form.
  */
+/**
+ * Form C added for #1041/#1042: the DESTRUCTURED override.
+ *
+ *     const { companyId } = req.query;          // earlier line
+ *     const scoped = companyId || req.user?.companyId;   // <- no `query.` here
+ *
+ * Forms A and B both require a literal `req.query.companyId` / `query.companyId`
+ * on the override line. Both #1041 and #1042 destructured first, so the
+ * override line was a BARE identifier and matched neither — the guard passed
+ * with an empty ledger while two live overrides remained.
+ *
+ * That is the same failure mode as #1081 (role sets matched, bare string
+ * comparisons missed): the pattern matched one SPELLING of the property rather
+ * than the property. Form C matches `companyId || req.user`, which is the
+ * override regardless of how companyId got its value.
+ *
+ * Deliberately anchored on `|| req.user` rather than on `companyId` alone, so
+ * it describes the fallback-to-caller shape and not every mention of the word.
+ */
 const OVERRIDE_PATTERN =
-  /req\s*\.\s*(?:query|body|params)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|(?:^|[^.\w])(?:query|body)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|^\s*(?:\}\s*else\s+)?if\s*\(\s*req\s*\.\s*(?:query|body)\s*\.\s*companyId\s*\)\s*\{?\s*$/;
+  /req\s*\.\s*(?:query|body|params)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|(?:^|[^.\w])(?:query|body)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|^\s*(?:\}\s*else\s+)?if\s*\(\s*req\s*\.\s*(?:query|body)\s*\.\s*companyId\s*\)\s*\{?\s*$|(?:^|[^.\w])companyId\s*\|\|\s*req\s*\.\s*user/;
 
 /**
  * Occurrences that are legitimate, each with a reason that names WHY.
@@ -116,9 +135,44 @@ const ACCEPTED = {
  * baseline — the guard exists to stop exactly that.
  */
 const KNOWN_UNFIXED = {
-  // EMPTY — the #950 sweep is complete. All 30 occurrences across 24 files were
-  // replaced with resolveTargetCompanyId(req). Leaving a stale count here would
-  // mask a real regression, so the ledger is emptied rather than kept for
+  // Issue #1041/#1042: Form C (the DESTRUCTURED override) was added to the
+  // pattern and immediately found 5 genuine overrides that Forms A and B could
+  // not see, because the override line is a bare identifier:
+  //
+  //     const { companyId } = req.query;                    // earlier line
+  //     const scoped = companyId || req.user?.companyId;    // no `query.` here
+  //
+  // These are REAL and each one lets a caller name another company. They are
+  // recorded as dated debt rather than swept blind, because #1007's
+  // taxDocumentController and SPV.js regressions came from exactly that —
+  // changing many role/scope sites at once without checking each for a
+  // legitimate narrower purpose. securityIssuanceController's occurrence turned
+  // out to be correctly admin-gated, which is the proof that this list needs
+  // reading one site at a time.
+  //
+  // ONE-WAY: lower a count when a site is fixed; never raise one.
+  'controllers/accountantController.js': 1,
+
+  // NOT a bug — recorded here rather than in ACCEPTED because that list is
+  // deliberately restricted to the canonical resolver alone, and weakening
+  // that assertion to make room would damage the guard. #876 already made this
+  // site admin-aware; the expression Form C matches sits INSIDE a ternary
+  // gated on `isAdmin`:
+  //
+  //     const scopedCompanyId = isAdmin ? (companyId || req.user?.companyId)
+  //                                     : req.user?.companyId;
+  //
+  // so a non-admin never reaches the client value. Lowering this entry means
+  // rewriting the ternary to use resolveTargetCompanyId, which is tidier but
+  // not a security fix. Flagged so nobody "fixes" it expecting a vulnerability.
+  'controllers/securityIssuanceController.js': 1,
+  'controllers/dataRoomController.js': 1,
+  'controllers/safeController.js': 1,
+  'controllers/scenarioFundraiseController.js': 1,
+  'controllers/vestingScheduleController.js': 1,
+
+  // The #950 sweep itself is complete — all 30 of ITS occurrences across 24
+  // files were
   // comfort.
   //
   // Do NOT add entries here. A newly written override is a bug, not a baseline:

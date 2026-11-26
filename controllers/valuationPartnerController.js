@@ -6,6 +6,7 @@
  * Migrated to ZeroDB - no Mongoose patterns (no new Model(), .save(), .populate())
  */
 const ValuationPartner = require('../models/ValuationPartner');
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 
 // Create a new partner
 exports.createPartner = async (req, res) => {
@@ -55,7 +56,7 @@ exports.createPartner = async (req, res) => {
 // Get all partners
 exports.getPartners = async (req, res) => {
   try {
-    const { companyId, type, status, page = 1, limit = 20 } = req.query;
+    const { type, status, page = 1, limit = 20 } = req.query;
 
     const query = {};
     if (type) query.type = type;
@@ -68,7 +69,20 @@ exports.getPartners = async (req, res) => {
     // other leaks in this family, `companyId: null` IS legitimate here — those
     // are platform-wide partners available to everyone — so the fix keeps them
     // and drops only the unscoped fallback.
-    const scopedCompanyId = companyId || req.user?.companyId;
+    // Issue #1042: this was `req.query.companyId || req.user?.companyId`, so a
+    // client-supplied company was consulted FIRST with no role check — any
+    // caller could read another company's partner engagement records by naming
+    // it. #857 closed the unconstrained-find half and left the override half.
+    //
+    // resolveTargetCompanyId honours a client value for platform tiers only
+    // and pins everyone else to their JWT company.
+    //
+    // The `companyId: null` query below is DELIBERATE and preserved: those are
+    // genuinely platform-wide partners available to every company. For this
+    // table a null company means global-by-design, NOT indeterminable
+    // tenancy — the opposite of #970's rule. Applying #970 mechanically here
+    // would delete that branch and silently hide every shared partner.
+    const scopedCompanyId = resolveTargetCompanyId(req);
 
     // ZeroDB doesn't support $or; fetch both and merge.
     const globalPartners = await ValuationPartner.find({ ...query, companyId: null });

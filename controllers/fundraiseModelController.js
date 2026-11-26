@@ -14,7 +14,7 @@
 const FundraisingModel = require('../models/FundraisingModel');
 const ModelScenario = require('../models/ModelScenario');
 const DilutionCalculationService = require('../services/dilutionCalculationService');
-const { isCompanyScopeSatisfied } = require('../middleware/companyScope');
+const { isCompanyScopeSatisfied, resolveTargetCompanyId } = require('../middleware/companyScope');
 
 /**
  * Verify that the model belongs to the requesting user's company.
@@ -125,12 +125,21 @@ exports.getModel = async (req, res) => {
  */
 exports.getModels = async (req, res) => {
     try {
-        const { companyId, status, modelType } = req.query;
+        const { status, modelType } = req.query;
         const query = {};
 
         // A falsy companyId must mean "return nothing" — leaving it off the
         // query returned every company's fundraise models (#854).
-        const scopedCompanyId = companyId || req.user?.companyId;
+        // Issue #1041: this was `req.query.companyId || req.user?.companyId`,
+        // so a client-supplied company was consulted FIRST with no role check
+        // — any caller could read another company's fundraising models by
+        // naming it. #950's sweep removed the falsy-fallback half (an absent
+        // company no longer returns everything) and left the override half,
+        // which reads as fixed because a comment explains the other one.
+        //
+        // resolveTargetCompanyId honours a client value for platform tiers
+        // only and pins everyone else to their JWT company.
+        const scopedCompanyId = resolveTargetCompanyId(req);
         if (!scopedCompanyId) return res.status(200).json([]);
         query.companyId = scopedCompanyId;
         if (status) query.status = status;
