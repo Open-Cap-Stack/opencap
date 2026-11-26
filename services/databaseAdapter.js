@@ -485,6 +485,28 @@ class DatabaseAdapter {
       }
 
       this._recordMetric(Date.now() - startTime, true);
+
+      // #1452's sibling, found via #953: this returned `result` unconditionally,
+      // and a ZeroDB delete response is `{ deleted_count, ... }` — TRUTHY even
+      // when nothing was deleted. So every caller's
+      //
+      //     const row = await databaseAdapter.findByIdAndDelete(M, id);
+      //     if (!row) return res.status(404)...
+      //
+      // could never fire: 24 such call sites across the controllers, each
+      // reporting HTTP 200 "deleted" for a delete that matched no row.
+      //
+      // That is the worse half of the #1142 pair. A false 404 on a real record
+      // at least makes the caller retry; a false 200 tells them the record is
+      // gone and they stop looking. #1452 fixed exactly this for
+      // findByIdAndUpdate and did not reach the delete path.
+      //
+      // Returning null on a no-op makes those 24 guards work as written, with
+      // no call-site changes.
+      if (!result || result.deleted_count === 0) {
+        return null;
+      }
+
       return result;
     } catch (error) {
       this._recordMetric(0, false);
