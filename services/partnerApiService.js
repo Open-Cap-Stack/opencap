@@ -32,6 +32,84 @@ const hashValue = (value) => {
 };
 
 /**
+ * Issue #1095: resolve an API key by its business id, confined to one company.
+ *
+ * Every by-apiKeyId function here did a bare
+ * `findOne('ApiKey', { apiKeyId })` and then read or mutated, with no company
+ * anywhere in the filter. The enforcement belongs HERE rather than in the
+ * controller: the functions take only the id, so a controller-only guard would
+ * leave every other caller — a job, another service, a future router — open.
+ * That is #973's lesson, where a controller was guarded, the issue closed, and
+ * it was correctly reopened.
+ *
+ * Two things this does beyond the company comparison:
+ *
+ * EXACT MATCH. apiKeyId is `APIK-${uuid.slice(0,8).toUpperCase()}` — the short
+ * business-id shape ZeroDB's substring matching collides on (#977/#979). A
+ * lookup for APIK-A1B2C3D4 can return APIK-A1B2C3D4E5: a different key, very
+ * possibly another tenant's. Acting on it would be a cross-tenant write that
+ * the company comparison alone would not catch, because the row returned
+ * genuinely belongs to whoever owns it.
+ *
+ * DENY WHEN companyId IS ABSENT. This is the opposite of the valuationPartner
+ * convention, where a null company means "platform-wide, visible to all" and
+ * denying would hide real rows. The model settles it rather than a judgement
+ * call: models/ApiKey.js declares `companyId: { type: 'string', required: true }`,
+ * and generateApiKey is the only writer. So an ApiKey row with no company is
+ * corrupt data, not a deliberate global, and must not be reachable by whoever
+ * asks first.
+ *
+ * @param {string} apiKeyId
+ * @param {string|null} [expectedCompanyId] - when set, the key must belong to
+ *   this company. null/undefined preserves platform-wide behaviour, for
+ *   platform callers and already-authorised internal callers.
+ * @returns {Promise<Object|null>} the key, or null if absent or not theirs
+ */
+const resolveOwnedApiKey = async (apiKeyId, expectedCompanyId = null) => {
+  if (!apiKeyId) return null;
+
+  let apiKey = await databaseAdapter.findOne('ApiKey', { apiKeyId });
+
+  if (!apiKey || apiKey.apiKeyId !== apiKeyId) {
+    // findOne returned a substring neighbour (or nothing) — widen and pick the
+    // exact row, which need not be first in the result set.
+    const candidates = await databaseAdapter.find('ApiKey', { apiKeyId });
+    apiKey = (candidates || []).find(k => k && k.apiKeyId === apiKeyId) || null;
+  }
+
+  if (!apiKey) return null;
+
+  if (expectedCompanyId) {
+    if (!apiKey.companyId || String(apiKey.companyId) !== String(expectedCompanyId)) {
+      return null;
+    }
+  }
+
+  return apiKey;
+};
+
+/**
+ * ZeroDB rows carry `row_id`, not `_id`. Every write here addressed
+ * `apiKey._id`, so under ZeroDB they were addressing undefined.
+ */
+const rowKey = (apiKey) => apiKey._id || apiKey.row_id || apiKey.id;
+
+/**
+ * Strip the hashes before anything leaves the service.
+ *
+ * keyHash/secretHash are offline-crackable material: the plaintexts are
+ * `oc_`/`ocs_` + hex from generateSecureString, hashed with a single
+ * unsalted SHA-256 pass. Not newly broken by #1095, but these functions now
+ * return rows to callers where previously some returned adapter count
+ * objects, so the hashes would have started reaching responses.
+ */
+const publicApiKey = (apiKey) => {
+  if (!apiKey) return apiKey;
+  const { keyHash, secretHash, ...rest } = apiKey;
+  return rest;
+};
+
+/**
  * Generate a new API key pair
  * @param {Object} partnerData - Partner data
  * @returns {Object} Generated API key info
@@ -164,8 +242,11 @@ const validateApiKey = async (key, secret) => {
  * @param {string} apiKeyId - API key ID
  * @returns {Object} Result
  */
-const revokeApiKey = async (apiKeyId) => {
-  const apiKey = await databaseAdapter.findOne('ApiKey', { apiKeyId });
+const revokeApiKey = async (apiKeyId, expectedCompanyId = null) => {
+  // Not-theirs and does-not-exist deliberately return the SAME error: apiKeyIds
+  // are APIK- plus 8 hex, so a distinguishable refusal would confirm which ids
+  // name real keys somewhere on the platform.
+  const apiKey = await resolveOwnedApiKey(apiKeyId, expectedCompanyId);
 
   if (!apiKey) {
     return { success: false, error: 'API key not found' };
@@ -177,7 +258,7 @@ const revokeApiKey = async (apiKeyId) => {
 
   await databaseAdapter.findByIdAndUpdate(
     'ApiKey',
-    apiKey._id,
+    rowKey(apiKey),
     { status: 'revoked', revokedAt: new Date() },
     { new: true }
   );
@@ -190,8 +271,13 @@ const revokeApiKey = async (apiKeyId) => {
  * @param {string} apiKeyId - API key ID
  * @returns {Object} Result with new secret
  */
-const refreshApiKey = async (apiKeyId) => {
-  const apiKey = await databaseAdapter.findOne('ApiKey', { apiKeyId });
+const refreshApiKey = async (apiKeyId, expectedCompanyId = null) => {
+  // The sharpest function in this file: it rotates secretHash AND returns the
+  // new plaintext secret, so an unguarded call handed the caller a working
+  // credential for another tenant's partner integration — credential issuance,
+  // not a data read. It also rotated the victim's secret out from under their
+  // live integration, so the same call was a denial of service on them.
+  const apiKey = await resolveOwnedApiKey(apiKeyId, expectedCompanyId);
 
   if (!apiKey) {
     return { success: false, error: 'API key not found' };
@@ -207,7 +293,7 @@ const refreshApiKey = async (apiKeyId) => {
 
   await databaseAdapter.findByIdAndUpdate(
     'ApiKey',
-    apiKey._id,
+    rowKey(apiKey),
     { secretHash },
     { new: true }
   );
@@ -224,8 +310,8 @@ const refreshApiKey = async (apiKeyId) => {
  * @param {string} apiKeyId - API key ID
  * @returns {Object} Usage statistics
  */
-const getApiKeyUsage = async (apiKeyId) => {
-  const apiKey = await databaseAdapter.findOne('ApiKey', { apiKeyId });
+const getApiKeyUsage = async (apiKeyId, expectedCompanyId = null) => {
+  const apiKey = await resolveOwnedApiKey(apiKeyId, expectedCompanyId);
 
   if (!apiKey) {
     return { error: 'API key not found' };
@@ -280,8 +366,18 @@ const checkRateLimit = async (apiKey, currentUsage) => {
  * @param {string} reason - Suspension reason
  * @returns {Object} Result
  */
-const suspendApiKey = async (apiKeyId, reason = 'No reason provided') => {
-  const apiKey = await databaseAdapter.findOne('ApiKey', { apiKeyId });
+/**
+ * Note the signature: `reason` keeps position 2 and the company arrives in an
+ * options object. Inserting expectedCompanyId as the second positional
+ * parameter would have silently reinterpreted every existing
+ * `suspendApiKey(id, 'some reason')` call as a company filter — the reason
+ * string becomes the expected companyId, matches nothing, and the call starts
+ * returning "API key not found". A security parameter that breaks callers
+ * quietly, in the direction of refusing legitimate work, is the wrong shape
+ * even when it fails closed.
+ */
+const suspendApiKey = async (apiKeyId, reason = 'No reason provided', { expectedCompanyId = null } = {}) => {
+  const apiKey = await resolveOwnedApiKey(apiKeyId, expectedCompanyId);
 
   if (!apiKey) {
     return { success: false, error: 'API key not found' };
@@ -293,7 +389,7 @@ const suspendApiKey = async (apiKeyId, reason = 'No reason provided') => {
 
   await databaseAdapter.findByIdAndUpdate(
     'ApiKey',
-    apiKey._id,
+    rowKey(apiKey),
     {
       status: 'suspended',
       suspendedAt: new Date(),
@@ -310,8 +406,8 @@ const suspendApiKey = async (apiKeyId, reason = 'No reason provided') => {
  * @param {string} apiKeyId - API key ID
  * @returns {Object} Result
  */
-const reactivateApiKey = async (apiKeyId) => {
-  const apiKey = await databaseAdapter.findOne('ApiKey', { apiKeyId });
+const reactivateApiKey = async (apiKeyId, expectedCompanyId = null) => {
+  const apiKey = await resolveOwnedApiKey(apiKeyId, expectedCompanyId);
 
   if (!apiKey) {
     return { success: false, error: 'API key not found' };
@@ -323,7 +419,7 @@ const reactivateApiKey = async (apiKeyId) => {
 
   await databaseAdapter.findByIdAndUpdate(
     'ApiKey',
-    apiKey._id,
+    rowKey(apiKey),
     {
       status: 'active',
       reactivatedAt: new Date(),
@@ -341,8 +437,20 @@ const reactivateApiKey = async (apiKeyId) => {
  * @param {string} partnerId - Partner ID
  * @returns {Array} API keys
  */
-const getApiKeysByPartner = async (partnerId) => {
-  return await databaseAdapter.find('ApiKey', { partnerId });
+const getApiKeysByPartner = async (partnerId, expectedCompanyId = null) => {
+  // partnerId is not a tenancy boundary: one partner integrates with many
+  // companies, which is the whole point of a partner API. Scoped at the QUERY
+  // rather than by filtering the result, since a cross-tenant read narrowed
+  // afterwards has still read the rows — and these rows carry keyHash and
+  // secretHash.
+  const filter = { partnerId };
+  if (expectedCompanyId) filter.companyId = expectedCompanyId;
+  const rows = await databaseAdapter.find('ApiKey', filter);
+  return (rows || [])
+    // Exact-match post-filter: ZeroDB filters are substring-style (#979), so a
+    // filtered read can still surface a neighbouring tenant's rows.
+    .filter(k => !expectedCompanyId || String(k.companyId) === String(expectedCompanyId))
+    .map(publicApiKey);
 };
 
 /**
@@ -350,8 +458,9 @@ const getApiKeysByPartner = async (partnerId) => {
  * @param {string} apiKeyId - API key ID
  * @returns {Object} API key
  */
-const getApiKeyById = async (apiKeyId) => {
-  return await databaseAdapter.findOne('ApiKey', { apiKeyId });
+const getApiKeyById = async (apiKeyId, expectedCompanyId = null) => {
+  const apiKey = await resolveOwnedApiKey(apiKeyId, expectedCompanyId);
+  return apiKey ? publicApiKey(apiKey) : null;
 };
 
 /**
@@ -360,14 +469,17 @@ const getApiKeyById = async (apiKeyId) => {
  * @param {Object} updates - Updates to apply
  * @returns {Object} Updated API key
  */
-const updateApiKey = async (apiKeyId, updates) => {
-  const apiKey = await databaseAdapter.findOne('ApiKey', { apiKeyId });
+const updateApiKey = async (apiKeyId, updates, expectedCompanyId = null) => {
+  // `permissions` is in the allowed list with no validation, so an unguarded
+  // call could widen another company's key — a '*' wildcard, for instance.
+  const apiKey = await resolveOwnedApiKey(apiKeyId, expectedCompanyId);
 
   if (!apiKey) {
     return null;
   }
 
-  // Don't allow updating sensitive fields
+  // Don't allow updating sensitive fields. companyId is deliberately absent
+  // from this list, so an update can never reassign a key to another tenant.
   const allowedUpdates = ['name', 'description', 'permissions', 'rateLimit', 'ipWhitelist', 'expiresAt'];
   const filteredUpdates = {};
 
@@ -377,12 +489,20 @@ const updateApiKey = async (apiKeyId, updates) => {
     }
   }
 
-  return await databaseAdapter.findByIdAndUpdate(
+  await databaseAdapter.findByIdAndUpdate(
     'ApiKey',
-    apiKey._id,
+    rowKey(apiKey),
     filteredUpdates,
     { new: true }
   );
+
+  // Issue #1095 (handoff point 2): this used to RETURN findByIdAndUpdate's
+  // result. The adapter resolves to ZeroDB's count object ({ modified_count }),
+  // not the document — so callers were handed a count presented as "the updated
+  // API key", and any `if (!result)` guard on it would be dead code since the
+  // object is truthy even when nothing matched. Success is determined by the
+  // pre-fetch above; the merged row is built locally.
+  return publicApiKey({ ...apiKey, ...filteredUpdates });
 };
 
 /**
@@ -390,14 +510,17 @@ const updateApiKey = async (apiKeyId, updates) => {
  * @param {string} apiKeyId - API key ID
  * @returns {Object} Result
  */
-const deleteApiKey = async (apiKeyId) => {
-  const apiKey = await databaseAdapter.findOne('ApiKey', { apiKeyId });
+const deleteApiKey = async (apiKeyId, expectedCompanyId = null) => {
+  // A hard delete, so there is no recovering the row and no audit trail of
+  // which key was removed — the victim's partner integration simply stops
+  // authenticating with no record of why.
+  const apiKey = await resolveOwnedApiKey(apiKeyId, expectedCompanyId);
 
   if (!apiKey) {
     return { success: false, error: 'API key not found' };
   }
 
-  await databaseAdapter.findByIdAndDelete('ApiKey', apiKey._id);
+  await databaseAdapter.findByIdAndDelete('ApiKey', rowKey(apiKey));
 
   return { success: true };
 };

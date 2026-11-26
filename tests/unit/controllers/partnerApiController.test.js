@@ -35,6 +35,21 @@ const httpMocks = require('node-mocks-http');
 const partnerApiController = require('../../../controllers/partnerApiController');
 const partnerApiService = require('../../../services/partnerApiService');
 
+// Issue #1095: this suite drove every handler with NO `req.user`, which is why
+// it passed against a controller that had no ownership checks at all — it was
+// implicitly asserting that an identity-less caller may read, update, revoke,
+// refresh, suspend and DELETE any company's partner API keys, including being
+// handed a freshly-minted plaintext secret for one. A scoped caller is now
+// injected. The authorisation rules get their own coverage in
+// tests/security/partnerApiKeyOwnership.test.js.
+const TEST_COMPANY = 'company-456';
+const testUser = {
+  userId: 'caller-1',
+  _id: 'caller-1',
+  role: 'admin',
+  companyId: TEST_COMPANY,
+};
+
 describe('PartnerApiController', () => {
   let req, res;
 
@@ -42,6 +57,7 @@ describe('PartnerApiController', () => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
     jest.clearAllMocks();
+    req.user = testUser;
   });
 
   describe('createApiKey', () => {
@@ -71,7 +87,12 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.createApiKey(req, res);
 
-      expect(partnerApiService.generateApiKey).toHaveBeenCalledWith(req.body);
+      // #1095: companyId is pinned from the token, and is no longer read from
+      // the body — so the service receives the caller's company regardless of
+      // what the payload said.
+      expect(partnerApiService.generateApiKey).toHaveBeenCalledWith(
+        expect.objectContaining({ partnerId: 'partner-123', companyId: TEST_COMPANY })
+      );
       expect(res.statusCode).toBe(201);
       const response = JSON.parse(res._getData());
       expect(response).toHaveProperty('apiKeyId', 'APIK-12345678');
@@ -83,7 +104,9 @@ describe('PartnerApiController', () => {
     it('should return 400 for missing required fields', async () => {
       req.body = {
         name: 'Test Key'
-        // missing partnerId and companyId
+        // missing partnerId. companyId is no longer a required body field
+        // (#1095): it comes from the caller, so demanding it in the payload
+        // would ask for a value that is then ignored.
       };
 
       await partnerApiController.createApiKey(req, res);
@@ -121,7 +144,7 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.getApiKeys(req, res);
 
-      expect(partnerApiService.getApiKeysByPartner).toHaveBeenCalledWith('partner-123');
+      expect(partnerApiService.getApiKeysByPartner).toHaveBeenCalledWith('partner-123', TEST_COMPANY);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toEqual(mockApiKeys);
     });
@@ -150,7 +173,7 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.getApiKeyById(req, res);
 
-      expect(partnerApiService.getApiKeyById).toHaveBeenCalledWith('APIK-12345678');
+      expect(partnerApiService.getApiKeyById).toHaveBeenCalledWith('APIK-12345678', TEST_COMPANY);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toEqual(mockApiKey);
     });
@@ -185,7 +208,11 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.updateApiKey(req, res);
 
-      expect(partnerApiService.updateApiKey).toHaveBeenCalledWith('APIK-12345678', req.body);
+      expect(partnerApiService.updateApiKey).toHaveBeenCalledWith(
+        'APIK-12345678',
+        req.body,
+        TEST_COMPANY
+      );
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toEqual(mockUpdatedKey);
     });
@@ -214,7 +241,7 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.revokeApiKey(req, res);
 
-      expect(partnerApiService.revokeApiKey).toHaveBeenCalledWith('APIK-12345678');
+      expect(partnerApiService.revokeApiKey).toHaveBeenCalledWith('APIK-12345678', TEST_COMPANY);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('message', 'API key revoked');
     });
@@ -259,7 +286,7 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.refreshApiKey(req, res);
 
-      expect(partnerApiService.refreshApiKey).toHaveBeenCalledWith('APIK-12345678');
+      expect(partnerApiService.refreshApiKey).toHaveBeenCalledWith('APIK-12345678', TEST_COMPANY);
       expect(res.statusCode).toBe(200);
       const response = JSON.parse(res._getData());
       expect(response).toHaveProperty('newSecret', 'new_secret_value');
@@ -299,7 +326,7 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.getApiKeyUsage(req, res);
 
-      expect(partnerApiService.getApiKeyUsage).toHaveBeenCalledWith('APIK-12345678');
+      expect(partnerApiService.getApiKeyUsage).toHaveBeenCalledWith('APIK-12345678', TEST_COMPANY);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('totalRequests', 1500);
     });
@@ -329,7 +356,13 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.suspendApiKey(req, res);
 
-      expect(partnerApiService.suspendApiKey).toHaveBeenCalledWith('APIK-12345678', 'Suspicious activity');
+      // #1095: reason keeps position 2; the company arrives in an options
+      // object so existing positional callers are not silently reinterpreted.
+      expect(partnerApiService.suspendApiKey).toHaveBeenCalledWith(
+        'APIK-12345678',
+        'Suspicious activity',
+        { expectedCompanyId: TEST_COMPANY }
+      );
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('message', 'API key suspended');
     });
@@ -360,7 +393,7 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.reactivateApiKey(req, res);
 
-      expect(partnerApiService.reactivateApiKey).toHaveBeenCalledWith('APIK-12345678');
+      expect(partnerApiService.reactivateApiKey).toHaveBeenCalledWith('APIK-12345678', TEST_COMPANY);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('message', 'API key reactivated');
     });
@@ -390,7 +423,7 @@ describe('PartnerApiController', () => {
 
       await partnerApiController.deleteApiKey(req, res);
 
-      expect(partnerApiService.deleteApiKey).toHaveBeenCalledWith('APIK-12345678');
+      expect(partnerApiService.deleteApiKey).toHaveBeenCalledWith('APIK-12345678', TEST_COMPANY);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('message', 'API key deleted');
     });

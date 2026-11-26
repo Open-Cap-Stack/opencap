@@ -366,6 +366,9 @@ describe('PartnerApiService', () => {
     it('should return error if API key is revoked', async () => {
       const mockApiKey = {
         _id: 'db-id-123',
+        // #1095: a real row always carries apiKeyId (generateApiKey mints it);
+        // without it the new exact-match resolution correctly refuses first.
+        apiKeyId: 'APIK-12345678',
         status: 'revoked'
       };
 
@@ -526,6 +529,9 @@ describe('PartnerApiService', () => {
     it('should return error if API key is not suspended', async () => {
       const mockApiKey = {
         _id: 'db-id-123',
+        // #1095: a real row always carries apiKeyId (generateApiKey mints it);
+        // without it the new exact-match resolution correctly refuses first.
+        apiKeyId: 'APIK-12345678',
         status: 'active'
       };
 
