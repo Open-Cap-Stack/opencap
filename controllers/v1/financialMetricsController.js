@@ -8,6 +8,92 @@
 const { isValidObjectId } = require('../../utils/inputSanitizer');
 const FinancialReport = require('../../models/financialReport');
 const Company = require('../../models/Company');
+const { isPlatformRole } = require('../../middleware/companyScope');
+
+/**
+ * Issue #1072: the company-scope gate for this controller's path-param routes.
+ *
+ * Every handler here took `companyId` from `req.params` and validated only that
+ * it was a well-formed id (`isValidObjectId`) — never that it was the CALLER's
+ * company. `req.user` was not referenced in a comparison anywhere in the file.
+ *
+ * The route gate is `hasPermission('financialReports.view')`, which establishes
+ * that the caller may view financial reports — not WHOSE. So any holder of that
+ * permission could read profitability, liquidity, solvency, efficiency, growth,
+ * valuation and comprehensive metrics, plus the full dashboard, for any company
+ * on the platform by substituting a different `:companyId` in the URL. That is
+ * revenue, margins, debt ratios and cash position — among the most
+ * commercially sensitive data the platform holds.
+ *
+ * WHY THE CHECK LIVES HERE AND NOT IN THE GLOBAL GATE. Per #1050 (verified, not
+ * assumed), `app.use('/api/v1', verifyCompanyAccess())` reads companyId from
+ * the body and query ONLY — it cannot see path params, because Express does not
+ * populate `req.params` for middleware mounted above the route that declares
+ * them. These routes are `/companies/:companyId/metrics/...`, so the global
+ * gate contributes nothing to them. #1050's own guidance is that per-route or
+ * per-router placement is required and that the global gate must not be bent to
+ * do this; the controller-level form matches the #1016/#1019 fixes.
+ *
+ * WHY THE PARAMETER IS COMPARED DIRECTLY, unlike the resolved-row rule used for
+ * by-id handlers (#1077/#1091). The parameter IS the tenancy value being
+ * requested, not a surrogate key needing resolution — and there is no single
+ * row to resolve at all: these handlers AGGREGATE over financial reports
+ * filtered by that companyId, so no one record's tenancy could be inspected
+ * after the fact. Checking before the query is therefore both the only option
+ * and the right one — nothing is read on an unauthorized caller's behalf.
+ *
+ * isPlatformRole rather than a local role literal, so the post-#1007/#1008
+ * super_admin-only platform scope is inherited rather than drifting (#984).
+ *
+ * Returns true when the request has been answered and the caller must stop.
+ *
+ * 403 rather than the 404 chosen for #1091: these routes disclose no company
+ * existence (the id comes from the caller, who must already know it), and 404
+ * is ALREADY this controller's documented response for "no financial data for
+ * that period" — so a 404 here would be indistinguishable from an
+ * empty-but-authorized period and would actively mislead a legitimate caller
+ * debugging their own request.
+ *
+ * ORDERING: this runs BEFORE `isValidObjectId`, which is deliberate and is the
+ * opposite of the usual validate-then-authorize order. `isValidObjectId`
+ * accepts only UUIDs, 24-hex Mongo ObjectIds and `prefix_uuid` — NOT this
+ * platform's real companyId values such as 'ainative-studio' or 'COMP-1234'.
+ * With the scope check second, a foreign id whose SHAPE the validator disliked
+ * answered 400 'Invalid company ID' rather than 403, which both misreports the
+ * reason and makes other tenants' id FORMATS probeable: a well-formed foreign
+ * id would 403 while a differently-shaped one would 400. Scope first means the
+ * answer to "may I see this company?" never depends on how that company's
+ * identifier happens to be formatted. A caller's own malformed id still gets
+ * its 400, because the scope check passes first and the validator then runs.
+ *
+ * Separately worth noting, and filed rather than changed here: because
+ * `isValidObjectId` rejects this platform's actual companyId format, these
+ * endpoints appear to answer 400 for every real company — i.e. they look
+ * non-functional in production regardless of scoping. Not changed in this fix,
+ * since widening an input validator is a behaviour change needing its own
+ * verification, and it does not affect the correctness of the scope gate.
+ */
+const denyForeignCompanyScope = (req, res, companyId) => {
+  // An absent or empty param is a malformed REQUEST, not a tenancy question —
+  // nobody "owns" an empty id, and answering 403 here would both misreport the
+  // problem and mask the real risk, which is an empty companyId reaching the
+  // query filter as an unscoped read (#1033: a missing filter value serialises
+  // away and matches every tenant). Fall through so the isValidObjectId check
+  // immediately below answers 400.
+  if (!companyId) {
+    return false;
+  }
+  if (isPlatformRole(req.user?.role)) {
+    return false;
+  }
+  const callerCompanyId = req.user?.companyId;
+  if (callerCompanyId && String(companyId) === String(callerCompanyId)) {
+    return false;
+  }
+  return !!res.status(403).json({
+    error: 'Forbidden — company metrics are scoped to your own company'
+  });
+};
 
 // Removed _test_parsePeriod function - NO MOCK DATA
 
@@ -61,6 +147,14 @@ const calculateProfitabilityMetrics = async (req, res) => {
     const { companyId } = req.params;
     const period = parsePeriod(req.query.period);
     
+    // Issue #1072: the :companyId path param must be the caller's own company.
+    // Checked before any query, so nothing is read on behalf of an
+    // unauthorized caller. See denyForeignCompanyScope's header for why this
+    // lives in the controller (the global gate cannot see path params, #1050).
+    if (denyForeignCompanyScope(req, res, companyId)) {
+      return undefined;
+    }
+
     // Validate input parameters
     if (!companyId || !isValidObjectId(companyId)) {
       return res.status(400).json({ error: 'Invalid company ID' });
@@ -191,6 +285,14 @@ const calculateLiquidityMetrics = async (req, res) => {
     const { companyId } = req.params;
     const period = parsePeriod(req.query.period);
     
+    // Issue #1072: the :companyId path param must be the caller's own company.
+    // Checked before any query, so nothing is read on behalf of an
+    // unauthorized caller. See denyForeignCompanyScope's header for why this
+    // lives in the controller (the global gate cannot see path params, #1050).
+    if (denyForeignCompanyScope(req, res, companyId)) {
+      return undefined;
+    }
+
     // Validate input parameters
     if (!companyId || !isValidObjectId(companyId)) {
       return res.status(400).json({ error: 'Invalid company ID' });
@@ -282,6 +384,14 @@ const calculateSolvencyMetrics = async (req, res) => {
     const { companyId } = req.params;
     const period = parsePeriod(req.query.period);
     
+    // Issue #1072: the :companyId path param must be the caller's own company.
+    // Checked before any query, so nothing is read on behalf of an
+    // unauthorized caller. See denyForeignCompanyScope's header for why this
+    // lives in the controller (the global gate cannot see path params, #1050).
+    if (denyForeignCompanyScope(req, res, companyId)) {
+      return undefined;
+    }
+
     // Validate input parameters
     if (!companyId || !isValidObjectId(companyId)) {
       return res.status(400).json({ error: 'Invalid company ID' });
@@ -381,6 +491,14 @@ const calculateEfficiencyMetrics = async (req, res) => {
     const { companyId } = req.params;
     const period = parsePeriod(req.query.period);
     
+    // Issue #1072: the :companyId path param must be the caller's own company.
+    // Checked before any query, so nothing is read on behalf of an
+    // unauthorized caller. See denyForeignCompanyScope's header for why this
+    // lives in the controller (the global gate cannot see path params, #1050).
+    if (denyForeignCompanyScope(req, res, companyId)) {
+      return undefined;
+    }
+
     // Validate input parameters
     if (!companyId || !isValidObjectId(companyId)) {
       return res.status(400).json({ error: 'Invalid company ID' });
@@ -522,6 +640,14 @@ const calculateGrowthMetrics = async (req, res) => {
     const period = parsePeriod(req.query.period);
     const compareWith = req.query.compareWith; // e.g., 'previous-year' or 'previous-quarter'
     
+    // Issue #1072: the :companyId path param must be the caller's own company.
+    // Checked before any query, so nothing is read on behalf of an
+    // unauthorized caller. See denyForeignCompanyScope's header for why this
+    // lives in the controller (the global gate cannot see path params, #1050).
+    if (denyForeignCompanyScope(req, res, companyId)) {
+      return undefined;
+    }
+
     // Validate input parameters
     if (!companyId || !isValidObjectId(companyId)) {
       return res.status(400).json({ error: 'Invalid company ID' });
@@ -650,6 +776,14 @@ const calculateValuationMetrics = async (req, res) => {
     const { companyId } = req.params;
     const period = parsePeriod(req.query.period);
     
+    // Issue #1072: the :companyId path param must be the caller's own company.
+    // Checked before any query, so nothing is read on behalf of an
+    // unauthorized caller. See denyForeignCompanyScope's header for why this
+    // lives in the controller (the global gate cannot see path params, #1050).
+    if (denyForeignCompanyScope(req, res, companyId)) {
+      return undefined;
+    }
+
     // Validate input parameters
     if (!companyId || !isValidObjectId(companyId)) {
       return res.status(400).json({ error: 'Invalid company ID' });
@@ -743,6 +877,14 @@ const calculateComprehensiveMetrics = async (req, res) => {
     const { companyId } = req.params;
     const period = parsePeriod(req.query.period);
     
+    // Issue #1072: the :companyId path param must be the caller's own company.
+    // Checked before any query, so nothing is read on behalf of an
+    // unauthorized caller. See denyForeignCompanyScope's header for why this
+    // lives in the controller (the global gate cannot see path params, #1050).
+    if (denyForeignCompanyScope(req, res, companyId)) {
+      return undefined;
+    }
+
     // Input validation
     if (!companyId || !isValidObjectId(companyId)) {
       return res.status(400).json({ error: 'Invalid company ID' });
@@ -893,6 +1035,17 @@ const calculateComprehensiveMetrics = async (req, res) => {
 const getFinancialDashboard = async (req, res) => {
   try {
     const { companyId } = req.params;
+
+    // Issue #1072: this handler had NO validation at all — not even the
+    // isValidObjectId check its seven siblings share — so the raw path param
+    // went straight into the query filter. Both checks added, scope first.
+    if (denyForeignCompanyScope(req, res, companyId)) {
+      return undefined;
+    }
+
+    if (!companyId || !isValidObjectId(companyId)) {
+      return res.status(400).json({ error: 'Invalid company ID' });
+    }
     
     // Get the latest financial report for the company
     const reports = await FinancialReport.find(

@@ -232,6 +232,27 @@ const INTENTIONALLY_CROSS_COMPANY = {
  *
  * Do NOT add entries here for new code. A newly written unscoped route is a
  * bug, not a baseline.
+ *
+ * THIS LEDGER IS NOT A COVERAGE MAP, and absence from it is NOT evidence that a
+ * route is scoped. Three concrete blind spots, each found by fixing a route
+ * that was unscoped yet never listed here:
+ *
+ *   1. The stubbed WRITE path throws, so PUT/DELETE handlers record 500 —
+ *      inconclusive, not refused — and never reach an authorization verdict.
+ *      userRoutes PUT/DELETE /:id (#1077) and companyRoutes DELETE /:id
+ *      (#1091) were all unscoped while showing no 2xx here.
+ *   2. A handler that validates the param SHAPE first answers 400 before the
+ *      probe can reach a decision. `guard-probe-id` is not a UUID, so all four
+ *      report-backed financialMetrics routes answered 400 (#1072) — while
+ *      their sibling /metrics/dashboard, the one handler with NO id validation,
+ *      correctly showed up as a 200 foreign-row leak.
+ *   3. A ROLE gate answering first looks like a tenancy refusal. userRoutes
+ *      DELETE /:id/hard returned 403 from its role check (#1077) while being
+ *      bypassable by a cross-company admin.
+ *
+ * So a route being absent here means only "this probe reached no verdict",
+ * which is a different claim from "this route is safe". When fixing a
+ * controller, audit the whole module rather than trusting this list.
  */
 const KNOWN_UNSCOPED = {
   // accessGroupRoutes.js

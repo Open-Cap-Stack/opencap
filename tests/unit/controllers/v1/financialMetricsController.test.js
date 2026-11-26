@@ -21,7 +21,15 @@ describe('Financial Metrics Controller', () => {
       body: {},
       params: {},
       query: {},
-      user: { id: 'user-123' }
+      // Issue #1072: these handlers now require the :companyId path param to
+      // be the caller's OWN company — the route gate is a PERMISSION
+      // (financialReports.view), which says the caller may read financial
+      // reports, not whose. The fixtures below all use validCompanyId
+      // ('507f1f77bcf86cd799439011'), so the caller is scoped to it.
+      // Cross-company refusal, the ordering against id validation, and the
+      // platform-tier exemption are covered in
+      // tests/security/financialMetricsPathParamScope.test.js.
+      user: { id: 'user-123', userId: 'user-123', role: 'founder', companyId: '507f1f77bcf86cd799439011' }
     };
     res = {
       status: jest.fn().mockReturnThis(),
@@ -63,6 +71,12 @@ describe('Financial Metrics Controller', () => {
 
     it('should return 400 for invalid company ID', async () => {
       req.params.companyId = 'invalid-id';
+      // Issue #1072: the company-scope check deliberately runs BEFORE
+      // isValidObjectId, so that a FOREIGN id's response does not depend on
+      // whether its format happens to satisfy the validator (which would make
+      // other tenants' id formats probeable). To keep testing id VALIDATION,
+      // the malformed id must therefore be the caller's own.
+      req.user = { ...req.user, companyId: 'invalid-id' };
       req.query.period = '2024-Q1';
 
 
@@ -171,6 +185,12 @@ describe('Financial Metrics Controller', () => {
 
     it('should return 400 for invalid company ID', async () => {
       req.params.companyId = 'invalid-id';
+      // Issue #1072: the company-scope check deliberately runs BEFORE
+      // isValidObjectId, so that a FOREIGN id's response does not depend on
+      // whether its format happens to satisfy the validator (which would make
+      // other tenants' id formats probeable). To keep testing id VALIDATION,
+      // the malformed id must therefore be the caller's own.
+      req.user = { ...req.user, companyId: 'invalid-id' };
       req.query.period = '2024-Q1';
 
 
@@ -250,6 +270,12 @@ describe('Financial Metrics Controller', () => {
 
     it('should return 400 for invalid company ID', async () => {
       req.params.companyId = 'invalid-id';
+      // Issue #1072: the company-scope check deliberately runs BEFORE
+      // isValidObjectId, so that a FOREIGN id's response does not depend on
+      // whether its format happens to satisfy the validator (which would make
+      // other tenants' id formats probeable). To keep testing id VALIDATION,
+      // the malformed id must therefore be the caller's own.
+      req.user = { ...req.user, companyId: 'invalid-id' };
       req.query.period = '2024-Q1';
 
 
@@ -429,6 +455,12 @@ describe('Financial Metrics Controller', () => {
 
     it('should return 400 for invalid company ID', async () => {
       req.params.companyId = 'invalid-id';
+      // Issue #1072: the company-scope check deliberately runs BEFORE
+      // isValidObjectId, so that a FOREIGN id's response does not depend on
+      // whether its format happens to satisfy the validator (which would make
+      // other tenants' id formats probeable). To keep testing id VALIDATION,
+      // the malformed id must therefore be the caller's own.
+      req.user = { ...req.user, companyId: 'invalid-id' };
       req.query.period = '2024-Q1';
 
 
@@ -514,6 +546,12 @@ describe('Financial Metrics Controller', () => {
 
     it('should return 400 for invalid company ID', async () => {
       req.params.companyId = 'invalid-id';
+      // Issue #1072: the company-scope check deliberately runs BEFORE
+      // isValidObjectId, so that a FOREIGN id's response does not depend on
+      // whether its format happens to satisfy the validator (which would make
+      // other tenants' id formats probeable). To keep testing id VALIDATION,
+      // the malformed id must therefore be the caller's own.
+      req.user = { ...req.user, companyId: 'invalid-id' };
       req.query.period = '2024-Q1';
 
 
