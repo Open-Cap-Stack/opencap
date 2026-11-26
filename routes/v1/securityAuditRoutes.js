@@ -21,6 +21,54 @@ router.use(authenticateToken);
 router.use(hasRole(['admin', 'security_analyst']));
 
 /**
+ * Issue #1238 / #1044 — these routes had no company filtering at all (grep: 0
+ * occurrences of companyId in this file), and they are gated at
+ * hasRole(['admin','security_analyst']) where `admin` is a PER-COMPANY role
+ * post-#1007.
+ *
+ * That was harmless only because the table was permanently empty: nothing in
+ * the codebase ever created a SecurityAudit row (#1238). Now that the logger
+ * persists events, these same unscoped reads would expose every company's
+ * userEmail, userRole, IP, URL and session id to any one company's admin — so
+ * the write-side fix and this scoping must ship together. Either alone is
+ * wrong: the write alone creates the leak, and the scoping alone scopes a
+ * query that returns nothing.
+ *
+ * Three-state contract, per #916:
+ *   concrete id -> confine to that company
+ *   undefined   -> deliberately platform-wide
+ *   null        -> refused
+ *
+ * security_analyst is a platform security role rather than a tenant role, so
+ * it keeps cross-company visibility — that is the point of the job. A plain
+ * `admin` is confined to their own company.
+ */
+const PLATFORM_AUDIT_ROLES = new Set(['super_admin', 'superadmin', 'security_analyst']);
+
+const auditReadScope = (req) => {
+  const role = String(req.user?.role || '').toLowerCase();
+  if (PLATFORM_AUDIT_ROLES.has(role)) return undefined;
+  return req.resolvedCompanyId || req.user?.companyId || null;
+};
+
+/**
+ * Applies the scope to a filter. Returns null when the caller has no company
+ * to resolve to, so the handler refuses rather than querying unfiltered — the
+ * #1146 shape, where an absent filter value matched everything.
+ */
+const applyAuditScope = (filter, req) => {
+  const scope = auditReadScope(req);
+  if (scope === undefined) return filter;
+  if (!scope) return null;
+  return { ...filter, companyId: scope };
+};
+
+const SCOPE_REFUSED = {
+  success: false,
+  error: 'Company scope is required to read security audit logs'
+};
+
+/**
  * @swagger
  * /api/v1/security-audits:
  *   get:
@@ -101,13 +149,18 @@ router.get('/', async (req, res) => {
     if (userId) filter['userContext.userId'] = userId;
     if (reviewed !== undefined) filter.reviewed = reviewed === 'true';
 
+    // Issue #1238/#1044: confine to the caller's company unless they hold a
+    // platform security role.
+    const scopedFilter = applyAuditScope(filter, req);
+    if (!scopedFilter) return res.status(403).json(SCOPE_REFUSED);
+
     // Calculate pagination
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
     // Execute query
     const [logs, total] = await Promise.all([
-      SecurityAudit.find(filter, { sort: { timestamp: -1 }, skip, limit: parseInt(limit) }),
-      SecurityAudit.countDocuments(filter)
+      SecurityAudit.find(scopedFilter, { sort: { timestamp: -1 }, skip, limit: parseInt(limit) }),
+      SecurityAudit.countDocuments(scopedFilter)
     ]);
 
     // Log this access
@@ -161,10 +214,16 @@ router.get('/summary', async (req, res) => {
   try {
     const days = parseInt(req.query.days) || 7;
 
+    // Issue #1238/#1044: without this, a per-company admin saw platform-wide
+    // event counts — disclosing other tenants' activity volume and which
+    // security events they generate, even though no individual row is shown.
+    const scope = auditReadScope(req);
+    if (scope === null) return res.status(403).json(SCOPE_REFUSED);
+
     const [summary, suspicious, unreviewed] = await Promise.all([
-      SecurityAudit.getSecuritySummary(days),
-      SecurityAudit.getSuspiciousActivity(1), // Last 24 hours
-      SecurityAudit.getUnreviewedCritical()
+      SecurityAudit.getSecuritySummary(days, scope),
+      SecurityAudit.getSuspiciousActivity(1, scope), // Last 24 hours
+      SecurityAudit.getUnreviewedCritical(scope)
     ]);
 
     res.json({
@@ -206,8 +265,13 @@ router.get('/summary', async (req, res) => {
  */
 router.get('/suspicious', async (req, res) => {
   try {
+    // Issue #1238/#1044: confine the aggregate to the caller's company unless
+    // they hold a platform security role.
+    const scope = auditReadScope(req);
+    if (scope === null) return res.status(403).json(SCOPE_REFUSED);
+
     const days = parseInt(req.query.days) || 1;
-    const suspicious = await SecurityAudit.getSuspiciousActivity(days);
+    const suspicious = await SecurityAudit.getSuspiciousActivity(days, scope);
 
     res.json({
       period: `${days} days`,
@@ -259,6 +323,15 @@ router.patch('/:id/review', async (req, res) => {
 
     const auditLog = await SecurityAudit.findById(id);
     if (!auditLog) {
+      return res.status(404).json({ error: 'Audit log not found' });
+    }
+
+    // Issue #1238/#1044: a by-ID fetch cannot be covered by a filter, so the
+    // ownership check happens here. 404 rather than 403, so audit-log ids
+    // cannot be probed. Platform security roles (scope undefined) pass through,
+    // and a row with no company is refused to tenants per #970.
+    const scope = auditReadScope(req);
+    if (scope !== undefined && auditLog.companyId !== scope) {
       return res.status(404).json({ error: 'Audit log not found' });
     }
 
@@ -322,7 +395,12 @@ router.get('/user/:userId', async (req, res) => {
     const { userId } = req.params;
     const days = parseInt(req.query.days) || 30;
 
-    const logs = await SecurityAudit.findByUser(userId, days);
+    // Issue #1238/#1044: confine the aggregate to the caller's company unless
+    // they hold a platform security role.
+    const scope = auditReadScope(req);
+    if (scope === null) return res.status(403).json(SCOPE_REFUSED);
+
+    const logs = await SecurityAudit.findByUser(userId, days, scope);
 
     // Log this access
     securityLogger.logAuditEvent(
@@ -389,7 +467,12 @@ router.get('/export', async (req, res) => {
     
     if (level) filter.level = level;
 
-    const logs = await SecurityAudit.find(filter, { sort: { timestamp: -1 }, limit: 10000 });
+    // Issue #1238/#1044: the highest-volume path here — up to 10000 rows of
+    // user emails, IPs and URLs in a downloadable artifact.
+    const scopedFilter = applyAuditScope(filter, req);
+    if (!scopedFilter) return res.status(403).json(SCOPE_REFUSED);
+
+    const logs = await SecurityAudit.find(scopedFilter, { sort: { timestamp: -1 }, limit: 10000 });
 
     // Log this export
     securityLogger.logAuditEvent(

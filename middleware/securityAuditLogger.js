@@ -11,6 +11,41 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+/**
+ * Issue #1238 — this logger and the SecurityAudit model were two disconnected
+ * halves of one feature. The logger captured the events but wrote them only to
+ * files (and in production to /tmp/opencap-logs, wiped on every container
+ * restart); the model had a full schema, a validator, and several read
+ * endpoints built on it, but nothing in the codebase ever created a row. So
+ * the audit trail was ephemeral at best and the admin-facing queries returned
+ * empty regardless of what actually happened.
+ *
+ * The two taxonomies match exactly — all 17 SECURITY_EVENTS values are in the
+ * model's EVENT_TYPES enum, and the severity levels match too. These were
+ * designed to connect and never wired up.
+ *
+ * Persistence is deliberately BEST-EFFORT and additive: the file/console
+ * output is unchanged, and a database failure must never propagate into the
+ * request being audited. An audit write that can break a login is worse than
+ * a missing audit row.
+ *
+ * Loaded lazily inside the write path rather than at module scope, because
+ * this middleware is required from app.js very early and the model pulls in
+ * the ZeroDB client.
+ */
+let SecurityAuditModel;
+const getSecurityAuditModel = () => {
+  if (SecurityAuditModel === undefined) {
+    try {
+      SecurityAuditModel = require('../models/SecurityAudit');
+    } catch (error) {
+      console.warn('SecurityAudit model unavailable, audit rows will not persist:', error.message);
+      SecurityAuditModel = null;
+    }
+  }
+  return SecurityAuditModel;
+};
+
 // Security event types
 const SECURITY_EVENTS = {
   AUTH_LOGIN_SUCCESS: 'auth.login.success',
@@ -96,11 +131,16 @@ class SecurityAuditLogger {
     const eventId = this.generateEventId();
     
     // Extract user context
+    // Issue #1238: this read `req.user?.id` only. No req.user assignment in
+    // middleware/authMiddleware.js ever sets `id` — all four sites set
+    // `userId` and `_id` (:193, :218, :240) — so EVERY security event ever
+    // logged recorded 'anonymous', including for fully authenticated users.
+    // The audit trail could not attribute an action to a person.
     const userContext = {
-      userId: req.user?.id || 'anonymous',
+      userId: req.user?.userId || req.user?.id || req.user?._id || 'anonymous',
       userEmail: req.user?.email || 'unknown',
       userRole: req.user?.role || 'guest',
-      sessionId: req.sessionID || req.headers['x-session-id'] || 'unknown'
+      sessionId: req.sessionID || req.headers?.['x-session-id'] || 'unknown'
     };
 
     // Extract request context
@@ -125,9 +165,39 @@ class SecurityAuditLogger {
       details,
       userContext,
       requestContext,
+      // Issue #1238: without a company these rows are untenanted (#1188
+      // bucket 3) — no company-scoped read can ever return them, and
+      // analyticsController's existing SecurityAudit.find({ companyId })
+      // stays a filter that matches nothing. null is recorded honestly for
+      // genuinely pre-auth events (a failed login has no company), which also
+      // keeps them out of every tenant's view.
+      companyId: req.user?.companyId || null,
       environment: process.env.NODE_ENV || 'unknown',
       nodeVersion: process.version
     };
+  }
+
+  /**
+   * Issue #1238: persist the event so the audit trail survives a redeploy.
+   *
+   * Best-effort by design — failures are logged and swallowed, never thrown
+   * into the request being audited. Not awaited by the callers for the same
+   * reason: a slow database must not add latency to a login.
+   */
+  persistLogEntry(logEntry) {
+    const model = getSecurityAuditModel();
+    if (!model || typeof model.create !== 'function') return;
+
+    try {
+      const result = model.create({ ...logEntry });
+      if (result && typeof result.catch === 'function') {
+        result.catch((error) => {
+          console.warn('Failed to persist security audit row:', error.message);
+        });
+      }
+    } catch (error) {
+      console.warn('Failed to persist security audit row:', error.message);
+    }
   }
 
   /**
@@ -166,11 +236,16 @@ class SecurityAuditLogger {
   logSecurityEvent(eventType, level, details, req) {
     const logEntry = this.createLogEntry(eventType, level, details, req);
     this.writeLogEntry(logEntry, false);
-    
+
     // Critical events should also go to audit log
     if (level === SECURITY_LEVELS.CRITICAL) {
       this.writeLogEntry(logEntry, true);
     }
+
+    // Issue #1238: persisted ONCE, outside the CRITICAL branch above. Writing
+    // inside both file branches would double-count critical events, and
+    // getSecuritySummary would then report twice the real number.
+    this.persistLogEntry(logEntry);
   }
 
   /**
@@ -179,6 +254,7 @@ class SecurityAuditLogger {
   logAuditEvent(eventType, details, req) {
     const logEntry = this.createLogEntry(eventType, SECURITY_LEVELS.MEDIUM, details, req);
     this.writeLogEntry(logEntry, true);
+    this.persistLogEntry(logEntry);   // Issue #1238
   }
 
   /**

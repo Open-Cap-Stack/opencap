@@ -187,7 +187,7 @@ const SecurityAudit = {
      * @param {number} days - Number of days to look back
      * @returns {Array} Security audits for user
      */
-    async findByUser(userId, days = 30) {
+    async findByUser(userId, days = 30, companyId) {
         const cutoff = new Date();
         cutoff.setDate(cutoff.getDate() - days);
 
@@ -196,8 +196,16 @@ const SecurityAudit = {
             { sort: { timestamp: -1 } }
         );
 
+    // Issue #1238/#1044: an optional companyId confines the aggregate to one
+    // tenant. These helpers take no filter object, so the scoping has to be a
+    // parameter. undefined keeps the platform-wide behaviour for security
+    // roles; a concrete id confines. Rows with no companyId (pre-auth events
+    // such as a failed login) are excluded from a tenant-scoped view, per
+    // #970 — indeterminable tenancy is denied rather than shared.
+    //
         return allAudits.filter(audit =>
             new Date(audit.timestamp) >= cutoff
+            && (companyId === undefined || audit.companyId === companyId)
         );
     },
 
@@ -238,11 +246,21 @@ const SecurityAudit = {
      * Get unreviewed critical events
      * @returns {Array} Unreviewed critical security audits
      */
-    async getUnreviewedCritical() {
-        return baseModel.find(
+    async getUnreviewedCritical(companyId) {
+        const rows = await baseModel.find(
             { level: 'critical', reviewed: false, _type: 'security_audit' },
             { sort: { timestamp: -1 } }
         );
+
+    // Issue #1238/#1044: an optional companyId confines the aggregate to one
+    // tenant. These helpers take no filter object, so the scoping has to be a
+    // parameter. undefined keeps the platform-wide behaviour for security
+    // roles; a concrete id confines. Rows with no companyId (pre-auth events
+    // such as a failed login) are excluded from a tenant-scoped view, per
+    // #970 — indeterminable tenancy is denied rather than shared.
+    //
+        if (companyId === undefined) return rows;
+        return rows.filter(audit => audit.companyId === companyId);
     },
 
     /**
@@ -250,7 +268,7 @@ const SecurityAudit = {
      * @param {number} days - Number of days to look back
      * @returns {Array} Suspicious security audits
      */
-    async getSuspiciousActivity(days = 1) {
+    async getSuspiciousActivity(days = 1, companyId) {
         const cutoff = new Date();
         cutoff.setDate(cutoff.getDate() - days);
 
@@ -266,9 +284,16 @@ const SecurityAudit = {
             { sort: { timestamp: -1 } }
         );
 
+        // Issue #1238/#1044: optional companyId confines the aggregate.
+        // A trade-off made deliberately: most suspicious events are pre-auth
+        // (a failed login has no company), so a tenant-scoped view of
+        // suspicious activity is necessarily partial. That is correct — a
+        // tenant must not see other tenants' failed logins — and it is why
+        // security_analyst keeps platform-wide scope.
         return allAudits.filter(audit =>
             suspiciousTypes.includes(audit.eventType) &&
-            new Date(audit.timestamp) >= cutoff
+            new Date(audit.timestamp) >= cutoff &&
+            (companyId === undefined || audit.companyId === companyId)
         );
     },
 
@@ -277,13 +302,18 @@ const SecurityAudit = {
      * @param {number} days - Number of days to look back
      * @returns {Array} Security summary grouped by type and level
      */
-    async getSecuritySummary(days = 7) {
+    async getSecuritySummary(days = 7, companyId) {
         const cutoff = new Date();
         cutoff.setDate(cutoff.getDate() - days);
 
         const allAudits = await baseModel.find({ _type: 'security_audit' });
+        // Issue #1238/#1044: optional companyId confines the summary. Without
+        // it, a per-company admin saw platform-wide event counts — which
+        // discloses other tenants' activity volume and which security events
+        // they are generating, even though no individual row is returned.
         const filteredAudits = allAudits.filter(audit =>
             new Date(audit.timestamp) >= cutoff
+            && (companyId === undefined || audit.companyId === companyId)
         );
 
         // Group by eventType and level
