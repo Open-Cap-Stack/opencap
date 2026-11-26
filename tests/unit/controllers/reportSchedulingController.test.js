@@ -168,7 +168,11 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.getScheduleById(mockReq, mockRes);
 
-      expect(ReportSchedulingService.getScheduleById).toHaveBeenCalledWith('RS-001');
+            // Issue #1137: the controller now passes the caller's company scope down,
+      // because the guard lives in the SERVICE — a controller-only check would
+      // leave every other caller (a job, a script, a future route) open (#973).
+      // The fixture user is a founder at COMP-001, so that is the scope.
+      expect(ReportSchedulingService.getScheduleById).toHaveBeenCalledWith('RS-001', 'COMP-001');
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -212,7 +216,11 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.updateSchedule(mockReq, mockRes);
 
-      expect(ReportSchedulingService.updateSchedule).toHaveBeenCalledWith('RS-001', { name: 'Updated Name' });
+            // Issue #1137: the controller now passes the caller's company scope down,
+      // because the guard lives in the SERVICE — a controller-only check would
+      // leave every other caller (a job, a script, a future route) open (#973).
+      // The fixture user is a founder at COMP-001, so that is the scope.
+      expect(ReportSchedulingService.updateSchedule).toHaveBeenCalledWith('RS-001', { name: 'Updated Name' }, 'COMP-001');
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -250,7 +258,11 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.deleteSchedule(mockReq, mockRes);
 
-      expect(ReportSchedulingService.deleteSchedule).toHaveBeenCalledWith('RS-001');
+            // Issue #1137: the controller now passes the caller's company scope down,
+      // because the guard lives in the SERVICE — a controller-only check would
+      // leave every other caller (a job, a script, a future route) open (#973).
+      // The fixture user is a founder at COMP-001, so that is the scope.
+      expect(ReportSchedulingService.deleteSchedule).toHaveBeenCalledWith('RS-001', 'COMP-001');
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
         expect.objectContaining({

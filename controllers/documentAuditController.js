@@ -262,7 +262,6 @@ exports.searchAuditTrail = async (req, res) => {
       documentId,
       userId,
       actionType,
-      companyId,
       ipAddress,
       startDate,
       endDate,
@@ -271,8 +270,29 @@ exports.searchAuditTrail = async (req, res) => {
       skip
     } = req.query;
 
+    // Issue #1134: `if (companyId) searchParams.companyId = companyId` is the
+    // apply-only-when-supplied shape, so an ordinary request (no companyId
+    // param) built an UNCONSTRAINED search across every tenant's audit trail —
+    // and naming another tenant searched theirs. Both the override and the #834
+    // falsy-fallback problem in one line.
+    //
+    // This file already had the correct pattern from #989 in
+    // getAuditByDateRange and generateAuditReport; searchAuditTrail was simply
+    // missed. Mirroring the sibling's rule rather than inventing a second one:
+    // two endpoints over the same data disagreeing about scope is its own bug
+    // class, and it has been the actual finding in nine files in this sweep.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      return res.status(200).json({
+        success: true,
+        data: [],
+        pagination: { total: 0, limit: 0, skip: 0 }
+      });
+    }
+
     const searchParams = {};
 
+    if (scopedCompanyId) searchParams.companyId = scopedCompanyId;
     if (documentId) searchParams.documentId = documentId;
     if (userId) searchParams.userId = userId;
     if (actionType) {
@@ -281,7 +301,6 @@ exports.searchAuditTrail = async (req, res) => {
         ? actionType.split(',').map(t => t.trim())
         : actionType;
     }
-    if (companyId) searchParams.companyId = companyId;
     if (ipAddress) searchParams.ipAddress = ipAddress;
     if (startDate) searchParams.startDate = startDate;
     if (endDate) searchParams.endDate = endDate;

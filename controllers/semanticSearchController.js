@@ -77,6 +77,16 @@ const searchDocuments = async (req, res) => {
       return res.status(400).json({ error: filterError });
     }
 
+    // Validation above runs FIRST, so a malformed filter still answers 400
+    // rather than having the scope check convert it into an empty result.
+    // A falsy company must mean "nothing", not "no filter" — an absent
+    // companyId in a ZeroDB filter matches every tenant (#1033).
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      res.set('X-Total-Count', '0');
+      return res.status(200).json({ results: [], totalCount: 0, page: 1, pageSize: 0 });
+    }
+
     // Sanitize query
     const sanitizedQuery = sanitizeQuery(query);
 
@@ -86,7 +96,25 @@ const searchDocuments = async (req, res) => {
         page: page || CONFIG.DEFAULT_PAGE,
         pageSize: Math.min(pageSize || CONFIG.DEFAULT_PAGE_SIZE, CONFIG.MAX_PAGE_SIZE)
       },
-      filters: filters || {},
+      // Issue #1136: `filters` went through untouched, so a caller could set
+      // `filters.companyId` to another tenant and search their documents. The
+      // global verifyCompanyAccess gate cannot help: it reads a LITERAL
+      // top-level `companyId` key, and this one is NESTED inside `filters` —
+      // the same key-source blind spot as #1019's plural `companyIds` and
+      // #1001's field-name aliases. A shared resolver only knows the shapes it
+      // was told about.
+      //
+      // The company is applied AFTER the spread of the client's filters so it
+      // wins. Spreading the client's object over a resolved value is how #1041
+      // went wrong: resolving and then spreading is worse than not resolving,
+      // because the handler then reads as fixed.
+      //
+      // Siblings getSuggestions and getSearchAnalytics already had this rule;
+      // searchDocuments was missed. Mirroring theirs rather than inventing a
+      // second one.
+      filters: scopedCompanyId
+        ? { ...(filters || {}), companyId: scopedCompanyId }
+        : { ...(filters || {}) },
       userId: req.user?.userId,
       minRelevance: minRelevance || 0,
       highlight: highlight || false,

@@ -16,7 +16,25 @@ const ReportSchedulingService = require('../services/reportSchedulingService');
 // everything (the #834 falsy-fallback shape).
 const { resolveTargetCompanyId,
   PLATFORM_ROLES,
+  isPlatformRole,
 } = require('../middleware/companyScope');
+
+/**
+ * Issue #1137: which company's schedules may this caller act on?
+ *
+ * Returns null for a platform caller (cross-company access preserved) or the
+ * caller's own companyId. Returns DENY_SCOPE for a non-platform caller with no
+ * company at all — passing undefined down would be read by the service as
+ * "platform caller" and silently skip the check, which is #1030's lesson:
+ * pinning the company and refusing a falsy company are two separate
+ * requirements.
+ */
+const DENY_SCOPE = Symbol('deny-scope');
+
+const resolveScheduleScope = (req) => {
+  if (isPlatformRole(req.user?.role)) return null;
+  return req.user?.companyId || DENY_SCOPE;
+};
 // Issue #1007/#1008: this file used to define its own
 // `SCOPE_ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
 // that identical literal, so narrowing the platform tier centrally would NOT
@@ -86,7 +104,13 @@ const getSchedules = async (req, res) => {
 const getScheduleById = async (req, res) => {
   try {
     const { scheduleId } = req.params;
-    const schedule = await ReportSchedulingService.getScheduleById(scheduleId);
+
+    const scope = resolveScheduleScope(req);
+    if (scope === DENY_SCOPE) {
+      return res.status(404).json({ success: false, error: 'Schedule not found' });
+    }
+
+    const schedule = await ReportSchedulingService.getScheduleById(scheduleId, scope);
 
     if (!schedule) {
       return res.status(404).json({
@@ -114,7 +138,13 @@ const getScheduleById = async (req, res) => {
 const updateSchedule = async (req, res) => {
   try {
     const { scheduleId } = req.params;
-    const schedule = await ReportSchedulingService.updateSchedule(scheduleId, req.body);
+
+    const scope = resolveScheduleScope(req);
+    if (scope === DENY_SCOPE) {
+      return res.status(404).json({ success: false, error: 'Schedule not found' });
+    }
+
+    const schedule = await ReportSchedulingService.updateSchedule(scheduleId, req.body, scope);
 
     res.status(200).json({
       success: true,
@@ -142,7 +172,13 @@ const updateSchedule = async (req, res) => {
 const deleteSchedule = async (req, res) => {
   try {
     const { scheduleId } = req.params;
-    await ReportSchedulingService.deleteSchedule(scheduleId);
+
+    const scope = resolveScheduleScope(req);
+    if (scope === DENY_SCOPE) {
+      return res.status(404).json({ success: false, error: 'Schedule not found' });
+    }
+
+    await ReportSchedulingService.deleteSchedule(scheduleId, scope);
 
     res.status(200).json({
       success: true,

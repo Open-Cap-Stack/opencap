@@ -30,8 +30,18 @@ router.put('/webhooks/:id', hasRole(['super_admin', 'admin', 'founder', 'manager
 router.delete('/webhooks/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), webhookController.deleteWebhook);
 
 // Webhook triggering and testing (stricter rate limit for outbound requests)
-router.post('/webhooks/:id/trigger', webhookTriggerRateLimit, webhookController.triggerWebhook);
-router.post('/webhooks/:id/test', webhookTriggerRateLimit, webhookController.testWebhook);
+// Issue #1143: these three had NO hasRole gate while all eleven siblings in
+// this file carry the same five-role one — reachable by every authenticated
+// role including investor, client and employee.
+//
+// This is a ROLE-GATE omission, not an ownership fix. Company ownership in
+// these handlers was closed separately by #1063, so the cross-tenant hole is
+// already shut; adding hasRole narrows WHO can reach the endpoints and does not
+// by itself make them tenant-safe. Saying which of the two controls each change
+// accomplishes matters, because a visible role gate reads as a scoping fix and
+// would stop the next reviewer looking for the other one (#1094's shape).
+router.post('/webhooks/:id/trigger', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), webhookTriggerRateLimit, webhookController.triggerWebhook);
+router.post('/webhooks/:id/test', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), webhookTriggerRateLimit, webhookController.testWebhook);
 
 // Delivery history
 router.get('/webhooks/:id/deliveries', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), webhookController.getDeliveryHistory);
@@ -48,6 +58,6 @@ router.get('/webhooks/:id/statistics', hasRole(['super_admin', 'admin', 'founder
 
 // Utility endpoints
 router.post('/webhooks/verify-signature', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), webhookController.verifySignature);
-router.post('/webhooks/retry-failed', webhookTriggerRateLimit, webhookController.retryFailedDeliveries);
+router.post('/webhooks/retry-failed', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), webhookTriggerRateLimit, webhookController.retryFailedDeliveries);
 
 module.exports = router;

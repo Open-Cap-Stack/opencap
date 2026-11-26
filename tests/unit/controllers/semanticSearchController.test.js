@@ -77,11 +77,22 @@ describe('Semantic Search Controller', () => {
     describe('Filtering', () => {
       beforeEach(() => { SemanticSearchService.search.mockResolvedValue(mockSearchResults); });
 
-      it('should filter by company ID', async () => {
+      it('OVERRIDES a client-supplied company ID with the caller\'s own', async () => {
+        // Issue #1136: this previously asserted the VULNERABILITY — that a
+        // client-supplied `filters.companyId` reached the search untouched, so a
+        // caller could search another tenant's documents by naming them. The
+        // companyId is nested inside `filters`, which is why the global
+        // verifyCompanyAccess gate could not catch it either: that middleware
+        // reads a literal top-level `companyId` key only.
         mockReq.body = { query: 'documents', filters: { companyId: '507f1f77bcf86cd799439011' } };
         await semanticSearchController.searchDocuments(mockReq, mockRes);
         expect(mockRes.status).toHaveBeenCalledWith(200);
-        expect(SemanticSearchService.search).toHaveBeenCalledWith('documents', expect.objectContaining({ filters: expect.objectContaining({ companyId: '507f1f77bcf86cd799439011' }) }));
+        expect(SemanticSearchService.search).toHaveBeenCalledWith(
+          'documents',
+          expect.objectContaining({
+            filters: expect.objectContaining({ companyId: 'company-1' })
+          })
+        );
       });
 
       it('should filter by category', async () => {

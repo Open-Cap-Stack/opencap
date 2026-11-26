@@ -21,7 +21,7 @@ const sharp = require('sharp');
 const mammoth = require('mammoth');
 const { OpenAI } = require('openai');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
 const DOCUMENTS_TABLE = 'documents';
 const EMBEDDINGS_TABLE = 'document_embeddings';
 
@@ -892,9 +892,22 @@ async function generateDocumentSummaryInternal(documentId) {
 // Legacy functions migrated to ZeroDB
 const createDocumentEmbedding = async (req, res) => {
   try {
-    req.body.companyId = req.user?.companyId || req.body.companyId;
+    // Issue #1138: this read `req.user?.companyId || req.body.companyId`,
+    // which pins the company for a normal caller but FALLS BACK to the client
+    // value for one with no company of their own — so a scopeless token could
+    // create an embedding inside any company it named. Found by auditing every
+    // handler rather than the one the issue listed.
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+    if (!resolvedCompanyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
+    // The company is applied AFTER the spread so it wins. Resolving and then
+    // spreading the request over it is how #1041 went wrong — worse than not
+    // resolving, because the handler then reads as fixed.
     const embeddingData = {
       ...req.body,
+      companyId: resolvedCompanyId,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -910,12 +923,23 @@ const createDocumentEmbedding = async (req, res) => {
 
 const getDocumentEmbeddings = async (req, res) => {
   try {
+    // Issue #1138: `if (companyId) filter.companyId = companyId` meant a
+    // scopeless caller built an unconstrained `{}` — which in ZeroDB matches
+    // EVERY tenant (#1033). A falsy company must mean "return nothing".
     const companyId = resolveTargetCompanyId(req);
-    const filter = {};
-    if (companyId) filter.companyId = companyId;
+    if (!companyId) {
+      return res.status(200).json([]);
+    }
+    const filter = { companyId };
 
     const result = await zerodbService.queryTable(EMBEDDINGS_TABLE, { filter });
-    const embeddings = result.rows || result;
+    const rows = result.rows || result;
+
+    // ZeroDB substring-matches string fields, so the filter alone is not a
+    // guarantee of an exact match (#875). Assert equality on the way out.
+    const embeddings = (rows || []).filter(
+      (e) => e && String(e.companyId) === String(companyId)
+    );
 
     res.status(200).json(embeddings);
   } catch (error) {
@@ -925,15 +949,38 @@ const getDocumentEmbeddings = async (req, res) => {
 
 const getDocumentEmbeddingById = async (req, res) => {
   try {
+    // Issue #1138: this looked the embedding up by id with no company term,
+    // while the list handler above was scoped — the list-fixed/by-ID-missed
+    // asymmetry for the tenth time in this sweep. Embeddings carry document
+    // text, so this returned another tenant's document content.
+    //
+    // A falsy company is refused outright rather than compared against
+    // undefined (#1030): pinning the company and refusing a falsy company are
+    // two separate requirements.
+    const companyId = resolveTargetCompanyId(req);
+    const isPlatform = isPlatformRole(req.user?.role);
+    if (!companyId && !isPlatform) {
+      return res.status(404).json({ message: 'Document embedding not found' });
+    }
+
     const result = await zerodbService.queryTable(EMBEDDINGS_TABLE, {
-      filter: { id: req.params.id },
+      filter: isPlatform ? { id: req.params.id } : { id: req.params.id, companyId },
       limit: 1
     });
 
     const embeddings = result.rows || result;
     const embedding = embeddings[0];
 
-    if (!embedding) {
+    // Equality asserted rather than trusted from the filter (#875), and
+    // tenancy that cannot be established is denied rather than assumed (#970).
+    const visible = embedding && (
+      isPlatform ||
+      (embedding.companyId && String(embedding.companyId) === String(companyId))
+    );
+
+    if (!visible) {
+      // 404, identical to the genuinely-missing case, so embedding ids cannot
+      // be enumerated across tenants.
       return res.status(404).json({ message: 'Document embedding not found' });
     }
 

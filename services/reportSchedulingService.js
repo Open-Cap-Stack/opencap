@@ -228,11 +228,34 @@ class ReportSchedulingService {
    * @param {Object} updateData - Data to update
    * @returns {Object} Updated schedule
    */
-  static async updateSchedule(scheduleId, updateData) {
+  static async updateSchedule(scheduleId, updateData, callerCompanyId = null) {
     const existing = await databaseAdapter.findOne('ScheduledReport', { scheduleId });
     if (!existing) {
       throw new Error('Schedule not found');
     }
+
+    // Issue #1137: the enforcement belongs HERE, not only in the controller.
+    // All three by-ID functions looked up by scheduleId alone, so any other
+    // caller — a job, a script, a future route — would walk straight past a
+    // controller-only guard. That is #973's lesson, where I closed an issue
+    // having guarded the controller and it was correctly reopened.
+    //
+    // `callerCompanyId` of null means a platform caller, who may act across
+    // companies. Callers must pass null deliberately; the controller refuses a
+    // non-platform caller with no company rather than passing undefined, which
+    // would be read here as "platform" and silently skip the check (#1030).
+    //
+    // Reports as 'Schedule not found' for a foreign schedule — identical to the
+    // genuinely-missing case — so scheduleIds cannot be enumerated.
+    if (!ReportSchedulingService.isVisibleTo(existing, callerCompanyId)) {
+      throw new Error('Schedule not found');
+    }
+
+    // Issue #1137: `updateData` reached the write with companyId intact, so an
+    // owned schedule could be reassigned to another company — the writable-
+    // companyId shape found four other times today (#1021, #1102, #894, #1145),
+    // always sitting beside a correct ownership check.
+    delete updateData.companyId;
 
     // Don't allow updating scheduleId
     delete updateData.scheduleId;
@@ -330,9 +353,13 @@ class ReportSchedulingService {
    * @param {string} scheduleId - Schedule ID
    * @returns {Object} Deleted schedule
    */
-  static async deleteSchedule(scheduleId) {
+  static async deleteSchedule(scheduleId, callerCompanyId = null) {
     const existing = await databaseAdapter.findOne('ScheduledReport', { scheduleId });
     if (!existing) {
+      throw new Error('Schedule not found');
+    }
+
+    if (!ReportSchedulingService.isVisibleTo(existing, callerCompanyId)) {
       throw new Error('Schedule not found');
     }
 
@@ -340,12 +367,37 @@ class ReportSchedulingService {
   }
 
   /**
+   * Issue #1137: single company comparison for the three by-ID functions, so
+   * there is one rule rather than three copies (#984's drift).
+   *
+   * Equality is asserted rather than trusted from a filter, because ZeroDB
+   * substring-matches string fields (#875), and tenancy that cannot be
+   * established is denied rather than assumed (#970).
+   *
+   * @param {Object} schedule
+   * @param {string|null} callerCompanyId - null means a platform caller
+   * @returns {boolean}
+   */
+  static isVisibleTo(schedule, callerCompanyId) {
+    if (callerCompanyId === null || callerCompanyId === undefined) return true;
+    if (!schedule || !schedule.companyId) return false;
+    return String(schedule.companyId) === String(callerCompanyId);
+  }
+
+  /**
    * Get schedule by ID
    * @param {string} scheduleId - Schedule ID
    * @returns {Object|null} Schedule or null
    */
-  static async getScheduleById(scheduleId) {
-    return await databaseAdapter.findOne('ScheduledReport', { scheduleId });
+  static async getScheduleById(scheduleId, callerCompanyId = null) {
+    const schedule = await databaseAdapter.findOne('ScheduledReport', { scheduleId });
+    if (!schedule) return null;
+
+    // Returns null rather than throwing, matching this function's existing
+    // contract — the controller already turns null into a 404.
+    if (!ReportSchedulingService.isVisibleTo(schedule, callerCompanyId)) return null;
+
+    return schedule;
   }
 
   /**
