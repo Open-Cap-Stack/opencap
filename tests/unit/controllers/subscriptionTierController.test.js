@@ -22,10 +22,22 @@ describe('Subscription Tier Controller', () => {
   beforeEach(() => {
     jest.clearAllMocks();
 
+    // Issue #927: the four /company/:companyId/* handlers now verify the path's
+    // companyId against the caller's own. createRequest-style fixtures with no
+    // `user` model a request that cannot occur behind authenticateToken, and
+    // that absence is exactly why an unchecked path param went unnoticed.
+    //
+    // These tests exercise several different companyIds ('company-001',
+    // 'company-enterprise', 'non-existent'), so the caller is a super_admin —
+    // the role that legitimately crosses companies — which keeps every
+    // existing assertion meaningful. Cross-company REFUSAL is covered
+    // separately in tests/security/subscriptionTierScoping.test.js with
+    // non-admin callers.
     mockReq = {
       body: {},
       params: {},
-      query: {}
+      query: {},
+      user: { userId: 'u1', _id: 'u1', role: 'super_admin', companyId: 'company-001' }
     };
 
     mockRes = {
