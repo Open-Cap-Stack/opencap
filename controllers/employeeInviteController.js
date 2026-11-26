@@ -18,8 +18,22 @@ const User = require('../models/User');
 const { sendEmployeeInvite } = require('../services/inviteEmailService');
 const { sanitizeUser } = require('../utils/sanitizeUser');
 const { assertCompanyOwnership, isPlatformRole } = require('../middleware/companyScope');
+// Issue #1546: one shared, version-asserted single-use redemption, so this
+// handler and the service-provider one cannot drift apart on a credential check.
+const { redeemInviteToken, InviteRedemptionError } = require('../services/inviteRedemptionService');
 
 const INVITE_TOKEN_TTL_HOURS = 72;
+
+/**
+ * Roles this endpoint may redeem an invite for (#1546).
+ *
+ * `inviteEmployee` creates the row with `role: 'employee'`, so a token reaching
+ * here should be an employee's. Pinning it stops an employee invite and a
+ * service-provider invite being interchangeable at redemption time — they are
+ * created by different endpoints with different authorisation, and the role on
+ * the row is what the minted JWT carries.
+ */
+const EMPLOYEE_INVITE_ROLES = ['employee'];
 
 // ---------------------------------------------------------------------------
 // Helper: generate a cryptographically random invite token
@@ -101,70 +115,49 @@ exports.acceptInvite = async (req, res) => {
   try {
     const { inviteToken, password } = req.body;
 
-    if (!inviteToken) {
-      return res.status(400).json({ error: 'inviteToken is required' });
-    }
-    if (!password) {
-      return res.status(400).json({ error: 'password is required' });
-    }
-
-    // Find user by invite token
-    const user = await User.findOne({ inviteToken });
-    if (!user) {
-      return res.status(404).json({ error: 'Invite token not found or already used' });
-    }
-
-    // Check token expiry
-    if (user.inviteTokenExpires && new Date(user.inviteTokenExpires) < new Date()) {
-      return res.status(400).json({ error: 'Invite token has expired' });
-    }
-
-    // Hash the new password and activate the account
-    const hashedPassword = await User.hashPassword(password);
-
-    // Use the _id from the findOne result — ZeroDB's findOneAndUpdate can't
-    // reliably filter by arbitrary fields like inviteToken
-    const userId = user._id || user.userId;
-    const updatedUser = await User.findByIdAndUpdate(
-      userId,
-      {
-        password: hashedPassword,
-        status: 'active',
-        inviteToken: null,
-        inviteTokenExpires: null,
-        lastLogin: new Date().toISOString()
-      },
-      { new: true }
-    );
-
-    // Fall back to the original user record if update didn't return the full object
-    const effectiveUser = updatedUser || { ...user, status: 'active' };
+    /**
+     * Issue #1546: redemption goes through the shared single-use helper.
+     *
+     * This handler used to do findOne -> check expiry -> findByIdAndUpdate with
+     * the write conditioned on nothing, so two concurrent POSTs with the same
+     * token BOTH wrote and BOTH got a signed JWT. The last write decided the
+     * password; the other caller kept a live session for an account whose
+     * password they did not know.
+     *
+     * `redeemInviteToken` performs the activation as one version-asserted
+     * write, so exactly one caller reaches the code below — which matters
+     * because the line that must never run for a loser is `signUserToken`.
+     */
+    const effectiveUser = await redeemInviteToken({
+      inviteToken,
+      password,
+      // An employee invite must not be redeemable through the service-provider
+      // endpoint or vice versa; the two differ only by this.
+      allowedRoles: EMPLOYEE_INVITE_ROLES,
+    });
 
     // Issue a JWT for immediate login
     const tokenPayload = {
-      userId: effectiveUser.userId || userId,
-      email: effectiveUser.email || user.email,
-      role: effectiveUser.role || user.role || 'employee',
-      companyId: effectiveUser.companyId || user.companyId
+      userId: effectiveUser.userId,
+      email: effectiveUser.email,
+      role: effectiveUser.role || 'employee',
+      companyId: effectiveUser.companyId
     };
 
     // Issue #1180: signed through the shared helper, which throws when
     // JWT_SECRET is unset rather than falling back to a public literal.
     const token = signUserToken(tokenPayload);
 
-    // Sanitize — strip sensitive fields
-    const safeUser = { ...effectiveUser };
-    delete safeUser.password;
-    delete safeUser.passwordResetToken;
-    delete safeUser.passwordResetExpires;
-    delete safeUser.inviteToken;
-    delete safeUser.inviteTokenExpires;
-
+    // Issue #922/#937: one shared sanitiser, so `inviteToken` cannot be
+    // forgotten here the way three separate local lists each forgot it.
     return res.status(200).json({
       token,
-      user: safeUser
+      user: sanitizeUser(effectiveUser)
     });
   } catch (error) {
+    if (error instanceof InviteRedemptionError) {
+      return res.status(error.status).json({ error: error.message });
+    }
     console.error('[employeeInviteController.acceptInvite]', error.message);
     return res.status(500).json({ error: error.message });
   }

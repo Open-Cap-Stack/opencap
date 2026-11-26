@@ -19,8 +19,20 @@ const { signUserToken } = require('../utils/jwtSigner');
 const User = require('../models/User');
 const { sendServiceProviderInvite } = require('../services/inviteEmailService');
 const { isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/companyScope');
+// Issue #1546: shared version-asserted single-use redemption (see the helper's
+// header for why `guardedTransition` cannot be called with { inviteToken }).
+const { redeemInviteToken, InviteRedemptionError } = require('../services/inviteRedemptionService');
 
 const INVITE_TOKEN_TTL_HOURS = 72;
+
+/**
+ * Roles this endpoint may redeem an invite for (#1546).
+ *
+ * `inviteServiceProvider` creates the row with `role: 'service_provider'`.
+ * Pinning it keeps an employee invite from being redeemed here, which would
+ * mint a JWT whose role did not match the flow that issued the token.
+ */
+const SERVICE_PROVIDER_INVITE_ROLES = ['service_provider'];
 
 const VALID_ENGAGEMENT_TYPES = ['legal', 'accounting', 'compliance', 'tax', 'other'];
 
@@ -183,40 +195,20 @@ exports.acceptServiceProviderInvite = async (req, res) => {
   try {
     const { inviteToken, password } = req.body;
 
-    if (!inviteToken) {
-      return res.status(400).json({ error: 'inviteToken is required' });
-    }
-    if (!password) {
-      return res.status(400).json({ error: 'password is required' });
-    }
-
-    // Find user by invite token
-    const user = await User.findOne({ inviteToken });
-    if (!user) {
-      return res.status(404).json({ error: 'Invite token not found or already used' });
-    }
-
-    // Check token expiry
-    if (user.inviteTokenExpires && new Date(user.inviteTokenExpires) < new Date()) {
-      return res.status(400).json({ error: 'Invite token has expired' });
-    }
-
-    // Hash the new password and activate the account
-    const hashedPassword = await User.hashPassword(password);
-
-    const updatedUser = await User.findOneAndUpdate(
-      { inviteToken },
-      {
-        $set: {
-          password: hashedPassword,
-          status: 'active',
-          inviteToken: null,
-          inviteTokenExpires: null,
-          lastLogin: new Date().toISOString(),
-        },
-      },
-      { new: true }
-    );
+    /**
+     * Issue #1546: same single-use helper as the employee endpoint.
+     *
+     * This handler's write was `findOneAndUpdate({ inviteToken }, ...)` — it
+     * re-filtered by the token, which LOOKS like it conditions the write on the
+     * token still being present, but ZeroDB's updateOne is a read-then-PUT of
+     * the whole row with no server-side compare-and-set, so two concurrent
+     * callers still both matched and both wrote.
+     */
+    const updatedUser = await redeemInviteToken({
+      inviteToken,
+      password,
+      allowedRoles: SERVICE_PROVIDER_INVITE_ROLES,
+    });
 
     // Issue a JWT for immediate login
     const tokenPayload = {
@@ -235,6 +227,9 @@ exports.acceptServiceProviderInvite = async (req, res) => {
       user: sanitizeUser(updatedUser),
     });
   } catch (error) {
+    if (error instanceof InviteRedemptionError) {
+      return res.status(error.status).json({ error: error.message });
+    }
     console.error('[serviceProviderController.acceptServiceProviderInvite]', error.message);
     return res.status(500).json({ error: error.message });
   }

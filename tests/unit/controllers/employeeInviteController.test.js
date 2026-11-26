@@ -184,11 +184,24 @@ describe('EmployeeInviteController', () => {
         inviteTokenExpires: new Date(Date.now() + 86400000).toISOString()
       };
 
-      User.findOne = jest.fn().mockResolvedValue(pendingUser);
-      User.findOneAndUpdate = jest.fn().mockResolvedValue({
-        ...pendingUser,
-        status: 'active',
-        inviteToken: null
+      /**
+       * Issue #1546: redemption is a version-asserted write through
+       * `guardedTransition` now, not `findOneAndUpdate`. These stubs model the
+       * real sequence (read, conditional write, read back). Every assertion in
+       * this test is unchanged — only the transport moved.
+       */
+      pendingUser.__v = 0;
+      const activated = { ...pendingUser, status: 'active', inviteToken: null, inviteTokenExpires: null, __v: 1 };
+      let written = false;
+      User.findOne = jest.fn().mockImplementation(async () => (written ? activated : pendingUser));
+      User.updateOne = jest.fn().mockImplementation(async (_f, _u, opts) => {
+        if (opts && opts.expectedVersion !== 0) {
+          const e = new Error('version conflict');
+          e.code = 'VERSION_CONFLICT';
+          throw e;
+        }
+        written = true;
+        return { modifiedCount: 1 };
       });
       await employeeInviteController.acceptInvite(req, res);
 
@@ -219,8 +232,12 @@ describe('EmployeeInviteController', () => {
         inviteToken: 'validtoken123',
         inviteTokenExpires: new Date(Date.now() + 86400000).toISOString()
       };
-      User.findOne = jest.fn().mockResolvedValue(pendingUser);
-      User.findOneAndUpdate = jest.fn().mockResolvedValue({ ...pendingUser, status: 'active' });
+      // #1546: same new write path; this test only cares that no token is minted.
+      pendingUser.__v = 0;
+      let written2 = false;
+      User.findOne = jest.fn().mockImplementation(async () =>
+        (written2 ? { ...pendingUser, status: 'active', inviteToken: null, __v: 1 } : pendingUser));
+      User.updateOne = jest.fn().mockImplementation(async () => { written2 = true; return { modifiedCount: 1 }; });
 
       await employeeInviteController.acceptInvite(req, res);
 
@@ -262,6 +279,11 @@ describe('EmployeeInviteController', () => {
       User.findOne = jest.fn().mockResolvedValue({
         userId: 'user_789',
         status: 'pending',
+        // #1546 added a role check, and `inviteEmployee` creates these rows
+        // with role 'employee'. Stated explicitly so this fixture matches what
+        // the invite flow actually writes, rather than relying on the role
+        // check being absent.
+        role: 'employee',
         inviteToken: 'expiredtoken',
         inviteTokenExpires: new Date(Date.now() - 1000).toISOString() // expired
       });

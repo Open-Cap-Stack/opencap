@@ -208,10 +208,31 @@ describe('serviceProviderController.acceptServiceProviderInvite', () => {
     });
     const res = mockRes();
 
-    const sp = mockUser({ status: 'pending', inviteToken: 'tok_abc' });
-    User.findOne = jest.fn().mockResolvedValue(sp);
+    /**
+     * Issue #1546: redemption is now a version-asserted write through
+     * `guardedTransition`, not `findOneAndUpdate({ inviteToken })`.
+     *
+     * So the stubs below model the real sequence — `findOne` reads the row,
+     * `updateOne` writes conditionally on `__v`, and `findOne` is read again
+     * afterwards to return the post-write state. Every assertion in this test
+     * (200, a verifiable JWT, no password in the body) is unchanged; only the
+     * transport it rides on moved.
+     */
+    const sp = mockUser({ status: 'pending', inviteToken: 'tok_abc', __v: 0 });
+    const activated = { ...sp, status: 'active', inviteToken: null, inviteTokenExpires: null, __v: 1 };
+    let written = false;
+    User.findOne = jest.fn().mockImplementation(async () => (written ? activated : sp));
     User.hashPassword = jest.fn().mockResolvedValue('hashed_pw');
-    User.findOneAndUpdate = jest.fn().mockResolvedValue({ ...sp, status: 'active', inviteToken: null });
+    User.updateOne = jest.fn().mockImplementation(async (_f, _u, opts) => {
+      // The compare-and-set the fix relies on.
+      if (opts && opts.expectedVersion !== sp.__v) {
+        const e = new Error('version conflict');
+        e.code = 'VERSION_CONFLICT';
+        throw e;
+      }
+      written = true;
+      return { modifiedCount: 1 };
+    });
 
     await controller.acceptServiceProviderInvite(req, res);
 
