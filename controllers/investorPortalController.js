@@ -21,6 +21,7 @@ const INVITE_TABLE = 'investor_portal_invites';
 // have reached any of them — the #984 drift pattern, on the role set. Now
 // imported, so there is exactly one definition: super_admin only.
 const { PLATFORM_ROLES } = require('../middleware/companyScope');
+const { unwrapRows } = require('../services/zerodbRowUnwrap');
 const ADMIN_ROLES = PLATFORM_ROLES;
 const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
 
@@ -68,15 +69,18 @@ async function ensureTables() {
 /**
  * Unwrap ZeroDB query results into a flat array of objects.
  */
+/**
+ * Issue #1451: delegates to the shared helper so #1082's non-enumerable
+ * `queryFailed` marker survives the transformation. The hand-rolled `.map(...)`
+ * this replaces built a NEW array, which dropped the marker — so a missing or
+ * misnamed table read as "no rows" instead of as a failed query.
+ *
+ * `preferRowDataId: true` because the original was `row_data.id || row_id` —
+ * it PREFERS the application-level id, the opposite of most sites. Pinned by an
+ * equivalence test; the default preference would silently change `id` here.
+ */
 function unwrap(result) {
-  const rawData = result.data || result.rows || result || [];
-  if (!Array.isArray(rawData)) return [];
-  return rawData.map((item) => {
-    if (item.row_data) {
-      return { ...item.row_data, id: item.row_data.id || item.row_id, row_id: item.row_id };
-    }
-    return item;
-  });
+  return unwrapRows(result, 'investor_portal', { idFields: ['id'], preferRowDataId: true });
 }
 
 // ─── GET /summary ────────────────────────────────────────────────────────────

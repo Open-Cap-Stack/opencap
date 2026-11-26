@@ -15,28 +15,28 @@ const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
 const zerodbService = require('../services/zerodbService');
 
+const { unwrapRows } = require('../services/zerodbRowUnwrap');
 /**
  * Helper to unwrap ZeroDB response data
  * ZeroDB returns { data: [{ row_data: {...}, row_id: ... }] }
  * This function extracts row_data and adds row_id as id/_id
  */
+/**
+ * Issue #1451: delegates to the shared helper so #1082's non-enumerable
+ * `queryFailed` marker survives the transformation. The hand-rolled `.map(...)`
+ * this replaces built a NEW array, which dropped the marker — so a missing or
+ * misnamed table read as "no rows" instead of as a failed query.
+ *
+ * `idFields: ['id', '_id']` with the DEFAULT (row_id-first) preference, which
+ * reproduces the original chain exactly:
+ *     id:  row_id || row_data.id
+ *     _id: row_id || row_data._id || row_data.id
+ * The `_id` fallback ending at `row_data.id` is load-bearing — a row with no
+ * row_id and only an `id` must still get an `_id`. That is the exact case a
+ * first attempt at #1326 got wrong, so it is pinned by an equivalence test.
+ */
 function unwrapZeroDBResponse(result) {
-    const rawData = result.data || result.rows || result || [];
-    if (Array.isArray(rawData)) {
-        return rawData.map(item => {
-            if (item.row_data) {
-                // ZeroDB format: merge row_data with row_id as id
-                return {
-                    ...item.row_data,
-                    id: item.row_id || item.row_data.id,
-                    _id: item.row_id || item.row_data._id || item.row_data.id,
-                    row_id: item.row_id
-                };
-            }
-            return item;
-        });
-    }
-    return Array.isArray(rawData) ? rawData : [];
+    return unwrapRows(result, 'document_folders', { idFields: ['id', '_id'] });
 }
 
 // Schema definition for documentation and validation

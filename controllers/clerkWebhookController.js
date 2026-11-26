@@ -11,6 +11,7 @@
 const crypto = require('crypto');
 const zerodbService = require('../services/zerodbService');
 
+const { unwrapRows } = require('../services/zerodbRowUnwrap');
 const USERS_TABLE = 'users';
 
 /**
@@ -79,14 +80,24 @@ function verifyClerkSignature(req) {
   return true;
 }
 
+/**
+ * Issue #1451: delegates to the shared helper so #1082's non-enumerable
+ * `queryFailed` marker survives the transformation. The hand-rolled `.map(...)`
+ * this replaces built a NEW array, which dropped the marker — so a missing or
+ * misnamed table read as "no rows" instead of as a failed query.
+ *
+ * `idFields: ['id']` with the DEFAULT (row_id-first) preference, matching the
+ * original `row_id || row_data.id`. NOTE this is the OPPOSITE preference to the
+ * sibling clerkIntegration/clerkyIntegration pair's shape and to
+ * agentOnboardingRoutes — the four look interchangeable and are not, so both
+ * conventions are pinned by equivalence tests.
+ *
+ * One intentional, additive difference: the helper also sets `row_id`, which
+ * the original did not. A new field cannot break a reader that never looked
+ * for it, and it is asserted explicitly rather than left as a surprise.
+ */
 function unwrap(result) {
-  if (!result) return [];
-  const raw = result.data || result.rows || result || [];
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
-    if (item.row_data) return { ...item.row_data, id: item.row_id || item.row_data.id };
-    return item;
-  });
+  return unwrapRows(result, 'clerk_webhooks', { idFields: ['id'] });
 }
 
 /**

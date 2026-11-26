@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const zerodbService = require('../../services/zerodbService');
 const { isPlatformRole, resourceCompanyId } = require('../../middleware/companyScope');
 
+const { unwrapRows } = require('../../services/zerodbRowUnwrap');
 /**
  * Issues #1218/#1226: this file used to decide role tiers with its own literals
  * — `allowedRoles = ['super_admin','admin']` in the onboard handler and a
@@ -102,12 +103,18 @@ function mayActOnAgent(user, agentRecord) {
 /**
  * Unwrap ZeroDB response into a plain array of row objects.
  */
+/**
+ * Issue #1451: delegates to the shared helper so #1082's non-enumerable
+ * `queryFailed` marker survives the transformation. The hand-rolled `.map(...)`
+ * this replaces built a NEW array, which dropped the marker — so a missing or
+ * misnamed table read as "no rows" instead of as a failed query.
+ *
+ * `preferRowDataId: true` because the original was `row_data.id || row_id` —
+ * it PREFERS the application-level id, the opposite of most sites. Pinned by an
+ * equivalence test; the default preference would silently change `id` here.
+ */
 function unwrap(result) {
-  const raw = result.data || result.rows || result || [];
-  if (!Array.isArray(raw)) return [];
-  return raw.map(item =>
-    item.row_data ? { ...item.row_data, id: item.row_data.id || item.row_id } : item
-  );
+  return unwrapRows(result, 'agent_onboarding', { idFields: ['id'], preferRowDataId: true });
 }
 
 /**
