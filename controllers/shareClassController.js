@@ -31,6 +31,48 @@ const SHARE_CLASS_FIELDS = [
   'antidilutionProtection', 'seniorityRank', 'pariPassuGroup',
 ];
 
+/**
+ * Issue #1202: resolve a share class by the id the API hands out, exactly.
+ *
+ * All three by-ID handlers resolved their target like this:
+ *
+ *     const results = await databaseAdapter.find(MODEL_NAME, { shareClassId: req.params.id });
+ *     const existing = results && results.length > 0 ? results[0] : null;
+ *
+ * ZeroDB SUBSTRING-matches string fields and `find()` applies no exact-match
+ * post-filter (#979), so a request for `SC-1` can resolve `SC-12` — a
+ * different company's share class. The ownership check then ran on the
+ * wrongly-resolved row, and the write used that row's own `row_id`. So the
+ * check did not fail; it PASSED, because it was validating the very row it was
+ * about to clobber. The read and the write agreed perfectly, on the wrong row.
+ *
+ * A check that answers the wrong question is harder to spot than a missing one:
+ * every handler here reads as correctly guarded, and the 403 that should have
+ * fired never does.
+ *
+ * `equityGrantController.resolveGrantId` already post-filters for exactly this
+ * reason, with a comment saying so, and `databaseAdapter._resolveById` does too
+ * — naming the `TERM-2026-1` / `TERM-2026-12` collision. This file never got
+ * it, which matters most here because this is the file of #818's real
+ * production data-loss incident: a single delete that wiped every ShareClass
+ * row for every company.
+ *
+ * Returns null when no row matches the id exactly, so callers can refuse rather
+ * than act on a near-miss.
+ */
+async function resolveShareClassExactly(id) {
+  if (!id) return null;
+
+  const results = await databaseAdapter.find(MODEL_NAME, { shareClassId: id });
+  // Assert the equality rather than trusting the filter (#875/#979).
+  const exact = (results || []).find(r => String(r.shareClassId) === String(id));
+  if (exact) return exact;
+
+  // findById resolves _id/row_id and applies its own exact-match post-filter,
+  // so it is safe to fall through to.
+  return databaseAdapter.findById(MODEL_NAME, id);
+}
+
 const createShareClass = async (req, res) => {
   // Accept `type` as an alias for `classType` (frontend sends `type`)
   const body = { ...req.body };
@@ -80,10 +122,8 @@ const getAllShareClasses = async (req, res) => {
 
 const getShareClassById = async (req, res) => {
   try {
-    // Look up by shareClassId first, fall back to _id
-    const results = await databaseAdapter.find(MODEL_NAME, { shareClassId: req.params.id });
-    const shareClass = results && results.length > 0 ? results[0]
-      : await databaseAdapter.findById(MODEL_NAME, req.params.id);
+    // Issue #1202: exact-match resolution — see resolveShareClassExactly.
+    const shareClass = await resolveShareClassExactly(req.params.id);
     if (!shareClass) {
       return errorResponse(res, 404, 'Share class not found');
     }
@@ -107,21 +147,28 @@ const updateShareClassById = async (req, res) => {
     if (updateBody.type && !updateBody.classType) updateBody.classType = updateBody.type;
     if (updateBody.classType) updateBody.type = updateBody.classType;
 
-    // Find by shareClassId first to get the internal _id
-    const results = await databaseAdapter.find(MODEL_NAME, { shareClassId: req.params.id });
-    let existing = results && results.length > 0 ? results[0] : null;
-    // Fallback: resolve the raw id to a real record before updating, so
-    // ownership can be verified ahead of the write rather than after.
+    // Issue #1202: exact-match resolution — see resolveShareClassExactly.
+    const existing = await resolveShareClassExactly(req.params.id);
+    // Issue #1202: the ownership check is now unconditional. It used to be
+    // `if (existing && ...)`, with the write then falling back to
+    // `: req.params.id` — so an unresolvable id reached the write with the
+    // check skipped. I could not demonstrate a bypass through that today (the
+    // fallback is inert because ShareClass is absent from
+    // databaseAdapter._businessIdField's map, so the raw id resolves to
+    // nothing), but the only thing disarming it is that absence. Adding
+    // `ShareClass: 'shareClassId'` to that map is an obvious, well-intentioned
+    // future change that would silently arm an unchecked write. Refusing an
+    // unresolvable id costs nothing and removes the dependency.
     if (!existing) {
-      existing = await databaseAdapter.findById(MODEL_NAME, req.params.id);
+      return errorResponse(res, 404, 'Share class not found');
     }
-    if (existing && !assertCompanyOwnership(req, res, existing)) return;
+    if (!assertCompanyOwnership(req, res, existing)) return;
     // ZeroDB rows never carry a real `_id` field (only `row_id` — see
     // _findInZeroDB's unwrap in databaseAdapter.js), so `existing._id` is
     // always undefined. Using it as a lookup key previously caused
     // findByIdAndUpdate to receive `undefined`, which zerodbService's
     // post-filter treats as "match every row" (issue #818).
-    const lookupId = existing ? (existing.row_id || existing._id) : req.params.id;
+    const lookupId = existing.row_id || existing._id;
     if (!lookupId) {
       return errorResponse(res, 404, 'Share class not found');
     }
@@ -137,16 +184,19 @@ const updateShareClassById = async (req, res) => {
 
 const deleteShareClassById = async (req, res) => {
   try {
-    // Find by shareClassId first to get the internal _id
-    const results = await databaseAdapter.find(MODEL_NAME, { shareClassId: req.params.id });
-    let existing = results && results.length > 0 ? results[0] : null;
-    // Fallback: resolve the raw id to a real record before deleting, so
-    // ownership can be verified ahead of an irreversible delete rather than
-    // after the fact.
+    // Issue #1202: exact-match resolution — see resolveShareClassExactly.
+    // This handler is why that matters most: a request for `SC-1` resolving
+    // `SC-12` meant an irreversible DELETE of another company's share class,
+    // with the ownership check passing because it validated the row it was
+    // about to destroy.
+    const existing = await resolveShareClassExactly(req.params.id);
+    // Issue #1202: unconditional, and ahead of an irreversible delete. See the
+    // longer note in updateShareClassById for why the `existing &&` form was
+    // removed even though its fallback is inert today.
     if (!existing) {
-      existing = await databaseAdapter.findById(MODEL_NAME, req.params.id);
+      return errorResponse(res, 404, 'Share class not found');
     }
-    if (existing && !assertCompanyOwnership(req, res, existing)) return;
+    if (!assertCompanyOwnership(req, res, existing)) return;
     // ZeroDB rows never carry a real `_id` field (only `row_id` — see
     // _findInZeroDB's unwrap in databaseAdapter.js), so `existing._id` is
     // always undefined. Using it as a lookup key previously caused
@@ -154,7 +204,7 @@ const deleteShareClassById = async (req, res) => {
     // post-filter treats as "match every row" — a single delete then wiped
     // every ShareClass row for every company (issue #818, a real data-loss
     // incident). Never pass an unresolved/undefined id to a delete.
-    const lookupId = existing ? (existing.row_id || existing._id) : req.params.id;
+    const lookupId = existing.row_id || existing._id;
     if (!lookupId) {
       return errorResponse(res, 404, 'Share class not found');
     }
