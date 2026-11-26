@@ -126,9 +126,65 @@ exports.getConversations = async (req, res) => {
 };
 
 /**
+ * Issue #1115: the authorization predicate for a conversation.
+ *
+ * Deliberately the SAME predicate getConversations already applies on the read
+ * path (participant, or creator) rather than a new one, so a conversation a
+ * caller can write into is exactly a conversation they can see. Two different
+ * predicates on the two halves of one resource is how the write side drifted
+ * open in the first place.
+ *
+ * NOT a company check: the `conversations` and `messages` tables have no
+ * companyId field at all, so there is no tenancy column to compare and
+ * middleware/companyScope.js's helpers do not apply here. The resource is
+ * scoped to USERS, not companies.
+ *
+ * No platform-role bypass, for the same reason. PLATFORM_ROLES exists so a
+ * super_admin can administer a tenant's business records; private
+ * correspondence between two named users is not a tenant business record, and
+ * getConversations grants a super_admin no such view either — it filters every
+ * caller by participation with no role exemption. Adding a write-side bypass
+ * absent from the read side would let a role append to threads it cannot read.
+ */
+function isConversationParticipant(conv, userId) {
+  if (!conv || !userId) return false;
+  // Array.isArray, not `|| []`: a malformed row with a non-array `participants`
+  // must fail closed rather than coerce to "no participants, so not a match"
+  // on one branch and something else on another.
+  const participants = Array.isArray(conv.participants) ? conv.participants : [];
+  return participants.includes(userId) || conv.createdBy === userId;
+}
+
+/**
+ * Issue #1115: resolve a client-supplied conversationId to a row the caller is
+ * actually party to, or null.
+ *
+ * Issue #979: ZeroDB filter matching is SUBSTRING-based, so querying
+ * `{ id: convId }` can return rows whose id merely CONTAINS convId. The
+ * returned candidates are therefore re-checked for an exact id match before
+ * any of them is treated as "the" conversation — otherwise a caller could
+ * steer a write into a neighbouring thread whose id shares a prefix.
+ *
+ * Throws on a lookup failure rather than returning null, so the caller can
+ * distinguish "not authorized" from "could not determine" and fail closed on
+ * both. The previous code swallowed its conversation write with
+ * `.catch(() => {})` and appended the message regardless.
+ */
+async function findParticipantConversation(convId, userId) {
+  const result = await zerodbService.queryTable(CONV_TABLE, {
+    filter: { id: convId },
+    limit: 200,
+  });
+  const candidates = unwrap(result).filter((c) => c.id === convId);
+  const conv = candidates[0];
+  return isConversationParticipant(conv, userId) ? conv : null;
+}
+
+/**
  * POST /api/v1/messages
  * Send a message. Body: { conversationId?, to?, text }
- * - If conversationId is provided, adds a message to that conversation.
+ * - If conversationId is provided, adds a message to that conversation —
+ *   only if the caller is a participant of it (#1115).
  * - If `to` is provided (no conversationId), creates a new conversation first.
  */
 exports.sendMessage = async (req, res) => {
@@ -140,6 +196,15 @@ exports.sendMessage = async (req, res) => {
 
     if (!text?.trim()) {
       return res.status(400).json({ message: 'text is required' });
+    }
+
+    // Issue #1115: without an authenticated identity there is no participation
+    // to establish, and the old code wrote `senderId: undefined` into whatever
+    // conversation the body named. Refuse rather than author an ownerless
+    // message. (authenticateToken should make this unreachable; it is cheap
+    // insurance against this handler being remounted behind a weaker gate.)
+    if (!userId) {
+      return res.status(401).json({ message: 'Authentication required' });
     }
 
     let convId = conversationId;
@@ -162,6 +227,17 @@ exports.sendMessage = async (req, res) => {
       };
       await zerodbService.insertRow(CONV_TABLE, conv);
     } else {
+      // Issue #1115: authorize BEFORE either write. The updatedAt bump is
+      // itself observable to the real participants (it reorders their inbox),
+      // so it has to sit behind the check too, not just the message insert.
+      const conv = await findParticipantConversation(convId, userId);
+      if (!conv) {
+        // 404, not 403: a conversation the caller is not party to should not
+        // have its existence confirmed, and id enumeration is the entry point
+        // this bug was reachable through.
+        return res.status(404).json({ message: 'Conversation not found' });
+      }
+
       // Update conversation updatedAt
       await zerodbService.updateRows(CONV_TABLE, {
         filter: { id: convId },
