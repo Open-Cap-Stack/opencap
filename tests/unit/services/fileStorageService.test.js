@@ -789,14 +789,18 @@ describe('FileStorageService', () => {
 
     describe('listFiles', () => {
       it('should list files with pagination', async () => {
+        // Files carry their owning company in file_metadata (uploadFile writes
+        // it), and listFiles is now company-scoped (#856), so both the mocked
+        // rows and the call must model a real caller.
         zerodbService.listFiles = jest.fn().mockResolvedValue([
-          { id: 'file-1', file_name: 'doc1.pdf' },
-          { id: 'file-2', file_name: 'doc2.pdf' }
+          { id: 'file-1', file_name: 'doc1.pdf', file_metadata: { companyId: 'comp-1' } },
+          { id: 'file-2', file_name: 'doc2.pdf', file_metadata: { companyId: 'comp-1' } }
         ]);
 
         const result = await fileStorageService.listFiles({
           skip: 0,
-          limit: 10
+          limit: 10,
+          companyId: 'comp-1'
         });
 
         expect(result).toBeDefined();
@@ -806,12 +810,13 @@ describe('FileStorageService', () => {
 
       it('should filter files by content type', async () => {
         zerodbService.listFiles = jest.fn().mockResolvedValue([
-          { id: 'file-1', file_name: 'doc1.pdf', content_type: 'application/pdf' },
-          { id: 'file-2', file_name: 'doc2.txt', content_type: 'text/plain' }
+          { id: 'file-1', file_name: 'doc1.pdf', content_type: 'application/pdf', file_metadata: { companyId: 'comp-1' } },
+          { id: 'file-2', file_name: 'doc2.txt', content_type: 'text/plain' , file_metadata: { companyId: 'comp-1' } }
         ]);
 
         const result = await fileStorageService.listFiles({
-          contentType: 'application/pdf'
+          contentType: 'application/pdf',
+          companyId: 'comp-1'
         });
 
         expect(result.files.every(f => f.contentType === 'application/pdf')).toBe(true);
@@ -885,5 +890,83 @@ describe('FileStorageService', () => {
         fileStorageService.downloadFile('file-123')
       ).rejects.toThrow('Authentication required');
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #856 — GET /files had no company scoping mechanism at all
+// ---------------------------------------------------------------------------
+
+/**
+ * listFiles previously took only { skip, limit, contentType } — there was no
+ * companyId parameter anywhere, not even an optional one. Every caller saw
+ * every company's files.
+ *
+ * `zerodbService.listFiles(skip, limit)` takes no filter, so scoping is
+ * applied here against the companyId that uploadFile persists into
+ * file_metadata. companyId is required: a falsy value yields nothing rather
+ * than everything.
+ */
+describe('listFiles company scoping (#856)', () => {
+  const rows = [
+    { id: 'f-1', file_name: 'ours.pdf', content_type: 'application/pdf', file_metadata: { companyId: 'comp-1' } },
+    { id: 'f-2', file_name: 'theirs.pdf', content_type: 'application/pdf', file_metadata: { companyId: 'comp-2' } },
+    { id: 'f-3', file_name: 'orphan.pdf', content_type: 'application/pdf', file_metadata: {} },
+    { id: 'f-4', file_name: 'nometa.pdf', content_type: 'application/pdf' },
+  ];
+
+  beforeEach(() => {
+    zerodbService.listFiles = jest.fn().mockResolvedValue(rows);
+  });
+
+  it('returns only the caller company files', async () => {
+    const result = await fileStorageService.listFiles({ companyId: 'comp-1' });
+
+    expect(result.files.map((f) => f.id)).toEqual(['f-1']);
+    expect(result.total).toBe(1);
+  });
+
+  it('never returns another company files', async () => {
+    const result = await fileStorageService.listFiles({ companyId: 'comp-2' });
+
+    expect(result.files.map((f) => f.id)).toEqual(['f-2']);
+  });
+
+  it.each([
+    ['undefined companyId', undefined],
+    ['null companyId', null],
+    ['empty-string companyId', ''],
+  ])('returns nothing for %s rather than everything', async (_label, companyId) => {
+    const result = await fileStorageService.listFiles({ companyId });
+
+    expect(result.files).toEqual([]);
+    expect(result.total).toBe(0);
+  });
+
+  it('returns nothing when no options are passed at all', async () => {
+    const result = await fileStorageService.listFiles();
+
+    expect(result.files).toEqual([]);
+  });
+
+  it('excludes files whose metadata carries no companyId', async () => {
+    const result = await fileStorageService.listFiles({ companyId: 'comp-1' });
+
+    expect(result.files.map((f) => f.id)).not.toContain('f-3');
+    expect(result.files.map((f) => f.id)).not.toContain('f-4');
+  });
+
+  it('still applies the contentType filter within the company scope', async () => {
+    zerodbService.listFiles = jest.fn().mockResolvedValue([
+      { id: 'f-1', content_type: 'application/pdf', file_metadata: { companyId: 'comp-1' } },
+      { id: 'f-5', content_type: 'image/png', file_metadata: { companyId: 'comp-1' } },
+    ]);
+
+    const result = await fileStorageService.listFiles({
+      companyId: 'comp-1',
+      contentType: 'image/png',
+    });
+
+    expect(result.files.map((f) => f.id)).toEqual(['f-5']);
   });
 });

@@ -184,10 +184,26 @@ exports.listFiles = async (req, res) => {
     const { page = 1, limit = 20, contentType } = req.query;
     const skip = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
+    // Scope to the caller's company (#856). This handler previously passed no
+    // companyId at all, so the listing returned every company's files.
+    const companyId = req.user?.companyId;
+    if (!companyId) {
+      return res.status(200).json({
+        files: [],
+        pagination: {
+          page: parseInt(page, 10),
+          limit: parseInt(limit, 10),
+          total: 0,
+          totalPages: 0
+        }
+      });
+    }
+
     const result = await fileStorageService.listFiles({
       skip,
       limit: parseInt(limit, 10),
-      contentType
+      contentType,
+      companyId
     });
 
     res.status(200).json({

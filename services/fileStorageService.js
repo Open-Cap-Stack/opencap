@@ -610,7 +610,7 @@ class FileStorageService {
    * @returns {Promise<Object>} - File list
    */
   async listFiles(options = {}) {
-    const { skip = 0, limit = 100, contentType } = options;
+    const { skip = 0, limit = 100, contentType, companyId } = options;
 
     const files = await zerodbService.listFiles(skip, limit);
 
@@ -622,6 +622,20 @@ class FileStorageService {
       metadata: f.file_metadata,
       createdAt: f.created_at
     }));
+
+    // Company scoping (#856). This listing previously had no scoping
+    // mechanism at all, so every caller saw every company's files.
+    //
+    // zerodbService.listFiles(skip, limit) takes no filter, so the scoping is
+    // applied here against the companyId that uploadFile persists into
+    // file_metadata. Callers must pass companyId explicitly — it is not
+    // optional, and a falsy value yields nothing rather than everything.
+    if (!companyId) {
+      return { files: [], total: 0 };
+    }
+    filteredFiles = filteredFiles.filter(
+      f => f.metadata && String(f.metadata.companyId) === String(companyId)
+    );
 
     if (contentType) {
       filteredFiles = filteredFiles.filter(f => f.contentType === contentType);
