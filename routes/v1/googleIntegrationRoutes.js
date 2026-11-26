@@ -18,39 +18,40 @@ const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const googleIntegrationController = require('../../controllers/googleIntegrationController');
 
-// Public OAuth endpoints (no auth required — user hasn't logged in with Google yet)
-router.get('/google-drive/auth', (req, res) => {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const redirectUri = `${process.env.NEXT_PUBLIC_SITE_URL || 'https://opencapstack.com'}/api/v1/integrations/google-drive/callback`;
-  const scope = encodeURIComponent('https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly');
-  const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent`;
-  res.redirect(authUrl);
-});
+/**
+ * Issue #1553: the four public OAuth handlers that lived here are DELETED.
+ *
+ * They declared GET /google-drive/auth, /google-drive/callback, /gmail/auth and
+ * /gmail/callback — paths `app.js` ALSO registers directly, at lines 560-690,
+ * hundreds of lines before this router is mounted by the dynamic loading loop.
+ * Express serves the first registration for a method+path, so these four never
+ * executed. The endpoint list in this file's own header never mentioned them.
+ *
+ * THE COST OF LEAVING THEM WAS NOT COSMETIC
+ *
+ * #1529 was FILED against this dead code: its author grepped here, found no
+ * `state` parameter, and reported a CSRF vulnerability in handlers that cannot
+ * run — while the real, differently-shaped bug sat unexamined in `app.js`.
+ * PR #1548 then nearly repeated it ("I had patched the route file before
+ * noticing, and reverted it. That patch would have changed nothing in
+ * production while looking like a fix.").
+ *
+ * They were also visibly diverged, which is the tell: the deleted handlers
+ * redirected to `/api/v1/integrations/google-drive/callback`, a path this
+ * router is not even mounted at, and the callback carried a permanent
+ * `// TODO: exchange code via Google token endpoint` — i.e. it stored nothing.
+ * The live `app.js` handlers do the real exchange and now carry #1529's state
+ * binding.
+ *
+ * THE LIVE OAUTH FLOW IS IN app.js. Do not re-add handlers for those paths
+ * here; `tests/security/deadRouteShadowGuard.test.js` fails the build if any
+ * router declares a path `app.js` already owns.
+ *
+ * Everything below `router.use(authenticateToken)` IS live — /status,
+ * /google-drive/files, /google-drive/import, /gmail/attachments and
+ * /gmail/import have no app.js equivalent.
+ */
 
-router.get('/google-drive/callback', async (req, res) => {
-  // Exchange code for tokens and store for user
-  const { code } = req.query;
-  if (!code) return res.status(400).json({ error: 'Missing authorization code' });
-  // TODO: exchange code via Google token endpoint, store tokens in user_integrations
-  // For now redirect back to the data room page
-  res.redirect('/data-rooms/reconstruct?google=connected');
-});
-
-router.get('/gmail/auth', (req, res) => {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const redirectUri = `${process.env.NEXT_PUBLIC_SITE_URL || 'https://opencapstack.com'}/api/v1/integrations/gmail/callback`;
-  const scope = encodeURIComponent('https://www.googleapis.com/auth/gmail.readonly');
-  const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent`;
-  res.redirect(authUrl);
-});
-
-router.get('/gmail/callback', async (req, res) => {
-  const { code } = req.query;
-  if (!code) return res.status(400).json({ error: 'Missing authorization code' });
-  res.redirect('/data-rooms/reconstruct?gmail=connected');
-});
-
-// Authenticated routes below
 router.use(authenticateToken);
 
 // Roles that can use integration features
