@@ -107,9 +107,18 @@ describe('UserController', () => {
   });
 
   describe('getUserById', () => {
+    // Issue #1077: the by-ID handlers now require the resolved record to belong
+    // to the caller's company, so these tests must model a real authenticated
+    // caller and a tenanted record. Cross-company refusal, privileged-field
+    // gating and the untenanted-row case are covered in
+    // tests/security/userByIdOwnership.test.js.
+    beforeEach(() => {
+      req.user = { userId: 'test-admin', role: 'admin', companyId: 'test-company' };
+    });
+
     it('should return user by ID successfully', async () => {
       req.params = { id: 'user-id-123' };
-      User.findById.mockResolvedValue({ _id: 'user-id-123', email: 'john@example.com', role: 'employee' });
+      User.findById.mockResolvedValue({ _id: 'user-id-123', email: 'john@example.com', role: 'employee', companyId: 'test-company' });
       await userController.getUserById(req, res);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData()).email).toBe('john@example.com');
@@ -164,9 +173,18 @@ describe('UserController', () => {
   });
 
   describe('updateUserById', () => {
+    // Issue #1077: see the note on getUserById above. `findById` must also be
+    // stubbed now — these tests previously stubbed only findByIdAndUpdate and
+    // relied on the handler reaching the write without resolving the existing
+    // record first, which the ownership check makes impossible.
+    beforeEach(() => {
+      req.user = { userId: 'test-admin', role: 'admin', companyId: 'test-company' };
+    });
+
     it('should update user successfully', async () => {
       req.params = { id: 'user-id-123' };
       req.body = { name: 'John Updated', role: 'admin' };
+      User.findById.mockResolvedValue({ _id: 'user-id-123', userId: 'u123', role: 'employee', companyId: 'test-company' });
       User.findByIdAndUpdate.mockResolvedValue({ _id: 'user-id-123', name: 'John Updated', role: 'admin' });
       await userController.updateUserById(req, res);
       expect(res.statusCode).toBe(200);
@@ -176,6 +194,7 @@ describe('UserController', () => {
     it('should return 404 when user not found for update', async () => {
       req.params = { id: 'non-existent-id' };
       req.body = { name: 'Updated Name' };
+      User.findById.mockResolvedValue(null);
       User.findByIdAndUpdate.mockResolvedValue(null);
       await userController.updateUserById(req, res);
       expect(res.statusCode).toBe(404);
@@ -184,6 +203,7 @@ describe('UserController', () => {
     it('should return 500 on database error during update', async () => {
       req.params = { id: 'error-id' };
       req.body = { name: 'Error Update' };
+      User.findById.mockResolvedValue({ _id: 'error-id', userId: 'u-err', companyId: 'test-company' });
       User.findByIdAndUpdate.mockRejectedValue(new Error('Update failed'));
       await userController.updateUserById(req, res);
       expect(res.statusCode).toBe(500);
@@ -191,9 +211,16 @@ describe('UserController', () => {
   });
 
   describe('deleteUserById', () => {
+    // Issue #1077: see the note on getUserById above. Deactivating an account
+    // also now requires an account-administration role, which the route gate
+    // alone did not provide.
+    beforeEach(() => {
+      req.user = { userId: 'test-admin', role: 'admin', companyId: 'test-company' };
+    });
+
     it('should soft-delete user successfully', async () => {
       req.params = { id: 'user-id-123' };
-      User.findById.mockResolvedValue({ _id: 'user-id-123', deletedAt: null });
+      User.findById.mockResolvedValue({ _id: 'user-id-123', deletedAt: null, companyId: 'test-company' });
       User.findByIdAndUpdate.mockResolvedValue({ _id: 'user-id-123', deletedAt: new Date(), status: 'inactive' });
       await userController.deleteUserById(req, res);
       expect(res.statusCode).toBe(200);

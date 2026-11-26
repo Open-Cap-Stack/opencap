@@ -41,7 +41,12 @@ describe('User Delete Controller', () => {
       user: {
         userId: 'admin-001',
         email: 'admin@example.com',
-        role: 'admin'
+        role: 'admin',
+        // Issue #1077: these handlers now require the target record to belong
+        // to the caller's company, so a realistic caller must carry a company
+        // scope. The fixtures below are tenanted to match. Cross-company
+        // refusal is covered in tests/security/userByIdOwnership.test.js.
+        companyId: 'company-001'
       }
     };
 
@@ -60,6 +65,7 @@ describe('User Delete Controller', () => {
         _id: 'user-abc-123',
         userId: 'user_u1',
         email: 'alice@example.com',
+        companyId: 'company-001', // #1077: same company as the caller
         deletedAt: null
       };
 
@@ -93,6 +99,7 @@ describe('User Delete Controller', () => {
     it('should return 404 if user is already soft-deleted', async () => {
       User.findById.mockResolvedValue({
         _id: 'user-abc-123',
+        companyId: 'company-001', // #1077: same company as the caller
         deletedAt: '2026-01-01T00:00:00Z'
       });
 
@@ -254,8 +261,12 @@ describe('User Delete Controller', () => {
 
     it('should soft-delete multiple users when confirm=true and count <= max', async () => {
       const users = [
-        { _id: 'u1', userId: 'user_1', email: 'a@x.com' },
-        { _id: 'u2', userId: 'user_2', email: 'b@x.com' }
+        // #1077: tenanted to the caller's company — bulkDeleteUsers now checks
+        // ownership per id, so an untenanted row is refused ('forbidden')
+        // rather than deleted. Mixed-batch and refusal cases are covered in
+        // tests/security/userByIdOwnership.test.js.
+        { _id: 'u1', userId: 'user_1', email: 'a@x.com', companyId: 'company-001' },
+        { _id: 'u2', userId: 'user_2', email: 'b@x.com', companyId: 'company-001' }
       ];
 
       User.findById
@@ -280,7 +291,12 @@ describe('User Delete Controller', () => {
         _id: 'u1',
         userId: 'user_1',
         email: 'a@x.com',
-        companyId: null
+        // #1077: was `null`. An untenanted row is not "owned by nobody" (#970)
+        // and is now refused rather than destroyed, so this happy-path test
+        // models a row that really does belong to the caller's company. The
+        // untenanted-row refusal is asserted in
+        // tests/security/userByIdOwnership.test.js.
+        companyId: 'company-001'
       };
 
       User.findById.mockResolvedValue(fakeUser);

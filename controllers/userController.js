@@ -9,7 +9,7 @@
  */
 
 const User = require('../models/User');
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/companyScope');
 const ApiKey = require('../models/ApiKey');
 const StripeCustomer = require('../models/StripeCustomer');
 const bcrypt = require('bcrypt');
@@ -155,6 +155,77 @@ const getAllUsers = async (req, res) => {
 };
 
 /**
+ * Issue #1077: the ownership gate every by-ID handler in this file must pass.
+ *
+ * Every handler in this file that resolves a User by a client-supplied id —
+ * getUserById, updateUserById, deleteUserById, hardDeleteUserById and each
+ * iteration of bulkDeleteUsers — acted on that record with no comparison
+ * against the caller's company. (getProfile and the two profile-photo handlers
+ * resolve by `req.user.userId` instead, so they are already self-scoped and are
+ * deliberately left alone.) The route gate
+ * (routes/v1/userRoutes.js) admits EVERY role — including `investor`, `client`
+ * and `employee` — so the read, the write and the soft-delete were all reachable
+ * by the platform's lowest-privilege authenticated account against any user
+ * record on any tenant. On the User model specifically that is not a data leak
+ * but an authentication-surface compromise: `updateUserById` writes `password`
+ * (hashed on the way in) and `role`, so an unguarded write is a direct
+ * account-takeover and privilege-escalation primitive.
+ *
+ * `hardDeleteUserById` and `bulkDeleteUsers` are included even though they
+ * already gate on a role, because a role gate is not a tenancy gate: an `admin`
+ * at company A passed their check and could then permanently destroy a user at
+ * company B, with API-key revocation and Stripe-customer cleanup running
+ * against the victim tenant. That is the strictly worse half of this issue and
+ * the filed report did not name it.
+ *
+ * Returns true when the request has been answered (403) and the caller must
+ * stop; false when it is safe to proceed. Deliberately 403 rather than 404 to
+ * match the sibling behaviour already in this file and the shared helper's
+ * contract — user ids here are already known to the caller in the enumeration
+ * cases that matter, so anti-enumeration buys nothing a 403 does not.
+ */
+const denyCrossCompanyUser = (req, res, targetUser) => {
+  if (isCompanyScopeSatisfied(targetUser, req.user)) {
+    return false;
+  }
+  return !!res.status(403).json({
+    error: 'Forbidden — user belongs to another company'
+  });
+};
+
+/**
+ * Issue #1077: fields on a User record that decide authentication and
+ * authorization outcomes rather than describing the person.
+ *
+ * `companyId` was already stripped unconditionally below, but `role`,
+ * `password`, `permissions`, `status` and `email` were not — and each is an
+ * escalation or takeover primitive on its own: `role`/`permissions` grant
+ * privilege, `password` and `email` both reset the credential used to sign in,
+ * and `status` can reactivate a suspended account. Closing the cross-company
+ * hole alone would still leave an `investor` or `client` at the SAME company
+ * able to promote themselves to super_admin or seize a founder's account, which
+ * the route's all-roles gate puts well within reach.
+ */
+const PRIVILEGED_USER_FIELDS = ['role', 'password', 'permissions', 'status', 'email'];
+
+/**
+ * Issue #1077: roles permitted to change the privileged fields above.
+ *
+ * Intentionally NOT middleware/companyScope.js's PLATFORM_ROLES — that set
+ * answers "may act across companies" and is super_admin-only (#1007/#1008).
+ * This set answers a different question, "may administer accounts within this
+ * company", which `admin` and `founder` legitimately may. The two must not be
+ * conflated: using PLATFORM_ROLES here would lock every company's own admins
+ * out of managing their own users, and using this set for the tenancy check
+ * would re-open the cross-company hole.
+ */
+const USER_ADMIN_ROLES = ['founder', 'admin', 'super_admin'];
+
+const canAdministerUsers = (user) =>
+  isPlatformRole(user?.role) ||
+  USER_ADMIN_ROLES.includes(String(user?.role || '').toLowerCase());
+
+/**
  * Get user by ID
  * @param {Object} req - Express request object
  * @param {Object} res - Express response object
@@ -164,6 +235,10 @@ const getUserById = async (req, res) => {
     const user = await User.findById(req.params.id);
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
+    }
+    // Issue #1077: the record must belong to the caller's company.
+    if (denyCrossCompanyUser(req, res, user)) {
+      return undefined;
     }
     // Issue #386: Remove password from response
     res.status(200).json(sanitizeUser(user));
@@ -209,7 +284,11 @@ const getProfile = async (req, res) => {
  * @param {Object} req - Express request object
  * @param {Object} res - Express response object
  */
-const ADMIN_ROLES = ['founder', 'admin', 'super_admin'];
+// Issue #1077: the lockout check below and the privileged-field gate above ask
+// the same question — "which roles administer a company's accounts" — so they
+// share one definition rather than each carrying a copy that does not inherit
+// corrections (the #984 drift).
+const ADMIN_ROLES = USER_ADMIN_ROLES;
 
 const updateUserById = async (req, res) => {
   try {
@@ -218,6 +297,31 @@ const updateUserById = async (req, res) => {
     const existingUser = await User.findById(req.params.id);
     if (!existingUser) {
       return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Issue #1077: the record must belong to the caller's company. Checked
+    // BEFORE any write, and before the lockout probe below, which would
+    // otherwise disclose another company's admin headcount.
+    if (denyCrossCompanyUser(req, res, existingUser)) {
+      return undefined;
+    }
+
+    // Issue #1077: role/password/permissions/status/email are authentication
+    // and authorization controls, not profile data. The route admits every
+    // role, so without this an investor or client could promote themselves or
+    // overwrite a colleague's password. Callers may always edit these on their
+    // OWN record (changing your own password is the normal flow); editing them
+    // on someone else's requires administering this company's accounts.
+    const targetIsSelf =
+      !!req.user?.userId && String(existingUser.userId) === String(req.user.userId);
+    if (!targetIsSelf && !canAdministerUsers(req.user)) {
+      const attempted = PRIVILEGED_USER_FIELDS.filter((f) => updateData[f] !== undefined);
+      if (attempted.length > 0) {
+        return res.status(403).json({
+          error: 'Forbidden — administering another user\'s account requires an admin or founder role',
+          fields: attempted
+        });
+      }
     }
 
     // Prevent role demotion if user is the last admin/founder in their company
@@ -270,6 +374,20 @@ const deleteUserById = async (req, res) => {
     const user = await User.findById(req.params.id);
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Issue #1077: the record must belong to the caller's company. Checked
+    // before the soft-delete probe so a cross-company caller cannot use the
+    // 404-vs-200 difference to learn whether a foreign account is deactivated.
+    if (denyCrossCompanyUser(req, res, user)) {
+      return undefined;
+    }
+
+    // Issue #1077: deactivating an account is an account-administration action,
+    // not a self-service one. The route gate admits every role, so without this
+    // a `client` could deactivate a founder in their own company.
+    if (!canAdministerUsers(req.user)) {
+      return res.status(403).json({ error: 'Admin or founder access required' });
     }
 
     // Already soft-deleted
@@ -366,6 +484,15 @@ const hardDeleteUserById = async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    // Issue #1077: the role gate above is not a tenancy gate. An `admin` at
+    // company A passed it and could then permanently destroy a user at company
+    // B — with cleanupUserData revoking the victim tenant's API keys and
+    // flagging their Stripe customer on the way. Checked before cleanup runs,
+    // because a 403 returned after the keys are already revoked is no fix.
+    if (denyCrossCompanyUser(req, res, user)) {
+      return undefined;
+    }
+
     const cleanup = await cleanupUserData(user, req.user.userId);
 
     // Now hard-delete the user record
@@ -425,6 +552,17 @@ const bulkDeleteUsers = async (req, res) => {
         const user = await User.findById(id);
         if (!user) {
           results.push({ id, status: 'not_found' });
+          continue;
+        }
+
+        // Issue #1077: per-id tenancy check. The handler's role gate let an
+        // admin at one company submit a batch of up to BULK_DELETE_MAX ids
+        // belonging to another tenant and have every one of them destroyed.
+        // Reported as an explicit 'forbidden' status rather than skipped
+        // silently, so a partially-refused batch is visible to the caller
+        // instead of looking like the ids did not exist.
+        if (!isCompanyScopeSatisfied(user, req.user)) {
+          results.push({ id, status: 'forbidden' });
           continue;
         }
 

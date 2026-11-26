@@ -371,8 +371,13 @@ const KNOWN_UNSCOPED = {
   'terminationRoutes.js|GET /:id': true,
   'terminationRoutes.js|POST /:id/update-status': true,
   'terminationRoutes.js|PUT /:id': true,
-  // userRoutes.js
-  'userRoutes.js|GET /:id': true,
+  // userRoutes.js — ratchet turned for #1077. GET /:id served a foreign
+  // company's user row (verified: 200 before, 403 after), and PUT /:id,
+  // DELETE /:id and DELETE /:id/hard are now scoped too. Those three never
+  // appeared in this baseline only because the stubbed write path throws, so
+  // the probe recorded 500/403 rather than a verdict — they were unscoped all
+  // the same, which is a reminder that absence from this ledger is not
+  // evidence of scoping.
   // valuation409AExportRoutes.js
   'valuation409AExportRoutes.js|GET /:companyId/cap-table': true,
   'valuation409AExportRoutes.js|GET /:companyId/financials': true,
