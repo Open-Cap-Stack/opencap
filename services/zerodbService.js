@@ -288,6 +288,10 @@ class ZeroDBService {
       // Convert boolean values to strings for ZeroDB JSON field comparisons
       const normalizedFilter = this._normalizeFilterForZeroDB(filter);
 
+      // Issue #1033: detect a filter that was MEANT to constrain but whose
+      // constraint vanishes at JSON serialisation. Report-only — see below.
+      this._reportVanishedFilter(tableName, filter, normalizedFilter, 'queryTable');
+
       // ZeroDB requires limit >= 1; skip must be omitted or >= 0 (send only when > 0)
       const safeLimit = Math.max(1, parseInt(limit) || 100);
       const body = { filter: normalizedFilter, limit: safeLimit, sort, projection };
@@ -317,6 +321,85 @@ class ZeroDBService {
    * @param {Object} filter - Filter object
    * @returns {Object} Normalized filter
    */
+  /**
+   * Issue #1033: a read filter that was MEANT to constrain but lost its
+   * constraint matches every row of every tenant.
+   *
+   * THE MECHANISM
+   *
+   *   JSON.stringify({ companyId: undefined })  ===  '{}'
+   *
+   * So a caller that builds `{ companyId }` from a value that turns out to be
+   * undefined sends an EMPTY filter. There is no error, no warning, and the
+   * response is a valid-looking list of every tenant's rows. That is how
+   * #1028's getEngagementReport leaked platform-wide with no greppable
+   * signature — unlike the `if (companyId) query.companyId = ...` family,
+   * there is no conditional for a reviewer to notice.
+   *
+   * WHY THIS BELONGS HERE
+   *
+   * The WRITE paths already do exactly this check. updateRows and deleteRows
+   * both refuse a filter whose every value is null/undefined, with an explicit
+   * "would match every row" message. So the defence is already agreed in this
+   * codebase; it was simply never extended to reads, where the consequence is
+   * disclosure rather than destruction.
+   *
+   * THE DISTINCTION THAT MATTERS
+   *
+   * A deliberately-empty `{}` filter is legitimate — platform-wide admin
+   * listings pass one. So emptiness alone is not the signal. The signal is a
+   * filter that had keys on the way IN and has none on the way OUT: the caller
+   * intended to constrain and the constraint evaporated.
+   *
+   * WHY REPORT-ONLY, NOT THROWING
+   *
+   * Deliberately measure-first (#970's lesson, and #1082's). Throwing here
+   * would fail closed on every such call, and "it fails closed so it must be
+   * safe" is precisely how #1007 broke SPV lifecycle transitions and
+   * taxDocumentController's same-company access. Until the real rate is known,
+   * a loud log that names the table and keys is more useful than an outage:
+   * it converts a silent leak into a visible one without taking a new risk.
+   *
+   * Escalating this to a throw is tracked on #1033 and should happen only
+   * after the logged rate has been observed in a real environment.
+   *
+   * @param {string} tableName
+   * @param {Object} inputFilter - what the caller passed
+   * @param {Object} normalizedFilter - what survived normalisation
+   * @param {string} method - calling method, for the log line
+   */
+  _reportVanishedFilter(tableName, inputFilter, normalizedFilter, method) {
+    if (!inputFilter || typeof inputFilter !== 'object') return;
+
+    const inputKeys = Object.keys(inputFilter);
+    if (inputKeys.length === 0) return;  // deliberately unfiltered: legitimate
+
+    // The constraint does NOT evaporate at normalisation — Object.keys still
+    // reports a key whose value is undefined, and the normalizer preserves it.
+    // It evaporates at JSON SERIALISATION, which is what actually reaches
+    // ZeroDB:
+    //
+    //   Object.keys({ companyId: undefined })      -> ['companyId']   (present)
+    //   JSON.stringify({ companyId: undefined })   -> '{}'            (gone)
+    //
+    // So the check has to be made against the serialised form. Checking
+    // normalizedFilter's keys instead would never fire — I verified that
+    // empirically rather than reasoning about it, having first got it wrong.
+    const wireFilter = JSON.parse(JSON.stringify(normalizedFilter ?? {}));
+    const wireKeys = Object.keys(wireFilter);
+    if (wireKeys.length > 0) return;  // still constrained on the wire
+
+    // Every key the caller supplied vanished before transmission. The query
+    // that follows matches every row in the table, across every tenant.
+    const lost = inputKeys.filter((k) => inputFilter[k] === undefined);
+    console.error(
+      `[ZeroDB #1033] ${method} on '${tableName}': filter had keys [${inputKeys.join(', ')}] ` +
+      `but NONE survived JSON serialisation — this query matches EVERY ROW of EVERY TENANT. ` +
+      `Keys whose value was undefined: [${lost.join(', ') || 'none'}]. ` +
+      `The caller almost certainly intended to constrain this read.`
+    );
+  }
+
   _normalizeFilterForZeroDB(filter) {
     if (!filter || typeof filter !== 'object') return filter;
 
@@ -550,6 +633,11 @@ class ZeroDBService {
       return data.length;
     }
     try {
+      // Issue #1033: countRows does not normalise, so the raw filter goes on
+      // the wire — same evaporation, and a wrong count is how #875's
+      // pagination silently reported another tenant's totals.
+      this._reportVanishedFilter(tableName, filter, filter, 'countRows');
+
       const response = await this.client.post(
         `/api/v1/projects/${this.projectId}/database/tables/${tableName}/query`,
         { filter }
@@ -885,6 +973,12 @@ class ZeroDBService {
     try {
       const params = { ...options };
       if (Object.keys(query).length > 0) {
+        // Issue #1033: this is the clearest instance of the evaporation.
+        // Object.keys({ companyId: undefined }) has length 1, so the branch is
+        // taken — and then JSON.stringify produces '{}', sending an
+        // unconstrained filter. The guard sits inside the branch precisely
+        // because the length check already passed.
+        this._reportVanishedFilter(tableName, query, query, 'queryRows');
         params.filter = JSON.stringify(query);
       }
       const response = await this.client.get(
