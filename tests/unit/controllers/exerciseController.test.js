@@ -31,6 +31,27 @@ describe('ExerciseController', () => {
       status: jest.fn().mockReturnThis(),
       json: jest.fn().mockReturnThis()
     };
+
+    // Issue #909: the by-ID handlers now resolve the exercise request and check
+    // it belongs to the caller's company before acting, and the grant-keyed
+    // handlers resolve the grant. Default both lookups to records owned by the
+    // caller's own company, so the behavioural assertions below exercise the
+    // post-authorization path. Tests about the authorization decision itself
+    // override these.
+    ExerciseService.getExerciseRequestById.mockResolvedValue({
+      _id: 'request-001',
+      companyId: 'company-123',
+      equityGrantId: 'grant-789',
+      status: 'pending',
+      exerciseDetails: { sharesRequested: 1000, exercisePrice: 1.0 }
+    });
+    ExerciseService.resolveGrantExercisableShares.mockResolvedValue({
+      grant: { grantId: 'grant-789', companyId: 'company-123', numberOfShares: 10000 },
+      totalShares: 10000,
+      vestedShares: 5000,
+      previouslyExercised: 0,
+      availableShares: 5000
+    });
   });
 
   describe('createExerciseRequest', () => {
@@ -118,6 +139,8 @@ describe('ExerciseController', () => {
       const mockRequest = {
         _id: 'request-id-123',
         exerciseRequestId: 'exr_123',
+        // Issue #909: the record must carry a tenant for the ownership check.
+        companyId: 'company-123',
         status: 'pending'
       };
 
@@ -190,8 +213,10 @@ describe('ExerciseController', () => {
     it('should return all exercise requests for a stakeholder', async () => {
       mockReq.params.stakeholderId = 'stakeholder-456';
 
+      // Issue #909: this endpoint had no company term at all, so results are
+      // now filtered to the caller's company — the rows need one.
       const mockRequests = [
-        { _id: 'request-1', status: 'completed' }
+        { _id: 'request-1', companyId: 'company-123', status: 'completed' }
       ];
 
       ExerciseService.getExerciseRequestsByStakeholder = jest.fn().mockResolvedValue(mockRequests);
@@ -599,6 +624,7 @@ describe('ExerciseController', () => {
 
       const mockExerciseRequest = {
         _id: 'request-123',
+        companyId: 'company-123',
         status: 'completed',
         optionType: 'ISO',
         form3921Generated: false
@@ -636,6 +662,7 @@ describe('ExerciseController', () => {
 
       const mockExerciseRequest = {
         _id: 'request-123',
+        companyId: 'company-123',
         status: 'pending',
         optionType: 'ISO'
       };
@@ -655,6 +682,7 @@ describe('ExerciseController', () => {
 
       const mockExerciseRequest = {
         _id: 'request-123',
+        companyId: 'company-123',
         status: 'completed',
         optionType: 'NSO'
       };
@@ -674,6 +702,7 @@ describe('ExerciseController', () => {
 
       const mockExerciseRequest = {
         _id: 'request-123',
+        companyId: 'company-123',
         status: 'completed',
         optionType: 'ISO',
         form3921Generated: true,

@@ -6,6 +6,74 @@
  */
 const ExerciseService = require('../services/exerciseService');
 const TaxWithholdingService = require('../services/taxWithholdingService');
+const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
+
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Confirm the caller may act for a companyId taken from the request (#909).
+ * Every route in routes/v1/exerciseRoutes.js is gated by
+ * hasRole(['super_admin','admin','founder','manager']), which only proves the
+ * caller holds one of those roles at SOME company.
+ *
+ * @returns {boolean} true if allowed; false once a 403 was sent
+ */
+const assertCompanyParam = (req, res, companyId) => {
+  if (isAdminCaller(req)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+  if (companyId !== callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Resolve the exercise request named by :id and confirm the caller's company
+ * owns it, before any read or state transition (issue #909).
+ *
+ * These handlers drive the option-exercise workflow — approve, reject,
+ * process, complete, cancel — and completion issues real shares against a cap
+ * table. A cross-tenant write here approves another company's equity
+ * transaction.
+ *
+ * Returns the record, or null once a 404/403 has been sent — callers must bail
+ * out immediately on null. Delegates to the SHARED assertCompanyOwnership()
+ * rather than reimplementing the comparison, so this file cannot drift out of
+ * sync with that helper the way the six local copies in #984 did.
+ */
+/**
+ * Confirm the caller's company owns the EquityGrant named by the request
+ * (issue #909). Three endpoints are keyed purely off a grant id — the grant
+ * itself carries the authoritative company, so resolve it and compare.
+ *
+ * @returns {Promise<boolean>} true if allowed; false once a 404/403 was sent
+ */
+const assertGrantOwnership = async (req, res, equityGrantId) => {
+  const resolved = await ExerciseService.resolveGrantExercisableShares(equityGrantId)
+    .catch(() => null);
+  if (!resolved) {
+    res.status(404).json({ error: 'Equity grant not found' });
+    return false;
+  }
+  return assertCompanyOwnership(req, res, resolved.grant);
+};
+
+const resolveOwnedRequest = async (req, res) => {
+  const exerciseRequest = await ExerciseService.getExerciseRequestById(req.params.id);
+  if (!exerciseRequest) {
+    res.status(404).json({ error: 'Exercise request not found' });
+    return null;
+  }
+  if (!assertCompanyOwnership(req, res, exerciseRequest)) return null;
+  return exerciseRequest;
+};
 
 /**
  * Create a new exercise request
@@ -52,6 +120,10 @@ exports.createExerciseRequest = async (req, res) => {
       });
     }
 
+    // Issue #909: companyId arrived from the body and was never checked, so a
+    // manager could open an exercise request under another tenant.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const requestData = {
       companyId,
       stakeholderId,
@@ -81,12 +153,10 @@ exports.createExerciseRequest = async (req, res) => {
  */
 exports.getExerciseRequestById = async (req, res) => {
   try {
-    const { id } = req.params;
-    const exerciseRequest = await ExerciseService.getExerciseRequestById(id);
-
-    if (!exerciseRequest) {
-      return res.status(404).json({ error: 'Exercise request not found' });
-    }
+    // Issue #909: resolveOwnedRequest performs the lookup and the ownership
+    // check together, so there is no second fetch here.
+    const exerciseRequest = await resolveOwnedRequest(req, res);
+    if (!exerciseRequest) return;
 
     res.status(200).json(exerciseRequest);
   } catch (error) {
@@ -103,6 +173,10 @@ exports.getExerciseRequestsByCompany = async (req, res) => {
   try {
     const { companyId } = req.params;
     const { status } = req.query;
+
+    // Issue #909: the :companyId path param was trusted outright, so a manager
+    // could list another company's entire exercise pipeline.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const exerciseRequests = await ExerciseService.getExerciseRequestsByCompany(
       companyId,
@@ -128,7 +202,18 @@ exports.getExerciseRequestsByStakeholder = async (req, res) => {
       stakeholderId
     );
 
-    res.status(200).json(exerciseRequests);
+    // Issue #909: this queried by stakeholderId alone with no company term, so
+    // any privileged caller could read another tenant's stakeholder's exercise
+    // history. The service has no company parameter, so filter the result to
+    // the caller's own company rather than changing its signature.
+    const callerCompanyId = resolveTargetCompanyId(req);
+    const scoped = isAdminCaller(req)
+      ? exerciseRequests
+      : (exerciseRequests || []).filter(
+          (r) => r && callerCompanyId && r.companyId === callerCompanyId
+        );
+
+    res.status(200).json(scoped);
   } catch (error) {
     console.error('Error fetching exercise requests:', error);
     res.status(500).json({ error: 'Error fetching exercise requests' });
@@ -141,6 +226,10 @@ exports.getExerciseRequestsByStakeholder = async (req, res) => {
  */
 exports.approveExerciseRequest = async (req, res) => {
   try {
+    // Issue #909: confirm the request belongs to the caller's company
+    //  before reading it or transitioning its state.
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { id } = req.params;
     const { notes } = req.body;
     const approvedBy = req.user?.userId;
@@ -172,6 +261,10 @@ exports.approveExerciseRequest = async (req, res) => {
  */
 exports.rejectExerciseRequest = async (req, res) => {
   try {
+    // Issue #909: confirm the request belongs to the caller's company
+    //  before reading it or transitioning its state.
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { id } = req.params;
     const { reason } = req.body;
     const rejectedBy = req.user?.userId;
@@ -207,6 +300,10 @@ exports.rejectExerciseRequest = async (req, res) => {
  */
 exports.processExerciseRequest = async (req, res) => {
   try {
+    // Issue #909: confirm the request belongs to the caller's company
+    //  before reading it or transitioning its state.
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { id } = req.params;
     const processedBy = req.user?.userId;
 
@@ -236,6 +333,10 @@ exports.processExerciseRequest = async (req, res) => {
  */
 exports.completeExerciseRequest = async (req, res) => {
   try {
+    // Issue #909: confirm the request belongs to the caller's company
+    //  before reading it or transitioning its state.
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { id } = req.params;
     const { certificateNumber, paymentReceived } = req.body;
     const completedBy = req.user?.userId;
@@ -271,6 +372,10 @@ exports.completeExerciseRequest = async (req, res) => {
  */
 exports.cancelExerciseRequest = async (req, res) => {
   try {
+    // Issue #909: confirm the request belongs to the caller's company
+    //  before reading it or transitioning its state.
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { id } = req.params;
     const { reason } = req.body;
     const cancelledBy = req.user?.userId;
@@ -302,6 +407,11 @@ exports.cancelExerciseRequest = async (req, res) => {
  */
 exports.checkExerciseWindow = async (req, res) => {
   try {
+    // No company scoping here, deliberately (issue #909): this is a
+    // stateless calculator over the exerciseWindow object supplied in the body.
+    // It reads no stored record, so there is no tenant to compare
+    // against. Stated explicitly so a later sweep does not read the
+    // absence of a check as the same bug.
     const { exerciseWindow } = req.body;
 
     if (!exerciseWindow) {
@@ -322,6 +432,11 @@ exports.checkExerciseWindow = async (req, res) => {
  */
 exports.calculateExercisePreview = async (req, res) => {
   try {
+    // No company scoping here, deliberately (issue #909): this is a
+    // stateless calculator over the share counts and prices supplied in the body.
+    // It reads no stored record, so there is no tenant to compare
+    // against. Stated explicitly so a later sweep does not read the
+    // absence of a check as the same bug.
     const {
       sharesRequested,
       exercisePrice,
@@ -387,6 +502,11 @@ exports.getExerciseSummaryByGrant = async (req, res) => {
   try {
     const { equityGrantId } = req.params;
 
+    // Issue #909: keyed purely off the grant id, so a manager could read
+    // another company's grant's exercise totals. The grant carries the
+    // authoritative company, so resolve it and compare.
+    if (!(await assertGrantOwnership(req, res, equityGrantId))) return;
+
     const summary = await ExerciseService.getExerciseSummaryByGrant(equityGrantId);
 
     res.status(200).json(summary);
@@ -404,6 +524,9 @@ exports.getExercisesByGrant = async (req, res) => {
   try {
     const { equityGrantId } = req.params;
     const { status } = req.query;
+
+    // Issue #909: same grant-keyed gap as getExerciseSummaryByGrant.
+    if (!(await assertGrantOwnership(req, res, equityGrantId))) return;
 
     const exercises = await ExerciseService.getExercisesByGrant(equityGrantId, status);
 
@@ -428,6 +551,9 @@ exports.validatePartialExercise = async (req, res) => {
       });
     }
 
+    // Issue #909: the grant id came from the body with no company check.
+    if (!(await assertGrantOwnership(req, res, equityGrantId))) return;
+
     const validation = await ExerciseService.validatePartialExercise(
       equityGrantId,
       sharesRequested,
@@ -448,6 +574,11 @@ exports.validatePartialExercise = async (req, res) => {
 exports.getISOExercisesForTaxYear = async (req, res) => {
   try {
     const { companyId, taxYear } = req.params;
+
+    // Issue #909: unchecked :companyId path param. This returns the ISO
+    // exercises a company must file IRS Form 3921 for — employee names,
+    // share counts and FMVs.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const exercises = await ExerciseService.getISOExercisesForTaxYear(
       companyId,
@@ -472,6 +603,10 @@ exports.getISOExercisesForTaxYear = async (req, res) => {
  */
 exports.generateForm3921 = async (req, res) => {
   try {
+    // Issue #909: confirm the request belongs to the caller's company
+    //  before reading it or transitioning its state.
+    if (!(await resolveOwnedRequest(req, res))) return;
+
     const { id } = req.params;
     const formData = req.body;
     const userId = req.user?.userId;

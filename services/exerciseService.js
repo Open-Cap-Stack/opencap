@@ -8,8 +8,67 @@
 const ExerciseRequest = require('../models/ExerciseRequest');
 const TaxWithholdingService = require('./taxWithholdingService');
 const Form3921 = require('../models/Form3921');
+const EquityGrant = require('../models/EquityGrant');
+const VestingCalculatorService = require('./vestingCalculatorService');
 
 class ExerciseService {
+  /**
+   * Resolve the authoritative exercisable-share count for a grant (issue #936).
+   *
+   * The previous validation was self-referential: `grantTotalShares` and
+   * `vestedShares` both arrived from req.body and were compared against each
+   * other, and the whole check sat behind `if (grantTotalShares !== undefined)`
+   * so a caller could skip it entirely by omitting the field. Nothing in this
+   * file ever loaded the EquityGrant, so a request claiming
+   * `vestedShares: 999999` — or claiming nothing at all — could be approved and
+   * completed, issuing real shares beyond what the stakeholder had vested.
+   *
+   * This reads the grant, computes vested shares from the grant's OWN vesting
+   * schedule via the existing VestingCalculatorService, and subtracts what the
+   * grant itself records as already exercised. Every number comes from the
+   * database, none from the request body.
+   *
+   * @param {string} equityGrantId - The grant's business id (grantId)
+   * @returns {Promise<Object>} { grant, totalShares, vestedShares,
+   *   previouslyExercised, availableShares }
+   * @throws {Error} 'Equity grant not found' when the grant does not exist
+   */
+  static async resolveGrantExercisableShares(equityGrantId) {
+    const grant = await EquityGrant.findByGrantId(equityGrantId);
+    if (!grant) {
+      throw new Error('Equity grant not found');
+    }
+
+    const totalShares = grant.numberOfShares || 0;
+    const schedule = grant.vestingSchedule || {};
+
+    // A grant with no vesting start date is treated as fully vested, which is
+    // how single-tranche and founder grants are recorded here.
+    let vestedShares = totalShares;
+    if (schedule.vestingStartDate) {
+      const vesting = VestingCalculatorService.calculateVestedShares({
+        totalShares,
+        vestingStartDate: schedule.vestingStartDate,
+        cliffPeriodMonths: schedule.cliffMonths ?? schedule.cliffPeriodMonths ?? 12,
+        vestingPeriodMonths: schedule.vestingPeriodMonths ?? 48,
+        vestingFrequency: schedule.vestingFrequency || 'monthly'
+      });
+      vestedShares = vesting.vestedShares;
+    }
+
+    // Prefer the grant's own exercisedShares counter, which
+    // EquityGrant.recordExercise() maintains, and fall back to summing this
+    // service's request history when that counter is absent on older rows.
+    let previouslyExercised = grant.exercisedShares;
+    if (previouslyExercised === undefined || previouslyExercised === null) {
+      const summary = await this.getExerciseSummaryByGrant(equityGrantId);
+      previouslyExercised = summary.totalExercisedShares || 0;
+    }
+
+    const availableShares = Math.max(0, vestedShares - previouslyExercised);
+
+    return { grant, totalShares, vestedShares, previouslyExercised, availableShares };
+  }
   /**
    * Create a new exercise request
    * @param {Object} requestData - Exercise request data
@@ -28,10 +87,11 @@ class ExerciseService {
       employeeProfile,
       requestedBy,
       exerciseWindow,
-      notes,
-      // Partial exercise data
-      grantTotalShares,
-      vestedShares
+      notes
+      // Issue #936: grantTotalShares and vestedShares used to be read from
+      // here and compared against each other. They are no longer destructured
+      // at all, so a client cannot influence the available-shares figure even
+      // by sending them.
     } = requestData;
 
     // Validation
@@ -43,25 +103,27 @@ class ExerciseService {
       throw new Error('Exercise price cannot be negative');
     }
 
-    // Validate partial exercise if grant info provided
-    let partialExerciseData = {};
-    if (grantTotalShares !== undefined) {
-      const exerciseSummary = await this.getExerciseSummaryByGrant(equityGrantId);
-      const previouslyExercised = exerciseSummary.totalExercisedShares;
-      const availableShares = (vestedShares || grantTotalShares) - previouslyExercised;
+    // Issue #936: validate against the REAL grant, always — not against
+    // client-supplied numbers, and not only when the client opted in by
+    // sending grantTotalShares. The grant is loaded and its vested count
+    // computed from its own schedule, so sharesRequested is checked against
+    // the authoritative figure. Any client-supplied grantTotalShares /
+    // vestedShares in the request body are deliberately ignored.
+    const authoritative = await this.resolveGrantExercisableShares(equityGrantId);
 
-      if (sharesRequested > availableShares) {
-        throw new Error(`Cannot exercise ${sharesRequested} shares. Only ${availableShares} shares available.`);
-      }
-
-      partialExerciseData = {
-        grantTotalShares,
-        previouslyExercised,
-        vestedShares: vestedShares || grantTotalShares,
-        remainingExercisable: availableShares - sharesRequested,
-        isPartialExercise: sharesRequested < availableShares
-      };
+    if (sharesRequested > authoritative.availableShares) {
+      throw new Error(
+        `Cannot exercise ${sharesRequested} shares. Only ${authoritative.availableShares} shares available.`
+      );
     }
+
+    const partialExerciseData = {
+      grantTotalShares: authoritative.totalShares,
+      previouslyExercised: authoritative.previouslyExercised,
+      vestedShares: authoritative.vestedShares,
+      remainingExercisable: authoritative.availableShares - sharesRequested,
+      isPartialExercise: sharesRequested < authoritative.availableShares
+    };
 
     // Calculate exercise details
     const exerciseDetails = this.calculateExerciseDetails({
@@ -110,9 +172,14 @@ class ExerciseService {
    * @returns {Promise<Object>} Validation result
    */
   static async validatePartialExercise(equityGrantId, sharesRequested, vestedShares) {
-    const exerciseSummary = await this.getExerciseSummaryByGrant(equityGrantId);
-    const previouslyExercised = exerciseSummary.totalExercisedShares;
-    const availableShares = vestedShares - previouslyExercised;
+    // Issue #936: vestedShares arrived from the caller and set the ceiling it
+    // was then validated against, so this endpoint would confirm any exercise
+    // size the caller cared to claim. The real grant decides now; the
+    // vestedShares argument is accepted for signature compatibility and
+    // deliberately unused.
+    const authoritative = await this.resolveGrantExercisableShares(equityGrantId);
+    const previouslyExercised = authoritative.previouslyExercised;
+    const availableShares = authoritative.availableShares;
 
     return {
       isValid: sharesRequested <= availableShares,
@@ -286,6 +353,22 @@ class ExerciseService {
       throw new Error('Can only complete processed requests');
     }
 
+    // Issue #936: re-validate against the real grant at completion time, not
+    // only at creation. Approval, processing and completion were pure
+    // state-machine transitions with no re-check, so a request created when
+    // shares were available could still be completed after another exercise
+    // had consumed them. This is the point at which real shares are issued, so
+    // it is the point that must be right.
+    const sharesToIssue = exerciseRequest.exerciseDetails?.sharesRequested || 0;
+    const atCompletion = await this.resolveGrantExercisableShares(
+      exerciseRequest.equityGrantId
+    );
+    if (sharesToIssue > atCompletion.availableShares) {
+      throw new Error(
+        `Cannot exercise ${sharesToIssue} shares. Only ${atCompletion.availableShares} shares available.`
+      );
+    }
+
     // Generate certificate data
     const certificateData = this.generateCertificateData(
       exerciseRequest,
@@ -326,10 +409,36 @@ class ExerciseService {
       }
     }
 
-    return await ExerciseRequest.findOneAndUpdate(
+    const completed = await ExerciseRequest.findOneAndUpdate(
       { _id: requestId },
       updateData
     );
+
+    // Issue #936: record the exercise against the grant itself. Nothing in
+    // this codebase called EquityGrant.recordExercise(), so exercisedShares
+    // stayed 0 forever and the grant's own counter never reflected reality —
+    // meaning a fully-exercised grant could be exercised again. recordExercise
+    // also flips the grant to 'exercised' once it is used up, and independently
+    // refuses to exceed numberOfShares.
+    try {
+      await EquityGrant.recordExercise(exerciseRequest.equityGrantId, {
+        sharesExercised: sharesToIssue,
+        exercisePrice: exerciseRequest.exerciseDetails?.exercisePrice,
+        paymentMethod: exerciseRequest.paymentMethod,
+        totalCost: exerciseRequest.exerciseDetails?.totalExerciseCost,
+        notes: `Exercise request ${requestId}`
+      });
+    } catch (error) {
+      // The request is already marked completed at this point. Surface this
+      // loudly rather than silently leaving the grant's counter behind — a
+      // divergence here is a cap-table integrity problem.
+      console.error(
+        `CRITICAL: exercise request ${requestId} completed but EquityGrant.recordExercise failed for grant ${exerciseRequest.equityGrantId}:`,
+        error.message
+      );
+    }
+
+    return completed;
   }
 
   /**

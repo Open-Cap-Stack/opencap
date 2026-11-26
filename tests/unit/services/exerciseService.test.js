@@ -19,6 +19,15 @@ jest.mock('../../../models/ExerciseRequest', () => {
   return mock;
 });
 jest.mock('../../../services/taxWithholdingService');
+// Issue #936: exerciseService now loads the real EquityGrant to validate
+// available shares. This suite never mocked that model, because the service
+// never queried it — which is precisely why the self-referential validation
+// went unnoticed for so long: "was findByIdAndUpdate called with this number"
+// passes whether or not the number was ever checked against anything real.
+jest.mock('../../../models/EquityGrant', () => ({
+  findByGrantId: jest.fn(),
+  recordExercise: jest.fn()
+}));
 jest.mock('../../../models/Form3921', () => {
   return {
     create: jest.fn(),
@@ -28,6 +37,7 @@ jest.mock('../../../models/Form3921', () => {
 const ExerciseRequest = require('../../../models/ExerciseRequest');
 const TaxWithholdingService = require('../../../services/taxWithholdingService');
 const Form3921 = require('../../../models/Form3921');
+const EquityGrant = require('../../../models/EquityGrant');
 
 describe('ExerciseService', () => {
   let ExerciseService;
@@ -38,6 +48,18 @@ describe('ExerciseService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // Issue #936: default the authoritative grant to one with ample vested
+    // shares, so the existing behavioural assertions exercise the success path.
+    // Tests about the available-shares validation itself override this.
+    EquityGrant.findByGrantId.mockResolvedValue({
+      grantId: 'grant-789',
+      companyId: 'company-123',
+      numberOfShares: 100000,
+      strikePrice: 1.0,
+      exercisedShares: 0,
+      vestingSchedule: {}
+    });
+    EquityGrant.recordExercise.mockResolvedValue({ modifiedCount: 1 });
   });
 
   describe('createExerciseRequest', () => {
@@ -594,10 +616,16 @@ describe('ExerciseService', () => {
   });
 
   describe('validatePartialExercise', () => {
+    // Issue #936: the ceiling now comes from the GRANT, not from the
+    // vestedShares argument. These cases therefore set up the grant rather
+    // than passing the number they want validated against.
     it('should return valid when shares available', async () => {
-      ExerciseRequest.getExerciseSummaryByGrant = jest.fn().mockResolvedValue({
-        totalExercisedShares: 500,
-        exerciseCount: 1
+      EquityGrant.findByGrantId.mockResolvedValue({
+        grantId: 'grant-123',
+        companyId: 'company-123',
+        numberOfShares: 1000,
+        exercisedShares: 500,
+        vestingSchedule: {}
       });
 
       const result = await ExerciseService.validatePartialExercise('grant-123', 300, 1000);
@@ -608,9 +636,12 @@ describe('ExerciseService', () => {
     });
 
     it('should return invalid when requesting more than available', async () => {
-      ExerciseRequest.getExerciseSummaryByGrant = jest.fn().mockResolvedValue({
-        totalExercisedShares: 800,
-        exerciseCount: 2
+      EquityGrant.findByGrantId.mockResolvedValue({
+        grantId: 'grant-123',
+        companyId: 'company-123',
+        numberOfShares: 1000,
+        exercisedShares: 800,
+        vestingSchedule: {}
       });
 
       const result = await ExerciseService.validatePartialExercise('grant-123', 300, 1000);
@@ -619,13 +650,34 @@ describe('ExerciseService', () => {
       expect(result.availableShares).toBe(200);
       expect(result.message).toContain('Only 200 shares available');
     });
+
+    it('ignores a vestedShares argument that exceeds the real grant', async () => {
+      // The core #936 case at this entry point: claiming a huge vestedShares
+      // used to raise the ceiling it was then validated against.
+      EquityGrant.findByGrantId.mockResolvedValue({
+        grantId: 'grant-123',
+        companyId: 'company-123',
+        numberOfShares: 1000,
+        exercisedShares: 900,
+        vestingSchedule: {}
+      });
+
+      const result = await ExerciseService.validatePartialExercise('grant-123', 500, 999999);
+
+      expect(result.isValid).toBe(false);
+      expect(result.availableShares).toBe(100);
+    });
   });
 
   describe('createExerciseRequest with partial exercise', () => {
     it('should validate available shares when grant info provided', async () => {
-      ExerciseRequest.getExerciseSummaryByGrant = jest.fn().mockResolvedValue({
-        totalExercisedShares: 800,
-        exerciseCount: 2
+      // Issue #936: the available-shares figure now comes from the grant.
+      EquityGrant.findByGrantId.mockResolvedValue({
+        grantId: 'grant-789',
+        companyId: 'company-123',
+        numberOfShares: 1000,
+        exercisedShares: 800,
+        vestingSchedule: {}
       });
 
       const requestData = {
@@ -646,9 +698,12 @@ describe('ExerciseService', () => {
     });
 
     it('should allow partial exercise when shares available', async () => {
-      ExerciseRequest.getExerciseSummaryByGrant = jest.fn().mockResolvedValue({
-        totalExercisedShares: 500,
-        exerciseCount: 1
+      EquityGrant.findByGrantId.mockResolvedValue({
+        grantId: 'grant-789',
+        companyId: 'company-123',
+        numberOfShares: 1000,
+        exercisedShares: 500,
+        vestingSchedule: {}
       });
 
       const mockSavedRequest = {
