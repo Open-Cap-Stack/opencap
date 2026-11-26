@@ -560,6 +560,13 @@ const GMAIL_REDIRECT = `${process.env.NEXT_PUBLIC_API_URL || 'https://api.openca
 app.get('/api/v1/connect/google/google-drive/auth', (req, res) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const scope = encodeURIComponent('https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly');
+  // Issue #1529: a missing subject is a client error, not a server error.
+  // generateOAuthState throws rather than minting a state bound to nobody, and
+  // an unguarded throw surfaced as a 500 with a stack trace on a user-facing
+  // link (verified against production). Answer 400 instead.
+  if (!req.query.userId) {
+    return res.status(400).json({ error: 'userId is required to start a connect' });
+  }
   const state = generateOAuthState(req.query.userId, 'google-drive');
   const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(GOOGLE_DRIVE_REDIRECT)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${encodeURIComponent(state)}`;
   res.redirect(authUrl);
@@ -658,6 +665,13 @@ app.get('/api/v1/connect/google/google-drive/callback', async (req, res) => {
 app.get('/api/v1/connect/google/gmail/auth', (req, res) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const scope = encodeURIComponent('https://www.googleapis.com/auth/gmail.readonly');
+  // Issue #1529: a missing subject is a client error, not a server error.
+  // generateOAuthState throws rather than minting a state bound to nobody, and
+  // an unguarded throw surfaced as a 500 with a stack trace on a user-facing
+  // link (verified against production). Answer 400 instead.
+  if (!req.query.userId) {
+    return res.status(400).json({ error: 'userId is required to start a connect' });
+  }
   const state = generateOAuthState(req.query.userId, 'gmail');
   const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(GMAIL_REDIRECT)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${encodeURIComponent(state)}`;
   res.redirect(authUrl);
@@ -754,6 +768,13 @@ app.get('/api/v1/connect/mercury/auth', (req, res) => {
   const clientId = process.env.MERCURY_CLIENT_ID;
   if (!clientId) {
     return res.status(500).json({ error: 'Mercury integration not configured' });
+  }
+  // Issue #1529: a missing subject is a client error, not a server error.
+  // generateOAuthState throws rather than minting a state bound to nobody, and
+  // an unguarded throw surfaced as a 500 with a stack trace on a user-facing
+  // link (verified against production). Answer 400 instead.
+  if (!req.query.userId) {
+    return res.status(400).json({ error: 'userId is required to start a connect' });
   }
   const state = generateOAuthState(req.query.userId, 'mercury');
   const authUrl = `https://app.mercury.com/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(MERCURY_REDIRECT)}&response_type=code&state=${encodeURIComponent(state)}`;

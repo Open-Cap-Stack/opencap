@@ -160,7 +160,11 @@ describe('#1529 Gap 1: state must bind the AUTHENTICATED user', () => {
     // everybody. Now it refuses rather than inventing a subject.
     const res = await request(app).get(`${BASE}/google-drive/auth`).redirects(0);
 
-    expect(res.status).not.toBe(302);
+    // 400, not 500: a missing subject is a client error. The first version let
+    // generateOAuthState's throw escape, which surfaced as a 500 with a stack
+    // trace on a user-facing link — caught by probing production, not by the
+    // tests, which only asserted "not a redirect to Google".
+    expect(res.status).toBe(400);
     expect(res.headers.location || '').not.toMatch(/accounts\.google\.com/);
   });
 
