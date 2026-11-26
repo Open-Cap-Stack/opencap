@@ -60,7 +60,7 @@ const SELF_REGISTRATION_ROLE = 'investor';
  */
 const registerUser = async (req, res) => {
   try {
-    const { firstName, lastName, password, confirmPassword, companyId } = req.body;
+    const { firstName, lastName, password, confirmPassword } = req.body;
     const email = req.body.email ? req.body.email.trim().toLowerCase() : null;
 
     // Validate required fields
@@ -152,7 +152,38 @@ const registerUser = async (req, res) => {
       email,
       password: hashedPassword,
       role,
-      companyId,
+      // Issue #1197: companyId was destructured straight from req.body and
+      // written here unmodified, with nothing validating that the registering
+      // caller had any relationship to, invitation to, or claim on it. Company
+      // slugs are predictable ('ainative-studio'), so an unauthenticated
+      // stranger could POST /auth/register naming a real customer, verify their
+      // OWN email, and receive a genuine, fully-active, CORRECTLY-SCOPED JWT
+      // inside that company.
+      //
+      // THAT IS WHY THIS IS WORSE THAN EVERY IDOR IN THIS SWEEP. The token is
+      // not forged or over-privileged — it is legitimate. So every ownership
+      // check added across ~35 issues today will correctly agree the attacker
+      // belongs there. There is no downstream guard that SHOULD catch it,
+      // because the downstream guards are working as designed. It is the same
+      // self-legitimising shape as #1161/#1162's tenancy reassignment, applied
+      // to the PRINCIPAL rather than to a record, and at the front door.
+      //
+      // Email verification is not mitigation: the attacker uses their own
+      // address, so that step is satisfiable by construction. #851 made it
+      // real, which is good and orthogonal.
+      //
+      // Set to null. Users.companyId already defaults to null, and every
+      // LEGITIMATE company association derives the company server-side from
+      // someone who already has authority:
+      //   - employeeInviteController takes it from the INVITER's JWT
+      //     (`req.user?.companyId`), never from the registrant;
+      //   - the company-claim flow redeems a token that IS the credential;
+      //   - the accountant path above already proves authority with a shared
+      //     invite code before granting that role.
+      // So refusing the client value breaks none of them — checked each before
+      // changing this, because "it fails closed so it must be safe" is how
+      // #1007 broke SPV lifecycle transitions.
+      companyId: null,
       status: requireVerification ? 'pending' : 'active',
       emailVerified: !requireVerification
     };
@@ -903,9 +934,26 @@ const updateUserProfile = async (req, res) => {
     const updates = {};
     if (firstName) updates.firstName = firstName;
     if (lastName) updates.lastName = lastName;
-    if (req.body.companyId) updates.companyId = req.body.companyId;
-    if (req.body.role) updates.role = req.body.role;
-    if (req.body.permissions) updates.permissions = req.body.permissions;
+    // Issue #1197 (second instance, not in the report — found by grepping
+    // every companyId use in this file rather than the two lines named).
+    //
+    // PUT /api/v1/auth/profile is gated by authenticateToken ALONE, with no
+    // role check, and let any authenticated user rewrite their own companyId,
+    // role AND permissions. That is strictly worse than the registration path:
+    // registration grants `investor` in a chosen company, whereas this grants
+    // ANY role with ANY permissions in ANY company, to an account that already
+    // exists and is already verified.
+    //
+    // A self-service profile endpoint has no business writing authorization
+    // state. These three fields are removed rather than validated: the
+    // legitimate ways to change them all go through someone who already holds
+    // authority (an inviter's JWT, a claim token, an admin role-management
+    // route), so there is no caller this endpoint needs to serve.
+    //
+    // Deliberately NOT a 403 when they are present: a client that has always
+    // sent a harmless `companyId` equal to its own would start failing, and
+    // silently ignoring an authorization field is the safer behaviour for a
+    // profile update whose other fields are legitimate.
     if (req.body.profileCompleted !== undefined) updates.profileCompleted = req.body.profileCompleted;
     if (req.body.onboardingCompleted !== undefined) updates.onboardingCompleted = req.body.onboardingCompleted;
 
