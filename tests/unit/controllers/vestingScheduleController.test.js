@@ -32,11 +32,35 @@ const vestingScheduleController = require('../../../controllers/vestingScheduleC
 const databaseAdapter = require('../../../services/databaseAdapter');
 const VestingCalculatorService = require('../../../services/vestingCalculatorService');
 
+/**
+ * Issue #908: every request in this suite is now authenticated, and every
+ * schedule fixture carries the SAME companyId the caller has.
+ *
+ * `httpMocks.createRequest()` yields no `req.user` at all, so before #908 this
+ * whole suite exercised the controller as an anonymous, company-less caller —
+ * which is a large part of why it passed while every by-id handler was missing
+ * its company-ownership check. A fixture with no tenancy and a caller with no
+ * company cannot disagree about tenancy, so there was nothing for the absent
+ * check to have caught.
+ *
+ * The cross-tenant refusals live in
+ * tests/security/vestingScheduleOwnership.test.js; this suite's job is the
+ * happy path, so it is given a caller who legitimately owns the records.
+ */
+const TEST_COMPANY_ID = 'COMP-test-vesting';
+const TEST_USER = {
+  _id: 'user-1',
+  userId: 'user-1',
+  role: 'founder',
+  companyId: TEST_COMPANY_ID
+};
+
 describe('VestingSchedule Controller', () => {
   let req, res;
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+    req.user = { ...TEST_USER };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
   });
@@ -108,7 +132,12 @@ describe('VestingSchedule Controller', () => {
 
       await vestingScheduleController.getVestingSchedules(req, res);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith('VestingSchedule', {});
+      // The list query is scoped to the caller's company (#1126), so the
+      // filter is no longer empty even with no query params.
+      expect(databaseAdapter.find).toHaveBeenCalledWith(
+        'VestingSchedule',
+        { companyId: TEST_COMPANY_ID }
+      );
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toEqual(mockSchedules);
     });
@@ -121,7 +150,7 @@ describe('VestingSchedule Controller', () => {
 
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'VestingSchedule',
-        { stakeholderId: 'stakeholder123' }
+        { companyId: TEST_COMPANY_ID, stakeholderId: 'stakeholder123' }
       );
     });
 
@@ -133,7 +162,7 @@ describe('VestingSchedule Controller', () => {
 
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'VestingSchedule',
-        { status: 'active' }
+        { companyId: TEST_COMPANY_ID, status: 'active' }
       );
     });
 
@@ -149,7 +178,7 @@ describe('VestingSchedule Controller', () => {
 
   describe('getVestingScheduleById', () => {
     it('should return vesting schedule by ID', async () => {
-      const mockSchedule = { _id: 'schedule123', totalShares: 10000 };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, totalShares: 10000 };
       req.params = { id: 'schedule123' };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
 
@@ -175,7 +204,14 @@ describe('VestingSchedule Controller', () => {
     it('should update vesting schedule successfully', async () => {
       req.params = { id: 'schedule123' };
       req.body = { cliffPeriodMonths: 6 };
-      const mockUpdatedSchedule = { _id: 'schedule123', cliffPeriodMonths: 6 };
+      const mockUpdatedSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, cliffPeriodMonths: 6 };
+      // #908: the handler now resolves the record and checks ownership BEFORE
+      // writing, so the read has to be mocked too.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'schedule123',
+        companyId: TEST_COMPANY_ID,
+        cliffPeriodMonths: 12
+      });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedSchedule);
 
       await vestingScheduleController.updateVestingSchedule(req, res);
@@ -183,7 +219,9 @@ describe('VestingSchedule Controller', () => {
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'VestingSchedule',
         'schedule123',
-        req.body,
+        // Tenancy fields are stripped from the payload for company-scoped
+        // callers (#908), so the body is no longer passed through verbatim.
+        expect.objectContaining({ cliffPeriodMonths: 6 }),
         { new: true }
       );
       expect(res.statusCode).toBe(200);
@@ -203,7 +241,9 @@ describe('VestingSchedule Controller', () => {
   describe('deleteVestingSchedule', () => {
     it('should delete vesting schedule successfully', async () => {
       req.params = { id: 'schedule123' };
-      const mockDeletedSchedule = { _id: 'schedule123' };
+      const mockDeletedSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID };
+      // #908: ownership is resolved before the destructive call.
+      databaseAdapter.findById.mockResolvedValue(mockDeletedSchedule);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockDeletedSchedule);
 
       await vestingScheduleController.deleteVestingSchedule(req, res);
@@ -228,6 +268,7 @@ describe('VestingSchedule Controller', () => {
       req.params = { id: 'schedule123' };
       const mockSchedule = {
         _id: 'schedule123',
+        companyId: TEST_COMPANY_ID,
         totalShares: 10000,
         grantDate: new Date('2023-01-01'),
         vestingStartDate: new Date('2023-01-01'),
@@ -254,7 +295,7 @@ describe('VestingSchedule Controller', () => {
     it('should allow calculation for specific date', async () => {
       req.params = { id: 'schedule123' };
       req.query = { date: '2024-06-01' };
-      const mockSchedule = { _id: 'schedule123', totalShares: 10000 };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, totalShares: 10000 };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       VestingCalculatorService.calculateVestedShares.mockReturnValue({
         vestedShares: 3750,
@@ -280,6 +321,7 @@ describe('VestingSchedule Controller', () => {
       };
       const mockSchedule = {
         _id: 'schedule123',
+        companyId: TEST_COMPANY_ID,
         totalShares: 10000,
         accelerationTerms: {
           singleTrigger: { enabled: true, accelerationPercentage: 100 }
@@ -308,6 +350,7 @@ describe('VestingSchedule Controller', () => {
       req.body = { type: 'change_of_control', date: '2024-06-01' };
       const mockSchedule = {
         _id: 'schedule123',
+        companyId: TEST_COMPANY_ID,
         accelerationTerms: {
           singleTrigger: { enabled: false },
           doubleTrigger: { enabled: false }
@@ -329,7 +372,7 @@ describe('VestingSchedule Controller', () => {
   describe('getVestingTimeline', () => {
     it('should return vesting timeline', async () => {
       req.params = { id: 'schedule123' };
-      const mockSchedule = { _id: 'schedule123', totalShares: 10000 };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, totalShares: 10000 };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       VestingCalculatorService.generateVestingTimeline.mockReturnValue([
         { eventDate: '2024-01-01', eventType: 'cliff', sharesToVest: 2500 },
@@ -349,7 +392,7 @@ describe('VestingSchedule Controller', () => {
   describe('getVisualizationData', () => {
     it('should return data for visualization', async () => {
       req.params = { id: 'schedule123' };
-      const mockSchedule = { _id: 'schedule123', totalShares: 10000 };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, totalShares: 10000 };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       VestingCalculatorService.getVisualizationData.mockReturnValue({
         labels: ['Q1 2023', 'Q2 2023'],
@@ -373,7 +416,7 @@ describe('VestingSchedule Controller', () => {
   describe('pauseVestingSchedule', () => {
     it('should pause active vesting schedule', async () => {
       req.params = { id: 'schedule123' };
-      const mockSchedule = { _id: 'schedule123', status: 'active' };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, status: 'active' };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({ ...mockSchedule, status: 'paused' });
 
@@ -390,7 +433,7 @@ describe('VestingSchedule Controller', () => {
 
     it('should return 400 if schedule is not active', async () => {
       req.params = { id: 'schedule123' };
-      const mockSchedule = { _id: 'schedule123', status: 'completed' };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, status: 'completed' };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
 
       await vestingScheduleController.pauseVestingSchedule(req, res);
@@ -403,7 +446,7 @@ describe('VestingSchedule Controller', () => {
   describe('resumeVestingSchedule', () => {
     it('should resume paused vesting schedule', async () => {
       req.params = { id: 'schedule123' };
-      const mockSchedule = { _id: 'schedule123', status: 'paused' };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, status: 'paused' };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({ ...mockSchedule, status: 'active' });
 
@@ -424,6 +467,7 @@ describe('VestingSchedule Controller', () => {
       req.params = { id: 'schedule123' };
       const mockSchedule = {
         _id: 'schedule123',
+        companyId: TEST_COMPANY_ID,
         scheduleId: 'VS-001',
         totalShares: 10000,
         vestingStartDate: new Date('2023-01-01'),
@@ -450,7 +494,7 @@ describe('VestingSchedule Controller', () => {
     it('should respect count query parameter', async () => {
       req.params = { id: 'schedule123' };
       req.query = { count: '5' };
-      const mockSchedule = { _id: 'schedule123', scheduleId: 'VS-001', totalShares: 10000 };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, scheduleId: 'VS-001', totalShares: 10000 };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       VestingCalculatorService.getUpcomingVestingEvents = jest.fn().mockReturnValue([]);
 
@@ -478,7 +522,7 @@ describe('VestingSchedule Controller', () => {
     it('should terminate vesting schedule successfully', async () => {
       req.params = { id: 'schedule123' };
       req.body = { terminationType: 'voluntary' };
-      const mockSchedule = { _id: 'schedule123', totalShares: 10000, status: 'active' };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, totalShares: 10000, status: 'active' };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       VestingCalculatorService.calculateVestedShares.mockReturnValue({
         vestedShares: 2500,
@@ -505,7 +549,7 @@ describe('VestingSchedule Controller', () => {
 
     it('should return 400 if already terminated', async () => {
       req.params = { id: 'schedule123' };
-      const mockSchedule = { _id: 'schedule123', status: 'terminated' };
+      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, status: 'terminated' };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
 
       await vestingScheduleController.terminateVestingSchedule(req, res);
