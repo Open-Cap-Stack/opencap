@@ -183,15 +183,46 @@ exports.changePassword = async (req, res) => {
  */
 exports.activatePendingUsers = async (req, res) => {
   try {
-    if (!req.user || !['admin', 'super_admin'].includes(req.user.role)) {
+    // Issue #1159: the old check was
+    // `['admin','super_admin'].includes(req.user.role)` — the pre-#1007
+    // spelling that treats a company-scoped `admin` as platform-wide, and
+    // case-sensitive in the way #1252 just fixed in hasRole. Normalised here
+    // for the same reason: `role` is resolved from a stored user record, not a
+    // validated enum, so its casing is whatever was written.
+    const role = String(req.user?.role || '').toLowerCase();
+    if (!req.user || !['admin', 'super_admin', 'superadmin'].includes(role)) {
       return res.status(403).json({ message: 'Admin access required' });
     }
 
     const dryRun = req.query.dry_run === 'true';
     const User = require('../models/User');
+    const { isPlatformRole } = require('../middleware/companyScope');
 
-    // Find all users with pending status
-    const pendingUsers = await User.find({ status: 'pending' });
+    // Issue #1159: this swept EVERY tenant. `User.find({ status: 'pending' })`
+    // carried no companyId filter, so any company-scoped admin could
+    // bulk-activate every pending account platform-wide — defeating the
+    // email-verification gate #851 added, since authMiddleware refuses any
+    // user who is not 'active' and this flipped them all — and could read back
+    // `{ userId, email, createdAt }` for all of them, a platform-wide account
+    // enumeration. That response leak is why the dry_run path is scoped too:
+    // read-only mode was the cheapest way to harvest the list.
+    //
+    // models/User.js:41 carries companyId, so unlike the tenancy-less admins
+    // table this half is scoped by filter rather than by role. #970: a
+    // company-scoped caller with no companyId is refused outright rather than
+    // being allowed to fall through to the unscoped sweep.
+    const platformWide = isPlatformRole(req.user.role);
+    if (!platformWide && !req.user.companyId) {
+      return res.status(403).json({ message: 'Admin access required' });
+    }
+
+    // Find users with pending status — scoped to the caller's own company
+    // unless the caller holds a platform role.
+    const pendingUsers = await User.find(
+      platformWide
+        ? { status: 'pending' }
+        : { status: 'pending', companyId: req.user.companyId }
+    );
 
     if (!pendingUsers || pendingUsers.length === 0) {
       return res.status(200).json({
