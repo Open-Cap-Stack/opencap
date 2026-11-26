@@ -52,6 +52,68 @@ const resolveVisiblePartner = async (req, res) => {
   return partner;
 };
 
+/**
+ * Issue #1166: "may this caller SEE this row" and "may this caller WRITE this
+ * row" are different questions, and for platform-wide partners they diverge
+ * completely.
+ *
+ * resolveVisiblePartner above deliberately treats a partner with no companyId
+ * as visible to EVERY tenant — correct, because those are shared directory
+ * entries that getPartners merges into every company's list by design, and
+ * applying #970's deny-on-null would hide them all. But eight MUTATING handlers
+ * used that same helper as their only gate, so any founder or accountant at any
+ * company could edit a shared row that every other company sees.
+ *
+ * WHAT MAKES THIS WORTH RECORDING: I introduced that null-company exception in
+ * #894 deliberately, and documented it carefully — the comment explains why
+ * #970 would be wrong here. That reasoning was correct FOR THE READ PATH, and I
+ * then reused the helper on write paths without re-asking the question. A
+ * carefully-justified exception is easier to over-apply than an unjustified
+ * one, because the justification travels with the name.
+ *
+ * It is also the same error as #1140, where I guarded which trigger could be
+ * FIRED but not who it was SENT TO. Both are "the guard answers a narrower
+ * question than the call site needs".
+ *
+ * Deliberately a separate function rather than a flag on the existing one, so
+ * the two questions have two names and a future call site has to pick one. The
+ * issue named updatePartner; auditing every call site found eight.
+ */
+const resolveWritablePartner = async (req, res) => {
+  const partner = await ValuationPartner.findOne({ partnerId: req.params.partnerId });
+
+  if (!partner) {
+    res.status(404).json({ success: false, error: 'Partner not found' });
+    return null;
+  }
+
+  const owner = partner.companyId;
+
+  // A platform-wide row is shared infrastructure: only a platform role may
+  // change it. 403 rather than 404 here, unlike the foreign-company case —
+  // the row's existence is not a secret (every tenant can see it), so there is
+  // nothing to conceal and a 404 would be actively misleading.
+  if (owner === null || owner === undefined || owner === '') {
+    if (!isPlatformRole(req.user?.role)) {
+      res.status(403).json({
+        success: false,
+        error: 'Access denied: platform-wide partners are read-only for your company'
+      });
+      return null;
+    }
+    return partner;
+  }
+
+  // A company's own engagement record: the shared decision applies, which also
+  // covers the platform-role exemption and #970's deny-on-indeterminable.
+  if (!isCompanyScopeSatisfied(partner, req.user)) {
+    res.status(404).json({ success: false, error: 'Partner not found' });
+    return null;
+  }
+
+  return partner;
+};
+
 // Create a new partner
 exports.createPartner = async (req, res) => {
   try {
@@ -207,7 +269,7 @@ exports.updatePartner = async (req, res) => {
     delete updates._id;
     delete updates.row_id;
 
-    const partner = await resolveVisiblePartner(req, res);
+    const partner = await resolveWritablePartner(req, res);
     if (!partner) return undefined;
 
     // Prevent certain fields from being updated directly
@@ -241,7 +303,7 @@ exports.addContact = async (req, res) => {
     // Issue #1042: this acted on `partnerId` via a model method with no fetch
     // and no company term, so any caller could mutate another company's partner
     // engagement record. Authorize before acting.
-    if (!(await resolveVisiblePartner(req, res))) return undefined;
+    if (!(await resolveWritablePartner(req, res))) return undefined;
 
 
     const updatedPartner = await ValuationPartner.addContact(partnerId, contactData, req.user?.userId);
@@ -266,7 +328,7 @@ exports.setPrimaryContact = async (req, res) => {
     // Issue #1042: this acted on `partnerId` via a model method with no fetch
     // and no company term, so any caller could mutate another company's partner
     // engagement record. Authorize before acting.
-    if (!(await resolveVisiblePartner(req, res))) return undefined;
+    if (!(await resolveWritablePartner(req, res))) return undefined;
 
 
     const updatedPartner = await ValuationPartner.setPrimaryContact(partnerId, contactId, req.user?.userId);
@@ -290,7 +352,7 @@ exports.scheduleCall = async (req, res) => {
     const { partnerId } = req.params;
     const callData = req.body;
 
-    const partner = await resolveVisiblePartner(req, res);
+    const partner = await resolveWritablePartner(req, res);
     if (!partner) return undefined;
 
     const call = await ValuationPartner.scheduleCall(partnerId, callData, req.user?.userId);
@@ -321,7 +383,7 @@ exports.updateCallStatus = async (req, res) => {
     // Issue #1042: this acted on `partnerId` via a model method with no fetch
     // and no company term, so any caller could mutate another company's partner
     // engagement record. Authorize before acting.
-    if (!(await resolveVisiblePartner(req, res))) return undefined;
+    if (!(await resolveWritablePartner(req, res))) return undefined;
 
 
     const updatedPartner = await ValuationPartner.updateCallStatus(partnerId, callId, status, req.user?.userId, data);
@@ -372,7 +434,7 @@ exports.addCommunication = async (req, res) => {
     // Issue #1042: this acted on `partnerId` via a model method with no fetch
     // and no company term, so any caller could mutate another company's partner
     // engagement record. Authorize before acting.
-    if (!(await resolveVisiblePartner(req, res))) return undefined;
+    if (!(await resolveWritablePartner(req, res))) return undefined;
 
 
     const updatedPartner = await ValuationPartner.addCommunication(partnerId, commData, req.user?.userId);
@@ -443,7 +505,7 @@ exports.activatePartner = async (req, res) => {
     // Issue #1042: this acted on `partnerId` via a model method with no fetch
     // and no company term, so any caller could mutate another company's partner
     // engagement record. Authorize before acting.
-    if (!(await resolveVisiblePartner(req, res))) return undefined;
+    if (!(await resolveWritablePartner(req, res))) return undefined;
 
 
     const updatedPartner = await ValuationPartner.activate(partnerId, req.user?.userId);
@@ -469,7 +531,7 @@ exports.deactivatePartner = async (req, res) => {
     // Issue #1042: this acted on `partnerId` via a model method with no fetch
     // and no company term, so any caller could mutate another company's partner
     // engagement record. Authorize before acting.
-    if (!(await resolveVisiblePartner(req, res))) return undefined;
+    if (!(await resolveWritablePartner(req, res))) return undefined;
 
 
     const updatedPartner = await ValuationPartner.deactivate(partnerId, req.user?.userId, reason);
