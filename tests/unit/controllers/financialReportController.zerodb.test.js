@@ -187,3 +187,117 @@ describe('Financial Report Controller - Search Regex Escaping', () => {
     expect(regexUsed).toContain('\\*');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #835 — delete 500'd and update silently affected zero rows
+// ---------------------------------------------------------------------------
+
+/**
+ * Two id/signature defects, both the same family as #829:
+ *
+ * 1. deleteRows was called as deleteRows(table, { _id: id }) — the filter
+ *    passed directly as the second argument instead of { filter: {...} }. That
+ *    left options.filter undefined, so the #818 no-constraint guard threw and
+ *    the handler returned 500. That is the reported "API 500s" symptom, and
+ *    also explains the "UI never sends DELETE" one: the request was sent, it
+ *    just failed.
+ * 2. Both delete and update filtered on `_id` even when the record had been
+ *    located by `row_id` immediately above. Real rows carry row_id, so the
+ *    write matched nothing.
+ */
+describe('Financial Report delete/update id resolution (#835)', () => {
+  let req, res;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    req = {
+      user: { userId: 'user-1', companyId: 'company-1' },
+      body: {},
+      params: { id: '243d9f5f-6670-43a0-b0eb-3b007ff0b946' },
+      query: {}
+    };
+    res = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
+  });
+
+  const rowFoundBy = (field, id) => {
+    // queryTable is called with { _id } first, then { row_id }.
+    zerodbService.queryTable.mockImplementation((table, opts) => {
+      const f = opts?.filter || {};
+      if (f[field] === id) {
+        return Promise.resolve({
+          data: [{ row_id: id, row_data: { companyId: 'company-1', reportType: 'balance_sheet' } }]
+        });
+      }
+      return Promise.resolve({ data: [] });
+    });
+  };
+
+  describe('deleteFinancialReport', () => {
+    it('deletes by row_id using the object call form, not a bare filter', async () => {
+      rowFoundBy('row_id', req.params.id);
+      zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
+
+      await controller.deleteFinancialReport(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      const [table, opts] = zerodbService.deleteRows.mock.calls[0];
+      expect(table).toBe('financial_reports');
+      // The two bugs, pinned: object form, and keyed on row_id.
+      expect(opts).toEqual({ filter: { row_id: req.params.id } });
+      expect(opts.filter).not.toHaveProperty('_id');
+    });
+
+    it('404s and issues no delete when the record does not exist', async () => {
+      zerodbService.queryTable.mockResolvedValue({ data: [] });
+
+      await controller.deleteFinancialReport(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(zerodbService.deleteRows).not.toHaveBeenCalled();
+    });
+
+    it('403s and issues no delete for a report owned by another company', async () => {
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: req.params.id, row_data: { companyId: 'other-company' } }]
+      });
+
+      await controller.deleteFinancialReport(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(zerodbService.deleteRows).not.toHaveBeenCalled();
+    });
+
+    it('400s on a malformed id without querying at all', async () => {
+      req.params.id = 'not-a-valid-id';
+
+      await controller.deleteFinancialReport(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(zerodbService.deleteRows).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('updateFinancialReport', () => {
+    it('updates by row_id rather than an _id that matches nothing', async () => {
+      rowFoundBy('row_id', req.params.id);
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
+      req.body = { reportType: 'income_statement' };
+
+      await controller.updateFinancialReport(req, res);
+
+      const [, opts] = zerodbService.updateRows.mock.calls[0];
+      expect(opts.filter).toEqual({ row_id: req.params.id });
+      expect(opts.filter).not.toHaveProperty('_id');
+      expect(opts.update).toBeDefined();
+    });
+
+    it('404s and issues no update when the record does not exist', async () => {
+      zerodbService.queryTable.mockResolvedValue({ data: [] });
+
+      await controller.updateFinancialReport(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(zerodbService.updateRows).not.toHaveBeenCalled();
+    });
+  });
+});

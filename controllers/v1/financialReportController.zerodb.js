@@ -242,8 +242,19 @@ const updateFinancialReport = async (req, res) => {
       updatedAt: new Date().toISOString()
     });
 
-    // Use _id as the primary filter key for updates
-    await zerodbService.updateRows('financial_reports', { filter: { _id: id }, update: updateData });
+    // Update by whichever key actually resolved this record above. Filtering
+    // on `_id` unconditionally matched nothing for rows that only carry a
+    // row_id, so the update silently affected zero rows (#835) — the same
+    // id-field confusion fixed for securities in #829.
+    const updateKey = existing.row_id
+      ? { row_id: existing.row_id }
+      : (existingData._id ? { _id: existingData._id } : null);
+
+    if (!updateKey) {
+      return res.status(404).json({ error: 'Financial report not found' });
+    }
+
+    await zerodbService.updateRows('financial_reports', { filter: updateKey, update: updateData });
 
     return res.status(200).json({ ...existingData, ...updateData, id });
   } catch (error) {
@@ -287,7 +298,27 @@ const deleteFinancialReport = async (req, res) => {
       return res.status(403).json({ error: 'Access denied: report belongs to another company' });
     }
 
-    await zerodbService.deleteRows('financial_reports', { _id: id });
+    // Two bugs lived here (#835):
+    //
+    // 1. deleteRows takes (tableName, { filter }). Passing the filter directly
+    //    as the second argument left `options.filter` undefined, so the
+    //    no-constraint guard threw and the handler returned 500 — the same
+    //    signature mistake fixed for securities in #829.
+    // 2. It deleted by `_id` even when the record had just been located by
+    //    `row_id` above. Real rows carry row_id, so the filter matched nothing.
+    //
+    // Delete by whichever key actually resolved this record, and refuse to
+    // proceed if neither did — an unresolved key would reach the guard as an
+    // all-undefined filter (#818).
+    const deleteKey = existing.row_id
+      ? { row_id: existing.row_id }
+      : (existingData._id ? { _id: existingData._id } : null);
+
+    if (!deleteKey) {
+      return res.status(404).json({ error: 'Financial report not found' });
+    }
+
+    await zerodbService.deleteRows('financial_reports', { filter: deleteKey });
 
     return res.status(200).json({ message: 'Financial report deleted successfully', id });
   } catch (error) {
