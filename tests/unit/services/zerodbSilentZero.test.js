@@ -43,6 +43,43 @@
  *     cases apart.
  */
 
+/**
+ * Issue #1355: OPT OUT OF THE GLOBAL MOCKS — and note the specifier form.
+ *
+ * `tests/setup.js` registers `jest.mock('../services/zerodbService', ...)` for
+ * EVERY suite, via `setupFilesAfterEnv` in `config/jest.config.js`. A suite
+ * wanting the real module must `jest.unmock` it — and **the unmock must name
+ * the module by a specifier resolving to the same module as the registration**.
+ *
+ * (`databaseAdapter` is NOT globally mocked — it is the only other module this
+ * suite loads by absolute path, and it comes through real already. No unmock
+ * needed for it; the guard added in this change enumerates the mocked set from
+ * tests/setup.js rather than relying on anyone remembering which is which.)
+ *
+ * The RELATIVE form below is what works. An absolute specifier built with
+ * `path.join(__dirname, ...)` does NOT match the registration, so an unmock
+ * written that way is a silent no-op and the suite runs against the fake.
+ *
+ * That is what happened here. This file required its subject only via the
+ * absolute `SERVICE` constant, with no unmock at all, so it asserted against a
+ * fake having neither the real `queryTable` nor the real constructor. It failed
+ * 15 of 22 under the project config and had never passed — so #1082's fix,
+ * which this suite was written to prove, had no test evidence behind it.
+ *
+ * The `path.join` constants stay: the body pairs them with `jest.resetModules()`
+ * to reload a fresh singleton per ZERODB_BASE_URL case. They resolve to the
+ * same files, so unmocking by the relative form here is what makes those
+ * requires return the real module.
+ *
+ * WHY THIS WAS REPORTED TWICE WITH OPPOSITE RESULTS: bare `npx jest` does not
+ * load `config/jest.config.js`, so it never applies `tests/setup.js` and this
+ * suite passes 22/22 that way. Under the project's own config it was 15/22.
+ * Both QA reports were honest observations of different invocations. Verify with:
+ *
+ *     NODE_ENV=test npx jest --config config/jest.config.js <path>
+ */
+jest.unmock('../../../services/zerodbService');
+
 const path = require('path');
 
 const SERVICE = path.join(__dirname, '../../../services/zerodbService.js');
