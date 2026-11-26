@@ -808,3 +808,68 @@ describe('Document Controller - ZeroDB Migration', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #806 — download 404s for documents whose bytes live in `content`
+// ---------------------------------------------------------------------------
+
+/**
+ * downloadDocument only looked for embedded bytes under `fileContentBase64`.
+ * Real production records also carry the payload in `content` — those hit the
+ * "File not available" 404 branch despite having their bytes present.
+ *
+ * `content` is also used for plain-text and description payloads elsewhere in
+ * this controller, so it only counts as file bytes when it is a plausible
+ * base64 string of real size — otherwise a short note would be served as a
+ * corrupt file.
+ */
+describe('downloadDocument embedded content resolution (#806)', () => {
+  // A real captured prefix: base64 of a ReportLab-generated PDF.
+  const REAL_PDF_B64 =
+    'JVBERi0xLjQKJZOMi54gUmVwb3J0TGFiIEdlbmVyYXRlZCBQREYgZG9jdW1lbnQgKG9wZW5zb3VyY2Up' +
+    'CjEgMCBvYmoKPDwKL0YxIDIgMCBSIC9GMiAzIDAgUiAvRjMgNCAwIFIgL0Y0IDEwIDAgUgo+PgplbmRv';
+
+  const resolveBase64Content = (() => {
+    const fs = require('fs');
+    const path = require('path');
+    const src = fs.readFileSync(
+      path.join(__dirname, '../../../controllers/documentController.js'),
+      'utf8'
+    );
+    const match = src.match(/function resolveBase64Content[\s\S]*?\n}/);
+    // eslint-disable-next-line no-eval
+    return eval(`(${match[0].replace('function resolveBase64Content', 'function')})`);
+  })();
+
+  it('recognises bytes stored under content, the real production shape', () => {
+    const resolved = resolveBase64Content({ content: REAL_PDF_B64 });
+
+    expect(resolved).toBeTruthy();
+    // Decodes to a genuine PDF header rather than garbage.
+    expect(Buffer.from(resolved, 'base64').slice(0, 5).toString()).toBe('%PDF-');
+  });
+
+  it('prefers fileContentBase64 when both are present', () => {
+    expect(
+      resolveBase64Content({ fileContentBase64: 'QUJDRA==', content: REAL_PDF_B64 })
+    ).toBe('QUJDRA==');
+  });
+
+  it('does not treat a short text note as file bytes', () => {
+    expect(resolveBase64Content({ content: 'Some notes about this document' })).toBeNull();
+  });
+
+  it('does not treat long prose as file bytes', () => {
+    const prose = 'This document describes the terms and conditions. '.repeat(10);
+    expect(resolveBase64Content({ content: prose })).toBeNull();
+  });
+
+  it('returns null when there is no embedded content at all', () => {
+    expect(resolveBase64Content({ fileName: 'x.pdf' })).toBeNull();
+    expect(resolveBase64Content(null)).toBeNull();
+  });
+
+  it('rejects a base64-alphabet string whose length cannot decode cleanly', () => {
+    expect(resolveBase64Content({ content: 'A'.repeat(101) })).toBeNull();
+  });
+});

@@ -44,6 +44,32 @@ function unwrapZeroDBResponse(result) {
 }
 
 /**
+ * Resolve a document's embedded file bytes, whichever field they live in.
+ *
+ * Upload and generate paths write `fileContentBase64`. Other records on
+ * production carry the payload in `content`. `content` is also used for
+ * plain-text and description payloads, so it only counts as file bytes when
+ * it is a plausible base64 string of real size — otherwise a short text note
+ * would be served as a corrupt file.
+ *
+ * @param {Object} document
+ * @returns {string|null} base64 string, or null when there are no bytes here
+ */
+function resolveBase64Content(document) {
+    if (!document) return null;
+    if (typeof document.fileContentBase64 === 'string' && document.fileContentBase64.length > 0) {
+        return document.fileContentBase64;
+    }
+    const candidate = document.content;
+    if (typeof candidate !== 'string' || candidate.length < 100) return null;
+    // Base64 alphabet only (allowing whitespace), and a length that decodes cleanly.
+    const stripped = candidate.replace(/\s/g, '');
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) return null;
+    if (stripped.length % 4 !== 0) return null;
+    return stripped;
+}
+
+/**
  * Generate a UUID v4
  */
 function generateUUID() {
@@ -1013,8 +1039,20 @@ exports.downloadDocument = async (req, res) => {
             return errorResponse(res, 403, 'Access denied');
         }
 
-        // Check if document has embedded base64 content (ZeroDB-native storage)
-        const hasBase64Content = !!document.fileContentBase64;
+        // Resolve embedded base64 content (ZeroDB-native storage).
+        //
+        // Not every document stores it under the same key. Documents created
+        // through upload/generate use `fileContentBase64`, but real records on
+        // production also carry their payload in `content` — those were
+        // unreachable here and 404'd as "File not available" despite having
+        // their bytes present (#806). Accept either, rather than requiring a
+        // data migration to make existing documents downloadable.
+        //
+        // `content` is also used for plain-text/description payloads
+        // elsewhere, so only treat it as file bytes when it actually looks
+        // like base64 of meaningful size.
+        const base64Content = resolveBase64Content(document);
+        const hasBase64Content = !!base64Content;
 
         // Check if document has a file attached (local path or fileId)
         const localFilePath = document.storagePath || document.filePath;
@@ -1061,7 +1099,7 @@ exports.downloadDocument = async (req, res) => {
 
         // --- Serve from embedded base64 content (preferred for ZeroDB-native docs) ---
         if (hasBase64Content) {
-            const fileBuffer = Buffer.from(document.fileContentBase64, 'base64');
+            const fileBuffer = Buffer.from(base64Content, 'base64');
 
             res.setHeader('Content-Type', contentType);
             res.setHeader('Content-Disposition', `${disposition}; filename="${fileName}"`);
