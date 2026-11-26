@@ -522,4 +522,204 @@ describe('#760 disconnect: revokes at Intuit and removes the row', () => {
     );
     expect(AccountingConnection.deleteOne).not.toHaveBeenCalled();
   });
+
+  it('refuses disconnect with no resolvable company', async () => {
+    const res = mkRes();
+    await controller.disconnect(mkReq({ user: { userId: 'u1', role: 'admin' } }), res);
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(AccountingConnection.deleteOne).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Issue #769: the error paths a happy-path suite never reaches, and production
+ * reaches first.
+ *
+ * #769's own remediation of `capitalReconciliationController` found exactly
+ * this class to be the real gap — nine `catch` blocks and two validation
+ * branches — and made the point that matters here: these are `async` handlers
+ * with no outer wrapper, so an uncaught throw is an **unhandled promise
+ * rejection**, a process-level event on Node 15+, not a tidy 500. A handler
+ * that throws instead of responding leaves the request hanging and can take the
+ * process down under load.
+ *
+ * So each handler's catch is driven by making a dependency throw, and each
+ * asserts a response was actually SENT — not merely that nothing crashed.
+ */
+describe('#769 OAuth error paths: every handler responds rather than throwing', () => {
+  function validState() {
+    return controller._internal.createState({ companyId: OWN, userId: 'u1' });
+  }
+
+  it('connect responds 500 when state signing throws, instead of rejecting', async () => {
+    // Removing both secrets makes stateSecret() throw inside the try block.
+    const savedState = process.env.QUICKBOOKS_OAUTH_STATE_SECRET;
+    const savedJwt = process.env.JWT_SECRET;
+    delete process.env.QUICKBOOKS_OAUTH_STATE_SECRET;
+    delete process.env.JWT_SECRET;
+
+    const res = mkRes();
+    await expect(controller.connect(mkReq(), res)).resolves.not.toThrow();
+
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.redirect).not.toHaveBeenCalled();
+
+    process.env.QUICKBOOKS_OAUTH_STATE_SECRET = savedState;
+    if (savedJwt !== undefined) process.env.JWT_SECRET = savedJwt;
+  });
+
+  it('connect responds 500 when the redirect URI is not configured', async () => {
+    const saved = process.env.QUICKBOOKS_REDIRECT_URI;
+    delete process.env.QUICKBOOKS_REDIRECT_URI;
+
+    const res = mkRes();
+    await controller.connect(mkReq(), res);
+
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.redirect).not.toHaveBeenCalled();
+
+    process.env.QUICKBOOKS_REDIRECT_URI = saved;
+  });
+
+  it('callback responds 502 when Intuit returns a token pair missing the refresh token', async () => {
+    // A half-pair is unusable: without the refresh token the connection is
+    // permanently broken the moment the access token expires, so storing it
+    // would be worse than refusing.
+    axios.post.mockResolvedValue({ data: { access_token: 'ACCESS-1', expires_in: 3600 } });
+
+    const res = mkRes();
+    await controller.callback(
+      mkReq({ query: { code: 'C', realmId: 'r', state: validState() } }),
+      res
+    );
+
+    expect(res.status).toHaveBeenCalledWith(502);
+    expect(AccountingConnection.create).not.toHaveBeenCalled();
+  });
+
+  it('callback responds 500 when the datastore write throws', async () => {
+    axios.post.mockResolvedValue({
+      data: { access_token: 'A', refresh_token: 'R', expires_in: 3600 },
+    });
+    AccountingConnection.findOne.mockRejectedValue(new Error('ZeroDB unreachable'));
+
+    const res = mkRes();
+    await expect(
+      controller.callback(mkReq({ query: { code: 'C', realmId: 'r', state: validState() } }), res)
+    ).resolves.not.toThrow();
+
+    expect(res.status).toHaveBeenCalledWith(500);
+  });
+
+  it('status responds 500 when the lookup throws, rather than rejecting', async () => {
+    AccountingConnection.findOne.mockRejectedValue(new Error('ZeroDB unreachable'));
+
+    const res = mkRes();
+    await expect(controller.status(mkReq(), res)).resolves.not.toThrow();
+
+    expect(res.status).toHaveBeenCalledWith(500);
+  });
+
+  it('disconnect responds 500 when the delete throws', async () => {
+    AccountingConnection.findOne.mockResolvedValue({
+      connectionId: 'conn-1', companyId: OWN, provider: 'quickbooks',
+    });
+    axios.post.mockResolvedValue({ data: {} });
+    AccountingConnection.deleteOne.mockRejectedValue(new Error('ZeroDB unreachable'));
+
+    const res = mkRes();
+    await expect(controller.disconnect(mkReq(), res)).resolves.not.toThrow();
+
+    expect(res.status).toHaveBeenCalledWith(500);
+  });
+
+  it('never returns a raw internal error message to the client', async () => {
+    // #993's leak in billingController, and the instance #769 pinned in
+    // capitalReconciliationController: `error: error.message` forwards whatever
+    // was thrown, internal hostnames included. These handlers return fixed
+    // strings, and this test is what keeps that true.
+    const internal = 'connect ECONNREFUSED 10.0.0.5:5432 — zerodb-internal.railway.internal';
+    AccountingConnection.findOne.mockRejectedValue(new Error(internal));
+
+    for (const handler of ['status', 'disconnect']) {
+      const res = mkRes();
+      // eslint-disable-next-line no-await-in-loop
+      await controller[handler](mkReq(), res);
+
+      const sent = JSON.stringify(res.json.mock.calls);
+      expect(sent).not.toContain('ECONNREFUSED');
+      expect(sent).not.toContain('railway.internal');
+      expect(sent).not.toContain('10.0.0.5');
+    }
+  });
+
+  it('verifyState tolerates a malformed payload without throwing', async () => {
+    const { verifyState } = controller._internal;
+
+    // Correct signature over a body that is not JSON: the signature check
+    // passes and the parse must fail closed rather than crash the callback.
+    const notJson = Buffer.from('this-is-not-json').toString('base64url');
+    const crypto = require('crypto');
+    const sig = crypto
+      .createHmac('sha256', process.env.QUICKBOOKS_OAUTH_STATE_SECRET)
+      .update(notJson)
+      .digest('base64url');
+
+    expect(() => verifyState(`${notJson}.${sig}`)).not.toThrow();
+    expect(verifyState(`${notJson}.${sig}`)).toBeNull();
+  });
+
+  it('verifyState rejects non-string and structurally invalid input', () => {
+    const { verifyState } = controller._internal;
+    for (const bad of [undefined, null, 42, {}, '', 'nodot', 'a.', '.b']) {
+      expect(verifyState(bad)).toBeNull();
+    }
+  });
+
+  it('verifyState rejects a signature of the wrong LENGTH without throwing', () => {
+    // crypto.timingSafeEqual throws on a length mismatch, so the length guard
+    // in front of it is load-bearing rather than an optimisation.
+    const { createState, verifyState } = controller._internal;
+    const [payload] = createState({ companyId: OWN, userId: 'u1' }).split('.');
+
+    expect(() => verifyState(`${payload}.short`)).not.toThrow();
+    expect(verifyState(`${payload}.short`)).toBeNull();
+  });
+
+  it('verifyState rejects a payload with no companyId', () => {
+    const { verifyState } = controller._internal;
+    const crypto = require('crypto');
+    const payload = Buffer
+      .from(JSON.stringify({ userId: 'u1', issuedAt: Date.now() }))
+      .toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', process.env.QUICKBOOKS_OAUTH_STATE_SECRET)
+      .update(payload)
+      .digest('base64url');
+
+    expect(verifyState(`${payload}.${sig}`)).toBeNull();
+  });
+
+  it('safeProviderError keeps the provider error CODE but never the body', () => {
+    const { safeProviderError } = controller._internal;
+
+    const withCode = safeProviderError({
+      response: { status: 400, data: { error: 'invalid_grant', client_secret: 'SHHH' } },
+    });
+    expect(withCode).toContain('invalid_grant');
+    expect(withCode).toContain('400');
+    expect(withCode).not.toContain('SHHH');
+
+    // A non-conforming "code" (spaces, punctuation, overlong) is dropped rather
+    // than echoed, because that is where a provider can smuggle request echo.
+    const hostile = safeProviderError({
+      response: { status: 500, data: { error: 'token for user@example.com at 10.0.0.5 failed' } },
+    });
+    expect(hostile).not.toContain('@example.com');
+    expect(hostile).not.toContain('10.0.0.5');
+
+    // No response at all must still produce a usable message.
+    expect(safeProviderError(new Error('socket hang up'))).toContain('failed');
+  });
 });
