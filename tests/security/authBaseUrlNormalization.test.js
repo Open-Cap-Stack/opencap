@@ -59,6 +59,25 @@
  */
 process.env.SKIP_DB_SETUP = 'true';
 
+// Issue #1512: opt out of tests/setup.js's repo-wide zerodbService mock.
+//
+// The cross-implementation cases at the bottom of this file compare
+// normalizeAuthBaseUrl against the REAL zerodbService.normalizeBaseURL, which
+// the global mock factory does not implement — so without this they threw
+// `TypeError: zerodbService.normalizeBaseURL is not a function` and the drift
+// check was worthless.
+//
+// That is instance 3 of the blind spot #1512 tracks, and it is mine. I missed
+// it because of trap 2 documented in tests/setup.js: bare `npx jest <path>`
+// does NOT load config/jest.config.js, so it never applies that setup file and
+// the suite passed 25/25 under the command I was verifying with. It fails under
+//
+//     NODE_ENV=test npx jest --config config/jest.config.js <path>
+//
+// which is the only command whose result means anything for a suite that
+// touches a globally-mocked module. Verified both ways after this change.
+jest.unmock('../../services/zerodbService');
+
 const fs = require('fs');
 const path = require('path');
 
