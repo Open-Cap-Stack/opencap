@@ -136,7 +136,34 @@ async function require506cVerification(req, res, next) {
 }
 
 /**
- * Middleware that restricts SPV access to investor and founder roles only.
+ * Roles eligible to CREATE an SPV.
+ *
+ * This list previously included 'investor' while the only route using this
+ * middleware — POST /api/v1/spv — runs hasRole([...]) first with a list that
+ * excludes it. So the investor branch was dead code: an investor was refused
+ * by hasRole() before this middleware ever ran (#788).
+ *
+ * Resolved in favour of removing 'investor' rather than adding it to the
+ * route, because SPV creation is a deal-lead action: the founder-led SPV work
+ * (#789/#790) frames the creator as either raising for their own company or
+ * leading a syndicate, not as a passive investor participating in someone
+ * else's. Investors still reach the SPV routes they should — the read routes
+ * (GET /spv, /spv/:id, /:id/documents, /:id/timeline, /:id/investors) already
+ * include 'investor' in their own hasRole() lists.
+ *
+ * Kept deliberately in sync with spvRoutes.js's POST / list. A unit test
+ * asserts the two agree so this cannot silently drift again.
+ */
+const SPV_CREATE_ELIGIBLE_ROLES = [
+  'super_admin',
+  'admin',
+  'founder',
+  'manager',
+  'service_provider',
+];
+
+/**
+ * Middleware that restricts SPV creation to deal-lead roles.
  */
 function requireSPVRoleEligibility(req, res, next) {
   const user = req.user;
@@ -144,19 +171,19 @@ function requireSPVRoleEligibility(req, res, next) {
     return res.status(401).json({ success: false, error: 'Authentication required' });
   }
 
-  const eligibleRoles = ['investor', 'founder', 'super_admin', 'admin'];
-  if (user.role && eligibleRoles.includes(user.role)) {
+  if (user.role && SPV_CREATE_ELIGIBLE_ROLES.includes(user.role)) {
     return next();
   }
 
   return res.status(403).json({
     success: false,
-    error: 'SPV access restricted to investors and founders'
+    error: 'SPV creation restricted to founders and deal leads'
   });
 }
 
 module.exports = {
   requireAccreditation,
   require506cVerification,
+  SPV_CREATE_ELIGIBLE_ROLES,
   requireSPVRoleEligibility
 };
