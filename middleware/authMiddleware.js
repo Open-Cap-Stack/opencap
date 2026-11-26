@@ -18,7 +18,21 @@ const User = require('../models/User');
 const { promisify } = require('util');
 
 // AINative API configuration for token validation
-const AINATIVE_API_URL = process.env.AINATIVE_API_URL || process.env.ZERODB_BASE_URL || 'https://api.ainative.studio';
+// Issue #1325: this was
+//   process.env.AINATIVE_API_URL || process.env.ZERODB_BASE_URL || 'https://api.ainative.studio'
+// duplicated verbatim here and in the other auth file. ZERODB_BASE_URL is a
+// DATABASE base URL whose documented value ends in /api/v1, so taking that
+// fallback and appending /api/v1/auth/me produced /api/v1/api/v1/auth/me — a
+// 404 that never reaches the resource (#1082 fixed the same doubling inside
+// zerodbService; these files read the env var themselves, so it never reached
+// them). The two variables can also point at different services entirely,
+// which would silently make a ZeroDB URL the endpoint that validates tokens.
+//
+// Now one shared resolver, which drops the ZeroDB fallback and normalises a
+// trailing /api/v1 idempotently — production's value does NOT carry that
+// suffix, contrary to the docs, so the resolver has to be correct either way.
+const { resolveAuthBaseUrl } = require('../utils/authBaseUrl');
+const AINATIVE_API_URL = resolveAuthBaseUrl();
 
 // Configuration constants
 const JWT_VERIFICATION_TIMEOUT_MS = 5000; // 5 seconds timeout for JWT verification
