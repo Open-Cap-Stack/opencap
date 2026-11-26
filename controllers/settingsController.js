@@ -117,10 +117,29 @@ const updateUserSettings = async (req, res) => {
             return res.status(401).json({ error: 'User not authenticated' });
         }
 
-        const updates = req.body;
+        // Issue #1541: `companyId` is stripped BEFORE the emptiness check, not
+        // after, and that ordering is the whole fix.
+        //
+        // middleware/companyScope.js's enforceCompanyScope (app.js's third
+        // global /api/v1 gate) unconditionally stamps `req.body.companyId` on
+        // every POST/PUT/PATCH. So by the time this handler runs, the body is
+        // NEVER empty for any caller who has a company — which made the 400
+        // guard below unreachable in production, and silently persisted a
+        // tenancy field into a record keyed by userId.
+        //
+        // Measured before fixing: `PUT /api/v1/users/settings` with `send({})`
+        // returned 200 and called Settings.updateUserSettings(userId,
+        // { companyId: 'company_123' }).
+        //
+        // Note the asymmetry this corrects: updateCompanySettings already does
+        // `delete updates.companyId` (:250), so the company handler was immune
+        // while the per-user handler — the one where a companyId is actually
+        // meaningless — was not.
+        const updates = { ...(req.body || {}) };
+        delete updates.companyId;
 
         // Validate that we have updates
-        if (!updates || Object.keys(updates).length === 0) {
+        if (Object.keys(updates).length === 0) {
             return res.status(400).json({ error: 'No settings updates provided' });
         }
 

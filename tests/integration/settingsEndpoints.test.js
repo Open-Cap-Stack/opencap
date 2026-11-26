@@ -18,23 +18,47 @@ jest.mock('../../models/Settings');
 jest.mock('../../models/User');
 jest.mock('../../models/Company');
 jest.mock('../../middleware/authMiddleware', () => ({
+    // Issue #1541: these factories set no `companyId`, a shape that cannot
+    // occur behind the real authMiddleware (it resolves one from the DB user).
+    // With the suite dead that went unnoticed; once it ran, five cases 403'd on
+    // companyAuth.js:144 — "Company association required to perform this
+    // action", which correctly blocks MUTATIONS (not GETs) by a user with no
+    // company. The app is right; the fixture described an impossible caller.
     authenticate: (req, res, next) => {
         if (req.headers.authorization) {
-            req.user = { userId: 'test_user_123', id: 'test_user_123' };
+            req.user = { userId: 'test_user_123', id: 'test_user_123', companyId: 'company_123', role: 'founder' };
         }
         next();
     },
     authenticateToken: (req, res, next) => {
         if (req.headers.authorization) {
-            req.user = { userId: 'test_user_123', id: 'test_user_123' };
+            req.user = { userId: 'test_user_123', id: 'test_user_123', companyId: 'company_123', role: 'founder' };
         }
         next();
     }
 }));
-jest.mock('../../middleware/rbacMiddleware', () => ({
-    hasPermission: (permission) => (req, res, next) => next(),
-    hasRole: (role) => (req, res, next) => next()
-}));
+// Issue #1541: this factory supplied 2 of rbacMiddleware's 11 exports, and the
+// whole module is replaced by it — so `requireUserNotAgent` was `undefined`
+// everywhere app.js loads. Express then threw
+// "Route.get() requires a callback function but got a [object Undefined]" at
+// the first route registration referencing it (app.js:1130), several hundred
+// lines from this file's actual subject.
+//
+// The failure happens at jest.mock hoisting time, so the ENTIRE suite was
+// dropped: `Tests: 0 total`, which reads like a clean pass rather than like
+// nothing ran. This file was contributing zero coverage to CI, silently.
+//
+// Spreading the real module and overriding only the gates this suite wants to
+// bypass is what keeps it from going stale again: a new export is inherited
+// automatically rather than becoming the next `undefined`.
+jest.mock('../../middleware/rbacMiddleware', () => {
+    const actual = jest.requireActual('../../middleware/rbacMiddleware');
+    return {
+        ...actual,
+        hasPermission: () => (req, res, next) => next(),
+        hasRole: () => (req, res, next) => next()
+    };
+});
 
 describe('Settings Endpoints Integration Tests', () => {
     beforeEach(() => {
@@ -293,20 +317,57 @@ describe('Settings Endpoints Integration Tests', () => {
             expect(response.body).toHaveProperty('error', 'Access denied to company settings');
         });
 
-        it('should allow admin users to access any company settings', async () => {
+        /**
+         * Issue #1541: this was `should allow admin users to access any company
+         * settings` and asserted 200 for a caller at `different_company` whose
+         * only claim was `permissions: ['admin:all']`.
+         *
+         * That is precisely the cross-tenant hole #1094 closed, and the
+         * rationale is written at settingsController.js:45-49: "`admin:all` was
+         * being used as 'all tenants' when it means 'all permissions' … let any
+         * admin reset (delete) any company's settings. The permission map is
+         * about WHAT a caller may do, never WHOSE data."
+         *
+         * So the fix is NOT to make the old assertion pass — doing so would
+         * reopen the vulnerability. Inverted into the negative assertion, plus
+         * the legitimate platform case alongside it so the real cross-company
+         * path still has coverage.
+         */
+        it('refuses a plain admin from another company (#1094)', async () => {
             const companyId = 'company_123';
-            const mockCompany = { companyId };
-            const mockUser = {
+            Company.findByCompanyId.mockResolvedValue({ companyId });
+            User.findByUserId.mockResolvedValue({
                 userId: 'admin_user',
                 companyId: 'different_company',
+                role: 'admin',
                 permissions: ['admin:all']
-            };
-            const mockSettings = { companyId };
+            });
+            Settings.getCompanySettings.mockResolvedValue({ companyId });
 
-            Company.findByCompanyId.mockResolvedValue(mockCompany);
-            User.findByUserId.mockResolvedValue(mockUser);
-            Settings.getCompanySettings.mockResolvedValue(mockSettings);
+            const response = await request(app)
+                .get(`/api/v1/companies/${companyId}/settings`)
+                .set('Authorization', 'Bearer valid_token')
+                .expect(403);
 
+            // The decisive part: refused AND the other company's settings were
+            // never fetched, so a 403 cannot be hiding a completed read.
+            expect(Settings.getCompanySettings).not.toHaveBeenCalled();
+            expect(JSON.stringify(response.body)).not.toContain('company_123');
+        });
+
+        it('allows a platform role to access any company settings', async () => {
+            const companyId = 'company_123';
+            Company.findByCompanyId.mockResolvedValue({ companyId });
+            User.findByUserId.mockResolvedValue({
+                userId: 'platform_user',
+                companyId: 'different_company',
+                role: 'super_admin',
+                permissions: ['admin:all']
+            });
+            Settings.getCompanySettings.mockResolvedValue({ companyId });
+
+            // The positive control: without this, the refusal above would also
+            // be satisfied by a handler that denies everyone.
             const response = await request(app)
                 .get(`/api/v1/companies/${companyId}/settings`)
                 .set('Authorization', 'Bearer valid_token')
