@@ -682,12 +682,158 @@ class DatabaseAdapter {
    * @param {Object} options - Query options (limit, sort, skip, projection)
    * @returns {Array} Found documents
    */
+  /**
+   * Issue #978: pull an id clause out of a read filter so it can be resolved
+   * client-side, returning the ids wanted and the rest of the filter.
+   *
+   * WHY THIS IS CLIENT-SIDE RATHER THAN A KEY RENAME
+   *
+   * #964 fixed the single-record case (findById & friends try `_id`, then
+   * `row_id`, then a business-id field). `find()` never got that treatment, so
+   * `{ _id: { $in: [...] } }` went to the remote verbatim. Six call sites use
+   * that shape for bulk lookups and return nothing.
+   *
+   * The obvious fix — rewrite the key `_id` -> `row_id` on the wire — is
+   * WRONG, because the stored population is mixed:
+   *
+   *   - `databaseAdapter.create` POSTs its data unchanged and injects no
+   *     `_id`, so those rows have only `row_id`. (Confirmed against
+   *     production: share_classes rows come back with `row_id` and no `_id`.)
+   *   - `models/base/ZeroDBModel.create` sets `_id: this._generateId()` INSIDE
+   *     row_data, and 122 models construct themselves through that base class.
+   *     Those rows carry a real `_id` whose value differs from their `row_id`.
+   *
+   * A caller holds whichever kind the endpoint that gave it to them returns,
+   * and nothing at the call site knows which. Renaming the key would simply
+   * move the breakage from one half of the population to the other.
+   *
+   * THE SECOND REASON, WHICH IS THE STRONGER ONE
+   *
+   * Nothing in this codebase verifies that the remote implements `$in` at all.
+   * `_normalizeFilterForZeroDB` recurses into it but does not translate it,
+   * and #979's exact-match post-filter deliberately skips object-valued keys
+   * because string equality cannot decide `{ $in: [...] }`. Per #1260, a filter
+   * key the remote does not resolve fails as a silent empty result that is
+   * indistinguishable from a correct empty answer — so building on an
+   * unverified `$in` would be betting the fix on the very class of unknown
+   * that #1260 exists to flag.
+   *
+   * Resolving ids here is correct whether or not the remote honours `$in` or
+   * `_id`, which is why it is done this way despite costing an over-fetch.
+   *
+   * SAFETY PROPERTY THAT MATTERS MOST
+   *
+   * `rest` keeps every non-id key. triggerEngineService sends
+   * `{ _id: { $in: users }, companyId }` — dropping the tenancy clause along
+   * with the id clause would turn a correctness bug into a cross-tenant leak.
+   * Only the id key is removed.
+   *
+   * @param {Object} query
+   * @returns {{ids: Array, rest: Object}|null} null when there is no id clause
+   */
+  _extractIdClause(query) {
+    if (!query || typeof query !== 'object') return null;
+
+    // Only `_id` and `row_id` are ours to resolve. A `$in` on any other field
+    // (`{ status: { $in: [...] } }`) is a different problem and must be left
+    // on the wire — stripping it would silently widen the query.
+    const ID_KEYS = ['_id', 'row_id'];
+    const key = ID_KEYS.find((k) => Object.prototype.hasOwnProperty.call(query, k));
+    if (!key) return null;
+
+    const value = query[key];
+    let ids;
+    // `bare` distinguishes `{ _id: 'x' }` from `{ _id: { $in: ['x'] } }`. They
+    // want the same rows, but only the bare form is already served by
+    // _resolveById's #964 chain — see the gate in _findInZeroDB.
+    let bare = false;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      if (!Array.isArray(value.$in)) return null;  // $gt/$ne/... not ours
+      ids = value.$in;
+    } else if (Array.isArray(value)) {
+      ids = value;
+    } else if (value === null || value === undefined) {
+      return null;  // an unconstrained id key: leave it to the existing paths
+    } else {
+      ids = [value];  // a bare equality filter has the same defect
+      bare = true;
+    }
+
+    const rest = { ...query };
+    delete rest[key];
+    return { ids, rest, bare };
+  }
+
+  /**
+   * Issue #978: how many rows to fetch when an id clause has been stripped.
+   *
+   * The wire query is broader than what the caller asked for, so the rows
+   * carrying the requested ids may sit past the caller's limit — the same
+   * truncation hazard #979's read over-fetch exists for. Ask for at least
+   * enough to cover every requested id, with headroom for the unrelated rows
+   * the broadened filter also matches.
+   */
+  _bulkIdWireLimit(idCount, requestedLimit) {
+    const needed = Math.max(idCount * 4, 100);
+    const base = requestedLimit > 0 ? requestedLimit : 100;
+    return Math.min(Math.max(needed, base), 2000);
+  }
+
   async _findInZeroDB(tableName, query, options) {
     const { limit, sort, skip, projection } = options;
+
+    // Issue #978: an id clause on a READ cannot be resolved by the remote, so
+    // it is removed from the wire filter and applied here instead. See
+    // _extractIdClause for why this is client-side rather than a key rename.
+    const rawIdClause = this._extractIdClause(query);
+
+    // Issue #978, and this is the constraint that shapes the whole fix:
+    // stripping the id clause must NEVER leave an EMPTY filter on the wire.
+    //
+    // `findById` calls in here with `{ _id: id }` and nothing else. Removing
+    // the id key would send `{}` — the exact "the constraint evaporated and
+    // the query now matches every row of every tenant" shape that #1033
+    // exists to detect, manufactured deliberately. Even though the rows are
+    // filtered client-side afterwards, that would mean pulling an unbounded
+    // slice of another tenant's data across the wire to find one row, and the
+    // first bug in the client-side filter would become a cross-tenant leak.
+    //
+    // So an id-only query keeps its original filter and takes the existing
+    // paths (#964's `_id` -> `row_id` -> business-id resolution chain in
+    // _resolveById, which findById already layers on top of this method). The
+    // #978 handling applies only when some OTHER constraint survives to keep
+    // the wire query bounded, or when the clause is a multi-id `$in` that no
+    // existing path resolves at all.
+    // The one shape to leave alone is the BARE id-only filter — `{ _id: id }`
+    // or `{ row_id: id }` with nothing else. That is precisely what
+    // `_resolveById` sends, twice, as its #964 resolution chain, and it is
+    // already correct: it tries `_id`, then `row_id`, then the business-id
+    // field. Intercepting it would send `{}` and break that chain.
+    //
+    // Everything else gets handled here, including a SINGLE-element `$in`:
+    // `_resolveById` only ever sends a bare key, so `{ _id: { $in: [one] } }`
+    // is resolved by nothing today and is just as dead as the multi-id case.
+    const restHasConstraint = rawIdClause && Object.keys(rawIdClause.rest).length > 0;
+    const idClause = rawIdClause && (restHasConstraint || !rawIdClause.bare)
+      ? rawIdClause
+      : null;
+
+    const wireQuery = idClause ? idClause.rest : query;
+
+    // `{ $in: [] }` means "none". Short-circuit, because the wire query with
+    // the id clause stripped is BROADER than what the caller asked for — in
+    // the empty case there is nothing that could ever match, and sending it
+    // would fetch rows only to discard them all.
+    if (idClause && idClause.ids.length === 0) return [];
+
     try {
       const result = await zerodbService.queryTable(tableName, {
-        filter: query,
-        limit,
+        filter: wireQuery,
+        // Over-fetch when an id clause was stripped: the remote is answering a
+        // broader question than the caller asked, so the rows that actually
+        // carry the requested ids may sit past the caller's limit. Same
+        // reasoning as #979's read over-fetch, for the same reason.
+        limit: idClause ? this._bulkIdWireLimit(idClause.ids.length, limit) : limit,
         sort,
         skip,
         projection
@@ -696,12 +842,28 @@ class DatabaseAdapter {
       // Unwrap ZeroDB response: { data: [{ row_id, row_data }] } → flat array
       const rawData = result?.data || result?.rows || result || [];
       if (Array.isArray(rawData)) {
-        const unwrapped = rawData.map(item => {
+        let unwrapped = rawData.map(item => {
           if (item.row_data) {
             return { ...item.row_data, row_id: item.row_id };
           }
           return item;
         });
+
+        // Issue #978: apply the id clause the remote could not. This MUST
+        // happen — the wire filter was deliberately broadened by stripping the
+        // clause, so skipping this step would hand the caller every row the
+        // remaining constraints matched instead of the ids it asked for.
+        if (idClause) {
+          const wanted = new Set(idClause.ids.map((id) => String(id)));
+          unwrapped = unwrapped.filter(
+            (row) =>
+              (row._id !== undefined && row._id !== null && wanted.has(String(row._id))) ||
+              (row.row_id !== undefined && row.row_id !== null && wanted.has(String(row.row_id)))
+          );
+          // Truncate back to the caller's limit, undoing the over-fetch.
+          if (limit > 0 && unwrapped.length > limit) unwrapped = unwrapped.slice(0, limit);
+        }
+
         // Issue #1082: queryTable now RESOLVES with a marked empty array for a
         // missing table instead of rejecting, so the catch block below never
         // runs for that case. The unwrap+map above would then silently DROP
