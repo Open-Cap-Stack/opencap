@@ -6,7 +6,11 @@
  */
 
 const zerodbService = require('../services/zerodbService');
-const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  assertCompanyOwnership,
+  stripTenancyFields,
+} = require('../middleware/companyScope');
 
 // Valid ISO currency codes
 const validCurrencyCodes = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CNY', 'INR', 'CHF', 'BRL'];
@@ -87,6 +91,70 @@ const checkImmutableFields = (data) => {
 };
 
 /**
+ * Issue #1009: resolve the transaction named in the path and confirm the
+ * caller's company owns it.
+ *
+ * #843 scoped three handlers in this file — listTransactions,
+ * getTransactionsByCompany, getTransactionSummary — and its closing comment
+ * said so explicitly. The shared helpers were already imported at the top and
+ * then simply not applied to the rest of the file, leaving six handlers that
+ * resolved a transaction by `transactionId` alone and acted on it:
+ *
+ *   getTransaction       read any tenant's transaction
+ *   updateTransaction    edit it
+ *   deleteTransaction    delete it
+ *   processTransaction   force another tenant's pending txn into 'processing'
+ *   refundTransaction    create a real refund row against another tenant's
+ *                        completed transaction and flip the original to
+ *                        'refunded'
+ *
+ * refundTransaction is the most severe: it copies companyId, userId and
+ * accountId straight from the unverified original, so the forged refund row
+ * looks natively owned by the victim and would reconcile against their real
+ * ledger. These move financial state rather than merely reading it.
+ *
+ * Returns the transaction when access is allowed. Otherwise the response has
+ * already been sent — 404 absent, 403 cross-company or scopeless (#970) — and
+ * the caller must return without acting.
+ *
+ * @param {Object} req - Express request (reads req.params.id)
+ * @param {Object} res - Express response
+ * @returns {Promise<Object|null>}
+ */
+const resolveOwnedTransaction = async (req, res) => {
+  const { id } = req.params;
+
+  const existing = await zerodbService.queryTable('transactions', {
+    filter: { transactionId: id }
+  });
+
+  if (!existing || existing.length === 0) {
+    res.status(404).json({ error: 'Transaction not found' });
+    return null;
+  }
+
+  // ZeroDB filters are substring-style rather than exact (#979), so narrow to
+  // the row whose transactionId actually equals the one requested before
+  // deciding anything about ownership. Otherwise the row AUTHORISED and the row
+  // ACTED ON can differ — and the writes below re-filter by the same
+  // transactionId, so a neighbouring row would be swept in regardless.
+  const transaction = existing.find(t => t && t.transactionId === id);
+  if (!transaction) {
+    res.status(404).json({ error: 'Transaction not found' });
+    return null;
+  }
+
+  // Shared gate: inherits the alias resolution (#999/#1001), #970's
+  // deny-when-tenancy-is-indeterminable rule, and #1007's correction that a
+  // plain `admin` is company-scoped and does not cross companies.
+  if (!assertCompanyOwnership(req, res, transaction)) {
+    return null;
+  }
+
+  return transaction;
+};
+
+/**
  * Create a new transaction
  */
 const createTransaction = async (req, res, next) => {
@@ -96,8 +164,25 @@ const createTransaction = async (req, res, next) => {
       return res.status(400).json({ error: validation.error });
     }
 
+    // Issue #1009: `...req.body` carried companyId straight onto the row, so
+    // the payload named the tenant a transaction was born into. That is not
+    // merely one more override — a row planted with an attacker-named companyId
+    // then SATISFIES every ownership check added in this pass, because the row
+    // genuinely carries that company. It legitimises itself and no later
+    // refusal ever fires, which is why birth-time assignment has to close in
+    // the same change as the read/write guards rather than after them.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({
+        error: 'Access denied: no company scope for this request'
+      });
+    }
+
     const transactionData = {
-      ...req.body,
+      // Strip every alias resourceCompanyId would later read, so a second
+      // tenancy field cannot ride along on the row (#1161/#1174).
+      ...stripTenancyFields(req.body),
+      companyId,
       currency: req.body.currency.toUpperCase(),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -130,15 +215,12 @@ const getTransaction = async (req, res, next) => {
       return res.status(400).json({ error: 'Transaction ID is required' });
     }
 
-    const transactions = await zerodbService.queryTable('transactions', {
-      filter: { transactionId: id }
-    });
+    const transaction = await resolveOwnedTransaction(req, res);
+    if (!transaction) return undefined;
 
-    if (!transactions || transactions.length === 0) {
-      return res.status(404).json({ error: 'Transaction not found' });
-    }
-
-    return res.status(200).json(transactions[0]);
+    // Return the row the ownership check authorised, not a second lookup —
+    // under substring matching those need not be the same row.
+    return res.status(200).json(transaction);
   } catch (error) {
     console.error('Error fetching transaction:', error);
     return res.status(500).json({ error: 'Failed to retrieve transaction' });
@@ -254,18 +336,20 @@ const updateTransaction = async (req, res, next) => {
       return res.status(400).json({ error: validation.error });
     }
 
-    // Check if transaction exists
-    const existingTransactions = await zerodbService.queryTable('transactions', {
-      filter: { transactionId: id }
-    });
+    // Issue #1009: this fetched by transactionId and then updated, with no
+    // ownership comparison at any point.
+    const transaction = await resolveOwnedTransaction(req, res);
+    if (!transaction) return undefined;
 
-    if (!existingTransactions || existingTransactions.length === 0) {
-      return res.status(404).json({ error: 'Transaction not found' });
-    }
-
-    // Update transaction
+    // Issue #1009 (second half): `immutableFields` lists transactionId, amount,
+    // userId and currency — but NOT companyId. So an ownership check alone
+    // would still leave reassignment open: a caller legitimately owning this
+    // transaction today could move it to another tenant on the same request,
+    // out of their own company's view. stripTenancyFields covers every alias
+    // resourceCompanyId reads, rather than adding `companyId` to a local list
+    // that would then miss the other five spellings.
     const updateData = {
-      ...req.body,
+      ...stripTenancyFields(req.body),
       updatedAt: new Date().toISOString()
     };
 
@@ -294,14 +378,8 @@ const deleteTransaction = async (req, res, next) => {
       return res.status(400).json({ error: 'Transaction ID is required' });
     }
 
-    // Check if transaction exists
-    const existingTransactions = await zerodbService.queryTable('transactions', {
-      filter: { transactionId: id }
-    });
-
-    if (!existingTransactions || existingTransactions.length === 0) {
-      return res.status(404).json({ error: 'Transaction not found' });
-    }
+    // Issue #1009: fetched by transactionId, then deleted — no ownership check.
+    if (!(await resolveOwnedTransaction(req, res))) return undefined;
 
     await zerodbService.deleteRows('transactions', { filter: { transactionId: id } });
 
@@ -326,8 +404,28 @@ const getTransactionsByUser = async (req, res, next) => {
       return res.status(400).json({ error: 'User ID is required' });
     }
 
+    // Issue #1009: this filtered by `userId` alone, taken from the path, with
+    // no company constraint and no check that the userId even belongs to the
+    // caller's company. Any authenticated caller could read every transaction
+    // of any user on the platform by editing the URL — amounts, currencies,
+    // accountIds and fee breakdowns included.
+    //
+    // Scoped at the QUERY rather than by filtering the response: a cross-tenant
+    // read that is narrowed afterwards has still read the victim's rows. Same
+    // shape listTransactions already uses twenty lines up, rather than a second
+    // convention for the same decision.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId) {
+      // No scope to constrain by. An undefined filter value serialises away
+      // and matches every tenant (#1033), which would reinstate the exact leak
+      // being closed — so refuse rather than query.
+      return res.status(403).json({
+        error: 'Access denied: no company scope for this request'
+      });
+    }
+
     const transactions = await zerodbService.queryTable('transactions', {
-      filter: { userId },
+      filter: { userId, companyId: scopedCompanyId },
       sort: { createdAt: -1 }
     });
 
@@ -459,16 +557,11 @@ const processTransaction = async (req, res, next) => {
       return res.status(400).json({ error: 'Transaction ID is required' });
     }
 
-    // Get the transaction
-    const existingTransactions = await zerodbService.queryTable('transactions', {
-      filter: { transactionId: id }
-    });
-
-    if (!existingTransactions || existingTransactions.length === 0) {
-      return res.status(404).json({ error: 'Transaction not found' });
-    }
-
-    const transaction = existingTransactions[0];
+    // Issue #1009: resolved the target by transactionId alone, then mutated
+    // its status — so another tenant's pending transaction could be forced
+    // into 'processing'.
+    const transaction = await resolveOwnedTransaction(req, res);
+    if (!transaction) return undefined;
 
     // Check if already processed
     if (transaction.status !== 'pending') {
@@ -506,16 +599,16 @@ const refundTransaction = async (req, res, next) => {
       return res.status(400).json({ error: 'Transaction ID is required' });
     }
 
-    // Get the original transaction
-    const existingTransactions = await zerodbService.queryTable('transactions', {
-      filter: { transactionId: id }
-    });
-
-    if (!existingTransactions || existingTransactions.length === 0) {
-      return res.status(404).json({ error: 'Transaction not found' });
-    }
-
-    const originalTransaction = existingTransactions[0];
+    // Issue #1009: the most severe gap in this file. The original was resolved
+    // by transactionId alone, and the refund row below copies companyId,
+    // userId and accountId straight from it — so a forged refund against
+    // another tenant's completed transaction produced a row that looks
+    // natively owned by the VICTIM, carrying their company, their user and
+    // their account, and would reconcile against their real ledger. The
+    // original was then flipped to 'refunded'. Two financial-state writes on a
+    // company the caller has no relationship to.
+    const originalTransaction = await resolveOwnedTransaction(req, res);
+    if (!originalTransaction) return undefined;
 
     // Check if transaction is completed
     if (originalTransaction.status !== 'completed') {

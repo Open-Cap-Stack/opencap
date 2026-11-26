@@ -45,6 +45,11 @@ describe('Transaction Controller (ZeroDB)', () => {
   });
 
   describe('createTransaction', () => {
+    // #1009: companyId in the body is now ignored — createTransaction pins the
+    // row to the caller's own company via resolveTargetCompanyId — so this
+    // fixture's 'company-456' is deliberately left in place as the value that
+    // must NOT reach the row. (It previously declared companyId twice; the
+    // stray duplicate is removed.)
     const validTransactionData = {
       transactionId: 'txn-001',
       userId: 'user-123',
@@ -72,6 +77,7 @@ describe('Transaction Controller (ZeroDB)', () => {
         'transactions',
         expect.objectContaining({
           transactionId: 'txn-001',
+        companyId: 'test-company',
           userId: 'user-123',
           amount: 1000,
           currency: 'USD',
@@ -171,6 +177,7 @@ describe('Transaction Controller (ZeroDB)', () => {
       const mockTransaction = {
         id: 'zerodb-id-123',
         transactionId: 'txn-001',
+        companyId: 'test-company',
         userId: 'user-123',
         amount: 1000,
         currency: 'USD',
@@ -418,6 +425,7 @@ describe('Transaction Controller (ZeroDB)', () => {
 
       const existingTransaction = {
         transactionId: 'txn-001',
+        companyId: 'test-company',
         status: 'pending',
         amount: 1000
       };
@@ -468,7 +476,7 @@ describe('Transaction Controller (ZeroDB)', () => {
         amount: 5000 // Should not be allowed after creation
       };
 
-      zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001' }]);
+      zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001', companyId: 'test-company' }]);
 
       await transactionController.updateTransaction(mockReq, mockRes, mockNext);
 
@@ -481,7 +489,7 @@ describe('Transaction Controller (ZeroDB)', () => {
     it('should handle ZeroDB errors gracefully', async () => {
       mockReq.params.id = 'txn-001';
       mockReq.body = updateData;
-      zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001' }]);
+      zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001', companyId: 'test-company' }]);
       zerodbService.updateRows.mockRejectedValue(new Error('ZeroDB update failed'));
 
       await transactionController.updateTransaction(mockReq, mockRes, mockNext);
@@ -494,7 +502,7 @@ describe('Transaction Controller (ZeroDB)', () => {
     it('should delete a transaction successfully', async () => {
       mockReq.params.id = 'txn-001';
 
-      zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001' }]);
+      zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001', companyId: 'test-company' }]);
       zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
 
       await transactionController.deleteTransaction(mockReq, mockRes, mockNext);
@@ -530,7 +538,7 @@ describe('Transaction Controller (ZeroDB)', () => {
 
     it('should handle ZeroDB errors gracefully', async () => {
       mockReq.params.id = 'txn-001';
-      zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001' }]);
+      zerodbService.queryTable.mockResolvedValue([{ transactionId: 'txn-001', companyId: 'test-company' }]);
       zerodbService.deleteRows.mockRejectedValue(new Error('ZeroDB delete failed'));
 
       await transactionController.deleteTransaction(mockReq, mockRes, mockNext);
@@ -543,18 +551,21 @@ describe('Transaction Controller (ZeroDB)', () => {
     it('should retrieve all transactions for a user', async () => {
       mockReq.params.userId = 'user-123';
       const userTransactions = [
-        { transactionId: 'txn-001', userId: 'user-123' },
-        { transactionId: 'txn-002', userId: 'user-123' }
+        { transactionId: 'txn-001', userId: 'user-123', companyId: 'test-company' },
+        { transactionId: 'txn-002', userId: 'user-123', companyId: 'test-company' }
       ];
 
       zerodbService.queryTable.mockResolvedValue(userTransactions);
 
       await transactionController.getTransactionsByUser(mockReq, mockRes, mockNext);
 
+      // #1009: the filter used to be `{ userId }` alone — no company
+      // constraint at all, so any caller could read every transaction of any
+      // user on the platform by editing the URL. Now scoped at the query.
       expect(zerodbService.queryTable).toHaveBeenCalledWith(
         'transactions',
         expect.objectContaining({
-          filter: { userId: 'user-123' }
+          filter: { userId: 'user-123', companyId: 'test-company' }
         })
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
@@ -693,6 +704,7 @@ describe('Transaction Controller (ZeroDB)', () => {
 
       const pendingTransaction = {
         transactionId: 'txn-001',
+        companyId: 'test-company',
         status: 'pending',
         amount: 1000
       };
@@ -719,6 +731,7 @@ describe('Transaction Controller (ZeroDB)', () => {
 
       const completedTransaction = {
         transactionId: 'txn-001',
+        companyId: 'test-company',
         status: 'completed'
       };
 
@@ -738,13 +751,20 @@ describe('Transaction Controller (ZeroDB)', () => {
       mockReq.params.id = 'txn-001';
       mockReq.body = { amount: 500, reason: 'Customer request' };
 
+      // #1009: this fixture declared companyId twice — 'test-company' then
+      // 'company-456', the latter winning by key order — so the original
+      // belonged to a company the caller is not in, and refunding it is now
+      // correctly refused. This case is about the refund mechanics, not
+      // cross-tenant access, so the row is the caller's own. The refusal
+      // direction is covered in
+      // tests/security/transactionControllerOwnership.test.js.
       const completedTransaction = {
         transactionId: 'txn-001',
         status: 'completed',
         amount: 1000,
         currency: 'USD',
         userId: 'user-123',
-        companyId: 'company-456'
+        companyId: 'test-company'
       };
 
       zerodbService.queryTable.mockResolvedValue([completedTransaction]);
@@ -774,6 +794,7 @@ describe('Transaction Controller (ZeroDB)', () => {
 
       const completedTransaction = {
         transactionId: 'txn-001',
+        companyId: 'test-company',
         status: 'completed',
         amount: 1000
       };
@@ -794,6 +815,7 @@ describe('Transaction Controller (ZeroDB)', () => {
 
       const pendingTransaction = {
         transactionId: 'txn-001',
+        companyId: 'test-company',
         status: 'pending'
       };
 
@@ -817,6 +839,7 @@ describe('Transaction Controller (ZeroDB)', () => {
       it(`should accept ${currency} as valid currency`, async () => {
         mockReq.body = {
           transactionId: 'txn-001',
+        companyId: 'test-company',
           userId: 'user-123',
           amount: 1000,
           currency,
@@ -836,6 +859,7 @@ describe('Transaction Controller (ZeroDB)', () => {
       it(`should accept ${type} as valid transaction type`, async () => {
         mockReq.body = {
           transactionId: 'txn-001',
+        companyId: 'test-company',
           userId: 'user-123',
           amount: 1000,
           currency: 'USD',
@@ -855,6 +879,7 @@ describe('Transaction Controller (ZeroDB)', () => {
       it(`should accept ${status} as valid transaction status`, async () => {
         mockReq.body = {
           transactionId: 'txn-001',
+        companyId: 'test-company',
           userId: 'user-123',
           amount: 1000,
           currency: 'USD',
