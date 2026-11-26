@@ -515,3 +515,172 @@ exports.sendReminder = async (req, res) => {
     res.status(500).json({ message: 'Failed to send reminder', error: error.message });
   }
 };
+
+/**
+ * POST /api/v1/spv/:id/documents/:docId/sign
+ * Issue #886: let a proved LP record their OWN signature on an SPV document.
+ *
+ * THE GAP. There was no path anywhere for an `investor`-role user to sign
+ * anything. Verified against main rather than assumed:
+ *   - safeRoutes' /sign/investor and /sign/company are both gated
+ *     hasRole(['super_admin','admin','founder','manager']), so "investor
+ *     signing" there is an ADMIN recording that an investor signed elsewhere.
+ *     #886 is right that it is not a model to extend.
+ *   - digitalSignatureRoutes gates EVERY route, /sign included, to the same
+ *     staff list — `investor` appears nowhere in the file.
+ *   - this controller already tracked per-document `signatories` and had an
+ *     admin `sendSignatureReminder`, but nothing let the signatory act on it.
+ *
+ * ON THE COMPLIANCE BAR #886 ASKS PRODUCT/LEGAL TO SET.
+ *
+ * That caution is right, and the question is also already answered for this
+ * codebase: services/digitalSignatureService.recordSignature stores
+ * `{ ...signatureData, ipAddress, userAgent, timestamp }` plus an auditTrail
+ * entry carrying the same. This matches that contract exactly rather than
+ * inventing a second one, so there is one definition of "a recorded
+ * signature" here.
+ *
+ * It deliberately does NOT make the vendor decision. No DocuSign/HelloSign
+ * integration is added, and the stored shape is the one an external provider
+ * would later populate — so adopting a vendor becomes a change of WHO captures
+ * the signature, not of what is stored or of this endpoint's contract.
+ *
+ * THE SELF-SCOPING PROPERTY IS THE WHOLE POINT. The caller never names the
+ * signatory. It is resolved from their own token identity, mirroring
+ * `PATCH /spv/:id/investors/me` as #886 suggests. A client-supplied
+ * `signatoryId` is IGNORED, not merely validated: honouring it would let one
+ * LP forge another LP's execution of a subscription agreement, which is a
+ * forged corporate consent on an instrument that moves real money, not a data
+ * leak. tests/security/spvInvestorSelfSign.test.js pins that.
+ */
+exports.signDocument = async (req, res) => {
+  try {
+    const { id: spvId, docId } = req.params;
+
+    if (!spvId || spvId.trim() === '') {
+      return res.status(400).json({ message: 'SPV ID is required' });
+    }
+    if (!docId || docId.trim() === '') {
+      return res.status(400).json({ message: 'Document ID is required' });
+    }
+
+    const { signatureData } = req.body || {};
+    // An empty signature is not a signature. Checked before anything is read,
+    // so a malformed request cannot probe for document existence.
+    if (!signatureData || typeof signatureData !== 'object' || Object.keys(signatureData).length === 0) {
+      return res.status(400).json({ message: 'signatureData is required' });
+    }
+
+    const isInvestor = req.user?.role === 'investor';
+
+    // An investor reaches this only by clearing requireLPMembership, which sets
+    // req.lpRecord. The role alone is NOT proof of membership — if the
+    // middleware were ever removed or misordered, this must refuse rather than
+    // fall through to the self-scoped write.
+    if (isInvestor && !req.lpRecord) {
+      return res.status(403).json({ message: 'Access denied: LP membership was not established' });
+    }
+
+    // Staff still get the full company check; a proved LP is authorised by
+    // membership, since an SPV's company is the SPONSOR's (#892/#1340).
+    const { spv, error } = await resolveSPVForLPOrStaff(req, res, spvId);
+    if (error) return;
+
+    // Pinned to BOTH ids, so a docId belonging to another SPV cannot be signed
+    // through this SPV's route — the same pinning downloadDocument uses.
+    const document = await SPVDocument.findOne({ _id: docId, spvId });
+    if (!document) {
+      return res.status(404).json({ message: 'Document not found' });
+    }
+
+    const signatories = Array.isArray(document.signatories) ? document.signatories : [];
+
+    // Resolve the caller's OWN entry. Email compared exactly (lowercased), not
+    // by substring: ZeroDB substring-matches string fields (#979), and
+    // 'lp@fundco.example' must never be satisfied by 'xlp@fundco.example' — a
+    // different person, possibly at a different company.
+    const myUserId = req.user?.userId || req.user?.id || req.user?._id;
+    const myEmail = String(req.user?.email || '').toLowerCase();
+    const myIndex = signatories.findIndex((s) => {
+      const byUserId = myUserId && s?.userId && String(s.userId) === String(myUserId);
+      const byEmail = myEmail && s?.email && String(s.email).toLowerCase() === myEmail;
+      return byUserId || byEmail;
+    });
+
+    if (myIndex === -1) {
+      // Same answer whether the document has no signatories or the caller is
+      // not among them, so the signatory list cannot be probed.
+      return res.status(404).json({ message: 'You are not a signatory on this document' });
+    }
+
+    if (signatories[myIndex].status === 'signed') {
+      return res.status(409).json({ message: 'You have already signed this document' });
+    }
+
+    const now = new Date();
+    const ipAddress = req.ip || req.headers?.['x-forwarded-for'] || null;
+    const userAgent = (typeof req.get === 'function' ? req.get('user-agent') : null)
+      || req.headers?.['user-agent']
+      || null;
+
+    // Only the caller's own index is replaced. Every other entry is carried
+    // through byte-for-byte.
+    const updatedSignatories = signatories.map((s, i) => (
+      i === myIndex
+        ? {
+          ...s,
+          status: 'signed',
+          signedAt: now.toISOString(),
+          signatureData: { ...signatureData, ipAddress, userAgent, timestamp: now.toISOString() }
+        }
+        : s
+    ));
+
+    const allSigned = updatedSignatories.every((s) => s.status === 'signed');
+
+    const updated = await SPVDocument.findOneAndUpdate(
+      { _id: docId, spvId },
+      {
+        $set: {
+          signatories: updatedSignatories,
+          // Only promote the document's own status once every signatory is in.
+          ...(allSigned ? { status: 'signed', signedAt: now.toISOString() } : {}),
+          updatedAt: now.toISOString()
+        }
+      }
+    );
+
+    const signerName = req.user?.name || req.user?.email || 'A signatory';
+    await SPVTimeline.create({
+      spvId,
+      // The SPV's company, not the signer's — an LP has none, and #1033 showed
+      // an undefined companyId serialises away and matches every tenant.
+      companyId: require('../middleware/companyScope').resourceCompanyId(spv)
+        || document.companyId
+        || null,
+      type: 'document',
+      description: `"${document.name}" signed by ${signerName}`,
+      message: `${signerName} signed "${document.name}"`,
+      userName: signerName,
+      userId: myUserId
+    });
+
+    return res.status(200).json({
+      message: 'Signature recorded',
+      documentId: docId,
+      signedAt: now.toISOString(),
+      allSignatoriesSigned: allSigned,
+      signatories: (updated?.signatories || updatedSignatories).map((s) => ({
+        // Projected: never echo another signatory's captured signature data,
+        // IP or user agent back to this caller. Status is what a signing UI
+        // needs; the evidence is not.
+        id: s.id,
+        name: s.name,
+        status: s.status,
+        signedAt: s.signedAt || null
+      }))
+    });
+  } catch (error) {
+    return res.status(500).json({ message: 'Failed to record signature', error: error.message });
+  }
+};

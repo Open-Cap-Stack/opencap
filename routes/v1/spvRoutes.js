@@ -336,6 +336,20 @@ router.delete('/:id/documents/:docId', hasRole(['super_admin', 'admin', 'founder
 router.post('/:id/documents/:docId/remind', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), SPVDocumentController.sendReminder);
 
 /**
+ * @route POST /api/v1/spv/:id/documents/:docId/sign
+ * @desc Record the CALLER'S OWN signature on an SPV document. Issue #886.
+ * @access Private (investor primarily — the first investor-role signing path
+ *         in the codebase; staff may also sign where they are a signatory)
+ *
+ * `requireLPMembership` is load-bearing, not decoration: the handler resolves
+ * WHICH signatory entry to sign from `req.lpRecord` and the caller's own token
+ * identity, never from the request body. Removing this middleware would remove
+ * the precondition that self-scoping rests on, so
+ * tests/security/spvInvestorSelfSign.test.js asserts it is still here.
+ */
+router.post('/:id/documents/:docId/sign', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), requireLPMembership, SPVDocumentController.signDocument);
+
+/**
  * SPV Timeline Endpoints (Issue #269)
  * These routes must be defined BEFORE the generic /:id route
  */
