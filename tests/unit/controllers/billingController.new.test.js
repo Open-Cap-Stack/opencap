@@ -127,7 +127,13 @@ describe('Billing Controller - New Endpoints', () => {
                 amount_total: 14900,
                 currency: 'usd',
                 subscription: 'sub_123',
-                created: Math.floor(Date.now() / 1000)
+                created: Math.floor(Date.now() / 1000),
+                // #1290: a real Stripe checkout session carries the owning
+                // company in metadata (billingService.createCheckoutSession
+                // stamps `metadata: { companyId }`), and the handler now
+                // compares it to the caller's. The fixture omitted it, so it
+                // described a session belonging to nobody.
+                metadata: { companyId: 'comp_123' }
             });
 
             const { req, res } = createMockReqRes({ params: { sessionId: 'cs_123' } });

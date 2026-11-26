@@ -208,6 +208,14 @@ describe('Billing Controller - Stripe Endpoints', () => {
     });
 
     it('should verify session successfully', async () => {
+      // #1335: the handler now confirms the session belongs to the caller
+      // before syncing, so the mocked session must carry its owner — which a
+      // real Stripe session always does.
+      stripeService.retrieveCheckoutSession.mockResolvedValue({
+        id: 'cs_123',
+        payment_status: 'paid',
+        metadata: { companyId: 'comp_123' }
+      });
       BillingService.verifyCheckoutSession.mockResolvedValue({ success: true, companyId: 'comp_123' });
 
       const { req, res } = createMockReqRes({

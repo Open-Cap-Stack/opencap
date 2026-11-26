@@ -15,6 +15,7 @@ const BillingService = require('../services/billingService');
 const stripeService = require('../services/stripeService');
 const { getAllPlans, getPlanById } = require('../config/stripe');
 const analyticsService = require('../services/analyticsService');
+const { isPlatformRole } = require('../middleware/companyScope');
 
 /**
  * Determine appropriate HTTP status code based on error message
@@ -97,6 +98,68 @@ function getErrorStatusCode(error) {
   }
 
   return 500;
+}
+
+/**
+ * Issues #1290 / #1335: confirm a Stripe checkout session belongs to the
+ * caller's company before acting on it.
+ *
+ * `getCheckoutSession` (read) and `verifyCheckoutSession` (write) were the only
+ * two handlers in this file that took a client-supplied key — `sessionId` — and
+ * never compared it to the caller's own company. Every other handler derives
+ * `companyId` strictly from the JWT (the #951/#993 convention), so these were
+ * the exceptions, not the rule.
+ *
+ * One resolver rather than a check per handler, deliberately: two hand-rolled
+ * copies of the same comparison in one file is exactly the drift #984
+ * documents, and the write-side sibling (#1335) was filed separately from the
+ * read-side (#1290) precisely because the first fix did not generalise.
+ *
+ * The session's owning company is read from `metadata.companyId`, which
+ * `billingService.createCheckoutSession` stamps at creation
+ * (`metadata: { companyId }`) and which `_syncSubscriptionFromStripe` already
+ * trusts as authoritative. So this adds no new source of truth; it checks the
+ * one already in use.
+ *
+ * Returns the session on success. On failure it has already answered, and the
+ * caller must return immediately.
+ *
+ * 404, not 403, when the session belongs to another company: a 403 would
+ * confirm that a given `cs_...` token is real and tell the caller it belongs to
+ * someone else. Both issues note these ids are long random tokens rather than
+ * enumerable, so the practical gain is small — but an attacker who has one
+ * leaked id should not also learn whether it is still valid, and this matches
+ * the anti-enumeration shape used for by-id lookups elsewhere in the codebase.
+ */
+async function resolveOwnedCheckoutSession(req, res, sessionId) {
+  const session = await stripeService.retrieveCheckoutSession(sessionId);
+
+  // A session Stripe does not know is a 404 regardless of tenancy.
+  if (!session) {
+    res.status(404).json({ error: 'Checkout session not found' });
+    return null;
+  }
+
+  // Platform roles legitimately act across companies (#1007) — and only
+  // platform roles, which no longer includes plain `admin`.
+  if (isPlatformRole(req.user?.role)) {
+    return session;
+  }
+
+  const callerCompanyId = req.user?.companyId;
+  const sessionCompanyId = session.metadata?.companyId;
+
+  // Deny when tenancy cannot be established on EITHER side rather than
+  // defaulting open — #970's rule. A session with no `metadata.companyId` is
+  // unattributable, which `billingService.verifyCheckoutSession` already
+  // treats as an error ('Invalid session: missing companyId').
+  if (!callerCompanyId || !sessionCompanyId ||
+      String(sessionCompanyId) !== String(callerCompanyId)) {
+    res.status(404).json({ error: 'Checkout session not found' });
+    return null;
+  }
+
+  return session;
 }
 
 /**
@@ -618,6 +681,23 @@ async function verifyCheckoutSession(req, res) {
       return res.status(400).json({ error: 'sessionId is required' });
     }
 
+    // Issue #1335: the write-side sibling of #1290. This delegates to
+    // BillingService.verifyCheckoutSession, which reads the session's own
+    // metadata.companyId and calls _syncSubscriptionFromStripe against it — so
+    // an uninvolved caller holding a leaked `cs_...` id could force ANOTHER
+    // company's Subscription row to resync from Stripe at a time of their
+    // choosing, and have that company's id confirmed back in the response.
+    //
+    // Checked in the controller rather than in BillingService, because the sync
+    // it performs is shared with the webhook path:
+    // `_handleCheckoutCompleted` (billingService:1275) reaches the same
+    // `_syncSubscriptionFromStripe` with no `req.user` to compare against, being
+    // authenticated by Stripe signature instead. A tenancy check pushed down
+    // into the service would either break that path or need a bypass flag
+    // threaded through it — so the request-scoped check belongs where the
+    // request is.
+    if (!(await resolveOwnedCheckoutSession(req, res, sessionId))) return;
+
     const result = await BillingService.verifyCheckoutSession(sessionId);
     return res.status(200).json(result);
   } catch (error) {
@@ -819,7 +899,11 @@ async function getCheckoutSession(req, res) {
       return res.status(400).json({ error: 'sessionId is required' });
     }
 
-    const session = await stripeService.retrieveCheckoutSession(sessionId);
+    // Issue #1290: this returned the session to any caller holding the id, with
+    // no company comparison — exposing another tenant's customer email,
+    // subscription id and payment amount.
+    const session = await resolveOwnedCheckoutSession(req, res, sessionId);
+    if (!session) return;
 
     return res.status(200).json({
       session: {
