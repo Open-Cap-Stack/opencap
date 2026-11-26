@@ -136,8 +136,26 @@ describe('ReportSchedulingController', () => {
       );
     });
 
-    it('should return 400 when companyId is missing', async () => {
+    it('resolves companyId from the JWT rather than requiring a query param', async () => {
+      // Issue #1183: companyId came from req.query with only a PRESENCE check,
+      // so naming another tenant listed their scheduled reports. It is now
+      // resolved server-side, which means an empty query is the NORMAL request
+      // rather than an error — the 400 survives only for a caller with no
+      // resolvable scope at all, asserted below.
       mockReq.query = {};
+
+      await reportSchedulingController.getSchedules(mockReq, mockRes);
+
+      expect(ReportSchedulingService.getSchedulesByCompany).toHaveBeenCalledWith(
+        'COMP-001',
+        expect.any(Object)
+      );
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+    });
+
+    it('still answers 400 for a caller with no company at all', async () => {
+      mockReq.query = {};
+      mockReq.user = { userId: 'u1', id: 'u1', role: 'founder' };
 
       await reportSchedulingController.getSchedules(mockReq, mockRes);
 
@@ -290,7 +308,11 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.pauseSchedule(mockReq, mockRes);
 
-      expect(ReportSchedulingService.pauseSchedule).toHaveBeenCalledWith('RS-001');
+            // Issue #1183: the controller now resolves the company server-side and
+      // passes it down, because the guard lives in the SERVICE — a
+      // controller-only check would leave every other caller (a cron job, a
+      // script) open (#973). The fixture user is a founder at COMP-001.
+      expect(ReportSchedulingService.pauseSchedule).toHaveBeenCalledWith('RS-001', 'COMP-001');
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -327,7 +349,11 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.resumeSchedule(mockReq, mockRes);
 
-      expect(ReportSchedulingService.resumeSchedule).toHaveBeenCalledWith('RS-001');
+            // Issue #1183: the controller now resolves the company server-side and
+      // passes it down, because the guard lives in the SERVICE — a
+      // controller-only check would leave every other caller (a cron job, a
+      // script) open (#973). The fixture user is a founder at COMP-001.
+      expect(ReportSchedulingService.resumeSchedule).toHaveBeenCalledWith('RS-001', 'COMP-001');
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -364,7 +390,11 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.runSchedule(mockReq, mockRes);
 
-      expect(ReportSchedulingService.runScheduledReport).toHaveBeenCalledWith('RS-001');
+            // Issue #1183: the controller now resolves the company server-side and
+      // passes it down, because the guard lives in the SERVICE — a
+      // controller-only check would leave every other caller (a cron job, a
+      // script) open (#973). The fixture user is a founder at COMP-001.
+      expect(ReportSchedulingService.runScheduledReport).toHaveBeenCalledWith('RS-001', 'COMP-001');
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -439,9 +469,14 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.getExecutionHistory(mockReq, mockRes);
 
+      // Issue #1183: third argument is the caller's resolved company scope.
+      // My bulk edit missed this one because it uses expect.objectContaining
+      // rather than a literal object — a regex over test source is as prone to
+      // shape assumptions as any other textual check.
       expect(ReportSchedulingService.getExecutionHistory).toHaveBeenCalledWith(
         'RS-001',
-        expect.objectContaining({ limit: 50 })
+        expect.objectContaining({ limit: 50 }),
+        'COMP-001'
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
@@ -459,9 +494,14 @@ describe('ReportSchedulingController', () => {
 
       await reportSchedulingController.getExecutionHistory(mockReq, mockRes);
 
+            // Issue #1183: the controller now resolves the company server-side and
+      // passes it down, because the guard lives in the SERVICE — a
+      // controller-only check would leave every other caller (a cron job, a
+      // script) open (#973). The fixture user is a founder at COMP-001.
       expect(ReportSchedulingService.getExecutionHistory).toHaveBeenCalledWith(
         'RS-001',
-        { limit: 10, status: 'completed' }
+        { limit: 10, status: 'completed' },
+        'COMP-001'
       );
     });
   });

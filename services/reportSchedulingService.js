@@ -294,9 +294,18 @@ class ReportSchedulingService {
    * @param {string} scheduleId - Schedule ID
    * @returns {Object} Paused schedule
    */
-  static async pauseSchedule(scheduleId) {
+  static async pauseSchedule(scheduleId, callerCompanyId = null) {
     const existing = await databaseAdapter.findOne('ScheduledReport', { scheduleId });
     if (!existing) {
+      throw new Error('Schedule not found');
+    }
+
+    // Issue #1183: same guard as #1137 added to getScheduleById/updateSchedule/
+    // deleteSchedule — these four were missed by that fix. Enforced in the
+    // SERVICE because any other caller (a cron job, a script, a future route)
+    // would walk past a controller-only check (#973), and reusing the one
+    // isVisibleTo comparison rather than copying it (#984).
+    if (!ReportSchedulingService.isVisibleTo(existing, callerCompanyId)) {
       throw new Error('Schedule not found');
     }
 
@@ -320,9 +329,18 @@ class ReportSchedulingService {
    * @param {string} scheduleId - Schedule ID
    * @returns {Object} Resumed schedule
    */
-  static async resumeSchedule(scheduleId) {
+  static async resumeSchedule(scheduleId, callerCompanyId = null) {
     const existing = await databaseAdapter.findOne('ScheduledReport', { scheduleId });
     if (!existing) {
+      throw new Error('Schedule not found');
+    }
+
+    // Issue #1183: same guard as #1137 added to getScheduleById/updateSchedule/
+    // deleteSchedule — these four were missed by that fix. Enforced in the
+    // SERVICE because any other caller (a cron job, a script, a future route)
+    // would walk past a controller-only check (#973), and reusing the one
+    // isVisibleTo comparison rather than copying it (#984).
+    if (!ReportSchedulingService.isVisibleTo(existing, callerCompanyId)) {
       throw new Error('Schedule not found');
     }
 
@@ -419,9 +437,18 @@ class ReportSchedulingService {
    * @param {string} scheduleId - Schedule ID
    * @returns {Object} Execution record
    */
-  static async runScheduledReport(scheduleId) {
+  static async runScheduledReport(scheduleId, callerCompanyId = null) {
     const schedule = await databaseAdapter.findOne('ScheduledReport', { scheduleId });
     if (!schedule) {
+      throw new Error('Schedule not found');
+    }
+
+    // Issue #1183: same guard as #1137 added to getScheduleById/updateSchedule/
+    // deleteSchedule — these four were missed by that fix. Enforced in the
+    // SERVICE because any other caller (a cron job, a script, a future route)
+    // would walk past a controller-only check (#973), and reusing the one
+    // isVisibleTo comparison rather than copying it (#984).
+    if (!ReportSchedulingService.isVisibleTo(schedule, callerCompanyId)) {
       throw new Error('Schedule not found');
     }
 
@@ -495,7 +522,23 @@ class ReportSchedulingService {
    * @param {Object} options - Query options (limit, status)
    * @returns {Array} Execution history
    */
-  static async getExecutionHistory(scheduleId, options = {}) {
+  static async getExecutionHistory(scheduleId, options = {}, callerCompanyId = null) {
+    // Issue #1183: execution history is PARENT-SCOPED — the rows carry a
+    // scheduleId, not a companyId, so tenancy has to come from the schedule
+    // they belong to. That is the #1188 "parent-scoped" category: adding a
+    // company column here would be the wrong fix, and filtering on a column
+    // that does not exist would be vacuous.
+    //
+    // Resolving the parent and checking IT is the only correct shape, and it
+    // reuses the same isVisibleTo comparison as every other by-ID function in
+    // this service.
+    if (callerCompanyId !== null && callerCompanyId !== undefined) {
+      const parent = await databaseAdapter.findOne('ScheduledReport', { scheduleId });
+      if (!ReportSchedulingService.isVisibleTo(parent, callerCompanyId)) {
+        throw new Error('Schedule not found');
+      }
+    }
+
     const query = { scheduleId };
     if (options.status) {
       query.status = options.status;

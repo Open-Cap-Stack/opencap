@@ -244,14 +244,39 @@ describe('assertUserOwnership', () => {
     expect(res.status).toHaveBeenCalledWith(403);
   });
 
-  it('returns true when resource has no userIdField set (field absent — no restriction)', () => {
+  it('DENIES when the resource has no userIdField set (#1178)', () => {
+    // This test previously asserted the vulnerability as intended behaviour —
+    // its own name said "no restriction". That is the exact "null matches
+    // everything" bug class #970 fixed for assertCompanyOwnership and
+    // isCompanyScopeSatisfied in the same file, with the reasoning written
+    // down fifteen lines above this sibling helper, which was not updated.
+    //
+    // A green test naming the vulnerability is stronger evidence than no test
+    // at all: it meant the behaviour was pinned as deliberate rather than
+    // merely unexamined.
+    //
+    // Ownership that cannot be established is denied. The only production
+    // caller (equityGrantController.getEquityGrantById) runs this branch ONLY
+    // for role 'employee', and an employee has no legitimate claim to a grant
+    // naming no owner — so denying removes no access any role legitimately
+    // had, which is the taxDocumentController/SPV.js trap this check avoids.
     const req = { user: { userId: 'u-1' } };
     const res = mockRes();
     const resource = { grantId: 'g-1' }; // no userId field
 
     const result = assertUserOwnership(req, res, resource);
 
-    expect(result).toBe(true);
-    expect(res.status).not.toHaveBeenCalled();
+    expect(result).toBe(false);
+    expect(res.status).toHaveBeenCalledWith(403);
+  });
+
+  it('DENIES an empty-string ownership field too (#1178)', () => {
+    // The falsy family, not just absence: '' passed the old `if (field && ...)`
+    // guard exactly the same way `undefined` did.
+    const req = { user: { userId: 'u-1' } };
+    const res = mockRes();
+
+    expect(assertUserOwnership(req, res, { userId: '' })).toBe(false);
+    expect(res.status).toHaveBeenCalledWith(403);
   });
 });

@@ -50,7 +50,25 @@ const isScopeAdmin = (req) =>
  */
 const createSchedule = async (req, res) => {
   try {
-    const schedule = await ReportSchedulingService.createSchedule(req.body);
+    // Issue #1183: req.body went straight through with NO companyId pinning —
+    // not even the broken `req.body.companyId || null` pattern that #988 swept,
+    // just nothing. So whatever company the client named became the schedule's
+    // own, and a scheduled report is a RECURRING deliverable: the cross-tenant
+    // target is written once and then mails that company's report on a cron
+    // thereafter. Same deferred-parameter shape as #1194's trigger recipients.
+    const resolvedCompanyId = resolveTargetCompanyId(req);
+    if (!resolvedCompanyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
+
+    // Applied AFTER the spread so it wins. Resolving and then spreading the
+    // request over it is how #1041 went wrong — worse than not resolving,
+    // because the handler then reads as fixed.
+    const payload = { ...req.body, companyId: resolvedCompanyId };
+    delete payload._id;
+    delete payload.row_id;
+
+    const schedule = await ReportSchedulingService.createSchedule(payload);
     res.status(201).json({
       success: true,
       data: schedule,
@@ -70,7 +88,11 @@ const createSchedule = async (req, res) => {
  */
 const getSchedules = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #1183: companyId came from req.query and was checked only for
+    // PRESENCE — a presence check reads like authorization and provides none
+    // (#1034/#989's shape). Naming another tenant listed their scheduled
+    // reports, including recipient lists.
+    const companyId = resolveTargetCompanyId(req);
     if (!companyId) {
       return res.status(400).json({
         success: false,
@@ -205,7 +227,12 @@ const deleteSchedule = async (req, res) => {
 const pauseSchedule = async (req, res) => {
   try {
     const { scheduleId } = req.params;
-    const schedule = await ReportSchedulingService.pauseSchedule(scheduleId);
+    const scope = resolveScheduleScope(req);
+    if (scope === DENY_SCOPE) {
+      return res.status(404).json({ success: false, error: 'Schedule not found' });
+    }
+
+    const schedule = await ReportSchedulingService.pauseSchedule(scheduleId, scope);
 
     res.status(200).json({
       success: true,
@@ -233,7 +260,12 @@ const pauseSchedule = async (req, res) => {
 const resumeSchedule = async (req, res) => {
   try {
     const { scheduleId } = req.params;
-    const schedule = await ReportSchedulingService.resumeSchedule(scheduleId);
+    const scope = resolveScheduleScope(req);
+    if (scope === DENY_SCOPE) {
+      return res.status(404).json({ success: false, error: 'Schedule not found' });
+    }
+
+    const schedule = await ReportSchedulingService.resumeSchedule(scheduleId, scope);
 
     res.status(200).json({
       success: true,
@@ -261,7 +293,12 @@ const resumeSchedule = async (req, res) => {
 const runSchedule = async (req, res) => {
   try {
     const { scheduleId } = req.params;
-    const execution = await ReportSchedulingService.runScheduledReport(scheduleId);
+    const scope = resolveScheduleScope(req);
+    if (scope === DENY_SCOPE) {
+      return res.status(404).json({ success: false, error: 'Schedule not found' });
+    }
+
+    const execution = await ReportSchedulingService.runScheduledReport(scheduleId, scope);
 
     res.status(200).json({
       success: true,
@@ -294,7 +331,12 @@ const getExecutionHistory = async (req, res) => {
       status: req.query.status
     };
 
-    const history = await ReportSchedulingService.getExecutionHistory(scheduleId, options);
+    const scope = resolveScheduleScope(req);
+    if (scope === DENY_SCOPE) {
+      return res.status(404).json({ success: false, error: 'Schedule not found' });
+    }
+
+    const history = await ReportSchedulingService.getExecutionHistory(scheduleId, options, scope);
 
     res.status(200).json({
       success: true,

@@ -253,14 +253,46 @@ const assertCompanyOwnership = (req, res, resource) => {
 };
 
 /**
- * Validates that a resource belongs to the requesting user (for employee self-service).
- * Returns false and sends 403 if mismatch.
- * Only enforces when resource[userIdField] is set and differs from req.user.userId.
+ * Issue #1178: DENY when the ownership field is unset, rather than allow.
+ *
+ * This is the exact "null matches everything" bug class that #970 already
+ * fixed for assertCompanyOwnership and isCompanyScopeSatisfied in this same
+ * file — and assertUserOwnership, their sibling fifteen lines away, was not
+ * updated with it. The extensive #970 comments sit directly above this
+ * function explaining why allow-on-null is wrong, which is its own small
+ * lesson: a fix applied to two of three helpers in one file, with the
+ * reasoning written down next to the third.
+ *
+ * Reproduced before changing it, against the one production call site
+ * (equityGrantController.getEquityGrantById), which selects the field as
+ * `grant.userId ? 'userId' : 'employeeId'`:
+ *
+ *   grant owned by employee-A                  -> ALLOWED   (correct)
+ *   grant owned by employee-B                  -> denied    (correct)
+ *   grant with NEITHER field (-> employeeId)   -> ALLOWED   (the bug)
+ *   grant with empty-string userId             -> ALLOWED   (the bug)
+ *
+ * So an `employee` could read any grant in their own company that happened to
+ * carry no assignee — and an unassigned-or-partially-migrated grant is exactly
+ * the row most likely to exist. The company check above it still applies, so
+ * this is an intra-company confidentiality failure rather than cross-tenant:
+ * one employee reading a colleague's equity terms, which is precisely what the
+ * employee self-service branch exists to prevent.
+ *
+ * Denying is safe for the only caller: the branch runs ONLY for role
+ * 'employee', and an employee has no legitimate claim to a grant that names no
+ * owner. Every other role skips this check entirely and is unaffected, so this
+ * cannot remove access any non-employee had — the taxDocumentController/SPV.js
+ * trap, where narrowing removed the path a role was relying on.
+ *
+ * 403 rather than 404 is kept from the original: the grant's existence is
+ * already established by the company check that ran before this, so there is
+ * nothing left to conceal by pretending it is missing.
  *
  * @param {Object} req - Express request
  * @param {Object} res - Express response
- * @param {Object|null} resource - The fetched resource to validate
- * @param {string} userIdField - The field name on the resource containing the owner's userId
+ * @param {Object|null} resource - The fetched resource
+ * @param {string} userIdField - Field naming the owning user
  * @returns {boolean} true if access is allowed, false if a 403/404 was sent
  */
 const assertUserOwnership = (req, res, resource, userIdField = 'userId') => {
@@ -268,10 +300,21 @@ const assertUserOwnership = (req, res, resource, userIdField = 'userId') => {
     res.status(404).json({ error: 'Resource not found' });
     return false;
   }
-  if (resource[userIdField] && resource[userIdField] !== req.user?.userId) {
+
+  const owner = resource[userIdField];
+
+  // Ownership that cannot be established is DENIED, not assumed — #970's rule,
+  // now applied consistently across all three helpers in this file.
+  if (!owner) {
+    res.status(403).json({ error: 'Access denied: resource has no owner to verify against' });
+    return false;
+  }
+
+  if (owner !== req.user?.userId) {
     res.status(403).json({ error: 'Access denied: resource belongs to another user' });
     return false;
   }
+
   return true;
 };
 
