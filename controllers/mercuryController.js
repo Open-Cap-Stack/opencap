@@ -15,6 +15,26 @@ const mercuryService = require('../services/mercuryService');
 const zerodbService = require('../services/zerodbService');
 const SAFE = require('../models/SAFE');
 const { errorResponse } = require('../middleware/errorResponse');
+const {
+  isCompanyScopeSatisfied,
+  resolveTargetCompanyId,
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #1066: scope note, because a file-level grep is misleading here.
+ *
+ * getAccounts, getBalance, getActivityFeed and getFinancialSummary pass
+ * req.user.userId to mercuryService, which resolves THAT USER's own stored
+ * banking credential. They are scoped by user identity, not company — the
+ * correct model for a personal banking integration. Adding a company check to
+ * them would break legitimate access rather than tighten anything.
+ *
+ * So "zero ownership primitives in this file" is true but does not mean five
+ * handlers are vulnerable; it means two are. Same shape as #1007's SPV.js
+ * lesson, where a grep said "no company check" about guards answering a
+ * different question. Recorded so nobody later "completes" this fix by scoping
+ * the Mercury reads.
+ */
 
 const MERCURY_SNAPSHOTS_TABLE = 'mercury_snapshots';
 
@@ -336,6 +356,23 @@ exports.verifyFunding = async (req, res) => {
     return res.status(404).json({ success: false, error: 'SAFE not found' });
   }
 
+  // Issue #1066: resolveSafe resolves by a client-supplied safeId with no
+  // company comparison, and this handler then writes Mercury transaction
+  // details onto the SAFE and transitions its status to 'funded'. So a caller
+  // who knew or guessed another company's safeId marked THAT company's SAFE as
+  // funded against their own Mercury transactions — a cross-tenant financial
+  // state write on the instrument governing when equity converts, which the
+  // affected company would not notice until a cap-table or 409A review
+  // disagreed with reality.
+  //
+  // 404 rather than 403 so safeIds cannot be enumerated. SAFEs declare
+  // companyId as required (models/SAFE.js:15); isCompanyScopeSatisfied is used
+  // so #970's alias handling and the platform-role exemption are inherited
+  // rather than reimplemented (#984).
+  if (!isCompanyScopeSatisfied(safe, req.user)) {
+    return res.status(404).json({ success: false, error: 'SAFE not found' });
+  }
+
   // Search Mercury for matching transactions
   let matchingTxns;
   try {
@@ -424,10 +461,21 @@ exports.verifyFunding = async (req, res) => {
  * Body: { companyId, accountId, accountName, balance, currency, burnRate30d, runwayMonths }
  */
 exports.createSnapshot = async (req, res) => {
-  const { companyId, accountId, accountName, balance, currency, burnRate30d, runwayMonths } = req.body;
+  const { accountId, accountName, balance, currency, burnRate30d, runwayMonths } = req.body;
 
+  // Issue #1066: companyId was destructured from the BODY and written verbatim,
+  // so a caller could file a financial snapshot — balance, burn rate, runway —
+  // against another company. Not in the original report; found by checking
+  // every export rather than only the named handler. Pin it server-side.
+  const companyId = resolveTargetCompanyId(req);
+
+  // 403, not the old 400 'companyId is required': the company is no longer
+  // client-supplied, so its absence means the CALLER has no company scope —
+  // an authorization failure, not a malformed request. Returning 400 here
+  // would tell a scopeless caller to supply a companyId, which is exactly the
+  // input this fix removes.
   if (!companyId) {
-    return res.status(400).json({ success: false, error: 'companyId is required' });
+    return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
   }
   if (!accountId) {
     return res.status(400).json({ success: false, error: 'accountId is required' });

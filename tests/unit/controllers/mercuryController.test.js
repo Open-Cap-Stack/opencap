@@ -224,10 +224,16 @@ describe('MercuryController', () => {
   // POST /verify-funding (#674)
   // -----------------------------------------------------------------------
   describe('verifyFunding', () => {
+    // Issue #1066: the fixture's companyId was 'comp-1' while the caller
+    // (beforeEach, :36) is at 'company_456'. verifyFunding now authorizes the
+    // SAFE against the caller's company, so a mismatched fixture is correctly
+    // refused — it described a cross-tenant request, which these cases are not
+    // about. Aligned with the caller; cross-company refusal is covered in
+    // tests/security/mercuryVerifyFundingOwnership.test.js.
     const baseSafe = {
       _id: 'row-1',
       safeId: 'safe_abc123',
-      companyId: 'comp-1',
+      companyId: 'company_456',
       investmentAmount: 250000,
       status: 'fully_signed',
       investorName: 'Alice',
@@ -389,7 +395,7 @@ describe('MercuryController', () => {
       zerodbService.insertRow.mockResolvedValueOnce({ row_id: 'snap-1' });
 
       req.body = {
-        companyId: 'comp-1',
+        companyId: 'company_456',
         accountId: 'acct-1',
         accountName: 'Operating',
         balance: 500000,
@@ -402,7 +408,7 @@ describe('MercuryController', () => {
       expect(zerodbService.insertRow).toHaveBeenCalledWith(
         'mercury_snapshots',
         expect.objectContaining({
-          companyId: 'comp-1',
+          companyId: 'company_456',
           accountId: 'acct-1',
           balance: 500000,
           snapshotAt: expect.any(String),
@@ -413,14 +419,23 @@ describe('MercuryController', () => {
       expect(data.success).toBe(true);
     });
 
-    it('should return 400 when companyId is missing', async () => {
+    // Issue #1066: companyId is no longer client-supplied — it is resolved from
+    // req.user — so "missing companyId in the body" is not a reachable client
+    // error any more. The caller in this suite HAS a company, so it resolves
+    // and the old 400 never fires.
+    //
+    // Replaced with the assertion that actually matters: a caller with no
+    // company scope is REFUSED (403), rather than being told to supply the very
+    // input this fix removed.
+    it('refuses a caller with no company scope', async () => {
+      req.user = { userId: 'user_123', companyId: null, role: 'founder' };
       req.body = { accountId: 'acct-1', balance: 500000 };
       await controller.createSnapshot(req, res);
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(403);
     });
 
     it('should return 400 when accountId is missing', async () => {
-      req.body = { companyId: 'comp-1', balance: 500000 };
+      req.body = { companyId: 'company_456', balance: 500000 };
       await controller.createSnapshot(req, res);
       expect(res.statusCode).toBe(400);
     });
@@ -429,7 +444,7 @@ describe('MercuryController', () => {
       zerodbService.insertRow.mockRejectedValueOnce(new Error('ZeroDB write failed'));
 
       req.body = {
-        companyId: 'comp-1',
+        companyId: 'company_456',
         accountId: 'acct-1',
         accountName: 'Operating',
         balance: 500000,
