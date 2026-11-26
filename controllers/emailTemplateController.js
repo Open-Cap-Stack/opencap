@@ -21,6 +21,53 @@ function flattenRow(row) {
 }
 
 /**
+ * Issue #1055: resolve a template by id, within the caller's own company only.
+ *
+ * `updateTemplate` and `deleteTemplate` both opened with
+ *
+ *     const companyId = req.user?.companyId;
+ *     if (!companyId) return res.status(400).json({ error: 'Company context required' });
+ *
+ * and then never referenced `companyId` again. The write was
+ * `updateRows(TABLE, { filter: { row_id: req.params.id } })` and the delete was
+ * `deleteRowById(TABLE, req.params.id)` — neither carrying any company term. So
+ * the handler checked that the caller HAD a company and never checked that the
+ * template was theirs: the "presence checked, never compared" shape of
+ * #961/#963/#1030.
+ *
+ * It reads as scoped, which is the whole problem. A reviewer sees a companyId
+ * guard at the top of the function and a 400 beneath it and moves on.
+ *
+ * `getTemplate` already did this correctly — query the caller's company, then
+ * match the id within that result set — so the rule existed in this file and
+ * the two mutating handlers simply did not use it. Extracted here so there is
+ * one definition rather than a correct copy and two absent ones (#984).
+ *
+ * Returns the template when it exists and belongs to the caller; otherwise
+ * null, and the caller should 404. 404 rather than 403 is deliberate: a
+ * template id belonging to another company is indistinguishable from one that
+ * does not exist, which is the anti-enumeration behaviour the rest of this
+ * codebase uses for by-id lookups.
+ */
+async function findOwnTemplate(companyId, id) {
+  if (!companyId || !id) return null;
+
+  const result = await zerodbService.queryRows(TABLE, {
+    filters: { companyId, type: TYPE_FILTER }
+  });
+  const rows = (result?.data || []).map(flattenRow).filter(Boolean);
+  const template = rows.find(r => r.id === id || r.row_id === id);
+  if (!template) return null;
+
+  // The filter above is asserted rather than trusted: ZeroDB substring-matches
+  // string fields (#979), so a companyId that is a prefix of another company's
+  // would otherwise pull that company's rows into this result set.
+  if (String(template.companyId || '') !== String(companyId)) return null;
+
+  return template;
+}
+
+/**
  * List all email templates for the authenticated user's company.
  */
 exports.listTemplates = async (req, res) => {
@@ -82,11 +129,9 @@ exports.getTemplate = async (req, res) => {
     const companyId = req.user?.companyId;
     if (!companyId) return res.status(400).json({ error: 'Company context required' });
 
-    const result = await zerodbService.queryRows(TABLE, {
-      filters: { companyId, type: TYPE_FILTER }
-    });
-    const rows = (result?.data || []).map(flattenRow).filter(Boolean);
-    const template = rows.find(r => r.id === req.params.id || r.row_id === req.params.id);
+    // Issue #1055: this handler was already correct; it now shares the one
+    // definition rather than being the correct copy of three.
+    const template = await findOwnTemplate(companyId, req.params.id);
     if (!template) return res.status(404).json({ error: 'Email template not found' });
 
     res.status(200).json({ template });
@@ -104,14 +149,21 @@ exports.updateTemplate = async (req, res) => {
     const companyId = req.user?.companyId;
     if (!companyId) return res.status(400).json({ error: 'Company context required' });
 
+    // Issue #1055: confirm the template is this company's BEFORE writing.
+    const existing = await findOwnTemplate(companyId, req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Email template not found' });
+
     const { name, subject, body } = req.body;
     const updates = { updatedAt: new Date().toISOString() };
     if (name !== undefined) updates.name = name.trim();
     if (subject !== undefined) updates.subject = subject.trim();
     if (body !== undefined) updates.body = body.trim();
 
+    // Write by the resolved row's own key, and keep the company in the filter
+    // as a second constraint — belt and braces, since this is the line that
+    // had no company term at all.
     await zerodbService.updateRows(TABLE, {
-      filter: { row_id: req.params.id },
+      filter: { row_id: existing.row_id || req.params.id, companyId },
       update: updates
     });
     res.status(200).json({ template: { id: req.params.id, ...updates } });
@@ -129,7 +181,12 @@ exports.deleteTemplate = async (req, res) => {
     const companyId = req.user?.companyId;
     if (!companyId) return res.status(400).json({ error: 'Company context required' });
 
-    await zerodbService.deleteRowById(TABLE, req.params.id);
+    // Issue #1055: confirm ownership BEFORE an irreversible delete. This
+    // previously deleted by raw id with no company term anywhere.
+    const existing = await findOwnTemplate(companyId, req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Email template not found' });
+
+    await zerodbService.deleteRowById(TABLE, existing.row_id || req.params.id);
     res.status(200).json({ message: 'Email template deleted' });
   } catch (error) {
     console.error('Error deleting email template:', error);

@@ -766,13 +766,29 @@ exports.getDocumentAnalytics = async (req, res) => {
  */
 exports.getGeneralAnalytics = async (req, res) => {
     try {
-        const { companyId } = req.query;
-
-        // Build simple filter (ZeroDB only supports basic equality)
-        const filter = {};
-        if (companyId) {
-            filter.ownerCompany = companyId;
+        // Issue #1152: this trusted `req.query.companyId` outright, and when
+        // the param was OMITTED the filter stayed empty — so the handler
+        // returned analytics over every company's documents on the platform.
+        // The omission case was the more serious one and needed no guessing of
+        // another company's id at all.
+        //
+        // resolveTargetCompanyId honours a named company for platform roles
+        // only and pins everyone else to their JWT company; a caller with no
+        // company scope is refused rather than treated as a wildcard
+        // (#970/#1033).
+        const companyId = resolveTargetCompanyId(req);
+        if (!companyId) {
+            return errorResponse(res, 403, 'Access denied: no company scope');
         }
+
+        // Tenancy CANNOT go in the ZeroDB filter here. This controller writes
+        // document tenancy to `companyId` on some paths (createDocument,
+        // generateDocument) and to `ownerCompany` on others (the upload path
+        // around line 1463), and ZeroDB only supports basic equality — no OR.
+        // So a filter on either single field undercounts the caller's own
+        // documents and reports analytics that are quietly wrong. Scope is
+        // applied below instead, via the alias-aware shared gate.
+        const filter = {};
 
         // Get all documents
         const result = await zerodbService.queryTable(TABLE_NAME, { filter, limit: 1000 });
@@ -781,16 +797,23 @@ exports.getGeneralAnalytics = async (req, res) => {
         // Filter out deleted documents in JavaScript
         docs = docs.filter(d => d.status !== 'deleted');
 
-        // Apply user-level access control filtering for non-admin users
-        if (req.user?.role !== 'admin') {
-            docs = docs.filter(doc => {
-                if (doc.accessLevel === 'public') return true;
-                if (doc.uploadedBy === req.user?.userId) return true;
-                if (doc.sharedWith && doc.sharedWith.includes(req.user?.userId)) return true;
-                if (doc.accessLevel === 'company' && doc.companyId === req.user?.companyId) return true;
-                return false;
-            });
-        }
+        // Issue #1152 + #1167: a FOURTH hand-rolled copy of the document access
+        // rule lived here, with the same `role === 'admin'` bypass #1087 fixed
+        // in checkDocumentAccess and #1167 fixed in searchDocuments,
+        // findSimilarDocuments and getDocumentAnalytics. It was missed by both
+        // because this handler was filed as a separate issue about the query
+        // param, so nobody reading either issue had reason to look at its
+        // filter. `admin` is company-scoped (#1007/#1008), so any company's own
+        // admin got analytics over every other company's documents.
+        //
+        // Note this copy also accepted `accessLevel === 'public'` with no
+        // company term — "public" means open WITHIN the company here (#1087) —
+        // so even a non-admin saw other tenants' public documents in the totals.
+        //
+        // Now the shared gate, which applies tenancy as a precondition, reads
+        // every #970 alias (so it catches both spellings this controller
+        // writes), and lets only platform roles cross companies.
+        docs = docs.filter(doc => checkDocumentAccess(doc, req.user));
 
         // Calculate analytics
         const totalDocuments = docs.length;

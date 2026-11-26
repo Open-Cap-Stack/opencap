@@ -288,7 +288,22 @@ exports.getEngagementReport = async (req, res) => {
  */
 exports.getBouncedEmails = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #1150: this read `req.query.companyId` with no comparison to the
+    // caller's own company and no fallback. Two failures in one line:
+    //
+    //   1. a named companyId was honoured outright, so any of the five roles
+    //      the route admits could read another company's bounces;
+    //   2. OMITTING it was worse — the service builds
+    //      `{ companyId, status: 'bounced' }`, and an undefined value
+    //      serialises away (#1033), leaving an unconstrained query across
+    //      every tenant.
+    //
+    // Bounced and suppressed lists are recipient email addresses, so this
+    // leaked who each company has been contacting.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
     const bounced = await emailTrackingService.getBouncedEmails(companyId);
     res.status(200).json(bounced);
   } catch (error) {
@@ -303,7 +318,11 @@ exports.getBouncedEmails = async (req, res) => {
  */
 exports.getSuppressedEmails = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #1150: same pair of failures as getBouncedEmails above.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
     const suppressed = await emailTrackingService.getSuppressedEmails(companyId);
     res.status(200).json(suppressed);
   } catch (error) {

@@ -181,6 +181,11 @@ describe('EmailTemplateController', () => {
     it('should update a template successfully', async () => {
       req.params = { id: 't1' };
       req.body = { name: 'Updated', subject: 'New subject' };
+      // Issue #1055: update/delete now resolve the template within the
+      // caller's own company first, so the resolution read has to be stubbed.
+      zerodbService.queryRows.mockResolvedValue({
+        data: [{ row_id: 't1', row_data: { id: 't1', companyId: 'company-001', type: 'email_template', name: 'T1' } }]
+      });
       zerodbService.updateRows.mockResolvedValue({});
 
       await emailTemplateController.updateTemplate(req, res);
@@ -189,25 +194,55 @@ describe('EmailTemplateController', () => {
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'notifications',
         expect.objectContaining({
-          filter: { row_id: 't1' },
+          // Issue #1055: the company is now part of the write filter. It used
+          // to be read into a local and never referenced again.
+          filter: { row_id: 't1', companyId: 'company-001' },
           update: expect.objectContaining({ name: 'Updated', subject: 'New subject' })
         })
       );
     });
 
-    it('should return 200 even when template does not exist (no pre-check)', async () => {
+    it('should return 404 when the template does not exist', async () => {
+      // Issue #1055: this case used to be named "should return 200 even when
+      // template does not exist (no pre-check)" and asserted exactly that —
+      // the ABSENCE of the ownership check, written down as intended
+      // behaviour. There was no pre-check, so the handler could not tell a
+      // nonexistent template from another company's, and wrote blind either
+      // way. The sibling getTemplate cases in this same file already asserted
+      // 404 for both, so the correct rule was understood for reads and simply
+      // missing on the write path.
       req.params = { id: 'nonexistent' };
       req.body = { name: 'Updated' };
-      zerodbService.updateRows.mockResolvedValue({});
+      zerodbService.queryRows.mockResolvedValue({ data: [] });
 
       await emailTemplateController.updateTemplate(req, res);
 
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(404);
+      expect(zerodbService.updateRows).not.toHaveBeenCalled();
+    });
+
+    it('should return 404 when the template belongs to another company', async () => {
+      // The case that actually mattered and had no test at all.
+      req.params = { id: 't1' };
+      req.body = { name: 'hijacked' };
+      zerodbService.queryRows.mockResolvedValue({
+        data: [{ row_id: 't1', row_data: { id: 't1', companyId: 'other-company', type: 'email_template' } }]
+      });
+
+      await emailTemplateController.updateTemplate(req, res);
+
+      expect(res.statusCode).toBe(404);
+      expect(zerodbService.updateRows).not.toHaveBeenCalled();
     });
 
     it('should return 500 on database error', async () => {
       req.params = { id: 't1' };
       req.body = { name: 'Updated' };
+      // Issue #1055: update/delete now resolve the template within the
+      // caller's own company first, so the resolution read has to be stubbed.
+      zerodbService.queryRows.mockResolvedValue({
+        data: [{ row_id: 't1', row_data: { id: 't1', companyId: 'company-001', type: 'email_template', name: 'T1' } }]
+      });
       zerodbService.updateRows.mockRejectedValue(new Error('DB error'));
 
       await emailTemplateController.updateTemplate(req, res);
@@ -221,6 +256,14 @@ describe('EmailTemplateController', () => {
   describe('deleteTemplate', () => {
     it('should delete a template successfully', async () => {
       req.params = { id: 't1' };
+      // Stubbed explicitly rather than inherited: this file's beforeEach uses
+      // clearAllMocks, which KEEPS implementations, so without this the test
+      // passed only because an earlier test's queryRows stub was still live —
+      // order-dependent, and it would have silently started failing the moment
+      // the suite was reordered or run with -t.
+      zerodbService.queryRows.mockResolvedValue({
+        data: [{ row_id: 't1', row_data: { id: 't1', companyId: 'company-001', type: 'email_template' } }]
+      });
       zerodbService.deleteRowById.mockResolvedValue({});
 
       await emailTemplateController.deleteTemplate(req, res);
@@ -229,17 +272,37 @@ describe('EmailTemplateController', () => {
       expect(zerodbService.deleteRowById).toHaveBeenCalledWith('notifications', 't1');
     });
 
-    it('should return 200 even when template does not exist (no pre-check)', async () => {
+    it('should return 404 when the template does not exist', async () => {
+      // Issue #1055: same correction as updateTemplate above — this asserted a
+      // 200 for a delete that never checked what it was deleting.
       req.params = { id: 'nonexistent' };
-      zerodbService.deleteRowById.mockResolvedValue({});
+      zerodbService.queryRows.mockResolvedValue({ data: [] });
 
       await emailTemplateController.deleteTemplate(req, res);
 
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(404);
+      expect(zerodbService.deleteRowById).not.toHaveBeenCalled();
+    });
+
+    it('should return 404 when the template belongs to another company', async () => {
+      req.params = { id: 't1' };
+      zerodbService.queryRows.mockResolvedValue({
+        data: [{ row_id: 't1', row_data: { id: 't1', companyId: 'other-company', type: 'email_template' } }]
+      });
+
+      await emailTemplateController.deleteTemplate(req, res);
+
+      expect(res.statusCode).toBe(404);
+      expect(zerodbService.deleteRowById).not.toHaveBeenCalled();
     });
 
     it('should return 500 on database error', async () => {
       req.params = { id: 't1' };
+      // Issue #1055: update/delete now resolve the template within the
+      // caller's own company first, so the resolution read has to be stubbed.
+      zerodbService.queryRows.mockResolvedValue({
+        data: [{ row_id: 't1', row_data: { id: 't1', companyId: 'company-001', type: 'email_template', name: 'T1' } }]
+      });
       zerodbService.deleteRowById.mockRejectedValue(new Error('DB error'));
 
       await emailTemplateController.deleteTemplate(req, res);
