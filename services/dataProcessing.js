@@ -170,6 +170,8 @@ const path = require('path');
 const csv = require('csv-parser');
 const { createReadStream, createWriteStream } = require('fs');
 const streamingService = require('./streamingService');
+// #1444: SSRF guard for loadFromAPI — the same validator #345 added for webhooks.
+const { validateWebhookUrl } = require('../utils/urlValidator');
 const memoryService = require('./memoryService');
 const vectorService = require('./vectorService');
 const databaseAdapter = require('./databaseAdapter');
@@ -846,7 +848,32 @@ class DataProcessingService {
    */
   async loadFromAPI(endpoint, params = {}) {
     const axios = require('axios');
-    const response = await axios.get(endpoint, { params });
+
+    /**
+     * Issue #1444: `endpoint` arrives from `source.endpoint` in
+     * loadDataFromSource's dispatch with no scheme, host or allowlist check —
+     * a classic SSRF shape if a job configuration is ever caller-supplied.
+     *
+     * Reuses the EXISTING validator rather than writing a second one. A repo
+     * with two URL validators is the #984 drift waiting to happen, and this one
+     * (from #345) already blocks what matters here: loopback and all three
+     * private ranges, link-local — which is the AWS/GCP metadata endpoint
+     * `169.254.169.254` — the named cloud metadata hostnames, non-HTTP schemes
+     * such as `file:` and `gopher:`, embedded credentials, and the port range
+     * usually probed for internal services.
+     *
+     * Validated rather than allowlisted by host: there is no legitimate host
+     * list to draw from, since this loader exists to fetch arbitrary
+     * caller-named APIs. Blocking the internal surface is the available
+     * control; an allowlist would have to be invented and would be empty.
+     *
+     * Throws rather than returning empty, so a blocked endpoint is a loud
+     * failure. Returning an empty DataFrame would let a pipeline silently
+     * compute on no data, which is worse than a failed job.
+     */
+    const safeEndpoint = validateWebhookUrl(endpoint);
+
+    const response = await axios.get(safeEndpoint, { params });
     return DataFrame.fromArray(response.data);
   }
 
