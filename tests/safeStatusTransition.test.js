@@ -35,7 +35,10 @@ function mockReqRes(overrides = {}) {
     params: {},
     body: {},
     query: {},
-    user: { _id: 'user_1', userId: 'user_1' },
+    // Issue #970: assertCompanyOwnership now requires determinable tenancy on
+    // both sides, and these routes are company-scoped in production, so the
+    // caller needs the companyId its SAFE fixtures carry.
+    user: { _id: 'user_1', userId: 'user_1', role: 'founder', companyId: 'c1' },
     ...overrides
   };
   const res = {
@@ -73,7 +76,7 @@ describe('PATCH /safes/:id/status — updateStatus', () => {
   });
 
   test('returns 400 for invalid transition (draft -> funded)', async () => {
-    SAFE.findOne.mockResolvedValue({ safeId: 'safe_1', status: 'draft' });
+    SAFE.findOne.mockResolvedValue({ safeId: 'safe_1', status: 'draft', companyId: 'c1' });
     const { req, res } = mockReqRes({
       params: { safeId: 'safe_1' },
       body: { status: 'funded' }
@@ -88,7 +91,7 @@ describe('PATCH /safes/:id/status — updateStatus', () => {
   });
 
   test('returns 400 for terminal state (converted -> anything)', async () => {
-    SAFE.findOne.mockResolvedValue({ safeId: 'safe_1', status: 'converted' });
+    SAFE.findOne.mockResolvedValue({ safeId: 'safe_1', status: 'converted', companyId: 'c1' });
     const { req, res } = mockReqRes({
       params: { safeId: 'safe_1' },
       body: { status: 'funded' }
@@ -101,7 +104,7 @@ describe('PATCH /safes/:id/status — updateStatus', () => {
 
   test('persists valid transition (draft -> sent) and returns updated SAFE', async () => {
     const updatedSafe = { safeId: 'safe_1', status: 'sent', safeType: 'post-money' };
-    SAFE.findOne.mockResolvedValue({ safeId: 'safe_1', status: 'draft' });
+    SAFE.findOne.mockResolvedValue({ safeId: 'safe_1', status: 'draft', companyId: 'c1' });
     SAFE.transitionTo.mockResolvedValue(updatedSafe);
 
     const { req, res } = mockReqRes({
@@ -122,8 +125,8 @@ describe('PATCH /safes/:id/status — updateStatus', () => {
 
   test('falls back to findById when findOne returns null', async () => {
     SAFE.findOne.mockResolvedValue(null);
-    SAFE.findById.mockResolvedValue({ safeId: 'safe_1', status: 'draft' });
-    SAFE.transitionTo.mockResolvedValue({ safeId: 'safe_1', status: 'sent' });
+    SAFE.findById.mockResolvedValue({ safeId: 'safe_1', status: 'draft', companyId: 'c1' });
+    SAFE.transitionTo.mockResolvedValue({ safeId: 'safe_1', status: 'sent', companyId: 'c1' });
 
     const { req, res } = mockReqRes({
       params: { safeId: 'safe_1' },
@@ -139,7 +142,7 @@ describe('PATCH /safes/:id/status — updateStatus', () => {
 
 describe('PUT /safes/:id — silent-drop guard for status', () => {
   test('returns 400 with clear message when status is in the update body', async () => {
-    SAFE.findOne.mockResolvedValue({ safeId: 'safe_1', status: 'draft' });
+    SAFE.findOne.mockResolvedValue({ safeId: 'safe_1', status: 'draft', companyId: 'c1' });
 
     const { req, res } = mockReqRes({
       params: { safeId: 'safe_1' },
@@ -157,7 +160,7 @@ describe('PUT /safes/:id — silent-drop guard for status', () => {
   test('allows update when status is NOT in the body', async () => {
     const updatedSafe = { safeId: 'safe_1', status: 'draft', investmentAmount: 200000 };
     SAFE.findOne
-      .mockResolvedValueOnce({ safeId: 'safe_1', status: 'draft' }) // initial lookup
+      .mockResolvedValueOnce({ safeId: 'safe_1', status: 'draft', companyId: 'c1' }) // initial lookup
       .mockResolvedValueOnce(updatedSafe); // re-fetch after update
     SAFE.updateOne.mockResolvedValue({});
 

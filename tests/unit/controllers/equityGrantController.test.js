@@ -187,8 +187,8 @@ describe('EquityGrant Controller', () => {
   describe('getEquityGrants', () => {
     it('should return all equity grants', async () => {
       const mockGrants = [
-        { _id: 'grant1', grantId: 'GRANT-001', employeeId: 'EMP-001', numberOfShares: 10000 },
-        { _id: 'grant2', grantId: 'GRANT-002', employeeId: 'EMP-002', numberOfShares: 5000 }
+        { _id: 'grant1', grantId: 'GRANT-001', employeeId: 'EMP-001', numberOfShares: 10000, companyId: 'COMP-001' },
+        { _id: 'grant2', grantId: 'GRANT-002', employeeId: 'EMP-002', numberOfShares: 5000, companyId: 'COMP-001' }
       ];
       databaseAdapter.find.mockResolvedValue(mockGrants);
 
@@ -202,7 +202,7 @@ describe('EquityGrant Controller', () => {
     it('should filter grants by employeeId', async () => {
       req.query = { employeeId: 'EMP-001' };
       const mockGrants = [
-        { _id: 'grant1', grantId: 'GRANT-001', employeeId: 'EMP-001', numberOfShares: 10000 }
+        { _id: 'grant1', grantId: 'GRANT-001', employeeId: 'EMP-001', numberOfShares: 10000, companyId: 'COMP-001' }
       ];
       databaseAdapter.find.mockResolvedValue(mockGrants);
 
@@ -215,7 +215,7 @@ describe('EquityGrant Controller', () => {
     it('should filter grants by status', async () => {
       req.query = { status: 'active' };
       const mockGrants = [
-        { _id: 'grant1', grantId: 'GRANT-001', status: 'active' }
+        { _id: 'grant1', grantId: 'GRANT-001', status: 'active', companyId: 'COMP-001' }
       ];
       databaseAdapter.find.mockResolvedValue(mockGrants);
 
@@ -264,6 +264,9 @@ describe('EquityGrant Controller', () => {
         grantId: 'GRANT-001',
         // userId matches req.user.userId so employee self-service check passes
         userId: 'user_123',
+        // Issue #970: assertCompanyOwnership now denies a resource whose tenancy
+        // cannot be determined, so the fixture needs the caller's companyId.
+        companyId: 'COMP-001',
         numberOfShares: 10000
       };
       req.params = { id: 'grant123' };
@@ -349,7 +352,7 @@ describe('EquityGrant Controller', () => {
   describe('deleteEquityGrant', () => {
     it('should delete equity grant successfully', async () => {
       req.params = { id: 'grant123' };
-      const mockDeletedGrant = { _id: 'grant123', grantId: 'GRANT-001' };
+      const mockDeletedGrant = { _id: 'grant123', grantId: 'GRANT-001', companyId: 'COMP-001' };
       // Pre-fetch returns null → ownership guard skips (no existing record to check)
       databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockDeletedGrant);
@@ -536,8 +539,8 @@ describe('EquityGrant Controller', () => {
     it('should return all grants for an employee', async () => {
       req.params = { employeeId: 'EMP-001' };
       const mockGrants = [
-        { _id: 'grant1', grantId: 'GRANT-001', employeeId: 'EMP-001', numberOfShares: 10000 },
-        { _id: 'grant2', grantId: 'GRANT-002', employeeId: 'EMP-001', numberOfShares: 5000 }
+        { _id: 'grant1', grantId: 'GRANT-001', employeeId: 'EMP-001', numberOfShares: 10000, companyId: 'COMP-001' },
+        { _id: 'grant2', grantId: 'GRANT-002', employeeId: 'EMP-001', numberOfShares: 5000, companyId: 'COMP-001' }
       ];
       databaseAdapter.find.mockResolvedValue(mockGrants);
 

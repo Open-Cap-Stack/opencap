@@ -90,7 +90,8 @@ describe('SAFE Controller', () => {
   describe('getSAFE', () => {
     it('should return a SAFE', async () => {
       req.params.safeId = 'safe_123';
-      const safe = { safeId: 'safe_123' };
+      // Issue #970: tenancy must be determinable; the caller's company is 'c1'.
+      const safe = { safeId: 'safe_123', companyId: 'c1' };
       SAFE.findOne.mockResolvedValue(safe);
       await ctrl.getSAFE(req, res);
       expect(res.json).toHaveBeenCalledWith({ success: true, data: safe });
@@ -106,8 +107,8 @@ describe('SAFE Controller', () => {
   describe('updateSAFE', () => {
     it('should update draft SAFE', async () => {
       req.params.safeId = 's1'; req.body = { investmentAmount: 75000, notes: 'Updated' };
-      const safe = { safeId: 's1', status: 'draft', investmentAmount: 50000 };
-      const updatedSafe = { safeId: 's1', status: 'draft', investmentAmount: 75000, notes: 'Updated', updatedBy: 'uid' };
+      const safe = { safeId: 's1', status: 'draft', investmentAmount: 50000, companyId: 'c1' };
+      const updatedSafe = { safeId: 's1', status: 'draft', investmentAmount: 75000, notes: 'Updated', updatedBy: 'uid', companyId: 'c1' };
       SAFE.findOne.mockResolvedValueOnce(safe).mockResolvedValueOnce(updatedSafe);
       SAFE.updateOne.mockResolvedValue({ modifiedCount: 1 });
       await ctrl.updateSAFE(req, res);
@@ -116,7 +117,7 @@ describe('SAFE Controller', () => {
     });
     it('should prevent updates to non-draft', async () => {
       req.params.safeId = 's1'; req.body = { investmentAmount: 75000 };
-      SAFE.findOne.mockResolvedValue({ safeId: 's1', status: 'sent' });
+      SAFE.findOne.mockResolvedValue({ safeId: 's1', status: 'sent', companyId: 'c1' });
       await ctrl.updateSAFE(req, res);
       expect(res.status).toHaveBeenCalledWith(400);
     });
@@ -144,7 +145,7 @@ describe('SAFE Controller', () => {
     it('should record investor signature', async () => {
       req.params.safeId = 's1';
       req.body = { signatureData: 'sig', signerName: 'Inv', signerEmail: 'i@t.com', signerTitle: 'CEO' };
-      const safe = { safeId: 's1', status: 'sent' };
+      const safe = { safeId: 's1', status: 'sent', companyId: 'c1' };
       const updatedSafe = { ...safe, investorSignature: { signerName: 'Inv' } };
       SAFE.findOne.mockResolvedValue(safe);
       SAFE.addInvestorSignature.mockResolvedValue(updatedSafe);
@@ -158,7 +159,7 @@ describe('SAFE Controller', () => {
     it('should record company signature', async () => {
       req.params.safeId = 's1';
       req.body = { signatureData: 'sig', signerName: 'Rep', signerEmail: 'r@t.com', signerTitle: 'CFO' };
-      const safe = { safeId: 's1', status: 'sent' };
+      const safe = { safeId: 's1', status: 'sent', companyId: 'c1' };
       const updatedSafe = { ...safe, companySignature: { signerName: 'Rep' } };
       SAFE.findOne.mockResolvedValue(safe);
       SAFE.addCompanySignature.mockResolvedValue(updatedSafe);
@@ -171,7 +172,7 @@ describe('SAFE Controller', () => {
   describe('markFunded', () => {
     it('should mark as funded', async () => {
       req.params.safeId = 's1'; req.body = { notes: 'Wire received' };
-      const safe = { safeId: 's1', status: 'fully_signed', investmentAmount: 100000 };
+      const safe = { safeId: 's1', status: 'fully_signed', investmentAmount: 100000, companyId: 'c1' };
       SAFE.findOne.mockResolvedValue(safe);
       SAFE.canTransitionTo.mockReturnValue(true);
       const updatedSafe = { ...safe, status: 'funded' };
@@ -181,7 +182,7 @@ describe('SAFE Controller', () => {
     });
     it('should reject wrong status', async () => {
       req.params.safeId = 's1';
-      SAFE.findOne.mockResolvedValue({ status: 'draft' });
+      SAFE.findOne.mockResolvedValue({ status: 'draft', companyId: 'c1' });
       SAFE.canTransitionTo.mockReturnValue(false);
       await ctrl.markFunded(req, res);
       expect(res.status).toHaveBeenCalledWith(400);
@@ -191,7 +192,7 @@ describe('SAFE Controller', () => {
   describe('cancelSAFE', () => {
     it('should cancel', async () => {
       req.params.safeId = 's1'; req.body = { reason: 'Deal fell through' };
-      const safe = { safeId: 's1', status: 'draft' };
+      const safe = { safeId: 's1', status: 'draft', companyId: 'c1' };
       SAFE.findOne.mockResolvedValue(safe);
       SAFE.canTransitionTo.mockReturnValue(true);
       const updatedSafe = { ...safe, status: 'cancelled' };

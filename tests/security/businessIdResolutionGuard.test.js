@@ -42,6 +42,13 @@
 
 process.env.NODE_ENV = 'test';
 process.env.SKIP_DB_SETUP = 'true';
+// The adapter's _ensureInitialized needs a token even though zerodbService is
+// mocked below. Without one, all 18 cases throw inside initialization BEFORE
+// reaching an assertion — which is indistinguishable from a real break, and is
+// exactly the vacuous-outcome failure mode this guard exists to avoid. A dummy
+// value is safe: every call that would use it is stubbed.
+process.env.AINATIVE_API_TOKEN = process.env.AINATIVE_API_TOKEN || 'guard-test-token';
+process.env.ZERODB_API_KEY = process.env.ZERODB_API_KEY || 'guard-test-token';
 
 jest.mock('../../services/zerodbService', () => ({
   initialize: jest.fn(async () => true),

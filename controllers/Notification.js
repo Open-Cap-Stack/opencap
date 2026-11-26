@@ -139,10 +139,14 @@ exports.getNotifications = async (req, res) => {
     // prefix of another tenant's id ("ainative-studio" vs
     // "ainative-studio-team") matched that tenant's rows too. Enforce equality.
     //
-    // A row carrying NO companyId is kept: it belongs to no tenant, so it is
-    // not a cross-tenant leak, and dropping it would silently hide legacy and
-    // global notifications. This mirrors assertCompanyOwnership in
-    // middleware/companyScope.js, which likewise only rejects on a positive
+    // Issue #970 correction: an earlier version of this comment claimed such a
+    // row "belongs to no tenant" and was therefore safe to keep. Production
+    // disproved it — rows without a companyId carry tenancy under a DIFFERENT
+    // field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
+    // left 19 real spacetime-industries data rooms universally readable.
+    // assertCompanyOwnership now reads those aliases and denies when tenancy is
+    // indeterminable. The keep-on-absent behaviour here applies only to rows with
+    // no tenancy field at all, which in production are test artifacts.
     // mismatch.
     const allNotifications = Array.isArray(rawNotifications)
       ? rawNotifications.filter(

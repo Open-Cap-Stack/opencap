@@ -37,6 +37,10 @@ describe('SPVAsset Controller', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+    // Issue #970: assertCompanyOwnership now requires determinable tenancy, and
+    // these routes are authenticated and company-scoped in production — the
+    // fixture had no req.user at all.
+    req.user = { userId: 'u1', _id: 'u1', role: 'founder', companyId: 'COMP-SPV' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
   });
@@ -86,7 +90,7 @@ describe('SPVAsset Controller', () => {
 
   describe('getSPVAssetById', () => {
     it('should return SPV asset by ID', async () => {
-      const mockAsset = { _id: 'a123', AssetID: 'ASSET001', Value: 100000 };
+      const mockAsset = { _id: 'a123', AssetID: 'ASSET001', Value: 100000, companyId: 'COMP-SPV' };
       req.params = { id: 'ASSET001' };
       SPVAsset.findByAssetID.mockResolvedValue(mockAsset);
       await spvAssetController.getSPVAssetById(req, res);
@@ -140,7 +144,7 @@ describe('SPVAsset Controller', () => {
   describe('deleteSPVAsset', () => {
     it('should delete SPV asset successfully', async () => {
       req.params = { id: 'ASSET001' };
-      SPVAsset.findOneAndDelete.mockResolvedValue({ _id: 'a123', AssetID: 'ASSET001' });
+      SPVAsset.findOneAndDelete.mockResolvedValue({ _id: 'a123', AssetID: 'ASSET001', companyId: 'COMP-SPV' });
       await spvAssetController.deleteSPVAsset(req, res);
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData())).toHaveProperty('message', 'SPVAsset deleted successfully');
@@ -164,7 +168,7 @@ describe('SPVAsset Controller', () => {
   describe('getAssetsBySPVId', () => {
     it('should return assets by SPV ID', async () => {
       req.params = { spvId: 'SPV001' };
-      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001' });
+      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001', companyId: 'COMP-SPV' });
       SPVAsset.findBySPVID.mockResolvedValue([{ _id: 'a1', SPVID: 'SPV001', Value: 100000 }, { _id: 'a2', SPVID: 'SPV001', Value: 200000 }]);
       await spvAssetController.getAssetsBySPVId(req, res);
       expect(res.statusCode).toBe(200);
@@ -186,7 +190,7 @@ describe('SPVAsset Controller', () => {
 
     it('should return 404 when no assets found for SPV', async () => {
       req.params = { spvId: 'SPV001' };
-      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001' });
+      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001', companyId: 'COMP-SPV' });
       SPVAsset.findBySPVID.mockResolvedValue([]);
       await spvAssetController.getAssetsBySPVId(req, res);
       expect(res.statusCode).toBe(404);
@@ -196,7 +200,7 @@ describe('SPVAsset Controller', () => {
   describe('getSPVValuation', () => {
     it('should return total valuation for SPV', async () => {
       req.params = { spvId: 'SPV001' };
-      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001' });
+      SPV.findOne.mockResolvedValue({ _id: 'spv123', SPVID: 'SPV001', companyId: 'COMP-SPV' });
       SPVAsset.getTotalValueBySPVID.mockResolvedValue(300000);
       SPVAsset.findBySPVID.mockResolvedValue([{ Value: 100000 }, { Value: 200000 }]);
       await spvAssetController.getSPVValuation(req, res);

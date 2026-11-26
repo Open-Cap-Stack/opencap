@@ -52,6 +52,8 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
       const mockCreatedShareClass = {
         _id: 'shareclass123',
         ...shareClassData,
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       databaseAdapter.create.mockResolvedValue(mockCreatedShareClass);
@@ -145,6 +147,8 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
         shareClassId: 'shareclass123',
         name: 'Common Stock',
         description: 'Common stock class',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
       req.params.id = 'shareclass123';
 
@@ -162,6 +166,8 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
       const mockShareClass = {
         _id: 'shareclass123',
         name: 'Common Stock',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
       req.params.id = 'shareclass123';
 
@@ -213,11 +219,14 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
 
       // Real ZeroDB rows never carry an `_id` field (only `row_id` —
       // see databaseAdapter.js's _findInZeroDB unwrap). Issue #818.
-      const existingShareClass = { row_id: 'internal-row-456', shareClassId: 'shareclass123' };
+      // Issue #970: tenancy must be determinable for the ownership check.
+      const existingShareClass = { row_id: 'internal-row-456', shareClassId: 'shareclass123', companyId: 'company_123' };
       const mockUpdatedShareClass = {
         row_id: 'internal-row-456',
         name: 'Updated Common Stock',
         description: 'Common stock class',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       // find returns the existing record so controller gets the real row_id
@@ -272,8 +281,9 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
     it('should delete a share class successfully', async () => {
       req.params.id = 'shareclass123';
       // Real ZeroDB rows never carry an `_id` field (only `row_id`). #818.
-      const existingShareClass = { row_id: 'internal-row-789', shareClassId: 'shareclass123' };
-      const mockDeletedShareClass = { row_id: 'internal-row-789', name: 'Common' };
+      // Issue #970: tenancy must be determinable for the ownership check.
+      const existingShareClass = { row_id: 'internal-row-789', shareClassId: 'shareclass123', companyId: 'company_123' };
+      const mockDeletedShareClass = { row_id: 'internal-row-789', name: 'Common', companyId: 'company_123' };
 
       databaseAdapter.find.mockResolvedValue([existingShareClass]);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockDeletedShareClass);
@@ -409,7 +419,7 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
         name: 'Class A Common',
         companyId: 'company_A',
       });
-      databaseAdapter.findByIdAndDelete.mockResolvedValue({ row_id: 'row-818-real' });
+      databaseAdapter.findByIdAndDelete.mockResolvedValue({ row_id: 'row-818-real', companyId: 'company_123' });
 
       await deleteShareClassById(req, res);
 
@@ -452,7 +462,7 @@ describe('createShareClass field persistence (#826)', () => {
       issuedShares: '250000',
       totalInvested: '500000',
     };
-    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1', ...req.body });
+    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1', ...req.body, companyId: 'company_123' });
 
     await createShareClass(req, res);
 
@@ -471,7 +481,7 @@ describe('createShareClass field persistence (#826)', () => {
     'antidilutionProtection', 'seniorityRank', 'pariPassuGroup',
   ])('persists the %s field on create', async (field) => {
     req.body = { name: 'Class A', [field]: 'test-value' };
-    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1' });
+    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1', companyId: 'company_123' });
 
     await createShareClass(req, res);
 
@@ -481,7 +491,7 @@ describe('createShareClass field persistence (#826)', () => {
 
   it('omits fields the caller did not supply rather than writing undefined', async () => {
     req.body = { name: 'Class A' };
-    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1' });
+    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1', companyId: 'company_123' });
 
     await createShareClass(req, res);
 
@@ -501,7 +511,7 @@ describe('createShareClass field persistence (#826)', () => {
 
   it('still maps the type/classType alias', async () => {
     req.body = { name: 'Class A', type: 'preferred' };
-    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1' });
+    databaseAdapter.create.mockResolvedValue({ row_id: 'sc-1', companyId: 'company_123' });
 
     await createShareClass(req, res);
 

@@ -29,8 +29,14 @@ const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
  *
  * Answers 404 rather than 403 on a cross-company document, so these endpoints
  * cannot be used to probe which documentIds or versionIds exist elsewhere. A
- * document with no companyId belongs to no tenant and is allowed through,
- * matching assertCompanyOwnership's rule of rejecting only on a positive
+ * Issue #970 correction: an earlier version of this comment claimed such a
+ * row "belongs to no tenant" and was therefore safe to keep. Production
+ * disproved it — rows without a companyId carry tenancy under a DIFFERENT
+ * field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
+ * left 19 real spacetime-industries data rooms universally readable.
+ * assertCompanyOwnership now reads those aliases and denies when tenancy is
+ * indeterminable. The keep-on-absent behaviour here applies only to rows with
+ * no tenancy field at all, which in production are test artifacts.
  * mismatch.
  */
 async function resolveDocument(documentId) {

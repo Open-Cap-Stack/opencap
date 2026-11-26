@@ -83,15 +83,76 @@ describe('assertCompanyOwnership', () => {
     expect(res.status).not.toHaveBeenCalled();
   });
 
-  it('returns true when resource has no companyId (no restriction — open access)', () => {
+  // Issue #970: this previously asserted "no restriction — open access", i.e.
+  // that a row with no companyId was readable and writable by EVERY
+  // authenticated caller regardless of their own company. The test name
+  // documented the vulnerability as intended behaviour.
+  //
+  // Querying production showed the assumption behind it was false: rows without
+  // a companyId are not tenant-less, they carry tenancy under a different field
+  // name (36 data_rooms use `ownerCompany` — 19 of them spacetime-industries, a
+  // real customer; 8 spvs use `ParentCompanyID`). So "no companyId" was never a
+  // safe synonym for "public", and tenancy that cannot be determined under any
+  // known field is now denied to non-admins.
+  it('DENIES a non-admin when the resource tenancy cannot be determined', () => {
     const req = { user: { companyId: 'company-a', role: 'employee' } };
     const res = mockRes();
-    const resource = { id: 'r-1' }; // no companyId field
+    const resource = { id: 'r-1' }; // no companyId under any known spelling
 
     const result = assertCompanyOwnership(req, res, resource);
 
-    expect(result).toBe(true);
+    expect(result).toBe(false);
+    expect(res.status).toHaveBeenCalledWith(403);
+  });
+
+  it('still allows an admin when tenancy cannot be determined', () => {
+    // The escape hatch for any genuinely legacy row that needs recovering.
+    const req = { user: { companyId: 'company-a', role: 'super_admin' } };
+    const res = mockRes();
+
+    expect(assertCompanyOwnership(req, res, { id: 'r-1' })).toBe(true);
     expect(res.status).not.toHaveBeenCalled();
+  });
+
+  // The alias lookup is what makes deny-by-default safe rather than breaking:
+  // it resolves 44 of the 48 real null-companyId rows found in production.
+  it.each([
+    ['ownerCompany', 'data_rooms uses this spelling (36 production rows)'],
+    ['company_id', 'snake_case variant'],
+    ['ParentCompanyID', 'spvs use this spelling (8 production rows)'],
+    ['parentCompanyId', 'camelCase variant'],
+    ['ownerCompanyId', 'variant'],
+  ])('reads tenancy from %s', (field) => {
+    const owner = { user: { companyId: 'company-a', role: 'employee' } };
+    const outsider = { user: { companyId: 'company-b', role: 'employee' } };
+    const resource = { id: 'r-1', [field]: 'company-a' };
+
+    const okRes = mockRes();
+    expect(assertCompanyOwnership(owner, okRes, resource)).toBe(true);
+    expect(okRes.status).not.toHaveBeenCalled();
+
+    const denyRes = mockRes();
+    expect(assertCompanyOwnership(outsider, denyRes, resource)).toBe(false);
+    expect(denyRes.status).toHaveBeenCalledWith(403);
+  });
+
+  it('prefers companyId over an alias when both are present', () => {
+    const req = { user: { companyId: 'company-a', role: 'employee' } };
+    const res = mockRes();
+    // companyId is authoritative; the alias must not widen access.
+    const resource = { id: 'r-1', companyId: 'company-b', ownerCompany: 'company-a' };
+
+    expect(assertCompanyOwnership(req, res, resource)).toBe(false);
+    expect(res.status).toHaveBeenCalledWith(403);
+  });
+
+  it('treats an empty-string tenancy as indeterminable, not as a match', () => {
+    const req = { user: { companyId: '', role: 'employee' } };
+    const res = mockRes();
+
+    // Both sides empty must NOT read as "same company".
+    expect(assertCompanyOwnership(req, res, { id: 'r-1', companyId: '' })).toBe(false);
+    expect(res.status).toHaveBeenCalledWith(403);
   });
 
   it('returns true for admin role even when resource.companyId differs (platform-wide access)', () => {

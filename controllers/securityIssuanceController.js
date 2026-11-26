@@ -40,9 +40,14 @@ const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
  * response (403), using this controller's { success, error } envelope rather
  * than middleware/companyScope.js's { error } shape.
  *
- * A record with no companyId is allowed through: it belongs to no tenant, so
- * it is not a cross-tenant read. That matches assertCompanyOwnership, which
- * likewise only rejects on a positive mismatch.
+ * Issue #970 correction: an earlier version of this comment claimed such a
+ * row "belongs to no tenant" and was therefore safe to keep. Production
+ * disproved it — rows without a companyId carry tenancy under a DIFFERENT
+ * field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
+ * left 19 real spacetime-industries data rooms universally readable.
+ * assertCompanyOwnership now reads those aliases and denies when tenancy is
+ * indeterminable. The keep-on-absent behaviour here applies only to rows with
+ * no tenancy field at all, which in production are test artifacts.
  */
 const assertIssuanceOwnership = (req, res, record) => {
   if (ADMIN_ROLES.has((req.user?.role || '').toLowerCase())) {

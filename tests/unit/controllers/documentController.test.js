@@ -238,7 +238,8 @@ describe('Document Controller - ZeroDB Migration', () => {
     it('should get a document by ID using ZeroDB queryTable', async () => {
       mockReq.params = { id: 'doc-123' };
 
-      const mockDocument = { id: 'doc-123', title: 'Test Document' };
+      // Issue #970: tenancy must be determinable for the ownership check.
+      const mockDocument = { id: 'doc-123', title: 'Test Document', companyId: 'company-456' };
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [mockDocument] });
 
       await documentController.getDocumentById(mockReq, mockRes);
@@ -285,7 +286,8 @@ describe('Document Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'doc-123' };
       mockReq.body = { title: 'Updated Title', content: 'Updated content' };
 
-      const updatedDocument = { id: 'doc-123', title: 'Updated Title', content: 'Updated content' };
+      // Issue #970: tenancy must be determinable for the ownership check.
+      const updatedDocument = { id: 'doc-123', title: 'Updated Title', content: 'Updated content', companyId: 'company-456' };
       zerodbService.updateRows = jest.fn().mockResolvedValue({ modifiedCount: 1 });
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [updatedDocument] });
 
@@ -322,7 +324,8 @@ describe('Document Controller - ZeroDB Migration', () => {
       mockReq.params = { id: 'doc-123' };
       mockReq.body = { status: 'archived' };
 
-      const updatedDocument = { id: 'doc-123', status: 'archived' };
+      // Issue #970: tenancy must be determinable for the ownership check.
+      const updatedDocument = { id: 'doc-123', status: 'archived', companyId: 'company-456' };
       zerodbService.updateRows = jest.fn().mockResolvedValue({ modifiedCount: 1 });
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [updatedDocument] });
 
@@ -351,7 +354,8 @@ describe('Document Controller - ZeroDB Migration', () => {
     it('should delete a document using ZeroDB deleteRows', async () => {
       mockReq.params = { id: 'doc-123' };
 
-      const deletedDocument = { id: 'doc-123', title: 'Deleted Document' };
+      // Issue #970: tenancy must be determinable for the ownership check.
+      const deletedDocument = { id: 'doc-123', title: 'Deleted Document', companyId: 'company-456' };
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [deletedDocument] });
       zerodbService.deleteRows = jest.fn().mockResolvedValue({ deletedCount: 1 });
 
@@ -381,7 +385,8 @@ describe('Document Controller - ZeroDB Migration', () => {
     it('should handle delete errors', async () => {
       mockReq.params = { id: 'doc-123' };
 
-      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [{ id: 'doc-123' }] });
+      // Issue #970: tenancy must be determinable for the ownership check.
+      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [{ id: 'doc-123', companyId: 'company-456' }] });
       zerodbService.deleteRows = jest.fn().mockRejectedValue(new Error('Delete failed'));
 
       await documentController.deleteDocumentById(mockReq, mockRes);
@@ -396,7 +401,8 @@ describe('Document Controller - ZeroDB Migration', () => {
     it('should continue if vector deletion fails', async () => {
       mockReq.params = { id: 'doc-123' };
 
-      const deletedDocument = { id: 'doc-123', title: 'Test' };
+      // Issue #970: tenancy must be determinable for the ownership check.
+      const deletedDocument = { id: 'doc-123', title: 'Test', companyId: 'company-456' };
       zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [deletedDocument] });
       zerodbService.deleteRows = jest.fn().mockResolvedValue({ deletedCount: 1 });
       vectorService.deleteDocument = jest.fn().mockRejectedValue(new Error('Vector deletion failed'));

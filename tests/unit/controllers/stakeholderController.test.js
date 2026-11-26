@@ -435,7 +435,9 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         stakeholderId: 'STK-001',
         name: 'John Doe',
         role: 'Investor',
-        projectId: 'PRJ-001'
+        projectId: 'PRJ-001',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       Stakeholder.findById.mockResolvedValue(mockStakeholder);
@@ -456,7 +458,9 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         _id: 'zerodb-id-123',
         stakeholderId: 'STK-001',
         name: 'John Doe',
-        role: 'Investor'
+        role: 'Investor',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       Stakeholder.findById.mockResolvedValue(null);
@@ -590,11 +594,13 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         stakeholderId: 'STK-001',
         name: 'John Doe Updated',
         role: 'lead_investor',
-        projectId: 'PRJ-001'
+        projectId: 'PRJ-001',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       // Ownership pre-check
-      Stakeholder.findById.mockResolvedValue({ _id: stakeholderId });
+      Stakeholder.findById.mockResolvedValue({ _id: stakeholderId, companyId: 'company_123' });
       Stakeholder.findByIdAndUpdate.mockResolvedValue(mockUpdatedStakeholder);
 
       await stakeholderController.updateStakeholderById(mockReq, mockRes);
@@ -619,7 +625,7 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       mockReq.params.id = stakeholderId;
       mockReq.body = { type: 'Institution', role: 'Investor' };
 
-      Stakeholder.findById.mockResolvedValue({ _id: stakeholderId });
+      Stakeholder.findById.mockResolvedValue({ _id: stakeholderId, companyId: 'company_123' });
       Stakeholder.findByIdAndUpdate.mockResolvedValue({ _id: stakeholderId, ...mockReq.body });
 
       await stakeholderController.updateStakeholderById(mockReq, mockRes);
@@ -638,12 +644,14 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       const mockUpdatedStakeholder = {
         _id: 'zerodb-id-123',
         stakeholderId: 'STK-001',
-        name: 'Updated Name'
+        name: 'Updated Name',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       // Ownership pre-check: findById returns null, findOne returns result
       Stakeholder.findById.mockResolvedValue(null);
-      Stakeholder.findOne.mockResolvedValue({ _id: 'zerodb-id-123', stakeholderId: 'STK-001' });
+      Stakeholder.findOne.mockResolvedValue({ _id: 'zerodb-id-123', stakeholderId: 'STK-001', companyId: 'company_123' });
       Stakeholder.findByIdAndUpdate.mockResolvedValue(null);
       Stakeholder.findOneAndUpdate.mockResolvedValue(mockUpdatedStakeholder);
 
@@ -694,7 +702,9 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         _id: stakeholderId,
         stakeholderId: 'STK-001',
         name: 'John Doe',
-        role: 'Investor'
+        role: 'Investor',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       // Ownership pre-check
@@ -715,7 +725,9 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       const mockDeletedStakeholder = {
         _id: 'zerodb-id-123',
         stakeholderId: 'STK-001',
-        name: 'John Doe'
+        name: 'John Doe',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       // Ownership pre-check: findById null, findOne finds it
@@ -802,7 +814,7 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         role: 'Co-Founder'
       };
 
-      Stakeholder.create.mockResolvedValue({ _id: '1', ...mockReq.body, role: 'co_founder' });
+      Stakeholder.create.mockResolvedValue({ _id: '1', ...mockReq.body, role: 'co_founder', companyId: 'company_123' });
 
       await stakeholderController.createStakeholder(mockReq, mockRes);
 
@@ -820,7 +832,7 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         companyId: 'COMP-001'
       };
 
-      Stakeholder.create.mockResolvedValue({ _id: '1', ...mockReq.body, role: 'venture_capitalist' });
+      Stakeholder.create.mockResolvedValue({ _id: '1', ...mockReq.body, role: 'venture_capitalist', companyId: 'company_123' });
 
       await stakeholderController.createStakeholder(mockReq, mockRes);
 
@@ -850,7 +862,9 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         name: 'Jane Doe',
         role: 'co_founder',
         status: 'active',
-        type: 'common'
+        type: 'common',
+        // Issue #970: tenancy must be determinable for the ownership check.
+        companyId: 'company_123',
       };
 
       Stakeholder.find.mockResolvedValue([mockStakeholder]);
@@ -884,7 +898,7 @@ describe('Stakeholder Controller (ZeroDB)', () => {
         companyId: 'COMP-001'
       };
 
-      Stakeholder.create.mockResolvedValue({ _id: '1', ...mockReq.body });
+      Stakeholder.create.mockResolvedValue({ _id: '1', ...mockReq.body, companyId: 'company_123' });
 
       await stakeholderController.createStakeholder(mockReq, mockRes);
 
@@ -903,8 +917,8 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       mockReq.body = { name: 'Updated Name' };
 
       // Ownership check calls findById first
-      Stakeholder.findById.mockResolvedValue({ _id: 'zerodb-id-123', name: 'Old Name' });
-      Stakeholder.findByIdAndUpdate.mockResolvedValue({ _id: '123', name: 'Updated Name' });
+      Stakeholder.findById.mockResolvedValue({ _id: 'zerodb-id-123', name: 'Old Name', companyId: 'company_123' });
+      Stakeholder.findByIdAndUpdate.mockResolvedValue({ _id: '123', name: 'Updated Name', companyId: 'company_123' });
 
       await stakeholderController.updateStakeholderById(mockReq, mockRes);
 
@@ -920,8 +934,8 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       mockReq.params.id = 'zerodb-id-123';
 
       // Ownership check calls findById first
-      Stakeholder.findById.mockResolvedValue({ _id: 'zerodb-id-123' });
-      Stakeholder.findByIdAndDelete.mockResolvedValue({ _id: 'zerodb-id-123' });
+      Stakeholder.findById.mockResolvedValue({ _id: 'zerodb-id-123', companyId: 'company_123' });
+      Stakeholder.findByIdAndDelete.mockResolvedValue({ _id: 'zerodb-id-123', companyId: 'company_123' });
 
       await stakeholderController.deleteStakeholderById(mockReq, mockRes);
 

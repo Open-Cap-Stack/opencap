@@ -152,9 +152,14 @@ exports.getActivities = async (req, res) => {
     // Issue #893: ZeroDB substring-matches string fields and the read path does
     // not post-filter for exact equality, so a companyId that is a prefix of
     // another tenant's id ("ainative-studio" vs "ainative-studio-team") matched
-    // that tenant's rows too. A row carrying no companyId belongs to no tenant
-    // and is kept, matching assertCompanyOwnership's rule of rejecting only on
-    // a positive mismatch. Same guard as Notification.js (#875).
+    // Issue #970 correction: an earlier version of this comment claimed such a
+    // row "belongs to no tenant" and was therefore safe to keep. Production
+    // disproved it — rows without a companyId carry tenancy under a DIFFERENT
+    // field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
+    // left 19 real spacetime-industries data rooms universally readable.
+    // assertCompanyOwnership now reads those aliases and denies when tenancy is
+    // indeterminable. The keep-on-absent behaviour here applies only to rows with
+    // no tenancy field at all, which in production are test artifacts.
     const activities = Array.isArray(rawActivities)
       ? rawActivities.filter(
         (a) => !filter.companyId || !a?.companyId || a.companyId === filter.companyId

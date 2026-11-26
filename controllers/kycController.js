@@ -34,10 +34,14 @@ function exactMatch(rows, filter) {
   });
   if (keys.length === 0) return rows;
   return rows.filter((row) => keys.every((k) => {
-    // A row that does not carry the field at all belongs to no tenant, so it is
-    // not a cross-tenant match. Keep it rather than silently hiding legacy rows
-    // — the same rule assertCompanyOwnership uses in middleware/companyScope.js,
-    // which only rejects on a positive mismatch.
+    // Issue #970 correction: an earlier version of this comment claimed such a
+    // row "belongs to no tenant" and was therefore safe to keep. Production
+    // disproved it — rows without a companyId carry tenancy under a DIFFERENT
+    // field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
+    // left 19 real spacetime-industries data rooms universally readable.
+    // assertCompanyOwnership now reads those aliases and denies when tenancy is
+    // indeterminable. The keep-on-absent behaviour here applies only to rows with
+    // no tenancy field at all, which in production are test artifacts.
     if (row?.[k] === undefined || row?.[k] === null) return true;
     return String(row[k]) === String(filter[k]);
   }));
