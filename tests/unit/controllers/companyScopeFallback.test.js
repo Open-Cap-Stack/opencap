@@ -34,6 +34,12 @@ jest.mock('../../../models/SAFE', () => ({
   countDocuments: jest.fn(),
 }));
 
+jest.mock('../../../models/User', () => ({
+  find: jest.fn(),
+  findOne: jest.fn(),
+  toJSON: jest.fn((u) => u),
+}));
+
 jest.mock('../../../services/zerodbService', () => ({
   queryTable: jest.fn(),
   insertRow: jest.fn(),
@@ -50,6 +56,8 @@ const safeController = require('../../../controllers/safeController');
 const employeeController = require('../../../controllers/employeeController');
 const fundraisingRoundController = require('../../../controllers/fundraisingRoundController');
 const accessGroupController = require('../../../controllers/accessGroupController');
+const employeeInviteController = require('../../../controllers/employeeInviteController');
+const User = require('../../../models/User');
 
 const makeRes = () => ({
   status: jest.fn().mockReturnThis(),
@@ -71,6 +79,7 @@ describe('issue #834 — a falsy companyId must never produce an unconstrained q
     databaseAdapter.find.mockResolvedValue([]);
     SAFE.find.mockResolvedValue([]);
     zerodbService.queryTable.mockResolvedValue({ data: [] });
+    User.find.mockResolvedValue([]);
   });
 
   describe('getEquityGrants', () => {
@@ -246,5 +255,40 @@ describe('issue #834 — searchController', () => {
       expect(res.status).toHaveBeenCalledWith(200);
       expect(res.json.mock.calls[0][0].suggestions).toEqual([]);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// employeeInviteController.listEmployees
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /api/v1/employees is served by employeeInviteController, NOT
+ * employeeController — app.js deliberately does not mount employeeRoutes.
+ * Fixing employeeController alone left this endpoint still leaking: live
+ * verification after that deploy still returned 14 other-company employee
+ * User rows, including email addresses, to a scopeless account.
+ *
+ * Its query was `{ role: 'employee' }` plus companyId only when truthy, so a
+ * falsy companyId returned every company's employees.
+ */
+describe('issue #834 — employeeInviteController.listEmployees', () => {
+  it.each(UNSCOPED_USERS)('returns nothing and issues no query for a %s', async (_l, user) => {
+    const res = makeRes();
+    await employeeInviteController.listEmployees({ query: {}, params: {}, user }, res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.json).toHaveBeenCalledWith([]);
+    expect(User.find).not.toHaveBeenCalled();
+  });
+
+  it('scopes the query for a caller that has a company', async () => {
+    const res = makeRes();
+    await employeeInviteController.listEmployees(
+      { query: {}, params: {}, user: { userId: 'u1', companyId: 'comp-1' } },
+      res
+    );
+
+    expect(User.find).toHaveBeenCalledWith({ role: 'employee', companyId: 'comp-1' });
   });
 });

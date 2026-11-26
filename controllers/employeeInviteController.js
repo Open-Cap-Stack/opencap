@@ -173,11 +173,14 @@ exports.acceptInvite = async (req, res) => {
 // ---------------------------------------------------------------------------
 exports.listEmployees = async (req, res) => {
   try {
+    // A falsy companyId must mean "return nothing". Leaving companyId off the
+    // query left `{ role: 'employee' }`, which returned every company's
+    // employee User rows — confirmed live leaking 14 records, with email
+    // addresses, to a self-registered account with no company (see #834).
     const companyId = req.user?.companyId;
-    const query = { role: 'employee' };
-    if (companyId) query.companyId = companyId;
+    if (!companyId) return res.status(200).json([]);
 
-    const employees = await User.find(query);
+    const employees = await User.find({ role: 'employee', companyId });
 
     return res.status(200).json(employees.map(u => User.toJSON(u)));
   } catch (error) {
