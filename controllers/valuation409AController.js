@@ -969,17 +969,90 @@ exports.downloadPDF = async (req, res) => {
     const ShareClass = require('../models/ShareClass');
     const EquityGrant = require('../models/EquityGrant');
 
+    // Issue #1026: a 409A is a tax-compliance document relied on for option
+    // strike prices, so "I could not read the cap table" must never be
+    // rendered as "this company has no capital structure".
+    //
+    // This block previously had TWO independent layers that collapsed those
+    // two cases into one, both silent:
+    //
+    //   shareClasses = await ShareClass.find(...) || [];   // miss -> empty
+    //   } catch (capErr) { /* cap table data is best-effort */ }  // throw -> gone
+    //
+    // The second swallowed the error with no log line at all, so a missing
+    // table, a transport failure or an expired token produced a
+    // capital-structure-less 409A served as a successful 200, with no trace of
+    // why. That silence is also why #1026's underlying table split
+    // (`models/ShareClass` reads `securities`; the mounted write API writes
+    // `share_classes`) accumulated unnoticed: the failure mode it causes
+    // produces no signal.
+    //
+    // NOT changed to fail closed. A released valuation a founder cannot
+    // download is its own incident — the #1007 lesson — and a genuine zero is
+    // legitimate for a company with nothing recorded yet. So the three cases
+    // are distinguished and two of them are made loud:
+    //
+    //   read ok, zero rows  -> quiet, unchanged (a real empty cap table)
+    //   read ok, rows       -> unchanged
+    //   read FAILED         -> logged, and flagged to the PDF so the document
+    //                          says the data could not be retrieved rather
+    //                          than implying none exists
     let shareClasses = [];
     let totalGrantedOptions = 0;
+    let capTableUnavailable = false;
+    const capTableErrors = [];
+
+    const readFailed = (result) => {
+      // #1082: queryTable resolves with a MARKED empty array for a missing
+      // table rather than throwing, so neither the catch below nor a `|| []`
+      // would ever fire for it. Without this explicit check, a missing
+      // `securities` table reads as "no share classes" — the single most
+      // likely production shape of #1026's split.
+      return Boolean(result && result.queryFailed);
+    };
+
     try {
-      shareClasses = await ShareClass.find({ companyId: val.companyId }) || [];
-      const grants = await EquityGrant.find({ companyId: val.companyId }) || [];
-      totalGrantedOptions = grants.reduce((sum, g) => sum + (Number(g.numberOfShares) || 0), 0);
+      const found = await ShareClass.find({ companyId: val.companyId });
+      if (readFailed(found)) {
+        capTableUnavailable = true;
+        capTableErrors.push(`share classes: ${found.error || 'QUERY_FAILED'}`);
+      } else {
+        shareClasses = found || [];
+      }
     } catch (capErr) {
-      // cap table data is best-effort
+      capTableUnavailable = true;
+      capTableErrors.push(`share classes: ${capErr.message}`);
     }
 
-    const capTableData = { shareClasses, totalGrantedOptions };
+    try {
+      const grants = await EquityGrant.find({ companyId: val.companyId });
+      if (readFailed(grants)) {
+        // The grants total feeds the fully-diluted figure. A silent zero here
+        // understates dilution, which is the number a strike price rests on —
+        // so this is flagged just as loudly as a missing share class.
+        capTableUnavailable = true;
+        capTableErrors.push(`equity grants: ${grants.error || 'QUERY_FAILED'}`);
+      } else {
+        totalGrantedOptions = (grants || []).reduce(
+          (sum, g) => sum + (Number(g.numberOfShares) || 0), 0
+        );
+      }
+    } catch (capErr) {
+      capTableUnavailable = true;
+      capTableErrors.push(`equity grants: ${capErr.message}`);
+    }
+
+    if (capTableUnavailable) {
+      console.error(
+        `[409A #1026] Capital structure for valuation ${val.valuationId || val.row_id} ` +
+        `(company ${val.companyId}) could not be read — the PDF will state the data was ` +
+        `unavailable rather than imply none exists. Causes: ${capTableErrors.join('; ')}. ` +
+        `If this is a missing table, check #1026: models/ShareClass reads 'securities' ` +
+        `while the mounted write API writes 'share_classes'.`
+      );
+    }
+
+    const capTableData = { shareClasses, totalGrantedOptions, capTableUnavailable };
 
     const { generatePDF } = require('../services/valuation409APdfService');
     const tmpPath = await generatePDF(val.valuationId || val.row_id, capTableData);

@@ -323,7 +323,27 @@ async function generatePDF(valuationId, capTableData = {}) {
     addPageHeader(doc, 'Capital Structure');
     addSectionHeader(doc, 'Capital Structure');
 
-    const { shareClasses = [], totalGrantedOptions = 0 } = capTableData;
+    // Issue #1026: `capTableUnavailable` distinguishes "we could not read the
+    // cap table" from "this company has no share classes". They used to render
+    // identically, so a reader of a signed 409A could not tell an incomplete
+    // document from a correct one.
+    const {
+      shareClasses = [], totalGrantedOptions = 0, capTableUnavailable = false,
+    } = capTableData;
+    if (capTableUnavailable) {
+      // Stated before any table, and stated as a RETRIEVAL failure, because
+      // the risk being managed is someone relying on a 409A whose capital
+      // structure is missing without realising it. A strike price rests on
+      // this section.
+      addBodyText(
+        doc,
+        'Capital structure data could not be retrieved for this valuation. This is a ' +
+        'data-retrieval failure, NOT a statement that the company has no share classes ' +
+        'or outstanding equity. Any figures in this section may be incomplete and must ' +
+        'be confirmed against the cap table of record before being relied upon.'
+      );
+      if (shareClasses.length > 0) doc.moveDown(0.5);
+    }
     if (shareClasses.length > 0) {
       const rows = shareClasses.map(sc => [
         sc.name || sc.className || '—',
@@ -340,8 +360,11 @@ async function generatePDF(valuationId, capTableData = {}) {
       rows.push(['FULLY DILUTED TOTAL', '—', Number(totalOutstanding).toLocaleString(), '—', '—']);
 
       addTable(doc, ['Share Class', 'Authorized', 'Outstanding', 'Liq. Preference', 'Participating'], rows);
-    } else {
-      addBodyText(doc, 'Capital structure data not available for this valuation.');
+    } else if (!capTableUnavailable) {
+      // The genuine-zero case: the read succeeded and there is nothing
+      // recorded. Legitimate for a newly created company, and distinct from
+      // the retrieval failure handled above.
+      addBodyText(doc, 'No share classes are recorded for this company as of this valuation.');
     }
 
     // ── METHODOLOGY ───────────────────────────────────────────────────────────
