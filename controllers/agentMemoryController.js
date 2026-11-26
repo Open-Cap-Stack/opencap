@@ -7,7 +7,11 @@
 
 const agentMemoryService = require('../services/agentMemoryService');
 const { isValidObjectId } = require('../utils/inputSanitizer');
-const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
+const {
+  resolveTargetCompanyId,
+  isPlatformRole,
+  stripTenancyFields,
+} = require('../middleware/companyScope');
 
 /**
  * Issue #1040: agent memory IS tenant data, and `companyId` selects which
@@ -37,7 +41,51 @@ const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/compan
  * resolves to null, which buildNamespace treats as "fall back to the user or
  * agent namespace" — correct, since that is a genuinely non-company-scoped
  * store rather than an unfiltered one.
+ *
+ * ---------------------------------------------------------------------------
+ * Issue #1040, remaining half. The pass above reached four handlers —
+ * storeMemory, getMemories, getCorpusMemories, getCorpusStats — and stopped.
+ * These nine were left exactly as reported:
+ *
+ *   pinMemory, unpinMemory, addTags, removeTags, updateMemory
+ *       by-ID mutators on a bare memoryId
+ *   searchMemories, getMemoryAnalytics, getPinnedMemories
+ *       keyed on agentId, which is NOT a tenancy boundary — several companies
+ *       can share one agent
+ *   deleteMemories
+ *       the bulk delete, filtered on agentId/type only
+ *   storeMemoriesBatch
+ *       honoured a client-supplied per-item companyId, because only the
+ *       single-item storeMemory was pinned
+ *
+ * The enforcement point is the SERVICE, not this file. getMemoryById and
+ * deleteMemories both call `listMemory(null, null, 'system', …)` — a global
+ * list across every tenant — then select by id. A check here on top of that
+ * would still have performed the cross-tenant read before refusing. So the
+ * expected company is threaded INTO those service methods (#1063's
+ * _assertWebhookCompany shape), and a mismatch returns null so each caller's
+ * existing "Memory not found" branch becomes the refusal — which also gives
+ * 404-not-403 for free, the right answer when memoryIds are uuids.
+ *
+ * A scoped caller is REQUIRED on the destructive and write paths rather than
+ * falling through with null: null means "no company filter", and on
+ * deleteMemories that is the difference between deleting your own corpus and
+ * deleting everyone's (#1033/#1146).
  */
+
+/**
+ * The company a non-platform caller is confined to, or null for a platform
+ * role (meaning "no filter" — deliberately cross-tenant).
+ *
+ * Returns undefined when the caller has no usable scope at all, which callers
+ * on write/destructive paths must refuse rather than treat as "no filter".
+ */
+const scopeFor = (req) => {
+  if (isPlatformRole(req.user?.role)) return null;
+  return resolveTargetCompanyId(req) || undefined;
+};
+
+const SCOPE_DENIED = { error: 'Access denied: no company scope for this request' };
 
 const storeMemory = async (req, res) => {
   try {
@@ -93,7 +141,13 @@ const searchMemories = async (req, res) => {
     if (!query || query.trim().length === 0) return res.status(400).json({ error: 'Query is required' });
     if (!agentId) return res.status(400).json({ error: 'Agent ID is required' });
 
-    const options = { agentId, type, limit: limit ? parseInt(limit, 10) : 10, minRelevance: minRelevance || 0 };
+    // The search namespace is built from agentId alone, and agentId is not a
+    // tenancy boundary, so the vector search spanned every tenant that shares
+    // the agent — returning their memory CONTENT inline, ordered by relevance.
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    const options = { agentId, companyId: scope, type, limit: limit ? parseInt(limit, 10) : 10, minRelevance: minRelevance || 0 };
     const result = await agentMemoryService.searchMemories(query, options);
     res.set('X-Search-Time-Ms', String(result.searchTimeMs || 0));
     return res.status(200).json(result);
@@ -107,7 +161,9 @@ const pinMemory = async (req, res) => {
   try {
     const { memoryId } = req.params;
     if (!memoryId) return res.status(400).json({ error: 'Memory ID is required' });
-    const result = await agentMemoryService.pinMemory(memoryId);
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+    const result = await agentMemoryService.pinMemory(memoryId, scope);
     return res.status(200).json(result);
   } catch (error) {
     console.error('Pin memory error:', error);
@@ -120,7 +176,9 @@ const unpinMemory = async (req, res) => {
   try {
     const { memoryId } = req.params;
     if (!memoryId) return res.status(400).json({ error: 'Memory ID is required' });
-    const result = await agentMemoryService.unpinMemory(memoryId);
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+    const result = await agentMemoryService.unpinMemory(memoryId, scope);
     return res.status(200).json(result);
   } catch (error) {
     console.error('Unpin memory error:', error);
@@ -136,7 +194,9 @@ const addTags = async (req, res) => {
     if (!memoryId) return res.status(400).json({ error: 'Memory ID is required' });
     if (!Array.isArray(tags)) return res.status(400).json({ error: 'Tags must be an array' });
     if (tags.length === 0) return res.status(400).json({ error: 'At least one tag is required' });
-    const result = await agentMemoryService.addTags(memoryId, tags);
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+    const result = await agentMemoryService.addTags(memoryId, tags, scope);
     return res.status(200).json(result);
   } catch (error) {
     console.error('Add tags error:', error);
@@ -151,7 +211,9 @@ const removeTags = async (req, res) => {
     const { tags } = req.body;
     if (!memoryId) return res.status(400).json({ error: 'Memory ID is required' });
     if (!Array.isArray(tags) || tags.length === 0) return res.status(400).json({ error: 'Tags array is required' });
-    const result = await agentMemoryService.removeTags(memoryId, tags);
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+    const result = await agentMemoryService.removeTags(memoryId, tags, scope);
     return res.status(200).json(result);
   } catch (error) {
     console.error('Remove tags error:', error);
@@ -163,7 +225,12 @@ const removeTags = async (req, res) => {
 const getMemoryAnalytics = async (req, res) => {
   try {
     const { agentId, startDate, endDate } = req.query;
-    const options = { agentId };
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
+    // Aggregate but not anonymous: topTags returns the actual tag strings,
+    // which are user-authored and routinely name projects, customers and deals.
+    const options = { agentId, companyId: scope };
     if (startDate && endDate) options.dateRange = { start: new Date(startDate), end: new Date(endDate) };
     const result = await agentMemoryService.getMemoryAnalytics(options);
     return res.status(200).json(result);
@@ -241,7 +308,9 @@ const getPinnedMemories = async (req, res) => {
   try {
     const { agentId } = req.query;
     if (!agentId) return res.status(400).json({ error: 'Agent ID is required' });
-    const result = await agentMemoryService.getPinnedMemories(agentId);
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+    const result = await agentMemoryService.getPinnedMemories(agentId, scope);
     return res.status(200).json(result);
   } catch (error) {
     console.error('Get pinned memories error:', error);
@@ -258,7 +327,9 @@ const updateMemory = async (req, res) => {
     const updates = {};
     if (content) updates.content = content;
     if (metadata) updates.metadata = metadata;
-    const result = await agentMemoryService.updateMemory(memoryId, updates);
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+    const result = await agentMemoryService.updateMemory(memoryId, updates, scope);
     return res.status(200).json(result);
   } catch (error) {
     console.error('Update memory error:', error);
@@ -272,7 +343,19 @@ const storeMemoriesBatch = async (req, res) => {
     const { memories } = req.body;
     if (!Array.isArray(memories)) return res.status(400).json({ error: 'Memories must be an array' });
     if (memories.length === 0) return res.status(400).json({ error: 'At least one memory is required' });
-    const memoriesWithUser = memories.map(m => ({ ...m, userId: req.user?.userId }));
+    // Only the single-item storeMemory was pinned, so each batch ENTRY still
+    // carried a client-supplied companyId that the service trusted verbatim —
+    // and companyId selects the namespace a memory is planted in, so a batch
+    // was a bulk context-injection primitive into any tenant's agent.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) return res.status(403).json(SCOPE_DENIED);
+
+    const memoriesWithUser = memories.map(m => ({
+      // Strip every tenancy alias so no second company field survives (#1161).
+      ...stripTenancyFields(m),
+      companyId,
+      userId: req.user?.userId,
+    }));
     const results = await agentMemoryService.storeMemoriesBatch(memoriesWithUser);
     return res.status(201).json(results);
   } catch (error) {
@@ -285,9 +368,17 @@ const deleteMemories = async (req, res) => {
   try {
     const { agentId, type } = req.body;
     if (!agentId && !type) return res.status(400).json({ error: 'At least agentId or type filter is required' });
+    // The destructive one. A null companyId means "no filter" in the service,
+    // which here is the difference between deleting your own corpus and
+    // deleting every tenant's — so a scopeless caller is refused outright
+    // rather than falling through (#1033/#1146).
+    const scope = scopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
     const filter = {};
     if (agentId) filter.agentId = agentId;
     if (type) filter.type = type;
+    if (scope) filter.companyId = scope;
     const result = await agentMemoryService.deleteMemories(filter);
     return res.status(200).json(result);
   } catch (error) {

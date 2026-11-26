@@ -233,7 +233,7 @@ class AgentMemoryService {
    * Search memories using semantic similarity
    */
   async searchMemories(query, options = {}) {
-    const { agentId, type, limit = CONFIG.DEFAULT_SEARCH_LIMIT, minRelevance = 0 } = options;
+    const { agentId, companyId, type, limit = CONFIG.DEFAULT_SEARCH_LIMIT, minRelevance = 0 } = options;
 
     if (!query || query.trim().length === 0) {
       throw new Error('Query cannot be empty');
@@ -256,6 +256,15 @@ class AgentMemoryService {
         createdAt: vector.vector_metadata?.created_at
       }));
 
+      // Issue #1040: the search namespace is built from agentId ALONE
+      // (buildNamespace({ agentId })), and agentId is not a tenancy boundary —
+      // several companies can use the same agent. So the vector search returned
+      // every tenant's semantic matches for a query, ordered by relevance, with
+      // the content inlined as `document`. That is the whole memory text, not
+      // an id to be looked up afterwards.
+      if (companyId) {
+        memories = memories.filter(m => m.companyId && String(m.companyId) === String(companyId));
+      }
       if (type) memories = memories.filter(m => m.type === type);
       if (minRelevance > 0) memories = memories.filter(m => m.relevanceScore >= minRelevance);
       memories.sort((a, b) => b.relevanceScore - a.relevanceScore);
@@ -277,10 +286,45 @@ class AgentMemoryService {
     return score;
   }
 
-  async getMemoryById(memoryId) {
+  /**
+   * Issue #1040: resolve a memory by id, optionally confined to one company.
+   *
+   * This is a GLOBAL list across every tenant — `listMemory(null, null, …)` —
+   * followed by a find on memoryId alone. Five by-ID mutators route through it
+   * (pinMemory, unpinMemory, addTags, removeTags, updateMemory), so a check
+   * added in the controller on top of this would still have performed the
+   * cross-tenant read before refusing: the victim's row is fetched, parsed and
+   * returned, and only then rejected.
+   *
+   * The expected company is therefore threaded in here, where the row is
+   * selected — the same shape #1063's _assertWebhookCompany used rather than
+   * filtering after the fact. A mismatch returns null, so every caller's
+   * existing `if (!memory) throw new Error('Memory not found')` becomes the
+   * refusal path and no caller needs a second error branch. 404-not-403 also
+   * falls out of that for free, which is the right answer: memoryIds are
+   * uuids, and a distinguishable 403 would confirm which ones name real
+   * memories somewhere on the platform.
+   *
+   * A row carrying NO company_id is also refused to a scoped caller (#970's
+   * deny-when-tenancy-is-indeterminable rule) rather than treated as shared.
+   *
+   * @param {string} memoryId
+   * @param {string|null} [expectedCompanyId] - when set, the memory must
+   *   belong to this company; null/undefined preserves the platform-wide
+   *   behaviour for platform callers and already-authorised internal callers.
+   * @returns {Promise<Object|null>}
+   */
+  async getMemoryById(memoryId, expectedCompanyId = null) {
     const memories = await zerodbService.listMemory(null, null, 'system', 0, 1000);
     const found = memories.find(m => m.memory_metadata?.memory_id === memoryId || m.id === memoryId);
     if (!found) return null;
+
+    if (expectedCompanyId) {
+      const owner = found.memory_metadata?.company_id;
+      if (!owner || String(owner) !== String(expectedCompanyId)) {
+        return null;
+      }
+    }
 
     let parsed = {};
     try { parsed = JSON.parse(found.content); } catch (e) { parsed = { content: found.content }; }
@@ -305,34 +349,38 @@ class AgentMemoryService {
     return { ...memory, ...updates };
   }
 
-  async addTags(memoryId, newTags) {
-    const memory = await this.getMemoryById(memoryId);
+  async addTags(memoryId, newTags, expectedCompanyId = null) {
+    const memory = await this.getMemoryById(memoryId, expectedCompanyId);
     if (!memory) throw new Error('Memory not found');
     const updatedTags = [...new Set([...(memory.tags || []), ...newTags])];
     return this.updateMemoryMetadata(memoryId, memory, { tags: updatedTags });
   }
 
-  async removeTags(memoryId, tagsToRemove) {
-    const memory = await this.getMemoryById(memoryId);
+  async removeTags(memoryId, tagsToRemove, expectedCompanyId = null) {
+    const memory = await this.getMemoryById(memoryId, expectedCompanyId);
     if (!memory) throw new Error('Memory not found');
     const updatedTags = (memory.tags || []).filter(t => !tagsToRemove.includes(t));
     return this.updateMemoryMetadata(memoryId, memory, { tags: updatedTags });
   }
 
-  async pinMemory(memoryId) {
-    const memory = await this.getMemoryById(memoryId);
+  async pinMemory(memoryId, expectedCompanyId = null) {
+    const memory = await this.getMemoryById(memoryId, expectedCompanyId);
     if (!memory) throw new Error('Memory not found');
     return this.updateMemoryMetadata(memoryId, memory, { pinned: true });
   }
 
-  async unpinMemory(memoryId) {
-    const memory = await this.getMemoryById(memoryId);
+  async unpinMemory(memoryId, expectedCompanyId = null) {
+    const memory = await this.getMemoryById(memoryId, expectedCompanyId);
     if (!memory) throw new Error('Memory not found');
     return this.updateMemoryMetadata(memoryId, memory, { pinned: false });
   }
 
-  async getPinnedMemories(agentId) {
-    const result = await this.getMemories({ agentId, pinnedFirst: true });
+  /**
+   * Issue #1040: scoped by agentId only. getMemories already honours a
+   * companyId filter, so this just had to pass one through.
+   */
+  async getPinnedMemories(agentId, companyId = null) {
+    const result = await this.getMemories({ agentId, companyId, pinnedFirst: true });
     return { memories: result.memories.filter(m => m.pinned === true) };
   }
 
@@ -353,13 +401,30 @@ class AgentMemoryService {
   }
 
   async getMemoryAnalytics(options = {}) {
-    const { agentId, dateRange } = options;
+    const { agentId, companyId, dateRange } = options;
     const memories = await zerodbService.listMemory(agentId ? `agent:${agentId}` : null, null, 'system', 0, 1000);
 
     let filteredMemories = memories;
+
+    // Issue #1040: scoped by agentId only, which is not a tenancy boundary.
+    // The response is aggregate but not anonymous — `topTags` returns the
+    // actual tag strings, which are user-authored and routinely name projects,
+    // customers and deals. Filtered before the aggregation runs, since an
+    // aggregate computed over another tenant's rows has already read them.
+    if (companyId) {
+      filteredMemories = filteredMemories.filter(
+        m => m.memory_metadata?.company_id && String(m.memory_metadata.company_id) === String(companyId)
+      );
+    }
+
     if (dateRange) {
       const { start, end } = dateRange;
-      filteredMemories = memories.filter(m => {
+      // Filters `filteredMemories`, not `memories`. It read from `memories`
+      // before — harmless while nothing else narrowed the set, but it would
+      // have silently discarded the company filter above whenever a caller
+      // supplied a date range, which is exactly the parameter an attacker
+      // would add.
+      filteredMemories = filteredMemories.filter(m => {
         const createdAt = new Date(m.memory_metadata?.created_at || m.created_at);
         return createdAt >= start && createdAt <= end;
       });
@@ -394,8 +459,8 @@ class AgentMemoryService {
     return { totalMemories: filteredMemories.length, memoriesByType, memoryUsageBytes: totalBytes, memoriesOverTime, topTags };
   }
 
-  async updateMemory(memoryId, updates) {
-    const memory = await this.getMemoryById(memoryId);
+  async updateMemory(memoryId, updates, expectedCompanyId = null) {
+    const memory = await this.getMemoryById(memoryId, expectedCompanyId);
     if (!memory) throw new Error('Memory not found');
     const { content, metadata } = updates;
     if (content) {
@@ -422,11 +487,28 @@ class AgentMemoryService {
     return results;
   }
 
+  /**
+   * Issue #1040: the bulk delete named in that issue's title, and the most
+   * severe handler in the file.
+   *
+   * It listed by `agent:${agentId}` — or EVERY namespace when agentId was
+   * absent — and soft-deleted the lot, filtered at most by `type`. agentId is
+   * not a tenancy boundary, so one call could destroy every company's memory
+   * corpus for a shared agent. Destructive, irreversible from the caller's
+   * side, and silent: the victim's agent simply stops recalling anything.
+   *
+   * companyId now narrows the set before the delete loop, not after.
+   */
   async deleteMemories(filter) {
-    const { agentId, type } = filter;
+    const { agentId, type, companyId } = filter;
     const memories = await zerodbService.listMemory(agentId ? `agent:${agentId}` : null, null, 'system', 0, 1000);
     let toDelete = memories;
-    if (type) toDelete = memories.filter(m => m.memory_metadata?.type === type);
+    if (companyId) {
+      toDelete = toDelete.filter(
+        m => m.memory_metadata?.company_id && String(m.memory_metadata.company_id) === String(companyId)
+      );
+    }
+    if (type) toDelete = toDelete.filter(m => m.memory_metadata?.type === type);
     let deletedCount = 0;
     for (const memory of toDelete) {
       try {
