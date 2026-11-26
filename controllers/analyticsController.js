@@ -15,6 +15,60 @@ const streamingService = require('../services/streamingService');
 const memoryService = require('../services/memoryService');
 
 /**
+ * Issue #1164: every query in this file chained Mongoose's query builder onto a
+ * ZeroDB model —
+ *
+ *     FinancialReport.find({ companyId }).sort({ createdAt: -1 }).limit(12)
+ *
+ * ZeroDB's `find()` resolves to a plain ARRAY, so `.sort` is not a query
+ * builder, and `.limit` does not exist on the result of an array sort either.
+ * Every one of these threw `TypeError: ....sort is not a function` at request
+ * time — the same class as #971 and #931.
+ *
+ * Fixed through one helper rather than eight near-identical inline rewrites.
+ * The issue warned that "a partial fix would leave the same trap", and eight
+ * hand-copied sorts is exactly the drift #984 documents: the next correction
+ * would have to rediscover all eight.
+ *
+ * Note `.limit()` was chained AFTER `.sort()` at every site, so restoring only
+ * the sort would still have thrown on the next link.
+ *
+ * @param {Array|null} rows   Result of an awaited ZeroDB `find()`.
+ * @param {string} field      Field to order by.
+ * @param {number} direction  -1 for descending (newest first), 1 ascending.
+ * @param {number|null} limit Max rows to keep, or null for all.
+ * @returns {Array} A new sorted (and optionally truncated) array.
+ */
+function sortAndLimit(rows, field, direction = -1, limit = null) {
+  // ZeroDB can hand back null/undefined for an empty or missing table (#1082),
+  // and the old chain assumed an object. Normalise before touching it.
+  const list = Array.isArray(rows) ? rows.slice() : [];
+
+  list.sort((a, b) => {
+    const av = a?.[field];
+    const bv = b?.[field];
+
+    // Both sort keys used here (`createdAt`, `reportingPeriod`) are dates, so
+    // compare numerically — a string compare would order '10' before '9'.
+    const an = av === undefined || av === null ? null : new Date(av).getTime();
+    const bn = bv === undefined || bv === null ? null : new Date(bv).getTime();
+
+    const aValid = an !== null && !Number.isNaN(an);
+    const bValid = bn !== null && !Number.isNaN(bn);
+
+    // Rows missing or carrying an unparseable key sink to the end in BOTH
+    // directions, so they never displace a real row from a `limit` window.
+    if (!aValid && !bValid) return 0;
+    if (!aValid) return 1;
+    if (!bValid) return -1;
+
+    return direction === 1 ? an - bn : bn - an;
+  });
+
+  return limit === null ? list : list.slice(0, limit);
+}
+
+/**
  * Predictive Financial Modeling
  * Uses historical data to predict future financial performance
  */
@@ -27,10 +81,15 @@ const predictiveFinancialModeling = async (req, res) => {
     }
 
     // Fetch historical financial data
-    const historicalData = await FinancialReport.find({
-      companyId,
-      createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000 * 365 * 3) } // 3 years
-    }).sort({ reportingPeriod: 1 });
+    // #1164: the site this issue's list missed — ascending, a different sort
+    // key, and no .limit(), but the same broken chain.
+    const historicalData = sortAndLimit(
+      await FinancialReport.find({
+        companyId,
+        createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000 * 365 * 3) } // 3 years
+      }),
+      'reportingPeriod', 1
+    );
 
     if (historicalData.length < 6) {
       return res.status(400).json({ 
@@ -104,10 +163,10 @@ const riskAssessment = async (req, res) => {
       securityAudits,
       documentRisks
     ] = await Promise.all([
-      FinancialReport.find({ companyId }).sort({ createdAt: -1 }).limit(12),
+      FinancialReport.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 12)),
       Company.findById(companyId),
-      SecurityAudit.find({ companyId }).sort({ createdAt: -1 }).limit(10),
-      Document.find({ companyId }).sort({ createdAt: -1 }).limit(100)
+      SecurityAudit.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 10)),
+      Document.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 100))
     ]);
 
     // Calculate different risk categories
@@ -182,9 +241,9 @@ const performanceBenchmarking = async (req, res) => {
 
     // Get company's financial performance
     const companyData = await Company.findById(companyId);
-    const financialData = await FinancialReport.find({ companyId })
-      .sort({ createdAt: -1 })
-      .limit(12);
+    const financialData = sortAndLimit(
+      await FinancialReport.find({ companyId }), 'createdAt', -1, 12
+    );
 
     if (!financialData.length) {
       return res.status(400).json({ error: 'No financial data available for benchmarking' });
@@ -331,9 +390,9 @@ const anomalyDetection = async (req, res) => {
       documents,
       userActivity
     ] = await Promise.all([
-      FinancialReport.find({ companyId }).sort({ createdAt: -1 }).limit(50),
-      SecurityAudit.find({ companyId }).sort({ createdAt: -1 }).limit(100),
-      Document.find({ companyId }).sort({ createdAt: -1 }).limit(200),
+      FinancialReport.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 50)),
+      SecurityAudit.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 100)),
+      Document.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 200)),
       memoryService.getAnalytics(companyId, 'user_activity')
     ]);
 
@@ -652,7 +711,7 @@ function generatePerformanceInsights(company, industry, peers) {
 }
 
 async function generateFinancialReport(companyId) {
-  const data = await FinancialReport.find({ companyId }).sort({ createdAt: -1 }).limit(12);
+  const data = sortAndLimit(await FinancialReport.find({ companyId }), 'createdAt', -1, 12);
   return {
     summary: 'Financial performance summary',
     metrics: calculateCompanyMetrics(data, {}),
