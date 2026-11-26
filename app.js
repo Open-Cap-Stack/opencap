@@ -751,8 +751,37 @@ app.delete('/api/v1/connect/mercury/disconnect', require('./middleware/authMiddl
 //              handler is declared above spvRoutes' own router.use(
 //              authenticateToken) so the router does not re-gate it
 //              (routes/v1/spvRoutes.js).
+//   /digital-signatures/public
+//            — #976/#648's "magic link". An external signer (an employee
+//              accepting a grant, an investor signing a SAFE, an outside board
+//              member) has no account, so these three routes must answer an
+//              unauthenticated request. The per-signer signing token is the
+//              credential, validated by
+//              DigitalSignatureService.resolveSigningToken against ONE signer
+//              on ONE request.
+//
+//              THE PREFIX IS '/digital-signatures/public', NOT
+//              '/digital-signatures' — exactly the distinction the /spv/join
+//              note above draws. Skipping the module prefix would drop every
+//              staff CRUD route in digitalSignatureRoutes out of ALL THREE
+//              gates at once, turning a fix for an unauthenticated signer into
+//              a platform-wide hole.
+//
+//              Declaring the routes above the router's own
+//              router.use(authenticateToken) is NECESSARY BUT NOT SUFFICIENT:
+//              these global gates run first, and #976's first fix shipped with
+//              the router ordering correct and still answered 401 "No token
+//              provided" in production. A router-level test cannot catch that
+//              — it mounts one router and never sees this file. Found by a
+//              live probe after deploy; now pinned in
+//              tests/security/digitalSignaturePublicSigning.
+//
+//              All three gates need the skip, not only the auth one: an
+//              unauthenticated signer has no companyId, so verifyCompanyAccess
+//              and enforceCompanyScope would refuse the request even once
+//              authentication stood down.
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support', '/spv/join'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
@@ -785,7 +814,7 @@ app.use('/api/v1', (req, res, next) => {
 //
 // Boundary pinned in tests/security/verifyCompanyAccessCoverage.test.js.
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
@@ -793,7 +822,7 @@ app.use('/api/v1', (req, res, next) => {
 });
 
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }

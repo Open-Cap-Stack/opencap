@@ -521,3 +521,92 @@ describe('#976 the lapsed-vs-invalid distinction stays exactly one message wide'
       .not.toBe(DigitalSignatureService.LAPSED_LINK_MESSAGE);
   });
 });
+
+/**
+ * Issue #976, continued — the global gates in app.js.
+ *
+ * CAUGHT LIVE, MISSED BY EVERY ROUTER-LEVEL TEST ABOVE. After the first fix
+ * deployed, the public routes still answered:
+ *
+ *     GET  /api/v1/digital-signatures/public/SIG-TEST/tok   -> 401
+ *     {"message":"No token provided"}
+ *
+ * The router-level suite mounts digitalSignatureRoutes in isolation, so it
+ * never sees app.js's two global `app.use('/api/v1', ...)` gates. Those run
+ * BEFORE the router, and the first one 401s anything whose path is not in an
+ * explicit skip list — so declaring a route before the router's own
+ * `router.use(authenticateToken)` is necessary but NOT sufficient.
+ *
+ * This is the generalisable lesson: "unauthenticated route" is a property of
+ * the whole middleware stack, not of one router file, and a test that mounts
+ * one router can only ever prove half of it. app.js's own comment block says
+ * as much about the second gate — "a 401 on an unauthenticated probe proves
+ * nothing here" — and two agents had already misread that mount before.
+ *
+ * `/spv/join` (#755) is the exact precedent, including its warning that the
+ * prefix must be as SPECIFIC as possible: '/spv/join', never '/spv'. Same
+ * here — '/digital-signatures/public', never '/digital-signatures', or every
+ * staff CRUD route in the module would fall out of both gates.
+ */
+describe('#976 app.js must let the public signing paths past both global gates', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const appSrc = fs.readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
+
+  // Both gates declare their own `skipPaths` array literal.
+  const skipArrays = [...appSrc.matchAll(/const skipPaths = \[([^\]]*)\]/g)]
+    .map((m) => m[1]);
+
+  it('finds all three global skip lists', () => {
+    /**
+     * THREE, not two. I assumed two (authenticateToken and
+     * verifyCompanyAccess) and asserted the count before patching — which is
+     * the only reason I noticed a third: enforceCompanyScope. All three must
+     * stand down, because an unauthenticated signer has no account and
+     * therefore no companyId, so the two company-scope gates would refuse the
+     * request even once authentication was skipped.
+     *
+     * Non-vacuity: if app.js is refactored so these literals vanish, every
+     * assertion below would pass against nothing.
+     */
+    expect(skipArrays.length).toBe(3);
+  });
+
+  it('every global gate skips the public signing prefix', () => {
+    for (const arr of skipArrays) {
+      expect(arr).toContain('/digital-signatures/public');
+    }
+  });
+
+  it('skips the SPECIFIC prefix, never the whole module', () => {
+    /**
+     * The #755 trap, restated. Skipping '/digital-signatures' would take every
+     * staff CRUD route in this module out of BOTH global gates at once —
+     * turning a fix for an unauthenticated signer into a platform-wide hole.
+     * The module's routes keep their own authenticateToken + hasRole, but
+     * relying on that while widening the global skip is exactly the kind of
+     * layered assumption that produced #976 in the first place.
+     */
+    for (const arr of skipArrays) {
+      const entries = [...arr.matchAll(/'([^']+)'/g)].map((m) => m[1]);
+      expect(entries).not.toContain('/digital-signatures');
+      expect(entries).toContain('/digital-signatures/public');
+    }
+  });
+
+  it('the skip genuinely matches the real public paths and nothing else', () => {
+    // Replicates the gates' own `startsWith` test against concrete URLs, so
+    // this asserts behaviour rather than the presence of a string.
+    const skip = (p) => ['/digital-signatures/public'].some((s) => p.startsWith(s));
+
+    expect(skip('/digital-signatures/public/SIG-1/tok')).toBe(true);
+    expect(skip('/digital-signatures/public/SIG-1/tok/sign')).toBe(true);
+    expect(skip('/digital-signatures/public/SIG-1/tok/decline')).toBe(true);
+
+    // Staff routes must NOT be skipped.
+    expect(skip('/digital-signatures')).toBe(false);
+    expect(skip('/digital-signatures/SIG-1')).toBe(false);
+    expect(skip('/digital-signatures/SIG-1/sign')).toBe(false);
+    expect(skip('/digital-signatures/expiring')).toBe(false);
+  });
+});
