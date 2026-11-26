@@ -28,13 +28,19 @@ jest.mock('../../../../middleware/authMiddleware', () => ({
     req.user = { id: 'user-001', role: 'employee' };
     next();
   }),
-  requireAdmin: jest.fn((req, res, next) => {
-    if (req.user && req.user.role === 'admin') {
-      next();
-    } else {
-      res.status(403).json({ error: 'Admin access required' });
-    }
-  })
+  // Issue #1229: this `requireAdmin` mock is FICTIONAL and always was.
+  // middleware/authMiddleware exports no such function (grep: zero matches) —
+  // the admin gate on these routes is a module-local middleware inside
+  // routes/v1/subscriptionTierRoutes.js. So this mock was never consulted, the
+  // real gate was never exercised, and the 403 assertions below were checking
+  // this mock against itself. A suite that read as thorough coverage of an
+  // authorization check while testing nothing about it.
+  //
+  // Kept (rather than deleted) only so the shape of that mistake stays visible
+  // next to the tests it misled. Real coverage of the gate now lives in
+  // tests/security/subscriptionTierPlatformRole.test.js, which mounts the
+  // actual router and stubs only authenticateToken.
+  requireAdmin: jest.fn((req, res, next) => next())
 }));
 
 const subscriptionTierRoutes = require('../../../../routes/v1/subscriptionTierRoutes');
@@ -153,7 +159,10 @@ describe('Subscription Tier Routes', () => {
   describe('POST /api/v1/subscription-tiers (Admin)', () => {
     beforeEach(() => {
       authenticateToken.mockImplementation((req, res, next) => {
-        req.user = { id: 'admin-001', role: 'admin' };
+        // Issue #1229: was role 'admin'. Tier writes are platform-only —
+        // `admin` is a per-company role (#1007/#1008) and these rows are
+        // shared across every tenant.
+        req.user = { id: 'admin-001', role: 'super_admin' };
         next();
       });
       requireAdmin.mockImplementation((req, res, next) => {
@@ -165,7 +174,7 @@ describe('Subscription Tier Routes', () => {
       });
     });
 
-    it('should call createTier controller for admin users', async () => {
+    it('should call createTier controller for platform users', async () => {
       const newTier = {
         tierId: 'tier-custom',
         name: 'custom',
@@ -197,7 +206,10 @@ describe('Subscription Tier Routes', () => {
   describe('PUT /api/v1/subscription-tiers/:tierId (Admin)', () => {
     beforeEach(() => {
       authenticateToken.mockImplementation((req, res, next) => {
-        req.user = { id: 'admin-001', role: 'admin' };
+        // Issue #1229: was role 'admin'. Tier writes are platform-only —
+        // `admin` is a per-company role (#1007/#1008) and these rows are
+        // shared across every tenant.
+        req.user = { id: 'admin-001', role: 'super_admin' };
         next();
       });
       requireAdmin.mockImplementation((req, res, next) => {
@@ -209,7 +221,7 @@ describe('Subscription Tier Routes', () => {
       });
     });
 
-    it('should call updateTier controller for admin users', async () => {
+    it('should call updateTier controller for platform users', async () => {
       await request(app)
         .put('/api/v1/subscription-tiers/tier-custom')
         .send({ monthlyPrice: 109 })
@@ -234,7 +246,10 @@ describe('Subscription Tier Routes', () => {
   describe('DELETE /api/v1/subscription-tiers/:tierId (Admin)', () => {
     beforeEach(() => {
       authenticateToken.mockImplementation((req, res, next) => {
-        req.user = { id: 'admin-001', role: 'admin' };
+        // Issue #1229: was role 'admin'. Tier writes are platform-only —
+        // `admin` is a per-company role (#1007/#1008) and these rows are
+        // shared across every tenant.
+        req.user = { id: 'admin-001', role: 'super_admin' };
         next();
       });
       requireAdmin.mockImplementation((req, res, next) => {
@@ -246,7 +261,7 @@ describe('Subscription Tier Routes', () => {
       });
     });
 
-    it('should call deleteTier controller for admin users', async () => {
+    it('should call deleteTier controller for platform users', async () => {
       await request(app)
         .delete('/api/v1/subscription-tiers/tier-custom')
         .expect(200);
@@ -303,7 +318,10 @@ describe('Subscription Tier Routes', () => {
   describe('Request Validation', () => {
     it('should pass request body to controller', async () => {
       authenticateToken.mockImplementation((req, res, next) => {
-        req.user = { id: 'admin-001', role: 'admin' };
+        // Issue #1229: was role 'admin'. Tier writes are platform-only —
+        // `admin` is a per-company role (#1007/#1008) and these rows are
+        // shared across every tenant.
+        req.user = { id: 'admin-001', role: 'super_admin' };
         next();
       });
       requireAdmin.mockImplementation((req, res, next) => next());

@@ -77,7 +77,13 @@ const KNOWN_BARE_ADMIN_COMPARISONS = {
   'controllers/subscriptionTierController.js': 1,
   'controllers/valuation409AController.js': 1,
   'middleware/rateLimiter.js': 1,
-  'routes/v1/subscriptionTierRoutes.js': 1,
+  // Issue #1229: routes/v1/subscriptionTierRoutes.js removed — its entry was
+  // 1 and is now 0, so the line is deleted rather than lowered. That one
+  // comparison was the file's `requireAdmin`, and it was wrong in BOTH
+  // directions: it over-granted a company-scoped `admin` write access to the
+  // platform-wide tier definitions every tenant's billing reads, and
+  // simultaneously refused a genuine `super_admin`, whose role string is not
+  // 'admin'. It now uses the shared isPlatformRole.
 };
 
 const countLiveComparisons = () => {
