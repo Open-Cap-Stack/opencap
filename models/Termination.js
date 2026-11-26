@@ -12,6 +12,7 @@ const { createModel } = require('./base/ZeroDBModel');
 // Issue #1289: the shared re-read-and-append ledger write, so this model and
 // terminationService stop carrying separate copies of the same racy rule.
 const { appendToLedger } = require('./base/appendToLedger');
+const { guardedMerge } = require('./base/guardedTransition');
 
 // Valid termination types
 const TERMINATION_TYPES = ['voluntary', 'involuntary', 'for_cause', 'layoff', 'retirement', 'death', 'disability'];
@@ -309,26 +310,150 @@ const Termination = {
    * @returns {Object} Updated termination
    */
   async extendExerciseWindow(terminationId, additionalDays, approvedBy, reason) {
-    const termination = await this.findByTerminationId(terminationId);
-    if (!termination) {
+    // Issue #1437: delegates to `extendWindowGuarded`. The body here had the
+    // same lost-update race, NO expired-window guard at all (so it would
+    // extend a window that had already lapsed), and never maintained
+    // `exerciseWindowDays`. Replaced rather than kept alongside the guarded
+    // version — an unguarded entry point beside a guarded one is how #1234's
+    // model-only fix got bypassed by its own controller (#1291).
+    return this.extendWindowGuarded(terminationId, { additionalDays, approvedBy, reason });
+  },
+
+  /**
+   * Issue #1437: extend the exercise window, version-asserted and re-derived.
+   *
+   * `exerciseWindowEndDate`/`exerciseWindowDays` govern how long a terminated
+   * employee has to exercise their vested options — a legally meaningful
+   * deadline, not a cosmetic counter.
+   *
+   * Both this model and `terminationService.extendExerciseWindow` read the
+   * record, computed the new end date by adding days to the value just read,
+   * and wrote unconditionally filtered only by the id. Two concurrent
+   * extensions both read the same base, both added their own days to it, and
+   * the second overwrote the first — 30 + 30 produced a 30-day extension while
+   * BOTH approvers were told theirs was recorded.
+   *
+   * `guardedMerge` rather than `guardedTransition`: extensions are cumulative
+   * and both are legitimate, so the loser must re-read and re-apply onto the
+   * winner's new deadline rather than be refused. The retry is sound because
+   * "add N days to whatever the deadline now is" stays meaningful against newer
+   * data — the same reasoning that makes a keyed vote merge retryable (#1361)
+   * and a blind counter increment not (#1261).
+   *
+   * @param {string} terminationId
+   * @param {Object} extension - { additionalDays, approvedBy, reason }
+   * @returns {Object} the termination after the write
+   */
+  async extendWindowGuarded(terminationId, extension = {}) {
+    const additionalDays = Number(extension.additionalDays);
+    if (!Number.isFinite(additionalDays) || additionalDays <= 0) {
+      throw new Error('Extension requires a positive number of additional days');
+    }
+
+    return guardedMerge({
+      model: baseModel,
+      filter: { terminationId },
+      notFoundMessage: 'Termination not found',
+      // Re-evaluated on every attempt against the FRESH row, which is what
+      // makes this safe: an extension cannot be applied to a window that
+      // lapsed, or was expired by a concurrent status recalculation, between
+      // the caller's request and the write actually landing.
+      precondition: (t) => {
+        if (!t.exerciseWindowEndDate) {
+          return 'Termination has no exercise window to extend';
+        }
+        if (new Date(t.exerciseWindowEndDate) < new Date()) {
+          return 'Cannot extend expired exercise window';
+        }
+        return null;
+      },
+      merge: (t) => {
+        // Derived from the freshly-read deadline, never a caller snapshot, so
+        // two extensions compose instead of clobbering.
+        const newEnd = new Date(t.exerciseWindowEndDate);
+        newEnd.setDate(newEnd.getDate() + additionalDays);
+
+        return {
+          exerciseWindowEndDate: newEnd.toISOString(),
+          // Kept in step with the date in the SAME row write. The old model
+          // method did not maintain this field at all, so the counter and the
+          // deadline it describes could disagree — meaning the window a report
+          // showed and the one actually enforced were different numbers.
+          exerciseWindowDays: (Number(t.exerciseWindowDays) || 0) + additionalDays,
+          exerciseWindowExtended: true,
+          extensionReason: extension.reason || null,
+          extensionApprovedBy: extension.approvedBy || null,
+          extensionApprovedDate: new Date().toISOString()
+        };
+      }
+    });
+  },
+
+  /**
+   * Issue #1437: recalculate status/forfeiture, version-asserted.
+   *
+   * This is the CROSS-FUNCTION half of the race, and why this issue is not a
+   * sixth copy of the familiar shape. `terminationService
+   * .updateTerminationStatus` reads `exerciseWindowEndDate` to decide
+   * `isExpired`, then writes `status` and `sharesForfeited`. So "extend the
+   * window" and "mark the window expired" are two different handlers racing on
+   * the same underlying field.
+   *
+   * The damage is not a simultaneous write to one field — it is a stale
+   * DECISION. The recalculation reads the pre-extension deadline, concludes the
+   * window has lapsed, and writes `exercise_window_expired` plus a forfeiture
+   * of every remaining share AFTER the deadline has legitimately moved forward.
+   * An employee whose window was properly extended has their options forfeited
+   * against a date that no longer exists, and neither write looks wrong alone.
+   *
+   * Guarding `extendExerciseWindow` against itself does not close this. Both
+   * functions must assert against the same row version, which is what routing
+   * both through these helpers achieves: the loser re-reads, sees the new
+   * deadline, and reaches a different — correct — conclusion.
+   *
+   * No-op when nothing changes, deliberately: this runs on a schedule, and
+   * burning a version on every poll would make every concurrent extension lose
+   * a race against a recalculation that had nothing to say.
+   *
+   * @param {string} terminationId
+   * @returns {Object} the termination (unchanged when no transition was due)
+   */
+  async recalculateStatusGuarded(terminationId) {
+    // The decision function is applied to the FRESH row inside merge, so a
+    // concurrent extension is seen and the expiry simply is not applied.
+    const decide = (t) => {
+      const vested = Number(t.vestedSharesAtTermination) || 0;
+      const exercised = Number(t.sharesExercised) || 0;
+      const expired = t.exerciseWindowEndDate
+        ? new Date(t.exerciseWindowEndDate) < new Date()
+        : false;
+
+      if (exercised >= vested) {
+        return { status: 'completed', sharesForfeited: Number(t.sharesForfeited) || 0 };
+      }
+      if (expired && t.status === 'exercise_window_open') {
+        return { status: 'exercise_window_expired', sharesForfeited: vested - exercised };
+      }
+      return { status: t.status, sharesForfeited: Number(t.sharesForfeited) || 0 };
+    };
+
+    const current = await this.findByTerminationId(terminationId);
+    if (!current) {
       throw new Error('Termination not found');
     }
 
-    const newEndDate = new Date(termination.exerciseWindowEndDate);
-    newEndDate.setDate(newEndDate.getDate() + additionalDays);
+    const intended = decide(current);
+    if (intended.status === current.status
+        && intended.sharesForfeited === (Number(current.sharesForfeited) || 0)) {
+      return current;
+    }
 
-    return baseModel.updateOne.call(baseModel,
-      { terminationId },
-      {
-        $set: {
-          exerciseWindowEndDate: newEndDate.toISOString(),
-          exerciseWindowExtended: true,
-          extensionReason: reason,
-          extensionApprovedBy: approvedBy,
-          extensionApprovedDate: new Date().toISOString()
-        }
-      }
-    );
+    return guardedMerge({
+      model: baseModel,
+      filter: { terminationId },
+      notFoundMessage: 'Termination not found',
+      merge: decide
+    });
   },
 
   /**

@@ -18,8 +18,18 @@ jest.mock('../../../services/databaseAdapter', () => ({
   findOneAndUpdate: jest.fn()
 }));
 
+// Issue #1437: extendExerciseWindow and updateTerminationStatus no longer write
+// through databaseAdapter — they delegate to the model, which version-asserts.
+// Mocked so these stay service-level cases; the concurrency behaviour itself is
+// covered by tests/unit/services/terminationWindowRace.test.js.
+jest.mock('../../../models/Termination', () => ({
+  extendWindowGuarded: jest.fn(),
+  recalculateStatusGuarded: jest.fn()
+}));
+
 const TerminationService = require('../../../services/terminationService');
 const databaseAdapter = require('../../../services/databaseAdapter');
+const TerminationModel = require('../../../models/Termination');
 
 describe('TerminationService', () => {
   beforeEach(() => {
@@ -434,7 +444,7 @@ describe('TerminationService', () => {
       };
 
       databaseAdapter.findById.mockResolvedValue(mockTermination);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(updatedTermination);
+      TerminationModel.extendWindowGuarded.mockResolvedValue(updatedTermination);
 
       const result = await TerminationService.extendExerciseWindow('term123', {
         additionalDays: 30,
@@ -444,7 +454,13 @@ describe('TerminationService', () => {
 
       expect(result.exerciseWindowDays).toBe(120);
       expect(result.exerciseWindowExtended).toBeTruthy();
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
+      // Issue #1437: the write goes through the model, which re-reads and
+      // re-derives the new deadline so two extensions compose rather than
+      // clobbering.
+      expect(TerminationModel.extendWindowGuarded).toHaveBeenCalledWith(
+        'term123',
+        expect.objectContaining({ additionalDays: 30, reason: 'Medical leave' })
+      );
     });
 
     it('should throw error if window already expired', async () => {
@@ -455,6 +471,14 @@ describe('TerminationService', () => {
       };
 
       databaseAdapter.findById.mockResolvedValue(mockTermination);
+      // Issue #1437: the expired-window guard moved into the model, where it
+      // is re-evaluated against the row as re-read at WRITE time. Checked in
+      // the service it was against a snapshot, so a window that lapsed — or
+      // was expired by a concurrent updateTerminationStatus — between the
+      // check and the write could still be extended.
+      TerminationModel.extendWindowGuarded.mockRejectedValue(
+        new Error('Cannot extend expired exercise window')
+      );
 
       await expect(TerminationService.extendExerciseWindow('term123', {
         additionalDays: 30,
@@ -644,12 +668,16 @@ describe('TerminationService', () => {
       };
 
       databaseAdapter.findById.mockResolvedValue(mockTermination);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(updatedTermination);
+      // Issue #1437: the decision is recomputed from the row as re-read at
+      // write time, so a concurrent window extension is seen and the expiry is
+      // simply not applied — rather than applied against a stale deadline.
+      TerminationModel.recalculateStatusGuarded.mockResolvedValue(updatedTermination);
 
       const result = await TerminationService.updateTerminationStatus('term123');
 
       expect(result.status).toBe('exercise_window_expired');
       expect(result.sharesForfeited).toBe(3000);
+      expect(TerminationModel.recalculateStatusGuarded).toHaveBeenCalledWith('term123');
     });
 
     it('should mark as completed when all shares exercised', async () => {
@@ -667,7 +695,7 @@ describe('TerminationService', () => {
       };
 
       databaseAdapter.findById.mockResolvedValue(mockTermination);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(updatedTermination);
+      TerminationModel.recalculateStatusGuarded.mockResolvedValue(updatedTermination);
 
       const result = await TerminationService.updateTerminationStatus('term123');
 

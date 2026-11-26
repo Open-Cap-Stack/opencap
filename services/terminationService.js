@@ -11,6 +11,9 @@ const databaseAdapter = require('./databaseAdapter');
 // Issue #1289: the shared re-read-and-append ledger write, so this service and
 // models/Termination.js stop carrying separate copies of the same racy rule.
 const { appendToLedger } = require('../models/base/appendToLedger');
+// Issue #1437: the exercise-window writes go through the model, which
+// version-asserts them. databaseAdapter has no version support at all.
+const Termination = require('../models/Termination');
 
 const VALID_TERMINATION_TYPES = [
   'voluntary',
@@ -370,29 +373,27 @@ class TerminationService {
       throw new Error('Termination not found');
     }
 
-    const now = new Date();
-    if (new Date(termination.exerciseWindowEndDate) < now) {
-      throw new Error('Cannot extend expired exercise window');
-    }
-
-    const newEndDate = new Date(termination.exerciseWindowEndDate);
-    newEndDate.setDate(newEndDate.getDate() + additionalDays);
-
-    const updatedTermination = await databaseAdapter.findByIdAndUpdate(
-      'Termination',
-      terminationId,
-      {
-        exerciseWindowEndDate: newEndDate,
-        exerciseWindowDays: termination.exerciseWindowDays + additionalDays,
-        exerciseWindowExtended: true,
-        extensionReason: reason,
-        extensionApprovedBy: approvedBy,
-        extensionApprovedDate: new Date()
-      },
-      { new: true }
+    // Issue #1437: the write goes through the model, which re-reads the record
+    // and version-asserts, instead of being composed here from the stale read
+    // above and written unconditionally by id.
+    //
+    // This was the familiar shape — `newEndDate` and
+    // `termination.exerciseWindowDays + additionalDays` both derived from a
+    // snapshot — but on a field that matters more than most: the exercise
+    // window is how long a terminated employee legally has to exercise their
+    // vested options. Two concurrent extensions both read the same base and the
+    // second overwrote the first, so 30 + 30 produced a 30-day extension while
+    // BOTH approvers were told theirs was recorded.
+    //
+    // The expired-window check moves into the model too, where it is
+    // re-evaluated against the row as re-read at write time. Checked here it
+    // was against a snapshot, so a window that lapsed — or was expired by a
+    // concurrent `updateTerminationStatus` — between the check and the write
+    // could still be extended.
+    return Termination.extendWindowGuarded(
+      termination.terminationId || terminationId,
+      { additionalDays, reason, approvedBy }
     );
-
-    return updatedTermination;
   }
 
   /**
@@ -601,30 +602,31 @@ class TerminationService {
       throw new Error('Termination not found');
     }
 
-    const now = new Date();
-    const isExpired = new Date(termination.exerciseWindowEndDate) < now;
-    const availableShares = termination.vestedSharesAtTermination - termination.sharesExercised;
-
-    let newStatus = termination.status;
-    let sharesForfeited = termination.sharesForfeited;
-
-    if (termination.sharesExercised >= termination.vestedSharesAtTermination) {
-      newStatus = 'completed';
-    } else if (isExpired && termination.status === 'exercise_window_open') {
-      newStatus = 'exercise_window_expired';
-      sharesForfeited = availableShares;
-    }
-
-    if (newStatus !== termination.status || sharesForfeited !== termination.sharesForfeited) {
-      return await databaseAdapter.findByIdAndUpdate(
-        'Termination',
-        terminationId,
-        { status: newStatus, sharesForfeited },
-        { new: true }
-      );
-    }
-
-    return termination;
+    // Issue #1437: THE CROSS-FUNCTION HALF OF THE RACE, and the reason that
+    // issue is not a sixth copy of the familiar shape.
+    //
+    // This function READ `exerciseWindowEndDate` to decide `isExpired`, then
+    // wrote `status` and `sharesForfeited`. So "extend the window" and "mark
+    // the window expired" were two different handlers racing on the same
+    // underlying field — and the damage is not two writes to one field, it is a
+    // stale DECISION: this read the pre-extension deadline, concluded the
+    // window had lapsed, and forfeited every remaining share AFTER the deadline
+    // had legitimately moved forward. An employee whose window was properly
+    // extended loses their options against a date that no longer exists, and
+    // neither write looks wrong in isolation.
+    //
+    // Guarding `extendExerciseWindow` against itself does not close this; both
+    // functions have to assert against the same row version. Routing both
+    // through the model achieves that — the loser re-reads, sees the new
+    // deadline, and reaches a different (correct) conclusion.
+    //
+    // `recalculateStatusGuarded` recomputes the whole decision from the row as
+    // re-read at write time, and is a deliberate no-op when nothing changes
+    // (this runs on a schedule; burning a version per poll would make every
+    // concurrent extension lose to a recalculation with nothing to say).
+    return Termination.recalculateStatusGuarded(
+      termination.terminationId || terminationId
+    );
   }
 
   /**
