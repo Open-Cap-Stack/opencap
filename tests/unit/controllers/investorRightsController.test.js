@@ -440,11 +440,16 @@ describe('InvestorRightsController', () => {
 
       req.params = { id: 'nonexistent_id' };
 
+      // Issue #941: the 404 now comes from the ownership lookup, before any
+      // delete. The old guard checked findByIdAndDelete's return value, which
+      // is an always-truthy deleted-count object, so it could never have fired.
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
 
       await investorRightsController.deleteInvestorRight(req, res);
 
       expect(res.statusCode).toBe(404);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
 
     it('should handle database errors during delete', async () => {
@@ -452,6 +457,12 @@ describe('InvestorRightsController', () => {
 
       req.params = { id: 'mongo_123' };
 
+      // Issue #941: let the ownership lookup succeed so this test still
+      // reaches the delete it is actually about.
+      databaseAdapter.findById.mockResolvedValue({
+        rightId: 'mongo_123',
+        companyId: req.user.companyId
+      });
       databaseAdapter.findByIdAndDelete.mockRejectedValue(new Error('Database error'));
 
       await investorRightsController.deleteInvestorRight(req, res);

@@ -10,14 +10,66 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const investorRightsService = require('../services/investorRightsService');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
+
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Confirm the caller may act for a companyId taken from the request (#941).
+ * Every route in routes/v1/investorRightsRoutes.js is gated by
+ * hasRole(['super_admin','admin','founder','manager']), which only proves the
+ * caller holds one of those roles at SOME company.
+ *
+ * @returns {boolean} true if allowed; false once a 403 was sent
+ */
+const assertCompanyParam = (req, res, companyId) => {
+  if (isAdminCaller(req)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+  if (companyId !== callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Resolve the investor right named by :id and confirm the caller's company
+ * owns it, before any read or mutation (issue #941).
+ *
+ * These records are ROFR, co-sale and pro-rata rights — the contractual terms
+ * governing who may buy or block a share transfer. A cross-tenant write here
+ * can exercise, waive or delete another company's investor protections.
+ *
+ * Returns the record, or null once a 404/403 has been sent — callers must bail
+ * out immediately on null. Delegates the comparison to the SHARED
+ * assertCompanyOwnership() rather than reimplementing it, so this file cannot
+ * drift out of sync with that helper the way the six local copies in #984 did.
+ */
+const resolveOwnedRight = async (req, res) => {
+  const right = await databaseAdapter.findById('InvestorRights', req.params.id);
+  if (!right) {
+    res.status(404).json({ error: 'Investor right not found' });
+    return null;
+  }
+  if (!assertCompanyOwnership(req, res, right)) return null;
+  return right;
+};
 /**
  * Create a new investor right
  * @param {Object} req - Express request object
  * @param {Object} res - Express response object
  */
 exports.createInvestorRight = async (req, res) => {
-  req.body.companyId = req.user?.companyId || req.body.companyId;
+  // Issue #941: the JWT already won here, but a caller with no company scope
+  // could still inject one and create a right under another tenant.
+  // resolveTargetCompanyId honours a body override only for admin/super_admin.
+  req.body.companyId = resolveTargetCompanyId(req);
   const {
     rightId,
     investorId,
@@ -79,10 +131,9 @@ exports.createInvestorRight = async (req, res) => {
  */
 exports.getInvestorRightById = async (req, res) => {
   try {
-    const investorRight = await databaseAdapter.findById('InvestorRights', req.params.id);
-    if (!investorRight) {
-      return res.status(404).json({ error: 'Investor right not found' });
-    }
+    const investorRight = await resolveOwnedRight(req, res);
+    if (!investorRight) return;
+
     res.status(200).json({ investorRight });
   } catch (error) {
     console.error('Error fetching investor right:', error);
@@ -106,8 +157,7 @@ exports.getAllInvestorRights = async (req, res) => {
     // resolved — the same falsy-fallback shape as #834/#845/#848/#875. Admins
     // are exempt: resolveTargetCompanyId returns null for an admin with no
     // company, and platform-wide access is legitimate for them.
-    const ADMIN_ROLES_950 = new Set(['admin', 'superadmin', 'super_admin']);
-    const isAdmin950 = ADMIN_ROLES_950.has(String(req.user?.role || '').toLowerCase());
+    const isAdmin950 = isAdminCaller(req);
     if (!companyId && !isAdmin950) {
       return res.status(200).json([]);
     }
@@ -140,6 +190,13 @@ exports.updateInvestorRight = async (req, res) => {
   try {
     const userId = req.user?.userId || 'system';
 
+    // Issue #941: authorize before the write.
+    if (!(await resolveOwnedRight(req, res))) return;
+
+    // companyId is not client-assignable: allowing it through would let a
+    // caller move a right into or out of their own company.
+    delete req.body.companyId;
+
     const investorRight = await investorRightsService.updateRight(
       req.params.id,
       req.body,
@@ -167,11 +224,13 @@ exports.updateInvestorRight = async (req, res) => {
  */
 exports.deleteInvestorRight = async (req, res) => {
   try {
-    const investorRight = await databaseAdapter.findByIdAndDelete('InvestorRights', req.params.id);
+    // Issue #941: authorize before destroying the record. The old
+    // `if (!investorRight)` guard could never fire anyway — findByIdAndDelete
+    // returns an always-truthy deleted-count object — so a missing record
+    // reported success exactly as a cross-tenant delete did.
+    if (!(await resolveOwnedRight(req, res))) return;
 
-    if (!investorRight) {
-      return res.status(404).json({ error: 'Investor right not found' });
-    }
+    await databaseAdapter.findByIdAndDelete('InvestorRights', req.params.id);
 
     res.status(200).json({ message: 'Investor right deleted successfully' });
   } catch (error) {
@@ -189,11 +248,10 @@ exports.exerciseRight = async (req, res) => {
   try {
     const userId = req.user?.userId || 'system';
 
-    // First check if the right exists
-    const existingRight = await databaseAdapter.findById('InvestorRights', req.params.id);
-    if (!existingRight) {
-      return res.status(404).json({ error: 'Investor right not found' });
-    }
+    // Issue #941: resolve AND confirm the caller's company owns it. The
+    // existence check was already here; the ownership check was not.
+    const existingRight = await resolveOwnedRight(req, res);
+    if (!existingRight) return;
 
     // Check if already exercised
     if (existingRight.status === 'EXERCISED') {
@@ -235,7 +293,15 @@ exports.exerciseRight = async (req, res) => {
 exports.getExpiringRights = async (req, res) => {
   try {
     const days = parseInt(req.query.days) || 30;
-    const companyId = req.query.companyId || null;
+
+    // Issue #941: this resolved to `req.query.companyId || null`, and the
+    // service treats null as "every company" — so omitting the param returned
+    // platform-wide expiring rights, and supplying another company's returned
+    // theirs. Pin to the caller unless they are an admin tier.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId && !isAdminCaller(req)) {
+      return res.status(200).json({ expiringRights: [], count: 0, daysAhead: days });
+    }
 
     const expiringRights = await investorRightsService.findExpiringRights(days, companyId);
 
@@ -265,6 +331,10 @@ exports.checkConflicts = async (req, res) => {
       });
     }
 
+    // Issue #941: companyId arrived from the body unchecked, and the conflict
+    // result discloses which rights another company has already granted.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const conflicts = await investorRightsService.checkConflicts({
       companyId,
       investorId,
@@ -291,9 +361,16 @@ exports.getRightsByShareClass = async (req, res) => {
   try {
     const { shareClassId } = req.params;
 
-    const investorRights = await databaseAdapter.find('InvestorRights', {
-      shareClassId
-    }, {
+    // Issue #941: queried by shareClassId alone across every tenant.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId && !isAdminCaller(req)) {
+      return res.status(200).json({ investorRights: [] });
+    }
+
+    const query = { shareClassId };
+    if (companyId) query.companyId = companyId;
+
+    const investorRights = await databaseAdapter.find('InvestorRights', query, {
       sort: { createdAt: -1 }
     });
 
@@ -311,11 +388,8 @@ exports.getRightsByShareClass = async (req, res) => {
  */
 exports.getAuditHistory = async (req, res) => {
   try {
-    const investorRight = await databaseAdapter.findById('InvestorRights', req.params.id);
-
-    if (!investorRight) {
-      return res.status(404).json({ error: 'Investor right not found' });
-    }
+    const investorRight = await resolveOwnedRight(req, res);
+    if (!investorRight) return;
 
     res.status(200).json({
       rightId: investorRight.rightId,
@@ -340,6 +414,10 @@ exports.generateReport = async (req, res) => {
       return res.status(400).json({ error: 'Company ID is required' });
     }
 
+    // Issue #941: the :companyId path param was trusted outright, so a manager
+    // could pull another company's full investor-rights report.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const report = await investorRightsService.generateRightsReport(companyId);
 
     res.status(200).json({ report });
@@ -358,6 +436,27 @@ exports.waiveRight = async (req, res) => {
   try {
     const userId = req.user?.userId || 'system';
     const { reason, documentReference } = req.body;
+
+    // Issue #941: waiving another company's investor protection.
+    const existingRight = await resolveOwnedRight(req, res);
+    if (!existingRight) return;
+
+    // Issue #973: waiveRight had no status guard at all, while its sibling
+    // exerciseRight has had both of these checks since it was written. So an
+    // already-EXERCISED right could be waived afterwards — rewriting the
+    // record of a transfer that has already legally occurred — and an expired
+    // right could be waived even though there was nothing left to waive.
+    if (existingRight.status === 'EXERCISED') {
+      return res.status(400).json({
+        error: 'Right has already been exercised and cannot be waived'
+      });
+    }
+    if (existingRight.status === 'WAIVED') {
+      return res.status(400).json({ error: 'Right has already been waived' });
+    }
+    if (existingRight.expirationDate && new Date() > new Date(existingRight.expirationDate)) {
+      return res.status(400).json({ error: 'Right has expired and cannot be waived' });
+    }
 
     const investorRight = await investorRightsService.waiveRight(
       req.params.id,
