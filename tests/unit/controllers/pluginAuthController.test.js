@@ -394,7 +394,13 @@ describe('Plugin Auth Controller', () => {
         mockReq.body = {
           code: validCode,
           client_id: 'test-client-id',
-          client_secret: 'test-client-secret'
+          client_secret: 'test-client-secret',
+          // #1306: redirect_uri is now REQUIRED on the token request whenever
+          // the authorize step recorded one (RFC 6749 §4.1.3), so this fixture
+          // must complete a valid round-trip to reach the JWT check it is
+          // actually testing. Omitting it previously skipped the binding
+          // entirely — which was the bug.
+          redirect_uri: 'https://chat.example.com/callback'
         };
 
         pluginAuthController.token(mockReq, mockRes);

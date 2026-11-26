@@ -219,9 +219,46 @@ function handleAuthorizationCodeGrant(req, res, code, redirect_uri) {
     return res.status(400).json({ error: 'Authorization code has expired' });
   }
 
-  // Validate redirect_uri matches what was used in the authorize step
-  if (redirect_uri && codeData.redirectUri && redirect_uri !== codeData.redirectUri) {
-    return res.status(400).json({ error: 'redirect_uri mismatch' });
+  /**
+   * Issue #1306: validate redirect_uri against the authorize step, and REQUIRE
+   * it whenever the authorize step recorded one.
+   *
+   * This previously read:
+   *
+   *     if (redirect_uri && codeData.redirectUri && redirect_uri !== codeData.redirectUri)
+   *
+   * The leading `redirect_uri &&` made the binding OPTIONAL AT THE ATTACKER'S
+   * DISCRETION — omit the parameter from the token request and the comparison
+   * short-circuits, so the code is redeemed with no redirect_uri binding at
+   * all. The one party who wants the check skipped is the only party able to
+   * skip it, which is precisely backwards.
+   *
+   * RFC 6749 §4.1.3 requires the authorization server to validate
+   * `redirect_uri` on the token request whenever one was included in the
+   * authorization request — not only when the client chooses to resend it.
+   *
+   * The binding exists to stop a code obtained through one channel (a leaked
+   * referrer, browser history, a compromised redirect target, XSS on the
+   * legitimate callback page) from being redeemed by a party the code was not
+   * issued to. Skipping it defeats the `/authorize` step's own
+   * `expectedRedirectUri` check two functions above.
+   *
+   * Requiring it is safe rather than a breaking change: `/authorize` REFUSES a
+   * request without `redirect_uri`, so `codeData.redirectUri` is always
+   * populated for any code this server issued. A token request omitting it was
+   * never a client that completed a valid authorize round-trip.
+   *
+   * `codeData.redirectUri` is still guarded rather than assumed, so a code
+   * minted by some future path that genuinely records none is not refused
+   * outright — but when it IS recorded, the token request must match it.
+   */
+  if (codeData.redirectUri) {
+    if (!redirect_uri) {
+      return res.status(400).json({ error: 'redirect_uri is required' });
+    }
+    if (redirect_uri !== codeData.redirectUri) {
+      return res.status(400).json({ error: 'redirect_uri mismatch' });
+    }
   }
 
   // Code is single-use -- delete it immediately
