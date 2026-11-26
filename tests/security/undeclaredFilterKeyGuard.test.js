@@ -121,9 +121,14 @@ const ADAPTER_SYNTHESISED = new Set([
 ]);
 
 /**
- * The #970 tenancy aliases. Currently UNUSED as filter keys — `resourceCompanyId`
- * reads them off already-fetched rows — so none of these is flagged today. Listed
- * so that a future call site using one does not read as a new regression.
+ * The #970 tenancy aliases.
+ *
+ * Issue #1377 made this list load-bearing. It previously said these were
+ * "currently UNUSED as filter keys" — true when #1242 was written, but
+ * exportController and billingService now deliberately issue ONE SCOPED QUERY
+ * PER SPELLING against `documents` (`{ companyId }` then `{ ownerCompany }`)
+ * and union the results, because document tenancy really is written under both
+ * and ZeroDB cannot express OR.
  */
 const TENANCY_ALIASES = new Set([
   'company_id',
@@ -131,6 +136,32 @@ const TENANCY_ALIASES = new Set([
   'ownerCompanyId',
   'ParentCompanyID',
   'parentCompanyId',
+]);
+
+/**
+ * Filter keys that are undeclared on the model but are nonetheless CORRECT,
+ * because the field is genuinely written to that table under that name.
+ *
+ * This is an ALLOWLIST, not ratchet debt — distinct from KNOWN_UNDECLARED
+ * below, which is a list of real defects awaiting fixes.
+ *
+ * The distinction this guard exists to make is "does this filter match
+ * anything?" — #1146's bug was a filter matching NOTHING while reading as a
+ * constraint. `Document.companyId` is a different case: the model does not
+ * declare it, but controllers/documentController.js:211 writes it on every
+ * document created through createDocument, so a filter on it matches real
+ * rows. Pairing it with an `{ ownerCompany }` query is what makes the read
+ * complete; using `ownerCompany` ALONE would silently miss every document the
+ * main create path produced.
+ *
+ * The real defect underneath is that one table carries tenancy under two
+ * names (tracked separately — a schema/write-path reconciliation, not a filter
+ * fix). Until that is resolved, querying both is the correct read.
+ */
+const CORRECT_BUT_UNDECLARED = new Set([
+  // #1377: paired with the `{ ownerCompany: companyId }` query beside it.
+  'controllers/exportController.js|Document.find|companyId',
+  'services/billingService.js|Document.find|companyId',
 ]);
 
 /**
@@ -145,16 +176,12 @@ const TENANCY_ALIASES = new Set([
  * Key format: `file|Model.method|filterKey`.
  */
 const KNOWN_UNDECLARED = {
-  // Document declares `ownerCompany`, never `companyId`. documentController
-  // (~line 862) already documents that this controller writes tenancy to
-  // `companyId` on some paths and `ownerCompany` on others, that ZeroDB cannot
-  // express OR, and that scope must therefore be applied in JS via the
-  // alias-aware gate — which is what getDocumentAnalytics does. These two sites
-  // filter on one field and so undercount, silently.
-  'controllers/exportController.js|Document.find|companyId':
-    'document export returns nothing for every caller',
-  'services/billingService.js|Document.count|companyId':
-    'document quota always counts 0, so the limit never enforces',
+  // Issue #1377 (FIXED): the two Document|companyId entries that were here —
+  // controllers/exportController.js|Document.find and
+  // services/billingService.js|Document.count — are gone because both sites
+  // now read unfiltered and scope in JS on `resourceCompanyId(doc)`, which
+  // reads either spelling. Removing the lines is how the fix lands; the
+  // "no stale entry" assertion below fails if one is left behind.
 
   // Notification's model declares `read`; models/Notification.js uses `read`
   // consistently (lines 22, 91, 102, 113). controllers/Notification.js uses
@@ -349,7 +376,9 @@ describe('Issue #1242: filter keys must exist on the target model schema', () =>
   // --- the ratchet, enforced in both directions (#1235) -------------------
 
   it('introduces no NEW filter key absent from the model schema', () => {
-    const regressions = findings.filter((f) => !KNOWN_UNDECLARED[f.id]);
+    const regressions = findings.filter(
+      (f) => !KNOWN_UNDECLARED[f.id] && !CORRECT_BUT_UNDECLARED.has(f.id)
+    );
     const summary = regressions
       .map((f) => `${f.file}:${f.line}  ${f.model}.${f.method}  key='${f.key}'`)
       .sort();
@@ -369,6 +398,43 @@ describe('Issue #1242: filter keys must exist on the target model schema', () =>
     }
 
     expect(summary).toEqual([]);
+  });
+
+  it('every CORRECT_BUT_UNDECLARED excuse is still earned', () => {
+    // #1235's lesson applies to the allowlist too: an excuse that stops being
+    // true keeps silently authorising the thing it was meant to permit. Each
+    // entry claims "this undeclared key is fine BECAUSE a sibling query covers
+    // the other spelling". Verify both halves against the source, so deleting
+    // the `{ ownerCompany }` query — which would reintroduce the undercount —
+    // fails here rather than passing as an excused filter.
+    const unearned = [];
+
+    for (const id of CORRECT_BUT_UNDECLARED) {
+      const [file] = id.split('|');
+      const src = fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
+
+      if (!/find\('Document',\s*\{\s*ownerCompany:\s*companyId\s*\}\)/.test(src)) {
+        unearned.push(`${file}: no paired { ownerCompany: companyId } Document query`);
+      }
+      if (!/find\('Document',\s*\{\s*companyId\s*\}\)/.test(src)) {
+        unearned.push(`${file}: no { companyId } Document query — delete the allowlist entry`);
+      }
+      // The justification is that createDocument really writes `companyId`. If
+      // that write path is ever normalised onto `ownerCompany`, the pairing
+      // becomes unnecessary and this entry must go.
+      const docCtl = fs.readFileSync(
+        path.join(REPO_ROOT, 'controllers/documentController.js'),
+        'utf8'
+      );
+      if (!/companyId:\s*resolveTargetCompanyId\(req\)/.test(docCtl)) {
+        unearned.push(
+          'documentController no longer writes Document.companyId — '
+          + 'the dual-spelling read is obsolete, drop the allowlist entries'
+        );
+      }
+    }
+
+    expect([...new Set(unearned)]).toEqual([]);
   });
 
   it('fails when a KNOWN_UNDECLARED entry is fixed but its line is left behind', () => {

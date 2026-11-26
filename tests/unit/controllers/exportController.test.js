@@ -218,8 +218,22 @@ describe('exportDocuments', () => {
   beforeEach(() => jest.clearAllMocks());
 
   it('returns correct CSV columns for documents', async () => {
-    databaseAdapter.find.mockResolvedValueOnce([
-      { title: 'SAFE Agreement', type: 'legal', category: 'investment', createdAt: '2026-01-15', size: '2MB', status: 'signed' },
+    // Issue #1377: fixture gained `ownerCompany`; mock answers both calls.
+    //
+    // exportDocuments used to filter on `{ companyId }` — a field
+    // models/Document.js does not declare — so in production it matched
+    // nothing and this export was always empty. This test passed anyway,
+    // because a mocked adapter returns whatever it is told regardless of the
+    // filter, and the fixture carried no tenancy field for the old code to
+    // check. Rows are now tenancy-checked in JS (both spellings are written in
+    // the wild and ZeroDB has no OR), so an untenanted fixture is correctly
+    // excluded by #970 deny-by-default — hence the added `ownerCompany`.
+    //
+    // `mockResolvedValue` rather than `...Once`: the handler issues one scoped
+    // query per spelling and unions them, so a once-mock leaves the second
+    // call returning undefined.
+    databaseAdapter.find.mockResolvedValue([
+      { title: 'SAFE Agreement', type: 'legal', category: 'investment', createdAt: '2026-01-15', size: '2MB', status: 'signed', ownerCompany: 'comp-1' },
     ]);
 
     const req = mockReq();
@@ -235,7 +249,10 @@ describe('exportDocuments', () => {
   });
 
   it('handles empty document list', async () => {
-    databaseAdapter.find.mockResolvedValueOnce([]);
+    // Issue #1377: `mockResolvedValue`, not `...Once` — exportDocuments issues
+    // one scoped query per tenancy spelling, so a once-mock would answer only
+    // the first and let the previous test's mock satisfy the second.
+    databaseAdapter.find.mockResolvedValue([]);
 
     const req = mockReq();
     const res = mockRes();
@@ -314,9 +331,33 @@ describe('company scoping (issue #832)', () => {
 
       expect(databaseAdapter.find).toHaveBeenCalled();
       for (const call of databaseAdapter.find.mock.calls) {
-        // Every query must carry the caller's companyId — an empty filter
-        // object is the exact shape that caused the breach.
-        expect(call[1]).toEqual(expect.objectContaining({ companyId: 'comp-1' }));
+        const filter = call[1];
+
+        // #832's guarantee, unchanged: an empty filter object is the exact
+        // shape that caused the breach, so every query must be constrained...
+        expect(filter).toBeTruthy();
+        expect(Object.keys(filter).length).toBeGreaterThan(0);
+
+        // ...and must be constrained TO THE CALLER'S OWN COMPANY. Every value
+        // in the filter has to be the caller's companyId; nothing else may
+        // appear, so this cannot be satisfied by an unrelated narrowing term.
+        expect(Object.values(filter)).toEqual(['comp-1']);
+
+        // Issue #1377 widened the accepted KEY from `companyId` alone to the
+        // #970 tenancy aliases. exportDocuments must now issue one scoped
+        // query per spelling (`companyId` and `ownerCompany`) and union them,
+        // because models/Document.js declares only `ownerCompany` while
+        // documentController writes `companyId` — and ZeroDB has no OR.
+        //
+        // The original assertion hard-coded the key, so the correct fix for
+        // #1377 failed it. Deliberately widened rather than relaxed: the
+        // "no unfiltered query" and "scoped to the caller" properties above
+        // are both still enforced, which is what #832 was actually protecting.
+        // The alternative — reading the table unfiltered and filtering in JS,
+        // as getDocumentAnalytics does — would have required deleting this
+        // test outright, and would have pulled every tenant's documents across
+        // the process boundary on every scoped export.
+        expect(['companyId', 'ownerCompany']).toContain(Object.keys(filter)[0]);
       }
     });
   });

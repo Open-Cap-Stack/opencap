@@ -13,7 +13,10 @@
 const databaseAdapter = require('./databaseAdapter');
 const stripeService = require('./stripeService');
 const { v4: uuidv4 } = require('uuid');
-const { COMPANY_ID_ALIASES } = require('../middleware/companyScope');
+// Issue #1377: resourceCompanyId reads tenancy under every known spelling,
+// which the document quota needs because Document is written with both
+// `companyId` and `ownerCompany`.
+const { COMPANY_ID_ALIASES, resourceCompanyId } = require('../middleware/companyScope');
 
 // Status transition map for invoices
 const statusTransitions = {
@@ -98,8 +101,48 @@ class BillingService {
 
     // Count current usage
     const stakeholderCount = await databaseAdapter.count('Stakeholder', { companyId });
-    const documentCount = await databaseAdapter.count('Document', { companyId });
     const userCount = await databaseAdapter.count('User', { companyId });
+
+    // Issue #1377: this counted `Document` filtered on `{ companyId }`, a field
+    // models/Document.js does not declare — it declares `ownerCompany` (line
+    // 47). The count was therefore ALWAYS 0, so every plan's document limit
+    // silently never enforced. A billing-integrity bug, not a cosmetic one.
+    //
+    // Cannot be fixed by swapping the key. Document tenancy is written under
+    // BOTH spellings into the same `documents` table —
+    // controllers/documentController.js:211 writes `companyId`,
+    // controllers/clerkyIntegrationController.js:217 writes `ownerCompany` —
+    // and ZeroDB supports only basic equality, no OR. Counting on either single
+    // field would UNDERCOUNT, which for a quota means the limit still
+    // under-enforces, merely less visibly than returning 0.
+    //
+    // So: one SCOPED query per spelling, unioned and de-duplicated — the same
+    // shape exportDocuments now uses, and the one databaseAdapter._resolveById
+    // already uses for this no-OR limitation. Deliberately NOT an unfiltered
+    // read-and-filter (which is what documentController.getDocumentAnalytics
+    // does): every query here carries the caller's own companyId, so no
+    // cross-tenant result set is ever materialised just to count rows.
+    const [docsByCompanyId, docsByOwnerCompany] = await Promise.all([
+      databaseAdapter.find('Document', { companyId }),
+      databaseAdapter.find('Document', { ownerCompany: companyId }),
+    ]);
+
+    const countedDocIds = new Set();
+    const documentCount = [
+      ...(docsByCompanyId || []),
+      ...(docsByOwnerCompany || []),
+    ].filter((doc) => {
+      // Re-check in JS: ZeroDB substring-matches string fields (#979), so one
+      // company's id being a prefix of another's would otherwise inflate this
+      // count with the longer company's documents — and an inflated quota
+      // wrongly BLOCKS a paying customer, the opposite failure to the one
+      // being fixed.
+      if (resourceCompanyId(doc) !== companyId) return false;
+      const key = doc.row_id || doc._id || doc.id || doc.documentId;
+      if (key && countedDocIds.has(key)) return false;
+      if (key) countedDocIds.add(key);
+      return true;
+    }).length;
 
     // Build usage metrics
     const metrics = {};

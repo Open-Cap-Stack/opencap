@@ -157,13 +157,39 @@ describe('BillingService', () => {
         .mockResolvedValueOnce(mockSubscription)
         .mockResolvedValueOnce(mockPlan);
 
-      databaseAdapter.count
-        .mockResolvedValueOnce(25) // 50%
-        .mockResolvedValueOnce(75); // 75%
+      // Issue #1377: the document count no longer comes from
+      // databaseAdapter.count.
+      //
+      // It used to be `count('Document', { companyId })` — but
+      // models/Document.js declares `ownerCompany`, not `companyId`, so that
+      // query matched nothing and the real count was ALWAYS 0, meaning no
+      // plan's document limit ever enforced. This test passed regardless,
+      // because it fed the number in positionally via mockResolvedValueOnce
+      // and so never exercised the filter at all.
+      //
+      // Documents are now fetched with one scoped query per tenancy spelling
+      // and counted in JS. Mocks are keyed by model rather than by call order,
+      // so these assertions no longer depend on the sequence of adapter calls
+      // inside the method.
+      databaseAdapter.count.mockImplementation(async (model) => {
+        if (model === 'Stakeholder') return 25; // 50% of 50
+        return 0;
+      });
+      databaseAdapter.find.mockImplementation(async (model, filter = {}) => {
+        if (model !== 'Document') return [];
+        // 75 documents tenanted under `ownerCompany`; the `companyId` query
+        // returns none, exactly as real rows written by the Clerky path would.
+        if (!('ownerCompany' in filter)) return [];
+        return Array.from({ length: 75 }, (_, i) => ({
+          row_id: `doc-${i}`,
+          ownerCompany: 'company-123',
+        }));
+      });
 
       const result = await BillingService.getUsageMetrics('company-123');
 
       expect(result.stakeholders.percentUsed).toBe(50);
+      expect(result.documents.current).toBe(75);
       expect(result.documents.percentUsed).toBe(75);
     });
   });
