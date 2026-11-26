@@ -22,7 +22,15 @@ describe('Advanced Analytics Controller', () => {
       body: {},
       params: {},
       query: {},
-      user: { id: 'USER001' }
+      // Issue #1019: every handler now verifies the request's company against
+      // the caller's. This fixture's user had no companyId at all, so every
+      // case exercised a caller that cannot exist behind authenticateToken.
+      // These tests legitimately span COMP001/COMP002/COMP003, so the caller
+      // is a super_admin — the role that genuinely crosses companies — which
+      // keeps every existing assertion meaningful. Cross-company REFUSAL is
+      // covered separately in tests/security/advancedAnalyticsScoping.test.js
+      // with non-platform roles.
+      user: { id: 'USER001', _id: 'USER001', userId: 'USER001', role: 'super_admin', companyId: 'COMP001' }
     };
 
     mockRes = {

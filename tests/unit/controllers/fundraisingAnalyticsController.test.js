@@ -25,9 +25,14 @@ describe('FundraisingAnalyticsController', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // Issue #1016: each handler now verifies the path's company against the
+    // caller's. This fixture had no `user` at all, so every case exercised an
+    // unauthenticated request — a shape that cannot occur behind the global
+    // /api/v1 authenticateToken gate. All seven tests use 'company-123'.
     mockReq = {
       params: {},
-      query: {}
+      query: {},
+      user: { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'company-123' }
     };
     mockRes = {
       status: jest.fn().mockReturnThis(),
