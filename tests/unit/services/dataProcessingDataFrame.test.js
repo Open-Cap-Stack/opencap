@@ -163,46 +163,49 @@ describe('#1480 each loader returns a usable DataFrame instead of throwing', () 
     expect(df.toArray()[0]).toMatchObject({ id: 7 });
   });
 
-  it('processFinancialData gets past the DataFrame construction', async () => {
+  it('processFinancialData now works end to end', async () => {
     /**
-     * Scoped deliberately to THIS issue's defect, and worth explaining because
-     * the method still does not work end to end.
+     * UPDATED BY #1509, as this case's own note instructed rather than
+     * deleted.
      *
-     * Fixing the construction made THREE further defects visible that the
-     * fromArray TypeError had been masking — it fired first, so nothing
-     * downstream had ever executed:
+     * When #1480 landed, this asserted
+     * `rejects.toThrow(/getSeries is not a function/)` — the deliberate
+     * BOUNDARY of that fix. #1480 repaired the DataFrame construction and
+     * three further defects then became visible for the first time, because
+     * the fromArray TypeError had been firing before any of them:
      *
-     *   1. `.parseFloats(['revenue', ...])` requires every value to be a
-     *      STRING, and financial data arrives as numbers. Verified:
-     *        new DataFrame([{revenue:'100'}]).parseFloats(['revenue']) -> works
-     *        new DataFrame([{revenue:100}]).parseFloats(['revenue'])   -> throws
-     *   2. `aggregateByMonth` returns `data.groupBy(...).select(...)`, which is
-     *      a SERIES, not a DataFrame — so the `processedData.getSeries('date')`
-     *      and `.count()` calls that follow it fail on a Series.
-     *   3. (the same shape in `aggregateByQuarter`.)
+     *   1. `.parseFloats([...])` required strings; financial data is numeric
+     *   2. `aggregateByMonth` returns a Series, not a DataFrame, so the
+     *      summary's `getSeries('date')` threw — and `date` does not even
+     *      survive aggregation
+     *   3. the same shape in `aggregateByQuarter`
      *
-     * None of those is the nine-site class #1480 is about, and each needs its
-     * own judgement call about the intended data contract. Filed separately
-     * rather than folded in — the same reasoning #1480 itself gives for not
-     * bundling into #1444's security fix, and the reason this test asserts the
-     * BOUNDARY of this fix rather than a working method.
-     *
-     * So: assert the construction no longer throws, which is what was fixed.
+     * #1509 fixed all three, so the honest assertion is now success. Full
+     * coverage of those three lives in
+     * tests/unit/services/dataProcessingFinancialMetrics.
      */
-    await expect(
-      dataProcessing.processFinancialData([
-        { revenue: '100', expenses: '50', date: '2026-01-01' },
-      ])
-    ).rejects.toThrow(/getSeries is not a function/);
+    const result = await dataProcessing.processFinancialData([
+      { revenue: 100, expenses: 50, date: '2026-01-01' },
+    ]);
+
+    expect(result).toBeDefined();
+    expect(Array.isArray(result.processedData)).toBe(true);
+    expect(result.summary.totalRecords).toBe(1);
   });
 
   it('processFinancialData no longer fails with a fromArray TypeError', async () => {
-    // Whatever else it does, the error must no longer be the one #1480 is
-    // about. Pins the boundary of this fix without asserting the method is
-    // wholly healthy, which it is not.
+    /**
+     * Pins the boundary of #1480 specifically, independent of whether the rest
+     * of the method works. Written as `rejects.not.toThrow(...)` when the
+     * method still failed downstream; once #1509 made it resolve, that form
+     * could no longer apply — a resolved promise has no error to inspect.
+     *
+     * So it now asserts the same property from the success side: the call
+     * completes, which it could not do while any `fromArray` call remained.
+     */
     await expect(
       dataProcessing.processFinancialData([{ revenue: 100, date: '2026-01-01' }])
-    ).rejects.not.toThrow(/fromArray is not a function/);
+    ).resolves.toBeDefined();
   });
 
   it('processComplianceData no longer throws a TypeError', async () => {

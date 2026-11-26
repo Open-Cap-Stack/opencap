@@ -321,11 +321,87 @@ class DataProcessingService {
 
     let processedData = toDataFrame(data);
 
-    // Financial data transformations
+    /**
+     * Issue #1509, defect 1: `.parseFloats([...]).parseDates([...])` stood
+     * here and threw on the NORMAL case.
+     *
+     * data-forge's parseFloats requires every value in the series to already
+     * be a STRING:
+     *     new DataFrame([{revenue:'100'}]).parseFloats(['revenue'])  -> works
+     *     new DataFrame([{revenue:100}]).parseFloats(['revenue'])    -> throws
+     *
+     * Financial data arrives as numbers, so the first realistic input to this
+     * method crashed it. It had never been observed because #1480's
+     * `DataFrame.fromArray` TypeError fired first.
+     *
+     * WHY THE COERCION IS DROPPED RATHER THAN MADE CONDITIONAL. #1509 flagged
+     * that `loadCSVData` produces string-valued rows, so parseFloats might be
+     * right for a CSV-sourced caller. Traced instead of assumed:
+     * `loadCSVData` feeds `processCSVFile`, which never calls this method.
+     * `processFinancialData` only ever receives a caller-supplied array with
+     * no string guarantee — so the coercion was unconditionally wrong here and
+     * nothing real depended on it.
+     *
+     * Replaced with a defensive numeric coercion that handles BOTH shapes, so
+     * a caller passing CSV-sourced strings still gets numbers out rather than
+     * silently comparing strings in the filter below.
+     */
+    const NUMERIC_FIELDS = ['revenue', 'expenses', 'assets', 'liabilities', 'equity',
+      'current_assets', 'current_liabilities'];
+
     processedData = processedData
-      .parseFloats(['revenue', 'expenses', 'assets', 'liabilities'])
-      .parseDates(['date', 'fiscal_period'])
-      .where(row => row.revenue !== null && row.revenue >= 0);
+      .select((row) => {
+        const coerced = { ...row };
+        for (const field of NUMERIC_FIELDS) {
+          if (coerced[field] !== undefined && coerced[field] !== null) {
+            const n = Number(coerced[field]);
+            // Leave an unparseable value alone rather than writing NaN, which
+            // serialises to null and reads as "no data" rather than bad data.
+            if (Number.isFinite(n)) coerced[field] = n;
+          }
+        }
+        return coerced;
+      })
+      // The pre-existing rule, preserved. It had never actually run, being
+      // attached to the chain that threw — so it is pinned by a test rather
+      // than assumed to still work.
+      .where(row => row.revenue !== null && row.revenue !== undefined && row.revenue >= 0);
+
+    /**
+     * Issue #1509, defects 2 and 3: the summary is computed HERE, before
+     * aggregation, and carried through.
+     *
+     * `aggregateByMonth`/`aggregateByQuarter` return
+     * `data.groupBy(...).select(...)` — a SERIES, not a DataFrame — so the old
+     * `processedData.getSeries('date')` in the return block threw
+     * `TypeError: getSeries is not a function`.
+     *
+     * AND getSeries('date') WAS WRONG FOR A SECOND REASON, which is what
+     * settles #1509's open design question. The aggregate's rows are
+     * `{period, revenue, expenses, record_count}` — there is NO `date` field
+     * left. So wrapping the Series back into a DataFrame would have fixed the
+     * TypeError and still returned `dateRange: {start: undefined, end:
+     * undefined}`. The range only exists pre-aggregation.
+     *
+     * `totalRecords` moves with it for the same reason and reads correctly
+     * either way: the caller asked how many records were processed, not how
+     * many buckets they fell into — and each bucket already carries its own
+     * `record_count`.
+     */
+    const preAggregationRows = processedData.toArray();
+    const dateValues = preAggregationRows
+      .map((row) => (row.date ? new Date(row.date) : null))
+      .filter((d) => d && !Number.isNaN(d.getTime()));
+
+    const summaryBase = {
+      totalRecords: preAggregationRows.length,
+      dateRange: {
+        // null rather than an Invalid Date: an unparseable range must not
+        // serialise into a response looking like real data.
+        start: dateValues.length ? new Date(Math.min(...dateValues)) : null,
+        end: dateValues.length ? new Date(Math.max(...dateValues)) : null,
+      },
+    };
 
     // Calculate financial metrics
     if (includeRatios) {
@@ -349,13 +425,12 @@ class DataProcessingService {
     }
 
     return {
+      // `toArray()` is safe on both a DataFrame and the Series an aggregation
+      // returns, which is why only the getSeries calls failed — and why a
+      // partial fix here could easily have looked like it worked.
       processedData: processedData.toArray(),
       summary: {
-        totalRecords: processedData.count(),
-        dateRange: {
-          start: processedData.getSeries('date').min(),
-          end: processedData.getSeries('date').max()
-        },
+        ...summaryBase,
         currency,
         aggregationLevel
       }
