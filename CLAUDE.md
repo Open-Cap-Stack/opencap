@@ -112,6 +112,37 @@ node scripts/validate-production-readiness.js
 2. **Green**: Minimal code to pass
 3. **Refactor**: Improve with tests green
 
+### 5. NEVER `git stash` when worktrees share this clone (issue #1251)
+
+A worktree isolates the working tree and index, **not** the stash stack — that
+lives in the clone (`.git/refs/stash`) and is shared by every worktree. So
+`git stash pop` can apply another agent's branch into your tree and wipe your
+uncommitted work. The real cost is that the foreign changes cause test failures
+that look exactly like a regression from *your* change, and bisecting your own
+diff cannot find the cause, because the cause is not in your diff.
+
+```bash
+scripts/worktree-safe.sh check                    # am I at risk?
+scripts/worktree-safe.sh snapshot <file>...       # instead of `git stash`
+scripts/worktree-safe.sh restore  <file>...       # instead of `git stash pop`
+scripts/worktree-safe.sh baseline /tmp/baseline   # clean main to diff failures against
+```
+
+Never `git stash drop` or `git stash clear` to tidy up — those entries are other
+agents' in-flight work.
+
+Three related traps, all hit for real during this session:
+- A truncated revert yields `Tests: 0 total`, which at a glance is
+  indistinguishable from a clean pass. `worktree-safe.sh restore` runs
+  `node --check` and refuses rather than letting it be misread as evidence.
+- `git checkout --ours <file>` during a **rebase** means *upstream*, not your
+  branch, and silently discards your side of the conflict. Re-apply your change
+  onto the upstream version instead.
+- `.claude/` here is a **symlink to a different repo**
+  (`/Users/aideveloper/core/.claude`). Editing anything under it modifies a
+  shared checkout outside this project, is immediately visible to every other
+  agent on the machine, and will never appear in your branch or PR.
+
 ---
 
 ## Project Structure
