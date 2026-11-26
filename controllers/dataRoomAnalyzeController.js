@@ -9,6 +9,7 @@
  */
 
 const DataRoom = require('../models/DataRoom');
+const { resolveOwnedDataRoom } = require('./helpers/dataRoomAccess');
 const Document = require('../models/Document');
 const { ainativeChatWithRetry } = require('../services/ainativeAgentService');
 
@@ -49,11 +50,16 @@ async function analyzeDataRoom(req, res) {
   try {
     const dataRoomId = req.params.id;
 
-    // Load the data room
-    const dataRoom = await DataRoom.findByDataRoomId(dataRoomId);
-    if (!dataRoom) {
-      return res.status(404).json({ message: 'Data room not found' });
-    }
+    // Issue #1048: this only verified the data room EXISTED — no company
+    // check, so any admitted role could run an AI gap analysis over another
+    // company's entire document set and receive back what the room contains
+    // and what it is missing. That is a structural disclosure of a rival's
+    // fundraising readiness, not just a document listing.
+    //
+    // Shares resolveOwnedDataRoom with dataRoomExtractController rather than
+    // duplicating the comparison (#984 drift).
+    const dataRoom = await resolveOwnedDataRoom(req, res, dataRoomId);
+    if (!dataRoom) return undefined;
 
     // Reject non-active data rooms
     if (dataRoom.status !== 'active') {

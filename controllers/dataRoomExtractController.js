@@ -16,6 +16,75 @@ const Stakeholder = require('../models/Stakeholder');
 const ShareClass = require('../models/ShareClass');
 const EquityGrant = require('../models/EquityGrant');
 const SAFE = require('../models/SAFE');
+const { isCompanyScopeSatisfied } = require('../middleware/companyScope');
+
+/**
+ * Issue #1048: this controller had NO company-ownership check anywhere — a grep
+ * for every ownership primitive returned zero across all four handlers. The
+ * route gate established a role and nothing established a company.
+ *
+ * The severe part is not the read leak. `extractRecords` built each pending row
+ * with
+ *
+ *     companyId: companyId || dataRoom.ownerCompany,
+ *
+ * where `companyId` is `req.user?.companyId` (:50). So a caller extracting from
+ * ANOTHER company's data room got the AI-extracted records stamped with THEIR
+ * OWN company — the `|| dataRoom.ownerCompany` fallback only applied to a
+ * scopeless caller, which made the common case the wrong one.
+ *
+ * `approveExtraction` then resolved a pending row by id with no ownership check
+ * and `commitRecord` wrote it into the REAL cap-table tables — Stakeholder,
+ * ShareClass, EquityGrant, SAFE — under that companyId. So the sequence was:
+ *
+ *   1. extract from company B's data room  -> rows created with companyId = A
+ *   2. approve (unguarded)                 -> commitRecord writes them
+ *   3. B's confidential cap-table data now lives in A's tables
+ *
+ * That is a durable cross-tenant WRITE, not a response-time leak: the rows then
+ * look like A's own data to every downstream reader (reports, 409A exports,
+ * dilution math), and reversing it means telling them apart from legitimate
+ * records after the fact.
+ *
+ * Data rooms carry tenancy under `ownerCompany`, NOT `companyId` — one of the
+ * aliases #970 had to add after 19 real spacetime-industries rooms proved to be
+ * universally readable. So ownership goes through isCompanyScopeSatisfied,
+ * which resolves aliases, rather than a hand-written `=== companyId` compare.
+ * Assuming the field name is the exact mistake #970 exists to prevent.
+ */
+
+/**
+ * Issue #1048: data-room resolution is shared with dataRoomAnalyzeController,
+ * which had the identical gap. It lives in controllers/helpers/dataRoomAccess
+ * rather than being written twice — duplicating a tenancy comparison is the
+ * #984 drift pattern, where eight copies each failed to inherit #970's fix.
+ */
+const { resolveOwnedDataRoom, dataRoomCompanyId } = require('./helpers/dataRoomAccess');
+
+/**
+ * Resolve a pending extraction and authorize it. Returns the extraction, or
+ * null after sending the response.
+ *
+ * Authorizes through the extraction's own companyId. Note this is only sound
+ * BECAUSE extractRecords now stamps rows with the DATA ROOM's company rather
+ * than the caller's — otherwise a mis-attributed row would authorize against
+ * the attacker's own company and pass.
+ */
+const resolveOwnedExtraction = async (req, res, extractionId) => {
+  const extraction = await PendingExtraction.findOne({ extractionId });
+
+  if (!extraction) {
+    res.status(404).json({ message: 'Extraction not found' });
+    return null;
+  }
+
+  if (!isCompanyScopeSatisfied(extraction, req.user)) {
+    res.status(404).json({ message: 'Extraction not found' });
+    return null;
+  }
+
+  return extraction;
+};
 
 // Map record types to their target models
 const MODEL_MAP = {
@@ -47,13 +116,23 @@ Respond with valid JSON only.`;
 exports.extractRecords = async (req, res) => {
   try {
     const { id } = req.params;
-    const companyId = req.user?.companyId;
     const userId = req.user?.userId;
 
-    // Load the data room
-    const dataRoom = await DataRoom.findByDataRoomId(id);
-    if (!dataRoom) {
-      return res.status(404).json({ message: 'Data room not found' });
+    // Issue #1048: load AND authorize the data room before extracting from it.
+    const dataRoom = await resolveOwnedDataRoom(req, res, id);
+    if (!dataRoom) return undefined;
+
+    // Issue #1048: the extraction belongs to the company whose documents
+    // produced it — NEVER to whoever happened to run it. This used to be
+    // `req.user?.companyId`, with the data room's company only as a fallback,
+    // which is what turned a cross-company read into a cross-company write.
+    const companyId = dataRoomCompanyId(dataRoom);
+    if (!companyId) {
+      // A data room with no determinable tenancy must not have its extracted
+      // records attributed to the caller by default (#970).
+      return res.status(409).json({
+        message: 'Data room has no company attribution; cannot extract records'
+      });
     }
 
     // Validate data room has documents
@@ -105,7 +184,13 @@ exports.extractRecords = async (req, res) => {
         const pending = await PendingExtraction.create({
           extractionId: `ext_${uuidv4()}`,
           dataRoomId: id,
-          companyId: companyId || dataRoom.ownerCompany,
+          // Issue #1048: `companyId` is now the DATA ROOM's company, resolved
+          // and validated above — not req.user's. The old
+          // `companyId || dataRoom.ownerCompany` preferred the caller, so
+          // extracting from another company's room stamped the rows with the
+          // caller's company and commitRecord later wrote them into the
+          // caller's real cap table.
+          companyId,
           recordType: type,
           extractedData,
           sourceDocument: documentSummary[0]?.documentId || null,
@@ -137,11 +222,11 @@ exports.approveExtraction = async (req, res) => {
     const { extractionId } = req.params;
     const userId = req.user?.userId;
 
-    // Find the pending extraction
-    const extraction = await PendingExtraction.findOne({ extractionId });
-    if (!extraction) {
-      return res.status(404).json({ message: 'Extraction not found' });
-    }
+    // Issue #1048: resolve AND authorize before the state change. approve in
+    // particular commits the record into the real cap-table tables, so an
+    // unguarded resolve here was a cross-tenant write primitive.
+    const extraction = await resolveOwnedExtraction(req, res, extractionId);
+    if (!extraction) return undefined;
 
     // Guard against double-approval or approving rejected records
     if (extraction.status !== 'pending') {
@@ -193,11 +278,11 @@ exports.rejectExtraction = async (req, res) => {
     const userId = req.user?.userId;
     const { reason } = req.body || {};
 
-    // Find the pending extraction
-    const extraction = await PendingExtraction.findOne({ extractionId });
-    if (!extraction) {
-      return res.status(404).json({ message: 'Extraction not found' });
-    }
+    // Issue #1048: resolve AND authorize before the state change. approve in
+    // particular commits the record into the real cap-table tables, so an
+    // unguarded resolve here was a cross-tenant write primitive.
+    const extraction = await resolveOwnedExtraction(req, res, extractionId);
+    if (!extraction) return undefined;
 
     // Guard against rejecting already-reviewed records
     if (extraction.status !== 'pending') {
@@ -242,11 +327,12 @@ exports.listExtractions = async (req, res) => {
     const { id } = req.params;
     const statusFilter = req.query?.status;
 
-    // Verify data room exists
-    const dataRoom = await DataRoom.findByDataRoomId(id);
-    if (!dataRoom) {
-      return res.status(404).json({ message: 'Data room not found' });
-    }
+    // Issue #1048: this only verified the data room EXISTED. The query was
+    // scoped by dataRoomId alone, so naming another company's data room
+    // returned its full pending-extraction queue — AI-extracted stakeholders,
+    // share classes, grants and SAFEs, in bulk and with no id guessing.
+    const dataRoom = await resolveOwnedDataRoom(req, res, id);
+    if (!dataRoom) return undefined;
 
     const query = { dataRoomId: id };
     if (statusFilter) {

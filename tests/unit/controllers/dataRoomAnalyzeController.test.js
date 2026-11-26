@@ -30,7 +30,18 @@ const { ainativeChatWithRetry } = require('../../../services/ainativeAgentServic
 function mockReqRes(params = {}, user = {}) {
   const req = {
     params: { id: 'dr_test-123', ...params },
-    user: { userId: 'user_1', role: 'admin', ...user },
+    // Issue #1048: this caller had NO companyId while SAMPLE_DATA_ROOM carries
+    // ownerCompany 'company_1'. That passed only because the controller had no
+    // company check at all — it now correctly refuses a caller who does not own
+    // the room. Giving the fixture the OWNING company makes it describe a real
+    // authenticated request; authMiddleware resolves companyId from the DB user
+    // record, so a real caller always has one.
+    //
+    // Note under #1007 'admin' is company-scoped rather than platform-wide, so
+    // a scopeless admin would be refused here regardless of role. Cross-company
+    // and scopeless cases live in
+    // tests/security/dataRoomExtractOwnership.test.js.
+    user: { userId: 'user_1', role: 'admin', companyId: 'company_1', ...user },
   };
   const res = {
     status: jest.fn().mockReturnThis(),
