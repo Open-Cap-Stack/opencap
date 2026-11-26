@@ -27,6 +27,57 @@ router.post('/digital-signatures/webhook', (req, res, next) => {
   next();
 }, digitalSignatureController.handleProviderCallback);
 
+/**
+ * Issue #976: PUBLIC magic-link signing — #648's unmet acceptance criterion.
+ *
+ * @route GET  /api/v1/digital-signatures/public/:signatureId/:token
+ * @route POST /api/v1/digital-signatures/public/:signatureId/:token/sign
+ * @route POST /api/v1/digital-signatures/public/:signatureId/:token/decline
+ * @access Public — intentionally unauthenticated
+ *
+ * #648 closed claiming "Employee signs in-platform without a full account
+ * (magic link)". It was never built: every route in this file except the
+ * provider webhook sat behind `authenticateToken` plus
+ * `hasRole(['super_admin','admin','founder','manager','service_provider'])` —
+ * a list holding no role an external signer (an employee accepting a grant,
+ * an investor signing a SAFE, an outside board member) would ever have. So
+ * `generateSigningLink`'s emailed URL had nowhere to land, and its token was
+ * never even persisted.
+ *
+ * DECLARED BEFORE router.use(authenticateToken), and that ordering is
+ * load-bearing twice over — the same two traps #755's SPV invite route
+ * documents:
+ *
+ *   1. The recipient has no account. Behind the auth gate these routes would
+ *      401 exactly the people the link is sent to, which is #976 again with
+ *      the route present and therefore harder to spot.
+ *   2. It must precede `GET /digital-signatures/:id`, which would otherwise
+ *      match "public" as a signature id. The extra path segments mean no
+ *      collision is possible either way, but position settles it.
+ *
+ * NO hasRole ON THESE ROUTES, deliberately. `hasRole` reads `req.user`, which
+ * is absent here, so attaching it would refuse every caller — again
+ * reproducing the bug with the route in place.
+ *
+ * The token is the credential. `resolveSigningToken` matches it against ONE
+ * signer on ONE request, pinned to both ids so a token cannot be replayed
+ * across requests, and reuses #981's actionability rule so a completed,
+ * cancelled or voided request stays closed. The handlers take the signer's
+ * email from the resolved token and never from the body.
+ */
+router.get(
+  '/digital-signatures/public/:signatureId/:token',
+  digitalSignatureController.getPublicSigningRequest
+);
+router.post(
+  '/digital-signatures/public/:signatureId/:token/sign',
+  digitalSignatureController.recordPublicSignature
+);
+router.post(
+  '/digital-signatures/public/:signatureId/:token/decline',
+  digitalSignatureController.recordPublicDecline
+);
+
 // Apply authentication middleware to all routes below
 router.use(authenticateToken);
 

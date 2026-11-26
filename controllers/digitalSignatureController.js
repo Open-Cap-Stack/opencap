@@ -542,3 +542,185 @@ exports.downloadSignedDocument = async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 };
+
+/**
+ * Issue #976: PUBLIC, token-authenticated signing — #648's "magic link".
+ *
+ * #648 closed with the acceptance criterion "Employee signs in-platform
+ * without a full account (magic link)". No such path existed: every route in
+ * this module sat behind `authenticateToken` plus a `hasRole` list containing
+ * only internal staff roles, so the signing link the service emailed to an
+ * external signer had nowhere to land — and the token in it was never even
+ * persisted (see generateSigningLink).
+ *
+ * THE TOKEN IS THE CREDENTIAL. These handlers have no `req.user`, so they must
+ * never read one. Signer identity comes from
+ * `DigitalSignatureService.resolveSigningToken`, which matches the token
+ * against a specific signer on a specific request and reuses #981's
+ * actionability rule. Crucially the handlers below take the signer's email
+ * FROM THE RESOLVED TOKEN and never from the request body: trusting
+ * `req.body.signerEmail` here would let any link-holder sign as any other
+ * signer, which is the #950 client-supplied-identity shape with no role gate
+ * in front of it.
+ *
+ * UNIFORM ERRORS. An invalid token, an unknown signatureId and a token
+ * belonging to another request all answer identically, so these endpoints
+ * cannot be used to probe which requests or tokens exist. 410 is used for a
+ * lapsed link because that signer needs to be told to request a new one rather
+ * than left believing the link was never real.
+ */
+// Imported, not duplicated: a reworded literal in one file would silently
+// kill the 410 path, downgrading "request a new link" into "this link is not
+// real" (the #984/#1352 drift shape).
+const { LAPSED_LINK_MESSAGE } = DigitalSignatureService;
+
+function publicSigningFailure(res, error) {
+  const message = error?.message || '';
+
+  // Matched EXACTLY, not by keyword. The first version tested `/expired/i`
+  // against the message — which also matches the GENERIC refusal "Invalid or
+  // expired signing link", so an unknown token answered 410 while a lapsed
+  // one answered 410 too, making the generic case distinguishable from a real
+  // 404... and more importantly turning every bad token into a 410 that
+  // implies "this link was once real". That is precisely the information leak
+  // this function exists to prevent, reintroduced by the wording of the
+  // refusal it was reading. Caught by this suite's own "404s an unknown
+  // token" case.
+  if (message === LAPSED_LINK_MESSAGE) {
+    return res.status(410).json({ error: message });
+  }
+
+  // Everything else — unknown token, unknown signatureId, token belonging to
+  // another request, closed request — is indistinguishable on purpose. The
+  // message is a fixed string rather than the error's own, so a future
+  // service-layer message cannot leak detail through this path.
+  return res.status(404).json({ error: 'Invalid or expired signing link' });
+}
+
+/**
+ * Fields a token-holder may see about the document they were asked to sign.
+ *
+ * Allowlist, not a denylist: a DigitalSignature row carries the full audit
+ * trail, every other signer's email and status, and provider payloads. An
+ * external signer needs to know what they are signing and who is asking —
+ * not the rest of the counterparty list or the internal audit history.
+ * A denylist would leak each newly added field by default (#748's reasoning).
+ */
+function projectPublicSigningView(request, signer) {
+  return {
+    signatureId: request.signatureId,
+    title: request.title,
+    message: request.message || '',
+    documentType: request.documentType,
+    documentId: request.documentId,
+    status: request.status,
+    expiresAt: request.expiresAt || null,
+    // The caller's own signer record only — never the other signers.
+    signer: {
+      email: signer.email,
+      name: signer.name || null,
+      role: signer.role || null,
+      status: signer.status,
+      signedAt: signer.signedAt || null,
+      viewedAt: signer.viewedAt || null,
+    },
+  };
+}
+
+/**
+ * GET /api/v1/digital-signatures/public/:signatureId/:token
+ * Public. Returns the document detail a token-holder needs in order to sign,
+ * and records the view.
+ */
+exports.getPublicSigningRequest = async (req, res) => {
+  try {
+    const { signatureId, token } = req.params;
+    const { request, signer } = await DigitalSignatureService.resolveSigningToken(
+      signatureId,
+      token
+    );
+
+    // Recording the view is best-effort: failing to log a view must not stop
+    // the signer from reading the document they were sent.
+    try {
+      await DigitalSignatureService.recordView(
+        request.signatureId,
+        signer.email,
+        req.ip || req.connection?.remoteAddress,
+        req.headers?.['user-agent'] || ''
+      );
+    } catch (viewError) {
+      console.error('Failed to record public signing view:', viewError.message);
+    }
+
+    return res.status(200).json(projectPublicSigningView(request, signer));
+  } catch (error) {
+    return publicSigningFailure(res, error);
+  }
+};
+
+/**
+ * POST /api/v1/digital-signatures/public/:signatureId/:token/sign
+ * Public. Records the token-holder's signature.
+ */
+exports.recordPublicSignature = async (req, res) => {
+  try {
+    const { signatureId, token } = req.params;
+    const { request, signer } = await DigitalSignatureService.resolveSigningToken(
+      signatureId,
+      token
+    );
+
+    const { signatureData } = req.body || {};
+    if (!signatureData) {
+      return res.status(400).json({ error: 'signatureData is required' });
+    }
+
+    const result = await DigitalSignatureService.recordSignature(
+      request.signatureId,
+      // From the TOKEN, never from the body — see the module comment above.
+      signer.email,
+      signatureData,
+      req.ip || req.connection?.remoteAddress,
+      req.headers?.['user-agent'] || ''
+    );
+
+    return res.status(200).json(result);
+  } catch (error) {
+    // A validation failure from the service (already signed, request closed)
+    // is a 400 the signer can act on, not a bad-link 404.
+    if (/already signed|Cannot .* request|not actionable/i.test(error?.message || '')) {
+      return res.status(400).json({ error: error.message });
+    }
+    return publicSigningFailure(res, error);
+  }
+};
+
+/**
+ * POST /api/v1/digital-signatures/public/:signatureId/:token/decline
+ * Public. Records the token-holder's decline.
+ */
+exports.recordPublicDecline = async (req, res) => {
+  try {
+    const { signatureId, token } = req.params;
+    const { request, signer } = await DigitalSignatureService.resolveSigningToken(
+      signatureId,
+      token
+    );
+
+    const result = await DigitalSignatureService.recordDecline(
+      request.signatureId,
+      signer.email,
+      (req.body && req.body.reason) || '',
+      req.ip || req.connection?.remoteAddress,
+      req.headers?.['user-agent'] || ''
+    );
+
+    return res.status(200).json(result);
+  } catch (error) {
+    if (/already signed|Cannot .* request|not actionable/i.test(error?.message || '')) {
+      return res.status(400).json({ error: error.message });
+    }
+    return publicSigningFailure(res, error);
+  }
+};

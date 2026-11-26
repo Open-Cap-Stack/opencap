@@ -30,6 +30,32 @@ const { v4: uuidv4 } = require('uuid');
 const TERMINAL_REQUEST_STATUSES = ['completed', 'declined', 'cancelled', 'voided', 'expired'];
 
 /**
+ * Issue #976: fallback lifetime for a public signing token when the request
+ * itself carries no expiry.
+ *
+ * A signing token normally expires WITH its request, so a signer's window
+ * never outlives the document's. But `expiresAt` is nullable on the schema,
+ * and a token with no expiry is a credential that works forever — emailed to
+ * an external address, outside any account, revocable only by editing the row.
+ * So an absent request expiry yields a bounded token rather than an immortal
+ * one. 7 days matches the TTL #755 chose for SPV invite links, which are the
+ * same kind of artefact: a forwardable link standing in for authentication.
+ */
+const SIGNING_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Issue #976: the ONE message that means "this link was real but has lapsed".
+ *
+ * Exported and compared by exact equality, because the controller has to tell
+ * this case apart from the generic refusal in order to answer 410 rather than
+ * 404 — and every other refusal must stay indistinguishable. A duplicated
+ * literal in the controller worked but is the drift shape #984/#1352 keep
+ * punishing: reword it in one file and the 410 path silently goes dead,
+ * downgrading a "request a new link" into a "this link is not real".
+ */
+const LAPSED_LINK_MESSAGE = 'This signing link has expired. Please request a new one.';
+
+/**
  * Throw if the request is in a status that forbids further signer activity.
  * @param {Object} request - The signature request row
  * @param {string} action - Human-readable action for the error message
@@ -525,8 +551,55 @@ class DigitalSignatureService {
       };
     }
 
-    // For internal provider, generate a unique signing token
-    const signingToken = uuidv4();
+    // Issue #976: the token is now PERSISTED against the signer.
+    //
+    // THE BUG THIS FIXES. This previously did `const signingToken = uuidv4()`
+    // and returned it without storing it anywhere — the DigitalSignature
+    // schema had no token field at all. So #648's "magic link" was unverifiable
+    // by construction, not merely unrouted: every call minted a fresh,
+    // unrecorded uuid, and a public route would have had nothing to compare
+    // against. #976 reports the missing route; the missing persistence is why
+    // adding a route alone would not have worked.
+    //
+    // PER-SIGNER, NOT PER-REQUEST. A request carries a `signers` array and each
+    // signer receives their own link. One request-level token would let whoever
+    // received a link sign as any other signer — for an unauthenticated caller
+    // the token IS the identity, so it has to identify WHO is signing.
+    //
+    // REUSED IF ALREADY ISSUED AND STILL VALID. Re-minting on every call would
+    // silently invalidate the link already sitting in someone's inbox, and
+    // "resend the signing link" is precisely when this gets called again.
+    const now = Date.now();
+    const existingToken = signer.signingToken;
+    const existingExpiry = signer.signingTokenExpiry
+      ? new Date(signer.signingTokenExpiry).getTime()
+      : 0;
+    const reusable = existingToken && existingExpiry > now;
+
+    const signingToken = reusable ? existingToken : uuidv4();
+
+    // The link expires with the request, so a signer's window never outlives
+    // the document's. Falls back to a bounded TTL when the request carries no
+    // expiry rather than minting a token that never dies.
+    const requestExpiry = request.expiresAt ? new Date(request.expiresAt).getTime() : 0;
+    const signingTokenExpiry = new Date(
+      requestExpiry > now ? requestExpiry : now + SIGNING_TOKEN_TTL_MS
+    );
+
+    if (!reusable) {
+      const updatedSigners = request.signers.map((s) => (
+        s.email === signerEmail
+          ? { ...s, signingToken, signingTokenExpiry }
+          : s
+      ));
+      await databaseAdapter.findByIdAndUpdate(
+        'DigitalSignature',
+        id,
+        { signers: updatedSigners },
+        { new: true }
+      );
+    }
+
     const baseUrl = process.env.APP_BASE_URL || 'http://localhost:5000';
     const signingUrl = `${baseUrl}/sign/${request.signatureId}/${signingToken}`;
 
@@ -536,6 +609,67 @@ class DigitalSignatureService {
       expiresAt: request.expiresAt,
       token: signingToken
     };
+  }
+
+  /**
+   * Issue #976: resolve a public signing token to the request and the signer
+   * who holds it. This is the AUTHENTICATION step for the unauthenticated
+   * signing routes — the token stands in for `req.user`.
+   *
+   * Pinned to BOTH the signatureId and the token, so a token that is valid on
+   * one request cannot be replayed against another (the same reasoning as
+   * SPVDocument's download route pinning docId together with spvId).
+   *
+   * A MISSING OR EMPTY TOKEN IS REFUSED BEFORE ANY COMPARISON. Signers who
+   * were never issued a link carry no `signingToken`, so a loose match would
+   * make `undefined === undefined` authenticate a caller who supplied nothing
+   * — as whichever signer happens to sit first in the array.
+   *
+   * #981's `assertRequestActionable` is reused rather than reimplemented: a
+   * completed, cancelled, voided, declined or expired request must not be
+   * actionable, and a public token must not become the way around that.
+   *
+   * Errors are deliberately uniform ('Invalid or expired signing link') for
+   * every not-your-token case, so the endpoint cannot be used to discover
+   * which signatureIds or tokens exist. The expiry case is distinguishable
+   * because a signer whose link has lapsed needs to be told to request a new
+   * one rather than left thinking the link was never real.
+   *
+   * @param {string} signatureId - the signatureId from the public URL
+   * @param {string} token - the signing token from the public URL
+   * @returns {Promise<{request: Object, signer: Object}>}
+   */
+  static async resolveSigningToken(signatureId, token) {
+    if (!token || typeof token !== 'string' || token.trim() === '') {
+      throw new Error('Invalid or expired signing link');
+    }
+    if (!signatureId || typeof signatureId !== 'string' || signatureId.trim() === '') {
+      throw new Error('Invalid or expired signing link');
+    }
+
+    const request = await databaseAdapter.findById('DigitalSignature', signatureId);
+    if (!request) {
+      throw new Error('Invalid or expired signing link');
+    }
+
+    const signer = (request.signers || []).find(
+      (s) => s && s.signingToken && String(s.signingToken) === String(token)
+    );
+    if (!signer) {
+      throw new Error('Invalid or expired signing link');
+    }
+
+    const expiry = signer.signingTokenExpiry
+      ? new Date(signer.signingTokenExpiry).getTime()
+      : 0;
+    if (!expiry || expiry <= Date.now()) {
+      throw new Error(LAPSED_LINK_MESSAGE);
+    }
+
+    // Reuses #981's rule rather than restating it.
+    assertRequestActionable(request, 'sign');
+
+    return { request, signer };
   }
 
   /**
@@ -719,3 +853,4 @@ class DigitalSignatureService {
 }
 
 module.exports = DigitalSignatureService;
+module.exports.LAPSED_LINK_MESSAGE = LAPSED_LINK_MESSAGE;

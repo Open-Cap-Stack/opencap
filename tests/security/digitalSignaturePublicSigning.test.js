@@ -1,0 +1,523 @@
+/**
+ * Issue #976 — #648's magic-link signing was never wired.
+ *
+ * #648 closed with the acceptance criterion "Employee signs in-platform
+ * without a full account (magic link)". No such path exists:
+ * `routes/v1/digitalSignatureRoutes.js` puts every route except the provider
+ * webhook behind `authenticateToken` plus
+ * `hasRole(['super_admin','admin','founder','manager','service_provider'])` —
+ * a list containing no role an external signer would hold.
+ *
+ * WORSE THAN THE ISSUE REPORTS. #976 says the generated link has no route to
+ * land on. It also has nothing to validate against:
+ *
+ *     const signingToken = uuidv4();
+ *     const signingUrl = `${baseUrl}/sign/${request.signatureId}/${signingToken}`;
+ *     return { signingUrl, provider: 'internal', expiresAt, token: signingToken };
+ *
+ * The token is minted, embedded in a URL, returned — and NEVER PERSISTED. The
+ * DigitalSignature schema has no token field at all. So every call produced a
+ * fresh, unrecorded token: even with a public route, there was nothing to
+ * check it against, and two calls for the same signer produced two different
+ * "valid" links, neither of which was real. Routing alone would not have
+ * fixed this.
+ *
+ * TOKENS ARE PER-SIGNER, NOT PER-REQUEST. A request carries a `signers` array
+ * and each signer gets their own link. A single request-level token would let
+ * any recipient sign as any other signer — the token has to identify WHO is
+ * signing, because for an unauthenticated caller it is the only identity
+ * available.
+ *
+ * MODELLED ON #755's SPV INVITE TOKEN, which is the precedent #976 names: a
+ * persisted token with an expiry, a `findByToken` lookup, and a public route
+ * mounted BEFORE `router.use(authenticateToken)`. Two ordering traps that
+ * precedent documents and this fix inherits:
+ *
+ *   1. a public route declared after the auth gate 401s exactly the people it
+ *      is sent to;
+ *   2. it must not be shadowed by the catch-all `/digital-signatures/:id`,
+ *      which would otherwise match the literal path segment.
+ *
+ * The service layer already does the real work and is already guarded (#981's
+ * `assertRequestActionable`), so this adds an authentication path, not new
+ * signing logic. That matters for scope: the public route must reuse those
+ * guards rather than reimplement them.
+ */
+process.env.SKIP_DB_SETUP = 'true';
+
+jest.mock('../../services/databaseAdapter', () => ({
+  find: jest.fn(),
+  findOne: jest.fn(),
+  findById: jest.fn(),
+  create: jest.fn(),
+  findOneAndUpdate: jest.fn(),
+  findByIdAndUpdate: jest.fn(),
+  isInitialized: true,
+  _ensureInitialized: jest.fn(),
+}));
+
+const databaseAdapter = require('../../services/databaseAdapter');
+const DigitalSignatureService = require('../../services/digitalSignatureService');
+
+const COMPANY = 'comp_sponsor';
+const SIGNER_EMAIL = 'employee@example.com';
+const OTHER_SIGNER_EMAIL = 'cfo@example.com';
+
+function signatureRequest(overrides = {}) {
+  return {
+    row_id: 'row_sig_1',
+    signatureId: 'SIG-0001',
+    companyId: COMPANY,
+    documentId: 'DOC-1',
+    documentType: 'stock_option_agreement',
+    title: 'Stock Option Agreement',
+    status: 'sent',
+    signingOrder: 'parallel',
+    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    signers: [
+      { email: SIGNER_EMAIL, name: 'Emma Employee', role: 'investor', status: 'sent' },
+      { email: OTHER_SIGNER_EMAIL, name: 'Carl CFO', role: 'company_representative', status: 'sent' },
+    ],
+    auditTrail: [],
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  databaseAdapter.findByIdAndUpdate.mockImplementation((_m, _id, data) => Promise.resolve(data));
+  databaseAdapter.findOneAndUpdate.mockImplementation((_m, _f, data) => Promise.resolve(data));
+});
+
+describe('#976 generateSigningLink persists the token it mints', () => {
+  it('writes the token back to the signer rather than discarding it', async () => {
+    // THE CORE DEFECT. Previously the uuid was returned and forgotten, so no
+    // route could ever have validated it.
+    const request = signatureRequest();
+    databaseAdapter.findById.mockResolvedValue(request);
+
+    const result = await DigitalSignatureService.generateSigningLink('SIG-0001', SIGNER_EMAIL);
+
+    expect(result.token).toBeTruthy();
+    // The token must have been written somewhere, under some model.
+    const wrote = databaseAdapter.findByIdAndUpdate.mock.calls.length
+      + databaseAdapter.findOneAndUpdate.mock.calls.length;
+    expect(wrote).toBeGreaterThan(0);
+
+    const payload = [
+      ...databaseAdapter.findByIdAndUpdate.mock.calls.map((c) => c[2]),
+      ...databaseAdapter.findOneAndUpdate.mock.calls.map((c) => c[2]),
+    ].find((p) => JSON.stringify(p || {}).includes(result.token));
+    expect(payload).toBeDefined();
+  });
+
+  it('stores the token against the specific signer, not the request as a whole', async () => {
+    // A request-level token would let whoever received one link sign as any
+    // other signer. For an unauthenticated caller the token IS the identity.
+    const request = signatureRequest();
+    databaseAdapter.findById.mockResolvedValue(request);
+
+    const result = await DigitalSignatureService.generateSigningLink('SIG-0001', SIGNER_EMAIL);
+
+    const payload = [
+      ...databaseAdapter.findByIdAndUpdate.mock.calls.map((c) => c[2]),
+      ...databaseAdapter.findOneAndUpdate.mock.calls.map((c) => c[2]),
+    ].find((p) => JSON.stringify(p || {}).includes(result.token));
+
+    expect(Array.isArray(payload.signers)).toBe(true);
+    const holder = payload.signers.find((s) => s.signingToken === result.token);
+    expect(holder).toBeDefined();
+    expect(holder.email).toBe(SIGNER_EMAIL);
+    // The other signer must not receive this token.
+    const other = payload.signers.find((s) => s.email === OTHER_SIGNER_EMAIL);
+    expect(other.signingToken).not.toBe(result.token);
+  });
+
+  it('issues different tokens to different signers on the same request', async () => {
+    const request = signatureRequest();
+    databaseAdapter.findById.mockResolvedValue(request);
+
+    const a = await DigitalSignatureService.generateSigningLink('SIG-0001', SIGNER_EMAIL);
+    databaseAdapter.findById.mockResolvedValue(signatureRequest());
+    const b = await DigitalSignatureService.generateSigningLink('SIG-0001', OTHER_SIGNER_EMAIL);
+
+    expect(a.token).not.toBe(b.token);
+  });
+
+  it('reuses an already-issued token rather than invalidating the emailed link', async () => {
+    // Re-minting on every call silently breaks the link already in someone's
+    // inbox — and "resend the link" is exactly when this is called again.
+    const existing = signatureRequest();
+    existing.signers[0].signingToken = 'tok-already-emailed';
+    existing.signers[0].signingTokenExpiry = new Date(Date.now() + 86400000);
+    databaseAdapter.findById.mockResolvedValue(existing);
+
+    const result = await DigitalSignatureService.generateSigningLink('SIG-0001', SIGNER_EMAIL);
+
+    expect(result.token).toBe('tok-already-emailed');
+  });
+
+  it('puts the token in a URL a route can actually match', async () => {
+    const request = signatureRequest();
+    databaseAdapter.findById.mockResolvedValue(request);
+
+    const { signingUrl, token } = await DigitalSignatureService.generateSigningLink(
+      'SIG-0001', SIGNER_EMAIL
+    );
+
+    expect(signingUrl).toContain(token);
+    expect(signingUrl).toContain('SIG-0001');
+  });
+});
+
+describe('#976 a token resolves to its signer, and only to its signer', () => {
+  it('resolves a valid token to the request and the signer who holds it', async () => {
+    const request = signatureRequest();
+    request.signers[0].signingToken = 'tok-valid';
+    request.signers[0].signingTokenExpiry = new Date(Date.now() + 86400000);
+    databaseAdapter.findById.mockResolvedValue(request);
+
+    const resolved = await DigitalSignatureService.resolveSigningToken('SIG-0001', 'tok-valid');
+
+    expect(resolved).toBeTruthy();
+    expect(resolved.signer.email).toBe(SIGNER_EMAIL);
+    expect(resolved.request.signatureId).toBe('SIG-0001');
+  });
+
+  it('refuses a token belonging to a DIFFERENT request', async () => {
+    // Pinned to both ids, so a token valid elsewhere cannot be replayed here —
+    // the same reasoning as SPVDocument's download route pinning docId+spvId.
+    const request = signatureRequest();
+    request.signers[0].signingToken = 'tok-for-this-request';
+    request.signers[0].signingTokenExpiry = new Date(Date.now() + 86400000);
+    databaseAdapter.findById.mockResolvedValue(request);
+
+    await expect(
+      DigitalSignatureService.resolveSigningToken('SIG-0001', 'tok-from-another-request')
+    ).rejects.toThrow();
+  });
+
+  it('refuses an expired token', async () => {
+    const request = signatureRequest();
+    request.signers[0].signingToken = 'tok-stale';
+    request.signers[0].signingTokenExpiry = new Date(Date.now() - 1000);
+    databaseAdapter.findById.mockResolvedValue(request);
+
+    await expect(
+      DigitalSignatureService.resolveSigningToken('SIG-0001', 'tok-stale')
+    ).rejects.toThrow(/expire/i);
+  });
+
+  it('refuses an empty or missing token rather than matching a signer with none', async () => {
+    // The dangerous case: signers who were never issued a link have no
+    // signingToken, so a loose comparison would match undefined === undefined
+    // and authenticate a caller who supplied nothing.
+    const request = signatureRequest(); // neither signer has a token
+    databaseAdapter.findById.mockResolvedValue(request);
+
+    for (const bad of ['', null, undefined]) {
+      // eslint-disable-next-line no-await-in-loop
+      await expect(
+        DigitalSignatureService.resolveSigningToken('SIG-0001', bad)
+      ).rejects.toThrow();
+    }
+  });
+
+  it('refuses when the request itself is no longer actionable', async () => {
+    // #981 established that a completed/cancelled/voided request must not be
+    // acted on. A public token must not become a way around that.
+    for (const status of ['completed', 'cancelled', 'voided', 'declined', 'expired']) {
+      const request = signatureRequest({ status });
+      request.signers[0].signingToken = 'tok-valid';
+      request.signers[0].signingTokenExpiry = new Date(Date.now() + 86400000);
+      databaseAdapter.findById.mockResolvedValue(request);
+
+      // eslint-disable-next-line no-await-in-loop
+      await expect(
+        DigitalSignatureService.resolveSigningToken('SIG-0001', 'tok-valid')
+      ).rejects.toThrow();
+    }
+  });
+});
+
+describe('#976 the public routes exist, are unauthenticated, and are not shadowed', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const src = fs.readFileSync(
+    path.join(__dirname, '../../routes/v1/digitalSignatureRoutes.js'),
+    'utf8'
+  );
+
+  /** Comments stripped: the fix's own comments quote the paths they describe. */
+  const codeOnly = src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('//'))
+    .join('\n');
+
+  it('strips comments without eating the route table', () => {
+    expect(codeOnly).toMatch(/router\.use\(authenticateToken\)/);
+    expect(codeOnly).not.toMatch(/Issue #976/);
+  });
+
+  it('declares a public view route and a public sign route', () => {
+    expect(codeOnly).toMatch(/public/);
+    expect(codeOnly).toMatch(/sign/);
+  });
+
+  it('mounts every public signing route BEFORE the auth gate', () => {
+    /**
+     * The ordering trap from #755. A public route declared after
+     * `router.use(authenticateToken)` 401s exactly the unauthenticated
+     * signers it exists for — and it would still look present to a grep, so
+     * this is asserted by POSITION rather than by existence.
+     *
+     * Matched by CHARACTER OFFSET, not by line. The first version of this
+     * assertion required `router.get(` and the path to sit on one line, and
+     * failed on the real fix purely because the declarations are wrapped
+     * across lines for length. A test that dictates formatting rather than
+     * ordering is testing the wrong thing — the property is "declared
+     * earlier in the file", which offsets express directly.
+     */
+    const gate = codeOnly.indexOf('router.use(authenticateToken)');
+    expect(gate).toBeGreaterThan(-1);
+
+    // Each route declaration, with the offset where it begins.
+    const declarations = [...codeOnly.matchAll(/router\.(?:get|post)\(\s*['"]([^'"]+)['"]/g)]
+      .map((m) => ({ path: m[1], at: m.index }));
+
+    const publicDeclarations = declarations.filter((d) => d.path.includes('public'));
+    expect(publicDeclarations.length).toBeGreaterThanOrEqual(3);
+
+    for (const d of publicDeclarations) {
+      expect(d.at).toBeLessThan(gate);
+    }
+
+    // Non-vacuity: the authenticated routes must genuinely sit after the gate,
+    // or "everything is before the gate" would pass trivially.
+    expect(declarations.some((d) => d.at > gate)).toBe(true);
+  });
+
+  it('uses a public path segment that /digital-signatures/:id cannot shadow', () => {
+    /**
+     * `GET /digital-signatures/:id` would match a literal segment as an id.
+     * The public routes carry an extra segment, so they cannot collide — and
+     * being declared before the gate (and before that route) settles it
+     * either way. Asserted so a later "tidy-up" that shortens the path fails
+     * here rather than silently routing signers into the authenticated
+     * handler.
+     */
+    const publicPaths = [...codeOnly.matchAll(/router\.(?:get|post)\(\s*['"]([^'"]*public[^'"]*)['"]/g)]
+      .map((m) => m[1]);
+
+    expect(publicPaths.length).toBeGreaterThan(0);
+    for (const p of publicPaths) {
+      // More segments than /digital-signatures/:id, so no shadowing is possible.
+      expect(p.split('/').filter(Boolean).length).toBeGreaterThan(2);
+    }
+  });
+
+  it('does not put hasRole on a public route', () => {
+    // hasRole on an unauthenticated route refuses everyone: req.user is
+    // absent, so the role list can never be satisfied. That would reproduce
+    // #976 with the route present, which is strictly harder to notice.
+    for (const line of codeOnly.split('\n')) {
+      if (/router\.(get|post)\(\s*['"][^'"]*public/.test(line)) {
+        expect(line).not.toMatch(/hasRole/);
+      }
+    }
+  });
+});
+
+/**
+ * Issue #976, the claim itself: an unauthenticated caller holding a valid link
+ * can reach these endpoints.
+ *
+ * The source-level cases above assert ORDER and SHAPE. This drives the real
+ * express router with NO Authorization header, which is the only way to prove
+ * the thing #976 actually reports — that a signer without an account can get
+ * in. A 401 here is the bug; a 404 on a bad token is the fix working.
+ */
+describe('#976 an unauthenticated signer with a valid link is served', () => {
+  const express = require('express');
+  const request = require('supertest');
+
+  function appWithRoutes() {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/v1', require('../../routes/v1/digitalSignatureRoutes'));
+    return app;
+  }
+
+  const VALID = 'tok-public-valid';
+
+  function requestWithToken() {
+    const r = signatureRequest();
+    r.signers[0].signingToken = VALID;
+    r.signers[0].signingTokenExpiry = new Date(Date.now() + 86400000);
+    return r;
+  }
+
+  it('serves GET with no Authorization header at all', async () => {
+    databaseAdapter.findById.mockResolvedValue(requestWithToken());
+
+    const res = await request(appWithRoutes())
+      .get(`/api/v1/digital-signatures/public/SIG-0001/${VALID}`);
+
+    // The headline assertion of this whole issue.
+    expect(res.status).not.toBe(401);
+    expect(res.status).toBe(200);
+    expect(res.body.signatureId).toBe('SIG-0001');
+  });
+
+  it('withholds the other signers and the audit trail from the token-holder', async () => {
+    databaseAdapter.findById.mockResolvedValue(requestWithToken());
+
+    const res = await request(appWithRoutes())
+      .get(`/api/v1/digital-signatures/public/SIG-0001/${VALID}`);
+
+    const body = JSON.stringify(res.body);
+    expect(body).not.toContain(OTHER_SIGNER_EMAIL);
+    expect(res.body.auditTrail).toBeUndefined();
+    expect(res.body.signers).toBeUndefined();
+    // ...while still telling the caller what they are signing.
+    expect(res.body.title).toBe('Stock Option Agreement');
+    expect(res.body.signer.email).toBe(SIGNER_EMAIL);
+  });
+
+  it('404s an unknown token without revealing whether the request exists', async () => {
+    databaseAdapter.findById.mockResolvedValue(requestWithToken());
+
+    const res = await request(appWithRoutes())
+      .get('/api/v1/digital-signatures/public/SIG-0001/tok-wrong');
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toMatch(/Invalid or expired/i);
+    // Must not leak the title of a document the caller cannot open.
+    expect(JSON.stringify(res.body)).not.toContain('Stock Option Agreement');
+  });
+
+  it('410s a lapsed link so the signer knows to request a new one', async () => {
+    const r = signatureRequest();
+    r.signers[0].signingToken = VALID;
+    r.signers[0].signingTokenExpiry = new Date(Date.now() - 1000);
+    databaseAdapter.findById.mockResolvedValue(r);
+
+    const res = await request(appWithRoutes())
+      .get(`/api/v1/digital-signatures/public/SIG-0001/${VALID}`);
+
+    expect(res.status).toBe(410);
+  });
+
+  it('signs as the TOKEN-HOLDER even when the body names another signer', async () => {
+    /**
+     * The attack the body-vs-token choice prevents. If the handler trusted
+     * `req.body.signerEmail`, any link-holder could sign as any other signer
+     * on the request — the #950 client-supplied-identity shape with no role
+     * gate in front of it, on a legal document.
+     */
+    databaseAdapter.findById.mockResolvedValue(requestWithToken());
+    const spy = jest.spyOn(DigitalSignatureService, 'recordSignature')
+      .mockResolvedValue({ ok: true });
+
+    await request(appWithRoutes())
+      .post(`/api/v1/digital-signatures/public/SIG-0001/${VALID}/sign`)
+      .send({ signerEmail: OTHER_SIGNER_EMAIL, signatureData: 'drawn' });
+
+    expect(spy).toHaveBeenCalled();
+    // Second argument is the signer email the service acts on.
+    expect(spy.mock.calls[0][1]).toBe(SIGNER_EMAIL);
+    expect(spy.mock.calls[0][1]).not.toBe(OTHER_SIGNER_EMAIL);
+    spy.mockRestore();
+  });
+
+  it('rejects a sign with no signatureData', async () => {
+    databaseAdapter.findById.mockResolvedValue(requestWithToken());
+
+    const res = await request(appWithRoutes())
+      .post(`/api/v1/digital-signatures/public/SIG-0001/${VALID}/sign`)
+      .send({});
+
+    expect(res.status).toBe(400);
+  });
+
+  it('does not let a token sign a closed request', async () => {
+    // #981's rule must survive the new entry point.
+    const r = requestWithToken();
+    r.status = 'cancelled';
+    databaseAdapter.findById.mockResolvedValue(r);
+
+    const res = await request(appWithRoutes())
+      .post(`/api/v1/digital-signatures/public/SIG-0001/${VALID}/sign`)
+      .send({ signatureData: 'drawn' });
+
+    expect([400, 404]).toContain(res.status);
+    expect(res.status).not.toBe(200);
+  });
+
+  it('still requires auth on the staff routes', async () => {
+    // Non-vacuity for the whole suite: if the gate were accidentally removed
+    // or the public routes mounted too broadly, these would stop 401ing.
+    const app = appWithRoutes();
+    for (const p of ['/api/v1/digital-signatures', '/api/v1/digital-signatures/SIG-0001']) {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await request(app).get(p);
+      expect(res.status).toBe(401);
+    }
+  });
+
+  it('accepts a public decline from the token-holder', async () => {
+    databaseAdapter.findById.mockResolvedValue(requestWithToken());
+    const spy = jest.spyOn(DigitalSignatureService, 'recordDecline')
+      .mockResolvedValue({ ok: true });
+
+    const res = await request(appWithRoutes())
+      .post(`/api/v1/digital-signatures/public/SIG-0001/${VALID}/decline`)
+      .send({ reason: 'not proceeding' });
+
+    expect(res.status).toBe(200);
+    expect(spy.mock.calls[0][1]).toBe(SIGNER_EMAIL);
+    spy.mockRestore();
+  });
+});
+
+describe('#976 the lapsed-vs-invalid distinction stays exactly one message wide', () => {
+  /**
+   * This pins the bug this suite caught in its own fix.
+   *
+   * The controller distinguishes "link was real but lapsed" (410) from every
+   * other refusal (404). The first implementation tested `/expired/i` against
+   * the error message — which ALSO matches the generic refusal "Invalid or
+   * expired signing link", so an unknown token answered 410 and advertised
+   * that the link had once been real. An exact match on one exported constant
+   * is what keeps the two cases from blurring.
+   */
+  it('the service and controller share one constant rather than two literals', () => {
+    expect(DigitalSignatureService.LAPSED_LINK_MESSAGE).toBeTruthy();
+
+    const fs = require('fs');
+    const path = require('path');
+    const controllerSrc = fs.readFileSync(
+      path.join(__dirname, '../../controllers/digitalSignatureController.js'),
+      'utf8'
+    );
+    const codeOnly = controllerSrc
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('//'))
+      .join('\n');
+
+    // The controller must IMPORT it, never restate it.
+    expect(codeOnly).toMatch(/LAPSED_LINK_MESSAGE\s*\}\s*=\s*DigitalSignatureService/);
+    expect(codeOnly).not.toMatch(/LAPSED_LINK_MESSAGE\s*=\s*['"]/);
+    // Non-vacuity: the strip kept the real code.
+    expect(codeOnly).toMatch(/publicSigningFailure/);
+  });
+
+  it('the generic refusal does not itself read as a lapsed link', () => {
+    // If the generic message ever gains the word "expired" in a way an exact
+    // comparison stops catching, this is the assertion that notices.
+    expect('Invalid or expired signing link')
+      .not.toBe(DigitalSignatureService.LAPSED_LINK_MESSAGE);
+  });
+});
