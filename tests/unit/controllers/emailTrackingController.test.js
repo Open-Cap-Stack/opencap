@@ -74,8 +74,15 @@ describe('EmailTrackingController', () => {
     it('should return email tracking record by ID', async () => {
       req.params = { id: 'track_123' };
 
+      // Issue #1078: the by-ID handlers now prove company ownership, and
+      // models/EmailTracking.js declares `companyId: { default: null }`, so an
+      // untenanted record is correctly DENIED under #970. The caller belongs to
+      // comp_123 (see beforeEach), so the record it may read must too. The
+      // cross-tenant and untenanted denials have their own coverage in
+      // tests/security/emailTrackingByIdScope.test.js.
       const mockRecord = {
         _id: 'track_123',
+        companyId: 'comp_123',
         messageId: 'msg_123',
         status: 'delivered',
         openCount: 2
@@ -105,8 +112,10 @@ describe('EmailTrackingController', () => {
     it('should return email tracking record by message ID', async () => {
       req.params = { messageId: 'msg_123' };
 
+      // Issue #1078: see the note above — an untenanted record is denied.
       const mockRecord = {
         _id: 'track_123',
+        companyId: 'comp_123',
         messageId: 'msg_123',
         status: 'opened'
       };

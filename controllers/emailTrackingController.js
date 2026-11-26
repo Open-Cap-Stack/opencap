@@ -21,6 +21,19 @@ const emailTrackingService = require('../services/emailTrackingService');
 // and a non-admin with no resolvable company gets nothing rather than
 // everything (the #834 falsy-fallback shape).
 const { resolveTargetCompanyId,
+  // Issue #1078: the DECISION without the response. Both by-ID handlers must
+  // answer 404 rather than 403 (see scopedRecordOr404 below), so
+  // assertCompanyOwnership's 403 is the wrong wrapper — this is the export #984
+  // split out for exactly that case, rather than another inline copy of the
+  // comparison. It already encodes #970's deny-on-indeterminable rule, which
+  // matters here because models/EmailTracking.js declares
+  // `companyId: { type: 'string', default: null }`, so an untenanted row is
+  // genuinely producible rather than hypothetical.
+  isCompanyScopeSatisfied,
+  // Issue #1182: strips every tenancy ALIAS, not just `companyId`. An inline
+  // `delete` would leave `ownerCompanyId`/`ParentCompanyID` writable, and those
+  // win the precedence order in requestedCompanyId.
+  stripTenancyFields,
   PLATFORM_ROLES,
 } = require('../middleware/companyScope');
 // Issue #1007/#1008: this file used to define its own
@@ -31,6 +44,34 @@ const { resolveTargetCompanyId,
 const SCOPE_ADMIN_ROLES = PLATFORM_ROLES;
 const isScopeAdmin = (req) =>
   SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Issue #1078: prove the caller's company owns a fetched tracking record, and
+ * answer 404 — never 403 — when it does not.
+ *
+ * Why 404: anti-enumeration. Both lookup keys reaching these handlers are
+ * guessable to some degree, and `/message/:messageId` uses the PROVIDER's
+ * message id, which appears in email headers — so anyone who has ever received
+ * a message from a tenant holds a valid lookup key for that tenant's record. A
+ * distinguishable 403 would confirm which ids name real records somewhere on
+ * the platform, so absent and not-yours are deliberately indistinguishable.
+ *
+ * What was leaking: an EmailTracking row is recipient address, sender, subject,
+ * template id, send/delivery timestamps and open/click counts — the record of
+ * who a company has been emailing and whether they engaged.
+ *
+ * @param {Object} req - Express request
+ * @param {Object} res - Express response
+ * @param {Object|null} record - The fetched tracking record
+ * @returns {boolean} true when the handler may return the record
+ */
+const scopedRecordOr404 = (req, res, record) => {
+  if (!record || !isCompanyScopeSatisfied(record, req.user)) {
+    res.status(404).json({ error: 'Email tracking record not found' });
+    return false;
+  }
+  return true;
+};
 
 // Transparent 1x1 GIF pixel for open tracking
 const TRACKING_PIXEL = Buffer.from(
@@ -44,7 +85,25 @@ const TRACKING_PIXEL = Buffer.from(
  */
 exports.createEmailTracking = async (req, res) => {
   try {
-    const record = await emailTrackingService.createEmailRecord(req.body);
+    // Issue #1078 (not named in the issue, same file): this passed req.body
+    // straight through, and emailTrackingService.createEmailRecord reads
+    // companyId off that payload — so a caller could declare the owner and
+    // mint a tracking row into another tenant's records. Birth-time assignment
+    // is the hardest of these to spot afterwards, because the row then looks
+    // legitimately owned (the #1021/#1102/#1140/#1145/#1161 class).
+    //
+    // Refusing a scopeless caller is the write-side counterpart of the #970
+    // deny above: an untenanted row is precisely what the by-ID handlers now
+    // have to refuse on read, so creating one is the same leak inverted.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
+    const record = await emailTrackingService.createEmailRecord({
+      ...stripTenancyFields(req.body, req.user),
+      companyId: scopedCompanyId,
+    });
     res.status(201).json(record);
   } catch (error) {
     console.error('Error creating email tracking record:', error);
@@ -58,10 +117,13 @@ exports.createEmailTracking = async (req, res) => {
  */
 exports.getEmailTracking = async (req, res) => {
   try {
+    // Issue #1078: #988/#989 fixed listEmailTracking in this file and stopped
+    // at the function boundary; #1029, #1028 and #1150 each did the same for
+    // their own handler. This one was never covered by any of them — there was
+    // nothing at all between the route param and the service call.
     const record = await emailTrackingService.getEmailRecord(req.params.id);
-    if (!record) {
-      return res.status(404).json({ error: 'Email tracking record not found' });
-    }
+    if (!scopedRecordOr404(req, res, record)) return;
+
     res.status(200).json(record);
   } catch (error) {
     console.error('Error fetching email tracking record:', error);
@@ -75,10 +137,12 @@ exports.getEmailTracking = async (req, res) => {
  */
 exports.getEmailTrackingByMessageId = async (req, res) => {
   try {
+    // Issue #1078: the same gap as getEmailTracking, and the more exposed of
+    // the two — messageId is the provider's id, visible in email headers, so
+    // the lookup key is not even opaque.
     const record = await emailTrackingService.getEmailRecordByMessageId(req.params.messageId);
-    if (!record) {
-      return res.status(404).json({ error: 'Email tracking record not found' });
-    }
+    if (!scopedRecordOr404(req, res, record)) return;
+
     res.status(200).json(record);
   } catch (error) {
     console.error('Error fetching email tracking by message ID:', error);
