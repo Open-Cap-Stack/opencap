@@ -9,7 +9,26 @@
  * - Stakeholder completeness 15%
  * - Structural cleanliness  15%
  * - SAFE/note status        15%
+ *
+ * Issue #1220: this service used to read no database at all — it scored
+ * whatever arrays the CALLER passed in. Its only route is a plain
+ * `GET /api/v1/cap-table/health-score`, and the dashboard calls it as a
+ * bodyless GET, so `req.body` was empty for every real caller and all five
+ * input arrays fell back to `[]`. Four of the six weighted dimensions score 0
+ * on an empty array, so the first and most prominent widget on the dashboard
+ * showed an alarming red "At risk" to every tenant permanently, regardless of
+ * how complete their cap table was.
+ *
+ * `gatherCompanyData` below fetches the inputs server-side, scoped to the
+ * company. `computeHealthScore` stays a pure calculator over the arrays it is
+ * given, so the scoring logic remains directly unit-testable; the route now
+ * composes the two. A score the server computes cannot be starved by a frontend
+ * that forgets to send data, which also removes the whole "caller supplied a
+ * payload" trust question — this number is presented to customers as fact about
+ * their own company, so it must not be something a request body can set.
  */
+
+const databaseAdapter = require('./databaseAdapter');
 
 const DIMENSION_WEIGHTS = {
   documentCompleteness:    0.20,
@@ -127,8 +146,16 @@ function scoreStructuralCleanliness({ shareClasses = [], equityGrants = [] } = {
   const issues = [];
 
   for (const sc of shareClasses) {
-    const authorized = sc.authorizedShares || 0;
-    const issued = sc.issuedShares || 0;
+    // Issue #1220: coerced to numbers before comparing. ZeroDB returns these
+    // as STRINGS for real rows — the live ainative-studio share classes come
+    // back as issuedShares "500000" / authorizedShares "2000000" — and
+    // `"500000" > "2000000"` is TRUE in JS, because string operands compare
+    // lexicographically. So a perfectly clean cap table was reported as
+    // over-issued and docked 25 points per class. This only became visible
+    // once the service started reading its own rows instead of scoring a
+    // caller-supplied payload that happened to carry real numbers.
+    const authorized = Number(sc.authorizedShares) || 0;
+    const issued = Number(sc.issuedShares) || 0;
     if (issued > authorized) {
       issues.push(`${sc.name}: issued (${issued}) exceeds authorized (${authorized})`);
     }
@@ -235,6 +262,83 @@ function computeHealthScore(data = {}) {
   };
 }
 
+/**
+ * Issue #1220: fetch the scoring inputs for a company, server-side.
+ *
+ * Every read is scoped by companyId. An unscoped read on these tables would
+ * score another tenant's documents and stakeholders into this company's number,
+ * which is why the per-read filter is asserted by test rather than left to
+ * review.
+ *
+ * Each read is independently fault-tolerant. This feeds the first widget on the
+ * dashboard, and one unreachable table should degrade that widget's accuracy,
+ * not 500 the whole panel — the old handler's single try/catch turned any read
+ * failure into a blank dashboard. A failed read yields `[]`, which scores as
+ * "missing", which is the honest answer when we genuinely cannot tell.
+ *
+ * @param {string} companyId - already resolved and authorized by the caller
+ * @returns {Promise<Object>} the five arrays plus lastValuationDate
+ */
+async function gatherCompanyData(companyId) {
+  const safeFind = async (model, query) => {
+    try {
+      const rows = await databaseAdapter.find(model, query);
+      return Array.isArray(rows) ? rows : [];
+    } catch (error) {
+      // Logged, not thrown: see the note above on partial degradation.
+      console.error(`capTableHealthService: ${model} read failed for ${companyId}:`, error.message);
+      return [];
+    }
+  };
+
+  const scope = { companyId };
+
+  const [documents, stakeholders, securities, equityGrants, valuations] = await Promise.all([
+    safeFind('Document', scope),
+    safeFind('Stakeholder', scope),
+    // models/ShareClass.js and models/SAFE.js BOTH createModel('securities'),
+    // so share classes and SAFEs share one table and each read returns the
+    // other's rows (the ShareClass half of #1023: databaseAdapter's
+    // tableNameMap says 'share_classes', which is not where ShareClass
+    // actually writes). One read, split below on the id field each type
+    // carries, rather than two reads that would each need the same filtering.
+    safeFind('ShareClass', scope),
+    safeFind('EquityGrant', scope),
+    safeFind('Valuation409A', scope)
+  ]);
+
+  // A share class is a row with a shareClassId; a SAFE is a row with a safeId.
+  // Counting a SAFE as a share class would both inflate shareClassCount and
+  // read as an over-issuance, since a SAFE carries no authorizedShares.
+  const shareClasses = securities.filter((row) => row && row.shareClassId && !row.safeId);
+  const safes = securities.filter((row) => row && row.safeId);
+
+  // The freshest APPROVED 409A is what "currency" means here — a requested or
+  // draft valuation is not something the company can rely on, and counting one
+  // would report a stale cap table as current.
+  const lastValuationDate = valuations
+    .filter((v) => v && v.status === 'approved' && v.effectiveDate)
+    .map((v) => v.effectiveDate)
+    .sort()
+    .pop() || null;
+
+  return { documents, stakeholders, shareClasses, equityGrants, safes, lastValuationDate };
+}
+
+/**
+ * Issue #1220: compute the scorecard for a company from its own stored data.
+ *
+ * This is what the route calls. `computeHealthScore` remains a pure calculator
+ * so the scoring rules stay directly unit-testable without a data layer.
+ *
+ * @param {string} companyId - already resolved and authorized by the caller
+ * @returns {Promise<Object>} scorecard
+ */
+async function computeHealthScoreForCompany(companyId) {
+  const data = await gatherCompanyData(companyId);
+  return computeHealthScore({ companyId, ...data });
+}
+
 module.exports = {
   scoreDocumentCompleteness,
   scoreOctaCompliance,
@@ -242,5 +346,7 @@ module.exports = {
   scoreStakeholderCompleteness,
   scoreStructuralCleanliness,
   scoreSafeNoteStatus,
-  computeHealthScore
+  computeHealthScore,
+  gatherCompanyData,
+  computeHealthScoreForCompany
 };

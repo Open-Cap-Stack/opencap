@@ -1,6 +1,23 @@
 /**
  * Regression tests for #1132.
  *
+ * READ THIS FIRST — #1220 invalidated half of the severity reasoning below.
+ *
+ * Point 2 of the downgrade ("the service reads NO database, so there is nothing
+ * of another tenant's to return") was TRUE when written and is now FALSE:
+ * #1220 made the service fetch its own data, because scoring a caller-supplied
+ * payload on a bodyless GET meant every tenant permanently saw a red
+ * "At risk" score. Point 1 (the global gate does see this route's query param)
+ * still holds, so this is still not a live hole — but `resolveTargetCompanyId`
+ * in the route has gone from defence-in-depth to the primary control.
+ *
+ * The original text is kept verbatim rather than rewritten, because the
+ * reasoning is still the right reasoning and the method — downgrade only on a
+ * reproduction — is the part worth preserving. See the
+ * 'capTableHealthService now reads the database' case at the bottom for the
+ * full re-assessment; that case is the inverted descendant of the structural
+ * assertion that was put there to catch exactly this change.
+ *
  * THE SEVERITY IS LOWER THAN FILED, and that is stated here rather than left
  * for a reader to infer from a passing test. The report is accurate about the
  * code — the handler used `req.query.companyId` without ever comparing it to
@@ -142,10 +159,27 @@ describe('health-score pins the company server-side (#1132)', () => {
     expect(res.body.message).toMatch(/companyId/);
   });
 
-  it('still scores the caller-supplied payload it is responsible for', async () => {
-    // The fix must not disturb the handler's actual job. The service is a pure
-    // calculator over these arrays — which is also why there was no live
-    // cross-tenant read to begin with.
+  it('still answers a request that carries a body, now ignoring it (#1220)', async () => {
+    // RENAMED AND RE-COMMENTED by #1220, because the behaviour it described is
+    // gone. It used to read "still scores the caller-supplied payload it is
+    // responsible for", on the premise that "the service is a pure calculator
+    // over these arrays — which is also why there was no live cross-tenant read
+    // to begin with."
+    //
+    // That premise was the bug. The only route into this service is a GET and
+    // the dashboard sends no body, so scoring the caller's arrays meant scoring
+    // five empty arrays for every real caller — a permanent red "At risk" on
+    // every tenant's dashboard. The payload is now ignored outright.
+    //
+    // What this case still guards is narrow but real: a request that DOES carry
+    // a body must not error. Nothing in the handler should trip over an
+    // unexpected payload now that it no longer reads one.
+    //
+    // It deliberately does NOT assert that the body influenced the score —
+    // that it must not is asserted positively in
+    // tests/unit/routes/capTableHealthServerSideData.test.js ("does not let a
+    // caller-supplied body override the real data"), where the data layer is
+    // stubbed and the two sources can actually be told apart.
     const res = await request(app)
       .get(`/api/v1/cap-table/health-score?companyId=${OWN}`)
       .send({
@@ -157,6 +191,7 @@ describe('health-score pins the company server-side (#1132)', () => {
     expect(res.status).toBe(200);
     expect(res.body).toHaveProperty('overallScore');
     expect(res.body).toHaveProperty('dimensions');
+    expect(res.body.companyId).toBe(OWN);
   });
 });
 
@@ -179,11 +214,33 @@ describe('the severity claim is recorded as executable fact (#1132)', () => {
     expect(extract({ query: {} })).toBeNull();
   });
 
-  it('capTableHealthService touches no database', () => {
-    // The second reason this was not a live read: there is nothing of another
-    // tenant's to return. Asserted structurally so that if the service later
-    // grows a DB read, this test fails and the severity has to be re-assessed
-    // rather than silently becoming wrong.
+  it('capTableHealthService now reads the database, so the company pin is load-bearing', () => {
+    // THIS ASSERTION HAS BEEN INVERTED BY #1220, and that inversion is the
+    // entire point of the test that used to live here.
+    //
+    // The original asserted the service touched NO database, structurally, so
+    // that "if the service later grows a DB read, this test fails and the
+    // severity has to be re-assessed rather than silently becoming wrong."
+    // #1220 grew exactly that read, this test failed exactly as designed, and
+    // what follows is the re-assessment it demanded.
+    //
+    // #1132's SECOND reason for downgrading itself — "there is nothing of
+    // another tenant's to return; an attacker would be scoring their own
+    // payload and getting their own number back" — IS NO LONGER TRUE. The
+    // service now reads documents, stakeholders, share classes, equity grants,
+    // SAFEs and 409A valuations from the database. `resolveTargetCompanyId` in
+    // the route has therefore gone from defence-in-depth to the primary
+    // control, with the global verifyCompanyAccess gate as the second line
+    // rather than the first.
+    //
+    // #1132's FIRST reason still holds — the gate does see this route's query
+    // param, asserted in the next test — so this is still not a live hole. But
+    // the margin is gone: if `/cap-table` were ever added to app.js's
+    // skip-list, this route's own check would be all that remained. Which is
+    // exactly why #1132 was worth doing before it was needed.
+    //
+    // Kept executable rather than reduced to a comment so that REMOVING the
+    // read, or removing the scoping, also trips a test.
     const fs = require('fs');
     const path = require('path');
     const src = fs.readFileSync(
@@ -191,8 +248,13 @@ describe('the severity claim is recorded as executable fact (#1132)', () => {
       'utf8'
     );
 
-    expect(src).not.toMatch(/zerodbService|databaseAdapter|queryTable/);
-    expect(src).not.toMatch(/\brequire\(['"]\.\.\/models\//);
+    expect(src).toMatch(/databaseAdapter/);
+    // Every read must be company-scoped. gatherCompanyData builds one `scope`
+    // object and passes it to each find, so the scoping is visible in one
+    // place instead of repeated per call site.
+    expect(src).toMatch(/const scope = \{ companyId \}/);
+    // No find may be issued with a model name and no filter at all.
+    expect(src).not.toMatch(/databaseAdapter\.find\(\s*'[A-Za-z0-9]+'\s*\)/);
   });
 
   it('the route declares every binding it uses, and stays greppable', () => {
