@@ -13,6 +13,7 @@ const SecurityAudit = require('../../models/SecurityAudit');
 const { securityLogger } = require('../../middleware/securityAuditLogger');
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
+const { csvRow } = require('../../utils/csvSafe');
 
 // Apply authentication to all routes
 router.use(authenticateToken);
@@ -500,7 +501,13 @@ router.get('/export', async (req, res) => {
       'Details'
     ];
 
-    const csvRows = logs.map(log => [
+    // #1268: this previously hand-rolled its escaping as `"${field}"` — which
+    // left a value containing a `"` able to break out of its own field (no
+    // doubling), pre-doubled `details` so it was escaped twice, and applied no
+    // formula guard at all. A `userEmail` or request `url` is attacker-settable
+    // and this export is explicitly downloaded and opened by an operator, so
+    // route every cell through the shared helper instead.
+    const csvRows = logs.map(log => csvRow([
       log.eventId,
       log.timestamp.toISOString(),
       log.eventType,
@@ -510,15 +517,10 @@ router.get('/export', async (req, res) => {
       log.requestContext.ip || '',
       log.requestContext.method || '',
       log.requestContext.url || '',
-      JSON.stringify(log.details).replace(/"/g, '""')
-    ]);
+      JSON.stringify(log.details)
+    ]));
 
-    const csvContent = [
-      csvHeaders.join(','),
-      ...csvRows.map(row => 
-        row.map(field => `"${field}"`).join(',')
-      )
-    ].join('\n');
+    const csvContent = [csvRow(csvHeaders), ...csvRows].join('\n');
 
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', `attachment; filename="security-audit-${Date.now()}.csv"`);

@@ -6,6 +6,7 @@
  */
 
 const databaseAdapter = require('../services/databaseAdapter');
+const { csvCell } = require('../utils/csvSafe');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -13,16 +14,14 @@ const databaseAdapter = require('../services/databaseAdapter');
 
 /**
  * Escape a value for safe inclusion in a CSV cell.
- * Wraps in double-quotes if the value contains commas, quotes, or newlines.
+ *
+ * Delegates to the shared `utils/csvSafe` helper. The local implementation
+ * handled CSV *structure* (commas, quotes, newlines) but returned a value
+ * beginning with `=`, `+`, `-` or `@` verbatim, so a stakeholder or document
+ * named with a formula payload executed in the spreadsheet of whichever admin
+ * opened the export (#1268, CWE-1236).
  */
-function csvEscape(value) {
-  if (value === null || value === undefined) return '';
-  const str = String(value);
-  if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
+const csvEscape = csvCell;
 
 /**
  * Convert an array of row objects into a CSV string.

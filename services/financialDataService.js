@@ -12,6 +12,7 @@ const path = require('path');
 const csv = require('csv-parser');
 const { parse } = require('csv-parse');
 const { stringify } = require('csv-stringify');
+const { neutralizeFormula } = require('../utils/csvSafe');
 const { securityLogger } = require('../middleware/securityAuditLogger');
 
 // Import data models
@@ -535,7 +536,12 @@ class FinancialDataService {
       
       stringify(data, {
         header: true,
-        columns: columns
+        columns: columns,
+        // #1268: csv-stringify gets RFC 4180 quoting right but deliberately
+        // never alters cell content, so a `description`/`name` beginning with
+        // `=`/`+`/`-`/`@` was serialised faithfully and then parsed as a formula
+        // by the spreadsheet that opened the download. Neutralise on the way out.
+        cast: { string: (value) => neutralizeFormula(value) }
       }, (err, output) => {
         if (err) reject(err);
         else resolve(output);

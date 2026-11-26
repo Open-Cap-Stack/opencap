@@ -7,6 +7,7 @@
  */
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
+const { csvRow } = require('../utils/csvSafe');
 
 // Grant types that count as options (ISO, NSO)
 const OPTION_TYPES = ['ISO', 'NSO'];
@@ -639,17 +640,13 @@ class EquityPlanReportService {
       if (grants.length === 0) return '';
 
       const headers = Object.keys(grants[0]);
-      const rows = grants.map(grant =>
-        headers.map(header => {
-          const value = grant[header];
-          if (typeof value === 'object') {
-            return JSON.stringify(value);
-          }
-          return value;
-        }).join(',')
-      );
+      // #1268: this previously emitted every value raw — no formula guard, and
+      // no comma/quote/newline quoting either, so a single value containing a
+      // comma (a `notes` field, or a name like "Smith, Jr.") silently shifted
+      // every later column of that row. `csvRow` fixes both.
+      const rows = grants.map(grant => csvRow(headers.map(header => grant[header])));
 
-      return [headers.join(','), ...rows].join('\n');
+      return [csvRow(headers), ...rows].join('\n');
     }
 
     // Handle simple objects

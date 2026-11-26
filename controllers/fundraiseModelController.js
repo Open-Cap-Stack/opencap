@@ -19,6 +19,10 @@ const {
     resolveTargetCompanyId,
     stripTenancyFields
 } = require('../middleware/companyScope');
+// #1268: `exportModel`'s CSV branch had no escaping of any kind, so a
+// stakeholder-settable `name` beginning with `=`/`+`/`-`/`@` was written
+// verbatim into the download and parsed as a formula on open.
+const { csvRow } = require('../utils/csvSafe');
 
 /**
  * Verify that the model belongs to the requesting user's company.
@@ -537,13 +541,13 @@ exports.exportModel = async (req, res) => {
 
             if (model.proFormaCapTable && model.proFormaCapTable.stakeholders) {
                 for (const stakeholder of model.proFormaCapTable.stakeholders) {
-                    csvLines.push([
+                    csvLines.push(csvRow([
                         stakeholder.name || stakeholder.stakeholderId,
                         stakeholder.shares || 0,
                         (stakeholder.ownershipPercentage || 0).toFixed(2),
                         stakeholder.value || 0,
                         (stakeholder.dilution || 0).toFixed(2)
-                    ].join(','));
+                    ]));
                 }
             }
 

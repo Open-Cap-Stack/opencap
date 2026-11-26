@@ -12,6 +12,10 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const WaterfallAnalysisService = require('../services/waterfallAnalysisService');
 const { v4: uuidv4 } = require('uuid');
+// #1268: this controller's CSV export had no escaping of any kind, so a share
+// class name beginning with `=`/`+`/`-`/`@` was written straight into the
+// downloaded file and parsed as a formula by the spreadsheet that opened it.
+const { csvRow } = require('../utils/csvSafe');
 
 /**
  * Create a new waterfall analysis
@@ -278,14 +282,14 @@ exports.exportResults = async (req, res) => {
 
       if (analysis.shareClassResults) {
         for (const result of analysis.shareClassResults) {
-          csvLines.push([
+          csvLines.push(csvRow([
             result.shareClassName || result.shareClassId,
             result.totalShares || 0,
             result.preferenceAmount || 0,
             result.participationAmount || 0,
             result.totalProceeds || 0,
             (result.percentageOfExit || 0).toFixed(2)
-          ].join(','));
+          ]));
         }
       }
 
