@@ -8,6 +8,25 @@
 const documentClassificationService = require('../services/documentClassificationService');
 
 /**
+ * Issue #1117: attach the caller's company to a service call.
+ *
+ * The service now partitions its statistics and training data per company, but
+ * that is only enforcement if the companyId reaching it is server-resolved.
+ * Three of these handlers take their `options` straight from `req.body`, so a
+ * client-supplied `options.companyId` would let a caller read another tenant's
+ * stats or write into its training data — re-opening this very hole by a new
+ * route, in the client-supplied-companyId shape catalogued in #1203.
+ *
+ * companyId is therefore assigned AFTER the spread, so it always wins over
+ * whatever the body carried. There is deliberately no platform-role override:
+ * none of these endpoints needs a cross-tenant view, and adding one would be a
+ * new capability rather than a fix.
+ */
+function withCallerScope(req, options = {}) {
+  return { ...(options || {}), companyId: req.user?.companyId || null };
+}
+
+/**
  * Classify a document
  * POST /api/v1/ai/classify
  */
@@ -19,7 +38,7 @@ const classifyDocument = async (req, res) => {
       return res.status(400).json({ error: 'Text is required' });
     }
 
-    const result = await documentClassificationService.classifyDocument(text, options || {});
+    const result = await documentClassificationService.classifyDocument(text, withCallerScope(req, options));
 
     return res.status(200).json(result);
   } catch (error) {
@@ -75,7 +94,7 @@ const trainClassifier = async (req, res) => {
       return res.status(400).json({ error: 'Training data array is required' });
     }
 
-    const result = await documentClassificationService.trainClassifier(trainingData, options || {});
+    const result = await documentClassificationService.trainClassifier(trainingData, withCallerScope(req, options));
 
     return res.status(200).json(result);
   } catch (error) {
@@ -105,7 +124,7 @@ const getClassificationStats = async (req, res) => {
       options.endDate = new Date(endDate);
     }
 
-    const stats = await documentClassificationService.getClassificationStats(options);
+    const stats = await documentClassificationService.getClassificationStats(withCallerScope(req, options));
 
     return res.status(200).json(stats);
   } catch (error) {
@@ -128,7 +147,7 @@ const classifyBatch = async (req, res) => {
       return res.status(400).json({ error: 'Documents array is required' });
     }
 
-    const result = await documentClassificationService.classifyBatch(documents, options || {});
+    const result = await documentClassificationService.classifyBatch(documents, withCallerScope(req, options));
 
     return res.status(200).json(result);
   } catch (error) {
@@ -155,7 +174,7 @@ const submitFeedback = async (req, res) => {
       return res.status(400).json({ error: 'Feedback is required' });
     }
 
-    const result = await documentClassificationService.submitFeedback(classificationId, feedback);
+    const result = await documentClassificationService.submitFeedback(classificationId, feedback, withCallerScope(req));
 
     return res.status(200).json(result);
   } catch (error) {
@@ -188,7 +207,7 @@ const getSupportedTypes = async (req, res) => {
  */
 const getTrainingHistory = async (req, res) => {
   try {
-    const history = await documentClassificationService.getTrainingHistory();
+    const history = await documentClassificationService.getTrainingHistory(withCallerScope(req));
     return res.status(200).json({ history });
   } catch (error) {
     console.error('Get training history error:', error);

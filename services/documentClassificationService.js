@@ -63,23 +63,88 @@ const CLASSIFICATION_PATTERNS = {
 };
 
 /**
- * Classification statistics storage
+ * Issue #1117: per-tenant state, replacing three process-global containers.
+ *
+ * This module is exported as a singleton, so `let classificationStats = {...}`,
+ * `let trainingData = []` and `let trainingHistory = []` were shared by every
+ * request, user and company in the process, with no companyId anywhere. Two
+ * distinct failures came out of that:
+ *
+ *   DISCLOSURE — getClassificationStats/getTrainingHistory returned every
+ *   tenant's aggregates AND per-document history entries to any caller in one
+ *   of the five route-admitted roles.
+ *
+ *   POISONING — submitFeedback/trainClassifier pushed caller-supplied
+ *   {text, type} pairs into the shared trainingData that feeds the classifier,
+ *   so one tenant could steer every other tenant's future classifications.
+ *   This is the more serious half: it is an integrity attack whose effect
+ *   outlives the request.
+ *
+ * Fixed by partitioning on companyId (option (a) of the issue's two). Chose the
+ * in-memory partition rather than persisting to ZeroDB because that preserves
+ * the existing semantics exactly — this state is already per-process and
+ * ephemeral, and every one of the 44 existing service tests depends on that.
+ * Moving it to ZeroDB would be a storage-model change wearing a security fix's
+ * clothing, and would need its own migration and durability story. The
+ * partition closes the cross-tenant hole without changing what the classifier
+ * decides.
+ *
+ * The scope key is deliberately NOT a shared 'default' string for untenanted
+ * callers: pooling scopeless callers into one bucket is the #996 bug, and it
+ * would reintroduce this very leak for exactly the scopeless tokens #1033
+ * documents this platform issuing. Untenanted callers get their own distinct
+ * bucket that no real tenant can read or write.
  */
-let classificationStats = {
-  totalClassifications: 0,
-  classificationsByType: {},
-  totalConfidence: 0,
-  totalProcessingTime: 0,
-  feedbackCount: 0,
-  correctPredictions: 0,
-  history: []
-};
+const UNSCOPED_BUCKET = Symbol('unscoped-classification-scope');
+
+const statsByScope = new Map();
+const trainingDataByScope = new Map();
+const trainingHistoryByScope = new Map();
 
 /**
- * Training data storage
+ * Resolve the state-partition key for a call.
+ *
+ * A falsy companyId yields the dedicated unscoped bucket rather than a string
+ * that could collide with a real company id (see above). Returned as a Symbol
+ * so it can never equal any caller-supplied value.
  */
-let trainingData = [];
-let trainingHistory = [];
+function scopeKey(options = {}) {
+  const companyId = options && options.companyId;
+  return companyId ? String(companyId) : UNSCOPED_BUCKET;
+}
+
+function freshStats() {
+  return {
+    totalClassifications: 0,
+    classificationsByType: {},
+    totalConfidence: 0,
+    totalProcessingTime: 0,
+    feedbackCount: 0,
+    correctPredictions: 0,
+    history: []
+  };
+}
+
+/** Stats for one scope, created on first touch. */
+function statsFor(options) {
+  const key = scopeKey(options);
+  if (!statsByScope.has(key)) statsByScope.set(key, freshStats());
+  return statsByScope.get(key);
+}
+
+/** Training samples for one scope, created on first touch. */
+function trainingDataFor(options) {
+  const key = scopeKey(options);
+  if (!trainingDataByScope.has(key)) trainingDataByScope.set(key, []);
+  return trainingDataByScope.get(key);
+}
+
+/** Training history for one scope, created on first touch. */
+function trainingHistoryFor(options) {
+  const key = scopeKey(options);
+  if (!trainingHistoryByScope.has(key)) trainingHistoryByScope.set(key, []);
+  return trainingHistoryByScope.get(key);
+}
 
 class DocumentClassificationService {
   constructor() {
@@ -145,7 +210,9 @@ class DocumentClassificationService {
     const processingTime = Date.now() - startTime;
 
     // Track statistics
-    this.trackClassification(topType.type, topType.confidence, processingTime, options.groundTruth);
+    // Issue #1117: pass the caller's scope through, so the classification is
+    // counted against their own company rather than a process-global tally.
+    this.trackClassification(topType.type, topType.confidence, processingTime, options.groundTruth, options);
 
     return {
       type: topType.confidence > 0.1 ? topType.type : 'general',
@@ -248,12 +315,13 @@ class DocumentClassificationService {
       samplesPerType[entry.type] = (samplesPerType[entry.type] || 0) + 1;
     }
 
-    // Store training data
-    if (options.incremental) {
-      trainingData = [...trainingData, ...data];
-    } else {
-      trainingData = [...data];
-    }
+    // Issue #1117: store training data in the CALLER'S partition. Previously
+    // this replaced or appended to one process-global array, which is the
+    // poisoning channel — a sample written here feeds the classifier for every
+    // other tenant too.
+    const key = scopeKey(options);
+    const existing = trainingDataFor(options);
+    trainingDataByScope.set(key, options.incremental ? [...existing, ...data] : [...data]);
 
     // Record training history
     const trainingRecord = {
@@ -262,14 +330,14 @@ class DocumentClassificationService {
       samplesPerType,
       incremental: options.incremental || false
     };
-    trainingHistory.push(trainingRecord);
+    trainingHistoryFor(options).push(trainingRecord);
 
     return {
       success: true,
       samplesProcessed: data.length,
       metrics: {
         samplesPerType,
-        totalTrainingData: trainingData.length
+        totalTrainingData: trainingDataByScope.get(key).length
       },
       trainingId: `train_${Date.now()}`
     };
@@ -277,19 +345,45 @@ class DocumentClassificationService {
 
   /**
    * Get training history
+   *
+   * Issue #1117: scoped to the caller's company. This returned every tenant's
+   * history to any caller in one of the five route-admitted roles.
+   *
+   * @param {Object} options - { companyId }
    * @returns {Promise<Array>} Training history
    */
-  async getTrainingHistory() {
-    return [...trainingHistory];
+  async getTrainingHistory(options = {}) {
+    return [...trainingHistoryFor(options)];
+  }
+
+  /**
+   * Issue #1117: clear one company's training data and history.
+   *
+   * Scoped like everything else — a tenant resetting its own training must not
+   * wipe another tenant's, which would be the integrity-denial version of the
+   * same shared-state bug.
+   *
+   * @param {Object} options - { companyId }
+   */
+  resetTraining(options = {}) {
+    const key = scopeKey(options);
+    trainingDataByScope.set(key, []);
+    trainingHistoryByScope.set(key, []);
   }
 
   /**
    * Get classification statistics
-   * @param {Object} options - Filter options
+   *
+   * Issue #1117: scoped to the caller's company. This read one process-global
+   * history, so every caller saw every tenant's aggregates — and, because the
+   * history holds per-item records, every tenant's individual classifications.
+   *
+   * @param {Object} options - Filter options, plus { companyId }
    * @returns {Promise<Object>} Statistics
    */
   async getClassificationStats(options = {}) {
-    let filteredHistory = classificationStats.history;
+    const stats = statsFor(options);
+    let filteredHistory = stats.history;
 
     // Filter by date range if specified
     if (options.startDate && options.endDate) {
@@ -327,45 +421,46 @@ class DocumentClassificationService {
       classificationsByType: byType,
       averageConfidence: avgConfidence,
       averageProcessingTime: avgProcessingTime,
-      feedbackCount: classificationStats.feedbackCount,
+      feedbackCount: stats.feedbackCount,
       accuracy
     };
   }
 
   /**
    * Reset classification statistics
+   *
+   * Issue #1117: scoped — a tenant clearing its own stats must not clear
+   * everyone else's.
+   *
+   * @param {Object} options - { companyId }
    */
-  resetStats() {
-    classificationStats = {
-      totalClassifications: 0,
-      classificationsByType: {},
-      totalConfidence: 0,
-      totalProcessingTime: 0,
-      feedbackCount: 0,
-      correctPredictions: 0,
-      history: []
-    };
+  resetStats(options = {}) {
+    statsByScope.set(scopeKey(options), freshStats());
   }
 
   /**
    * Track a classification for statistics
+   *
+   * Issue #1117: counters and history now land in the caller's partition.
+   *
    * @param {string} type - Classified type
    * @param {number} confidence - Confidence score
    * @param {number} processingTime - Processing time in ms
    * @param {string} groundTruth - Actual type if known
+   * @param {Object} options - { companyId }
    */
-  trackClassification(type, confidence, processingTime, groundTruth) {
-    classificationStats.totalClassifications++;
-    classificationStats.classificationsByType[type] =
-      (classificationStats.classificationsByType[type] || 0) + 1;
-    classificationStats.totalConfidence += confidence;
-    classificationStats.totalProcessingTime += processingTime;
+  trackClassification(type, confidence, processingTime, groundTruth, options = {}) {
+    const stats = statsFor(options);
+    stats.totalClassifications++;
+    stats.classificationsByType[type] = (stats.classificationsByType[type] || 0) + 1;
+    stats.totalConfidence += confidence;
+    stats.totalProcessingTime += processingTime;
 
     if (groundTruth && type === groundTruth) {
-      classificationStats.correctPredictions++;
+      stats.correctPredictions++;
     }
 
-    classificationStats.history.push({
+    stats.history.push({
       type,
       confidence,
       processingTime,
@@ -445,12 +540,19 @@ class DocumentClassificationService {
    * @param {Object} feedback - Feedback data
    * @returns {Promise<Object>} Feedback result
    */
-  async submitFeedback(classificationId, feedback) {
-    classificationStats.feedbackCount++;
+  async submitFeedback(classificationId, feedback, options = {}) {
+    // Issue #1117: both effects are now confined to the caller's partition.
+    // The feedback counter was a global tally, and — more seriously — the
+    // sample below landed in the shared trainingData that feeds the
+    // classifier, so any caller in one of the five route-admitted roles could
+    // steer every other tenant's future document classifications. That is the
+    // poisoning half of this issue, and it is an integrity attack whose effect
+    // outlives the request.
+    statsFor(options).feedbackCount++;
 
     // Store feedback for potential model improvement
     if (feedback.text && feedback.actualType) {
-      trainingData.push({
+      trainingDataFor(options).push({
         text: feedback.text,
         type: feedback.actualType,
         source: 'feedback',
