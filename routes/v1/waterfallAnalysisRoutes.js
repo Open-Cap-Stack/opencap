@@ -10,8 +10,21 @@ const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const waterfallAnalysisController = require('../../controllers/waterfallAnalysisController');
 
-// Apply authentication middleware to all routes
-router.use(authenticateToken);
+// Authentication for this router's own routes only.
+//
+// This router is mounted at the bare '/api/v1' prefix (its routes carry their
+// own full sub-path), so an unscoped `router.use(authenticateToken)` here
+// intercepted EVERY /api/v1/* request that reached it — not just /waterfall-analyses* —
+// and 401'd public endpoints owned by entirely different routers before they
+// were ever consulted. That shadowed the x402 402 challenge on
+// /exports/cap-table (#201/#204) and the public SPV invite-link endpoint
+// /spv/join/:token (#755); both were previously worked around by juggling
+// mount order in app.js, which is fragile and silently breaks the next
+// public route someone adds.
+//
+// Path-scoping the gate makes the interception impossible rather than
+// merely unlikely. Every route in this file still requires a token.
+router.use('/waterfall-analyses', authenticateToken);
 
 // CRUD operations
 router.post('/waterfall-analyses', hasRole(['super_admin', 'admin', 'founder', 'manager']), waterfallAnalysisController.createAnalysis);
