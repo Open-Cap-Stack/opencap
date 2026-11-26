@@ -2,6 +2,30 @@ const WebSocket = require('ws');
 const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const User = require('../models/User');
+const Document = require('../models/Document');
+const { isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/companyScope');
+
+/**
+ * Issue #1190: rooms whose NAME encodes a tenant-scoped resource.
+ *
+ * `joinRoom` took `roomId` verbatim from a client message, added the caller,
+ * and replied with the room's full occupant list. The collaboration handlers
+ * then broadcast live edit content, cursor positions and typing state to
+ * `document:${documentId}` with no check that the sender may see that document.
+ *
+ * The only gate before any of this was `verifyClient`'s JWT check, which proves
+ * the caller is SOME authenticated user — not that they belong to the right
+ * company. Document ids are not secrets; several list endpoints return them. So
+ * a connected client could join `document:<any id>` and receive a live feed of
+ * another company's edits, bypassing every REST-layer ownership check at once.
+ *
+ * Room names are matched by PREFIX against this map rather than checked ad hoc
+ * in each handler, so a future `dataroom:`/`spv:` convention has one obvious
+ * place to be added instead of four places to forget (#984).
+ */
+const SCOPED_ROOM_PREFIXES = {
+  'document:': (resourceId) => Document.findByDocumentId(resourceId),
+};
 
 class WebSocketService {
   constructor() {
@@ -87,7 +111,13 @@ class WebSocketService {
 
     // Handle incoming messages
     ws.on('message', (message) => {
-      this.handleMessage(ws, message);
+      // #1190: handleMessage is async now (room authorization awaits a document
+      // lookup). An event listener cannot await, so the rejection is caught
+      // here — otherwise it becomes an unhandled rejection, which on Node 15+
+      // terminates the process, turning a denied join into a DoS.
+      Promise.resolve(this.handleMessage(ws, message)).catch((error) => {
+        console.error('Error handling WebSocket message:', error);
+      });
     });
 
     // Handle connection close
@@ -110,36 +140,46 @@ class WebSocketService {
     this.broadcastUserStatus(userId, 'online');
   }
 
-  handleMessage(ws, message) {
+  /**
+   * Issue #1190: now async, because the room handlers it dispatches to have to
+   * await a document lookup before authorising.
+   *
+   * The dispatch is awaited rather than fire-and-forget: a rejected
+   * authorization would otherwise surface as an unhandled promise rejection
+   * (which on Node 15+ terminates the process by default) instead of a quiet
+   * denial. `payload` is also defaulted, since it is attacker-controlled and
+   * `payload.roomId` on an absent payload used to throw into the catch below.
+   */
+  async handleMessage(ws, message) {
     try {
       const data = JSON.parse(message);
-      const { type, payload } = data;
+      const { type, payload = {} } = data;
 
       switch (type) {
         case 'ping':
           this.sendToConnection(ws, { type: 'pong' });
           break;
-        
+
         case 'join_room':
-          this.joinRoom(ws.userId, payload.roomId);
+          await this.joinRoom(ws.userId, payload.roomId);
           break;
-        
+
         case 'leave_room':
           this.leaveRoom(ws.userId, payload.roomId);
           break;
-        
+
         case 'document_update':
-          this.handleDocumentUpdate(ws.userId, payload);
+          await this.handleDocumentUpdate(ws.userId, payload);
           break;
-        
+
         case 'cursor_position':
-          this.handleCursorPosition(ws.userId, payload);
+          await this.handleCursorPosition(ws.userId, payload);
           break;
-        
+
         case 'user_typing':
-          this.handleUserTyping(ws.userId, payload);
+          await this.handleUserTyping(ws.userId, payload);
           break;
-        
+
         default:
           console.warn(`Unknown message type: ${type}`);
       }
@@ -180,13 +220,75 @@ class WebSocketService {
   }
 
   // Room management
-  joinRoom(userId, roomId) {
+  /**
+   * Issue #1190: may `userId` participate in `roomId`?
+   *
+   * Returns true for rooms that encode no tenant-scoped resource (the
+   * `ping`/presence style rooms this service also carries), and otherwise
+   * resolves the named resource and compares its company to the caller's.
+   *
+   * Denial is deliberately SILENT — no `room_denied` reply. A distinguishable
+   * error would turn this into an existence oracle for document ids, which is
+   * the enumeration step the attack in the issue depends on. The caller simply
+   * never joins and never receives a broadcast.
+   */
+  async canAccessRoom(userId, roomId) {
+    if (typeof roomId !== 'string' || roomId.length === 0) return false;
+
+    const prefix = Object.keys(SCOPED_ROOM_PREFIXES)
+      .find((p) => roomId.startsWith(p));
+
+    // Not a tenant-scoped room name — nothing to authorise against.
+    if (!prefix) return true;
+
+    const session = this.userSessions.get(userId);
+    if (!session) return false;
+
+    // Platform roles legitimately observe across companies (#1007) — and only
+    // platform roles, which no longer includes plain `admin`.
+    if (isPlatformRole(session.role)) return true;
+
+    // A caller with no company has no company-scoped room to join.
+    if (!session.companyId) return false;
+
+    const resourceId = roomId.slice(prefix.length);
+    if (!resourceId) return false;
+
+    try {
+      const resource = await SCOPED_ROOM_PREFIXES[prefix](resourceId);
+      // Absent resource is denied, not allowed: otherwise a typo'd or deleted
+      // id would open an unscoped room that later gets populated.
+      if (!resource) return false;
+
+      // Shared predicate rather than a local companyId comparison (#984), so
+      // this inherits the tenancy aliases #970 found in production.
+      return isCompanyScopeSatisfied(resource, {
+        companyId: session.companyId,
+        role: session.role,
+      });
+    } catch (error) {
+      // Fail CLOSED on a lookup error. The alternative — admitting the caller
+      // when the database is unreachable — is the #970 trap of treating
+      // indeterminable ownership as permission.
+      console.error('WebSocket room authorization error:', error.message);
+      return false;
+    }
+  }
+
+  async joinRoom(userId, roomId) {
+    // Issue #1190: authorise BEFORE the room is created or joined. Creating it
+    // first would leak existence through `rooms` and let a denied caller still
+    // appear in another occupant's `user_joined` broadcast.
+    if (!(await this.canAccessRoom(userId, roomId))) {
+      return false;
+    }
+
     if (!this.rooms.has(roomId)) {
       this.rooms.set(roomId, new Set());
     }
-    
+
     this.rooms.get(roomId).add(userId);
-    
+
     // Notify others in the room
     this.broadcastToRoom(roomId, {
       type: 'user_joined',
@@ -201,6 +303,8 @@ class WebSocketService {
         users: Array.from(this.rooms.get(roomId))
       }
     });
+
+    return true;
   }
 
   leaveRoom(userId, roomId) {
@@ -222,9 +326,23 @@ class WebSocketService {
   }
 
   // Document collaboration
-  handleDocumentUpdate(userId, payload) {
-    const { documentId, operation, content } = payload;
-    
+  /**
+   * Issue #1190: each broadcast handler authorises independently.
+   *
+   * It is not enough to gate `joinRoom`. These three are reachable directly
+   * from a client message — nothing requires the sender to have joined the room
+   * first — so a caller could skip `join_room` entirely and PUSH edits, cursor
+   * positions or typing state into another company's live document session.
+   * That is a cross-tenant WRITE, not just the eavesdropping the issue
+   * describes, and it would be delivered to legitimate occupants as if it came
+   * from a participant.
+   */
+  async handleDocumentUpdate(userId, payload) {
+    const { documentId, operation, content } = payload || {};
+    if (!(await this.canAccessRoom(userId, `document:${documentId}`))) {
+      return false;
+    }
+
     // Broadcast to all users in the document room
     this.broadcastToRoom(`document:${documentId}`, {
       type: 'document_update',
@@ -238,9 +356,12 @@ class WebSocketService {
     }, userId);
   }
 
-  handleCursorPosition(userId, payload) {
-    const { documentId, position } = payload;
-    
+  async handleCursorPosition(userId, payload) {
+    const { documentId, position } = payload || {};
+    if (!(await this.canAccessRoom(userId, `document:${documentId}`))) {
+      return false;
+    }
+
     this.broadcastToRoom(`document:${documentId}`, {
       type: 'cursor_position',
       data: {
@@ -252,9 +373,12 @@ class WebSocketService {
     }, userId);
   }
 
-  handleUserTyping(userId, payload) {
-    const { documentId, isTyping } = payload;
-    
+  async handleUserTyping(userId, payload) {
+    const { documentId, isTyping } = payload || {};
+    if (!(await this.canAccessRoom(userId, `document:${documentId}`))) {
+      return false;
+    }
+
     this.broadcastToRoom(`document:${documentId}`, {
       type: 'user_typing',
       data: {
