@@ -4,6 +4,7 @@
  * Migrated: ZeroDB Migration - Issue #175
  */
 const { createModel } = require('./base/ZeroDBModel');
+const { guardedTransition } = require('./base/guardedTransition');
 const { v4: uuidv4 } = require('uuid');
 
 // Schema definition (for documentation and validation reference)
@@ -132,25 +133,24 @@ const SAFEConversion = {
      * @returns {Object} Updated conversion
      */
     async approve(conversionId, userId) {
-        const conversion = await this.findOne({ conversionId });
-        if (!conversion) {
-            throw new Error('Conversion not found');
-        }
-
-        if (conversion.status !== 'pending') {
-            throw new Error(`Cannot approve conversion in ${conversion.status} status`);
-        }
-
-        await this.updateOne({ conversionId }, {
-            $set: {
-                status: 'approved',
+        // Issue #1264: routed through the shared version-asserted transition.
+        // Was read-check-write filtered only by { conversionId }, so two
+        // concurrent approvals both read 'pending', both passed the guard, and
+        // both wrote — the second silently overwriting the first's approvedBy.
+        return guardedTransition({
+            model: this,
+            filter: { conversionId },
+            notFoundMessage: 'Conversion not found',
+            precondition: (c) => (c.status === 'pending'
+                ? null
+                : `Cannot approve conversion in ${c.status} status`),
+            nextStatus: 'approved',
+            fields: {
                 approvedAt: new Date().toISOString(),
                 approvedBy: userId,
                 updatedBy: userId
             }
         });
-
-        return this.findOne({ conversionId });
     },
 
     /**
@@ -161,28 +161,38 @@ const SAFEConversion = {
      * @returns {Object} Updated conversion
      */
     async execute(conversionId, userId, equityGrantId = null) {
-        const conversion = await this.findOne({ conversionId });
-        if (!conversion) {
-            throw new Error('Conversion not found');
-        }
-
-        if (conversion.status !== 'approved') {
-            throw new Error('Conversion must be approved before execution');
-        }
-
-        const updateData = {
-            status: 'executed',
+        // Issue #1264: this is the write that ISSUES SHARES, and it was the
+        // worst instance of the read-check-write pattern in the chain. Two
+        // concurrent POSTs executing the same conversion — a retry after a
+        // timeout, a double-click, or a legitimate retry racing the original —
+        // both read status 'approved', both passed the guard, and both wrote.
+        // Neither was told it had lost, so whichever call's equityGrantId
+        // landed last silently became the record of which grant this
+        // conversion produced.
+        //
+        // The version assertion means exactly one caller establishes
+        // 'executed'; the other gets a TRANSITION_CONFLICT it can surface
+        // instead of a false success.
+        const fields = {
             executedAt: new Date().toISOString(),
             executedBy: userId,
             updatedBy: userId
         };
 
         if (equityGrantId) {
-            updateData.equityGrantId = equityGrantId;
+            fields.equityGrantId = equityGrantId;
         }
 
-        await this.updateOne({ conversionId }, { $set: updateData });
-        return this.findOne({ conversionId });
+        return guardedTransition({
+            model: this,
+            filter: { conversionId },
+            notFoundMessage: 'Conversion not found',
+            precondition: (c) => (c.status === 'approved'
+                ? null
+                : 'Conversion must be approved before execution'),
+            nextStatus: 'executed',
+            fields
+        });
     },
 
     /**
@@ -193,26 +203,27 @@ const SAFEConversion = {
      * @returns {Object} Updated conversion
      */
     async cancel(conversionId, userId, reason) {
-        const conversion = await this.findOne({ conversionId });
-        if (!conversion) {
-            throw new Error('Conversion not found');
-        }
-
-        if (conversion.status === 'executed') {
-            throw new Error('Cannot cancel an executed conversion');
-        }
-
-        await this.updateOne({ conversionId }, {
-            $set: {
-                status: 'cancelled',
+        // Issue #1264: the "already executed" guard was checked against a
+        // snapshot, so a cancellation racing an execution could pass the guard
+        // (reading 'approved') and then overwrite the 'executed' status the
+        // execution had just written — a conversion that issued shares
+        // recorded as cancelled, or vice versa. Exactly one of "issue the
+        // shares" and "cancel the issuance" may stand.
+        return guardedTransition({
+            model: this,
+            filter: { conversionId },
+            notFoundMessage: 'Conversion not found',
+            precondition: (c) => (c.status === 'executed'
+                ? 'Cannot cancel an executed conversion'
+                : null),
+            nextStatus: 'cancelled',
+            fields: {
                 cancelledAt: new Date().toISOString(),
                 cancelledBy: userId,
                 cancellationReason: reason,
                 updatedBy: userId
             }
         });
-
-        return this.findOne({ conversionId });
     },
 
     /**

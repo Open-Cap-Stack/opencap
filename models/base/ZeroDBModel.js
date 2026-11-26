@@ -280,6 +280,56 @@ class ZeroDBModel {
         const needsVersionVerify = !options.skipVersionCheck && doc.__v !== undefined;
         const expectedNewVersion = needsVersionVerify ? updateData.__v : null;
 
+        // Issue #1264: the read-after-write check below compared the stored
+        // version against `expectedNewVersion`, which could not tell "my
+        // increment landed" from "a concurrent writer's increment landed".
+        //
+        // ZeroDB has no compare-and-swap — a write is a read-then-PUT of the
+        // whole row — so two callers that both read version N both compute
+        // N+1, both PUT, and both then read back N+1 and conclude they won.
+        // The loser's write was silently discarded while its caller was told
+        // the update succeeded. That is the mechanism behind the SAFE
+        // conversion lost-update race: the version counter alone is not a
+        // discriminator, because the two writers' expected values are
+        // identical by construction.
+        //
+        // A write-identity token fixes that: each write stamps a value unique
+        // to THIS call, so reading the row back answers "is the stored row the
+        // one I wrote?" rather than "is it at the number I predicted?". Of N
+        // concurrent writers exactly one finds its own token, and the rest
+        // raise VERSION_CONFLICT instead of reporting a false success.
+        //
+        // Only callers that opted into optimistic locking by passing
+        // `expectedVersion` get the token and the stricter check. Every other
+        // caller keeps the previous behaviour exactly, so this does not turn
+        // latent races elsewhere in the codebase into new runtime errors — it
+        // makes the guarantee real for the callers that asked for it.
+        const wantsStrictCheck = needsVersionVerify && options.expectedVersion !== undefined;
+        const writeToken = wantsStrictCheck
+            ? `${Date.now().toString(36)}-${uuidv4()}`
+            : null;
+        if (writeToken) {
+            updateData.__wtok = writeToken;
+        }
+
+        // Confirm the row we read back is the one this call wrote.
+        const verifyOurWriteWon = async () => {
+            const verified = await this.findOne(query);
+            if (!verified) {
+                return;
+            }
+            const lost = writeToken
+                ? verified.__wtok !== writeToken
+                : verified.__v !== expectedNewVersion;
+            if (lost) {
+                const error = new Error('Version conflict: document was modified by a concurrent request');
+                error.code = 'VERSION_CONFLICT';
+                error.expectedVersion = expectedNewVersion;
+                error.actualVersion = verified.__v;
+                throw error;
+            }
+        };
+
         // If we have row_id, use it for reliable update
         if (doc.row_id) {
             const newRowData = { ...doc, ...updateData };
@@ -307,14 +357,9 @@ class ZeroDBModel {
                 ));
             }
 
-            // Read-after-write verification: confirm our version won
+            // Read-after-write verification: confirm our write won
             if (needsVersionVerify) {
-                const verified = await this.findOne(query);
-                if (verified && verified.__v !== expectedNewVersion) {
-                    const error = new Error('Version conflict: document was modified by a concurrent request');
-                    error.code = 'VERSION_CONFLICT';
-                    throw error;
-                }
+                await verifyOurWriteWon();
             }
 
             return {
@@ -332,12 +377,7 @@ class ZeroDBModel {
 
         // Read-after-write verification for fallback path
         if (needsVersionVerify) {
-            const verified = await this.findOne(query);
-            if (verified && verified.__v !== expectedNewVersion) {
-                const error = new Error('Version conflict: document was modified by a concurrent request');
-                error.code = 'VERSION_CONFLICT';
-                throw error;
-            }
+            await verifyOurWriteWon();
         }
 
         return {
