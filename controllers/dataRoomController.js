@@ -215,11 +215,25 @@ exports.getDataRoomStats = async (req, res) => {
 // That is the field #970 had to add to the alias list: data_rooms carry their
 // tenancy under it, and 19 real spacetime-industries rooms were readable by
 // everyone because the old rule did not know that.
+// Issue #1130: exported so the inline POST /:id/chat route in
+// routes/v1/dataRoomRoutes.js can apply the SAME rule rather than growing a
+// second copy. Three handlers in this file already use it; a chat endpoint that
+// re-implemented "may this caller see this room" would be two rules over one
+// resource, which is the bug class that produced ten of this sweep's findings.
+//
+// Note this is deliberately richer than a bare company comparison: it honours
+// per-room ACLs via DataRoom.hasPermission, which is how an external
+// counterparty legitimately reaches a room they do not own. The other agent
+// kept that ACL/platform-role distinction separate in #1081 for the same
+// reason, and collapsing it into isCompanyScopeSatisfied would silently revoke
+// every invited reviewer's access.
 const canViewDataRoom = (dataRoom, user) => {
   if (DataRoom.hasPermission(dataRoom, user?.userId, 'view')) return true;
   if (dataRoom.ownerCompany === user?.companyId) return true;
   return PLATFORM_ROLES.has(String(user?.role || '').toLowerCase());
 };
+
+exports.canViewDataRoom = canViewDataRoom;
 
 exports.getDataRoomById = async (req, res) => {
   try {

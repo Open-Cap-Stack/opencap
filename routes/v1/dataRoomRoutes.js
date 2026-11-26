@@ -11,6 +11,7 @@ const router = express.Router();
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const dataRoomController = require('../../controllers/dataRoomController');
+const DataRoom = require('../../models/DataRoom');
 const { analyzeDataRoom } = require('../../controllers/dataRoomAnalyzeController');
 
 // Apply authentication middleware to all routes
@@ -56,6 +57,38 @@ router.post('/:id/chat', hasRole(['super_admin', 'admin', 'founder', 'manager', 
   try {
     const { question, topK } = req.body;
     if (!question) return res.status(400).json({ message: 'question is required' });
+
+    // Issue #1130: `req.params.id` went straight to the chat service with NO
+    // ownership check, and the service scopes its vector search by dataRoomId
+    // alone — so there was no second layer. Any founder/manager/
+    // service_provider could ask an AI question against another company's
+    // confidential data room and receive real document excerpts back.
+    //
+    // THIS IS WORSE THAN AN ORDINARY READ LEAK, and the reason is worth stating.
+    // An unscoped by-ID read returns one record an attacker has to know to ask
+    // for. An unscoped chat endpoint turns the whole room into a QUERYABLE
+    // surface: whatever is retrieved becomes answerable in natural language, so
+    // the attacker does not need to enumerate documents or know what is in
+    // them. Same class as #1040, where companyId selected an AI memory
+    // namespace — a tenant id used as a CONTEXT SELECTOR rather than a filter.
+    //
+    // Reuses the controller's existing canViewDataRoom rather than growing a
+    // second rule: three handlers there already use it, and two rules over one
+    // resource is the bug class behind ten of this sweep's findings. It is
+    // deliberately richer than a company comparison — it honours per-room ACLs
+    // via DataRoom.hasPermission, which is how an invited counterparty
+    // legitimately reaches a room they do not own, so collapsing it into a bare
+    // tenancy check would revoke every external reviewer's access (#1081's
+    // distinction).
+    //
+    // Validation runs FIRST, so a missing question still answers 400 rather
+    // than being reported as an authorization failure.
+    const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
+    if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
+    if (!dataRoomController.canViewDataRoom(dataRoom, req.user)) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
     const result = await dealRoomChatService.chat({
       dataRoomId: req.params.id,
       question,
