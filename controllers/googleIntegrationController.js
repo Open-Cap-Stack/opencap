@@ -12,6 +12,7 @@
 
 const googleIntegrationService = require('../services/googleIntegrationService');
 const { errorResponse } = require('../middleware/errorResponse');
+const { resolveOwnedDataRoom } = require('./helpers/dataRoomAccess');
 
 /**
  * GET /status
@@ -92,6 +93,15 @@ exports.importDriveFile = async (req, res) => {
       return errorResponse(res, 413, `File too large. Maximum size is ${MAX_FILE_SIZE / (1024 * 1024)} MB`);
     }
 
+    // Issue #1122: dataRoomId arrives from the request body and used to be passed
+    // straight through to DataRoom.addDocument, which fetches by id and writes
+    // with no tenancy comparison — any founder/manager/service_provider could
+    // plant a document of their choosing in another company's data room.
+    // Answers 404 on a foreign room so ids cannot be enumerated.
+    if (dataRoomId && !(await resolveOwnedDataRoom(req, res, dataRoomId))) {
+      return undefined;
+    }
+
     const document = await googleIntegrationService.importToDataRoom({
       fileName,
       base64Content,
@@ -168,6 +178,11 @@ exports.importGmailAttachment = async (req, res) => {
     const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
     if (estimatedSize > MAX_FILE_SIZE) {
       return errorResponse(res, 413, `File too large. Maximum size is ${MAX_FILE_SIZE / (1024 * 1024)} MB`);
+    }
+
+    // Issue #1122: same client-supplied dataRoomId gap as importDriveFile above.
+    if (dataRoomId && !(await resolveOwnedDataRoom(req, res, dataRoomId))) {
+      return undefined;
     }
 
     const document = await googleIntegrationService.importToDataRoom({

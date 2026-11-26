@@ -7,9 +7,14 @@ process.env.SKIP_DB_SETUP = 'true';
 
 // Mock the service before requiring the controller
 jest.mock('../../../services/googleIntegrationService');
+// Issue #1122: the import handlers now resolve a supplied dataRoomId and verify
+// it belongs to the caller's company before importing, so a test that names a
+// data room has to supply one the caller owns.
+jest.mock('../../../models/DataRoom');
 
 const httpMocks = require('node-mocks-http');
 const googleIntegrationService = require('../../../services/googleIntegrationService');
+const DataRoom = require('../../../models/DataRoom');
 const controller = require('../../../controllers/googleIntegrationController');
 
 describe('GoogleIntegrationController', () => {
@@ -20,6 +25,10 @@ describe('GoogleIntegrationController', () => {
     res = httpMocks.createResponse();
     req.user = { userId: 'user_123', companyId: 'company_456', role: 'admin' };
     jest.clearAllMocks();
+    DataRoom.findByDataRoomId.mockImplementation(async (dataRoomId) => ({
+      dataRoomId,
+      ownerCompany: 'company_456',
+    }));
   });
 
   // -----------------------------------------------------------------------
