@@ -137,10 +137,6 @@ const DELIBERATELY_UNMOUNTED = {
     reason: 'Unmounted. Ownership checks hardened under #954/#984 ahead of any mount.',
     issue: '#984',
   },
-  documentVersionRoutes: {
-    reason: 'Tracked for mounting; see the issue for the decision.',
-    issue: '#1474',
-  },
   employeeRoutes: {
     reason:
       'Deliberately NOT mounted and documented in app.js: it has router.use(authenticateToken), '
