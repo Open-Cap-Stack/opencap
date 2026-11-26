@@ -8,8 +8,43 @@ const tenderOfferService = require('../services/tenderOfferService');
 const {
   resolveTargetCompanyId,
   isCompanyScopeSatisfied,
+  isPlatformRole,
   ADMIN_ROLES,
 } = require('../middleware/companyScope');
+
+/**
+ * Issue #1161/#1162: strip tenancy fields from a client-supplied update or
+ * create payload, for callers who may not reassign ownership.
+ *
+ * The #934/#898 fixes in this file correctly answered "may this caller touch
+ * this record?" and never answered "may this caller change which company owns
+ * it?". Those are different questions, and the ownership check immediately
+ * above made the handler read as complete — so the payload never got a second
+ * look.
+ *
+ * Reassigning companyId MOVES the record into another tenant, which is worse
+ * than a read leak and self-legitimising: after the move every subsequent
+ * ownership comparison agrees the attacker owns it, so there is no later
+ * refusal to notice.
+ *
+ * Covers the #970 aliases, not just companyId, since a payload could carry
+ * tenancy under any of them. Platform roles keep the ability, because moving a
+ * record between tenants is a legitimate operator action.
+ */
+const TENANCY_FIELDS = [
+  'companyId', 'company_id', 'ownerCompany', 'ownerCompanyId',
+  'ParentCompanyID', 'parentCompanyId',
+];
+
+const stripTenancyFields = (payload, user) => {
+  if (!payload || typeof payload !== 'object') return payload;
+  if (isPlatformRole(user?.role)) return payload;
+
+  const safe = { ...payload };
+  for (const field of TENANCY_FIELDS) delete safe[field];
+  return safe;
+};
+
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
@@ -183,7 +218,12 @@ exports.updateTenderOffer = async (req, res) => {
     // Issue #934: authorize the offer before reading or mutating it.
     if (!await assertOfferAccess(req, res, req.params.id)) return undefined;
 
-    const offer = await tenderOfferService.updateTenderOffer(req.params.id, req.body);
+    // Issue #1161: the raw body went through, so companyId could be
+    // reassigned and the offer moved into another tenant.
+    const offer = await tenderOfferService.updateTenderOffer(
+      req.params.id,
+      stripTenancyFields(req.body, req.user)
+    );
     res.status(200).json(offer);
   } catch (error) {
     if (error.message === 'Tender offer not found') {
@@ -240,7 +280,11 @@ exports.submitTender = async (req, res) => {
     // relationship to. Authorize the target offer before writing.
     if (!await assertOfferAccess(req, res, req.body?.offerId)) return undefined;
 
-    const submission = await tenderOfferService.submitTender(req.body);
+    // Issue #1161: not in the original report — submitTender also forwarded
+    // the raw body, so a submission could carry a forged company.
+    const submission = await tenderOfferService.submitTender(
+      stripTenancyFields(req.body, req.user)
+    );
     res.status(201).json(submission);
   } catch (error) {
     if (error.message === 'Tender offer not found') {

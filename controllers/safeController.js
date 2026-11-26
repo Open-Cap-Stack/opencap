@@ -9,7 +9,42 @@ const SAFEConversionService = require('../services/safeConversionService');
 const { assertCompanyOwnership,
   PLATFORM_ROLES,
   resolveTargetCompanyId,
+  isPlatformRole,
 } = require('../middleware/companyScope');
+
+/**
+ * Issue #1161/#1162: strip tenancy fields from a client-supplied update or
+ * create payload, for callers who may not reassign ownership.
+ *
+ * The #934/#898 fixes in this file correctly answered "may this caller touch
+ * this record?" and never answered "may this caller change which company owns
+ * it?". Those are different questions, and the ownership check immediately
+ * above made the handler read as complete — so the payload never got a second
+ * look.
+ *
+ * Reassigning companyId MOVES the record into another tenant, which is worse
+ * than a read leak and self-legitimising: after the move every subsequent
+ * ownership comparison agrees the attacker owns it, so there is no later
+ * refusal to notice.
+ *
+ * Covers the #970 aliases, not just companyId, since a payload could carry
+ * tenancy under any of them. Platform roles keep the ability, because moving a
+ * record between tenants is a legitimate operator action.
+ */
+const TENANCY_FIELDS = [
+  'companyId', 'company_id', 'ownerCompany', 'ownerCompanyId',
+  'ParentCompanyID', 'parentCompanyId',
+];
+
+const stripTenancyFields = (payload, user) => {
+  if (!payload || typeof payload !== 'object') return payload;
+  if (isPlatformRole(user?.role)) return payload;
+
+  const safe = { ...payload };
+  for (const field of TENANCY_FIELDS) delete safe[field];
+  return safe;
+};
+
 
 // Issue #1007/#1008: this file used to define its own
 // `ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
@@ -261,7 +296,9 @@ exports.getSAFE = async (req, res) => {
 exports.updateSAFE = async (req, res) => {
   try {
     const { safeId } = req.params;
-    const updates = { ...req.body };
+    // Issue #1162: was `{ ...req.body }`, so companyId survived into the
+    // update and the SAFE could be moved onto another company's cap table.
+    const updates = stripTenancyFields(req.body, req.user);
 
     const safe = await resolveSafe(safeId);
     if (!safe) {
