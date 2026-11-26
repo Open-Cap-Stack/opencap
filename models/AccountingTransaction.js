@@ -15,6 +15,71 @@
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #1304: in-process serialisation of `createIfNew` per
+ * (connectionId, externalTransactionId).
+ *
+ * `createIfNew` was check-then-act: find, then create. Two concurrent syncs
+ * both completed the find before either ran the create, both saw nothing, and
+ * both inserted — two `accounting_transactions` rows for one real QuickBooks
+ * transaction, double-counting real money in Capital Reconciliation. Reachable
+ * without anything exotic: `syncNow` has no in-flight flag, and
+ * quickbooksSyncService deliberately overlaps incremental windows so the same
+ * external id is re-fetched across runs by design.
+ *
+ * Why a promise chain and not a uniqueness constraint: there is none available.
+ * ZeroDB exposes no unique index and no atomic upsert; the schema's
+ * `unique: true` sits on `transactionId`, which `create` generates as a fresh
+ * uuid every call, so it is unique by construction and constrains nothing about
+ * the real key. `ZeroDBModel.createWithUniquenessCheck` is the identical
+ * find-then-create pattern one layer down, so routing through it would move the
+ * race rather than close it.
+ *
+ * What this is and is not: it makes the check-and-insert atomic WITHIN one
+ * Node process, which is where the reported race lives (a double-clicked "Sync
+ * now", or a manual sync overlapping a scheduled one, in the same server). It
+ * does NOT coordinate across processes or instances — nothing available at this
+ * storage layer can, and claiming otherwise in a comment is the #1002/#1333
+ * trap where a protection is asserted but not implemented. For the
+ * cross-instance case the durable answer is a sync-in-progress flag on the
+ * AccountingConnection row (the issue's third suggestion), which belongs with
+ * the sync controller rather than here.
+ *
+ * The map is keyed by connection AND external id, so unrelated transactions
+ * still import concurrently — serialising a whole sync would turn a
+ * correctness fix into a throughput regression. Entries are deleted when their
+ * chain settles, so the map cannot grow without bound across a long-lived
+ * process.
+ */
+const inFlightCreates = new Map();
+
+/**
+ * Issue #1304: the original find-then-create body, unchanged in behaviour.
+ *
+ * Extracted so `createIfNew` can wrap it in the per-key chain without the
+ * serialisation logic and the domain logic tangling. Safe to run unguarded only
+ * because every caller reaching it is already serialised by key, or has no key
+ * to serialise on (in which case `create` will reject it on validation).
+ *
+ * A module-private function rather than a method, so it cannot be reached from
+ * outside this file and accidentally bypass the lock.
+ *
+ * @param {Object} model - the AccountingTransaction model (for `this` methods)
+ * @param {Object} data - the transaction payload
+ * @returns {{created: boolean, transaction: Object}}
+ */
+async function findThenCreate(model, data) {
+  const existing = await model.findByExternalId(
+    data && data.externalTransactionId,
+    data && data.connectionId
+  );
+  if (existing) {
+    return { created: false, transaction: existing };
+  }
+  const transaction = await model.create(data);
+  return { created: true, transaction };
+}
+
 const VALID_PROVIDERS = ['quickbooks', 'xero'];
 
 /**
@@ -133,15 +198,38 @@ const AccountingTransaction = {
    * @returns {{created: boolean, transaction: Object}}
    */
   async createIfNew(data) {
-    const existing = await this.findByExternalId(
-      data.externalTransactionId,
-      data.connectionId
-    );
-    if (existing) {
-      return { created: false, transaction: existing };
+    // Issue #1304: serialise the check-and-insert per (connection, external id)
+    // so two concurrent syncs cannot both pass the existence check. Without a
+    // key we cannot serialise anything meaningful, so fall through and let
+    // `create` raise its own validation error rather than inventing one here.
+    const key = data && data.connectionId && data.externalTransactionId
+      ? `${data.connectionId}::${data.externalTransactionId}`
+      : null;
+
+    if (!key) {
+      return findThenCreate(this, data);
     }
-    const transaction = await this.create(data);
-    return { created: true, transaction };
+
+    // Chain onto any in-flight attempt for the SAME key. The predecessor's
+    // result is irrelevant — `.catch` swallows it so one caller's validation
+    // failure does not reject an unrelated queued caller — what matters is that
+    // our find starts only after theirs has finished inserting.
+    const previous = inFlightCreates.get(key) || Promise.resolve();
+    const attempt = previous
+      .catch(() => {})
+      .then(() => findThenCreate(this, data));
+
+    inFlightCreates.set(key, attempt);
+
+    try {
+      return await attempt;
+    } finally {
+      // Only the last chained attempt clears the entry, so a queue that is
+      // still draining keeps its lock.
+      if (inFlightCreates.get(key) === attempt) {
+        inFlightCreates.delete(key);
+      }
+    }
   },
 
   /**
