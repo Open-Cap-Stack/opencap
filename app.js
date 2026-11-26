@@ -759,6 +759,30 @@ app.use('/api/v1', (req, res, next) => {
 });
 
 // Apply company-scope authorization to all API routes (after auth above)
+//
+// ISSUE #1050 — WHAT THIS GATE DOES AND DOES NOT COVER. Read before treating
+// a route as company-scoped because it sits behind this line.
+//
+// It compares a REQUEST-SUPPLIED companyId against the caller's. It covers
+// `req.body` and `req.query` (under every COMPANY_ID_ALIASES spelling, since
+// #1050). It does NOT cover `req.params`:
+//
+//   An app.use(path, mw) callback runs BEFORE Express has matched the specific
+//   route, so req.params is empty here for any `:companyId` declared in a
+//   nested sub-router. Measured:
+//       req.params AT THIS MIDDLEWARE : {}
+//       req.params AT ROUTE HANDLER   : {"companyId":"VICTIM-CO"}
+//
+// This cannot be fixed from here — it is how Express works. A `:companyId`
+// route is protected only by what its own controller does, and per-route or
+// per-router placement is required if middleware protection is wanted.
+//
+// Two agents read this mount as a blanket company-scope gate and nearly had
+// #1016/#1019 de-prioritised on that basis. Note especially that a 401 on an
+// unauthenticated probe proves nothing here: that is authenticateToken above,
+// which runs before param matching either way.
+//
+// Boundary pinned in tests/security/verifyCompanyAccessCoverage.test.js.
 app.use('/api/v1', (req, res, next) => {
   const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join'];
   if (skipPaths.some(p => req.path.startsWith(p))) {

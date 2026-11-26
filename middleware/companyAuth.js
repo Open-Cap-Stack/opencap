@@ -2,25 +2,86 @@
  * Company-Scope Authorization Middleware
  * T0-4: Ensures users can only access data belonging to their own company.
  *
- * Extracts companyId from request (body, params, or query) and verifies it
- * matches the authenticated user's companyId from the JWT token.
+ * Verifies that a companyId supplied in the request matches the authenticated
+ * user's companyId from the JWT.
+ *
+ * ============================================================================
+ * ISSUE #1050 — READ THIS BEFORE CITING THIS MIDDLEWARE AS MITIGATION
+ * ============================================================================
+ *
+ * THIS GATE DOES NOT SEE PATH PARAMS when mounted globally — which is how
+ * app.js mounts it: `app.use('/api/v1', verifyCompanyAccess())`.
+ *
+ * At the point an `app.use(path, mw)` callback runs, Express has not yet
+ * matched the specific route, so `req.params` is EMPTY for any `:companyId`
+ * declared inside a nested sub-router. Measured, not inferred:
+ *
+ *     req.params AT GLOBAL MIDDLEWARE : {}
+ *     req.params AT ROUTE HANDLER     : {"companyId":"VICTIM-CO"}
+ *
+ * `extractRequestCompanyId` therefore returns null for those routes and the
+ * mismatch check below never executes. This is Express's design, not a defect
+ * here, and it CANNOT be fixed from the global mount — per-route or
+ * per-router placement is required.
+ *
+ * Actual coverage when mounted globally:
+ *
+ *     req.body.<alias>     ->  YES
+ *     req.query.<alias>    ->  YES
+ *     req.params.companyId ->  NO   (nested sub-router: invisible)
+ *
+ * Two agents independently concluded this gate mitigated the `:companyId`
+ * IDOR in #1016/#1019 and nearly had both de-prioritised. The reasoning was
+ * superficially sound, so guard against repeating it:
+ *
+ *   - The route 401s unauthenticated. True, but that is `authenticateToken`,
+ *     which runs before param matching. AN UNAUTHENTICATED PROBE CANNOT
+ *     DISTINGUISH "company-scoped" FROM "merely requires a token", which is
+ *     exactly the distinction at issue.
+ *   - This function reads `req.params`, so it LOOKS covered. The read is real;
+ *     the object is empty at the time it runs under the global mount. It is
+ *     kept for the per-route mounting case, where params ARE populated.
+ *   - Testing with a body or query companyId shows the gate working, which
+ *     reinforces the wrong conclusion.
+ *
+ * A `:companyId` route is protected only by whatever its own controller does.
+ * The boundary is pinned in tests/security/verifyCompanyAccessCoverage.test.js
+ * so it stays a checked property rather than folklore.
+ * ============================================================================
  */
 
 const logger = require('../utils/logger');
-const { PLATFORM_ROLES } = require('./companyScope');
+const { PLATFORM_ROLES, COMPANY_ID_ALIASES } = require('./companyScope');
 
 /**
- * Extract companyId from various request locations
+ * Extract a request-supplied companyId, under any spelling the rest of the
+ * system treats as tenancy.
+ *
+ * Issue #1050 axis 2: this matched the literal key `companyId` only, while
+ * `resourceCompanyId` has read six spellings since #970 and
+ * `stripTenancyFields`/`resolveTargetCompanyId` cover all of them since
+ * #999/#1001. So a payload naming its tenancy `company_id` or
+ * `ownerCompanyId` passed this gate completely untested — the same asymmetry
+ * #1001 fixed on the write-side resolver, still live here. Sharing
+ * COMPANY_ID_ALIASES rather than restating the list, so the two halves cannot
+ * drift apart again (the #1007/#1008 and #984 lesson).
+ *
+ * `req.params` is still consulted, and still matters, for routers that mount
+ * this middleware per-route — see the #1050 note above for why it is empty
+ * under the global mount.
+ *
  * @param {Object} req - Express request
  * @returns {string|null} The companyId found in the request
  */
 function extractRequestCompanyId(req) {
-    return (
-        req.body?.companyId ||
-        req.params?.companyId ||
-        req.query?.companyId ||
-        null
-    );
+    for (const source of [req.body, req.params, req.query]) {
+        if (!source || typeof source !== 'object') continue;
+        for (const alias of COMPANY_ID_ALIASES) {
+            const value = source[alias];
+            if (value !== undefined && value !== null && value !== '') return value;
+        }
+    }
+    return null;
 }
 
 /**
