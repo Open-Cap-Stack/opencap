@@ -41,11 +41,34 @@ async function getConnectedIntegrations(req, res) {
     // Also check the OAuth integrations table for real connections (Google, Mercury)
     try {
       const zerodbService = require('../services/zerodbService');
+      // Issue #1451: shared unwrap, so #1082's queryFailed marker is not
+      // discarded. Required locally to match this function's existing style.
+      const { unwrapRows, markRowsFailed } = require('../services/zerodbRowUnwrap');
       const result = await zerodbService.queryTable('integrations', {
         filter: { userId },
         limit: 20,
       });
-      const oauthRows = (result.data || result || []).map(r => r.row_data || r);
+      // Issue #1451 (finishing #1326's sweep): this `.map(...)` built a new
+      // array and so discarded #1082's NON-ENUMERABLE `queryFailed` marker —
+      // a missing `integrations` table read as "no OAuth integrations
+      // connected" rather than as a failed query, which is the one conclusion
+      // this loop must not draw silently.
+      //
+      // Two latent bugs in the old expression, both fixed by delegating:
+      //   - it handled only `{data}` and a bare array, so a `{rows}` envelope
+      //     (which queryTable can return) THREW on `.map`;
+      //   - `result.data` threw outright on a null result.
+      // Equivalence on every input the original could actually handle is
+      // asserted in tests/security/zerodbUnwrapRemainderEquivalence.test.js.
+      const unwrapped = unwrapRows(result, 'integrations');
+      const stripped = unwrapped.map((row) => {
+        if (!row || typeof row !== 'object' || !('row_id' in row)) return row;
+        const { row_id: _discardedRowId, ...rest } = row;
+        return rest;
+      });
+      const oauthRows = unwrapped.queryFailed
+        ? markRowsFailed(stripped, unwrapped.error, unwrapped.tableName)
+        : stripped;
       for (const row of oauthRows) {
         const provider = row.provider;
         const id = provider === 'google' ? 'google-drive' : provider;

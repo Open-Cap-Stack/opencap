@@ -10,6 +10,8 @@
 const crypto = require('crypto');
 const axios = require('axios');
 const zerodbService = require('../services/zerodbService');
+// Issue #1451: shared unwrap, so #1082's queryFailed marker is not discarded.
+const { unwrapRows, markRowsFailed } = require('../services/zerodbRowUnwrap');
 
 const INTEGRATIONS_TABLE = 'integrations';
 const USERS_TABLE = 'users';
@@ -52,13 +54,36 @@ function decryptKey(encryptedHex, ivHex, authTagHex) {
 
 // ── ZeroDB helpers ────────────────────────────────────────────────────────────
 
+/**
+ * Issue #1451 (finishing #1326's sweep): this hand-rolled `.map(...)` built a
+ * NEW array, and #1082's `queryFailed` marker is NON-ENUMERABLE, so it did not
+ * survive — a missing `integrations` table read as "no integrations connected"
+ * rather than as a failed query.
+ *
+ * Deliberately NOT `unwrapRows(result, 'integrations', { idFields: ['_rowId'] })`.
+ * That would apply the helper's id-FALLBACK chain
+ * (`row_id || row_data._rowId || row_data.id`), so a row with no `row_id` would
+ * get `_rowId` filled from the application-level `id` — inventing a row id the
+ * original left undefined. This file's convention is the plain rename, with no
+ * fallback, so the rename is done explicitly.
+ *
+ * The post-map then has to RE-ATTACH the marker, for exactly the reason above:
+ * it builds another new array. #979's `_applyReadExactMatch` carries the same
+ * obligation. Equivalence with the previous implementation — including the
+ * no-row_id, flat-row, empty-row_data and both-envelope cases — is asserted in
+ * tests/security/zerodbUnwrapRemainderEquivalence.test.js by diffing the two
+ * implementations, which is how #1326 caught a silent response-shape change.
+ */
 function unwrap(result) {
-  if (!result) return [];
-  const raw = result.data || result.rows || result || [];
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) =>
-    item.row_data ? { ...item.row_data, _rowId: item.row_id } : item
-  );
+  const rows = unwrapRows(result, 'integrations');
+  const renamed = rows.map((row) => {
+    if (!row || typeof row !== 'object' || !('row_id' in row)) return row;
+    const { row_id: rowId, ...rest } = row;
+    return { ...rest, _rowId: rowId };
+  });
+  return rows.queryFailed
+    ? markRowsFailed(renamed, rows.error, rows.tableName)
+    : renamed;
 }
 
 // Scope integrations by companyId when available, fall back to userId.
