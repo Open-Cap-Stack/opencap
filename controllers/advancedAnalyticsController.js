@@ -10,11 +10,25 @@ const advancedAnalyticsService = require('../services/advancedAnalyticsService')
 
 const { assertCompanyOwnership,
   assertCompanyParam,
+  isPlatformRole,
 } = require('../middleware/companyScope');
 
-const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
-const isPlatformCaller = (req) =>
-  PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase());
+// Issue #1148 (follow-up to #1519): this file used to carry its own
+// `const PLATFORM_ROLES = new Set(['superadmin', 'super_admin'])` here, read
+// via a bare `.has()` on a hand-lowercased role.
+//
+// #1007/#1008 spent PR #1076 eliminating local copies of the tenancy role set,
+// and tests/security/platformRoleBoundary.test.js guards against them — but
+// that guard greps for the THREE-element PRE-#1007 spelling
+// (`['admin','superadmin','super_admin']`). #1007's whole purpose was to drop
+// 'admin', so a copy written afterwards has two elements and is invisible to
+// it. Six controllers had escaped that way; the new semantic ratchet in
+// tests/security/platformRoleSetSemanticRatchet.test.js matches the set's
+// MEMBERS rather than one source form, so no third spelling can hide.
+//
+// isPlatformRole also owns the case normalisation, which the hand-rolled
+// `String(role || '').toLowerCase()` re-derived here for the third time (#1175).
+const isPlatformCaller = (req) => isPlatformRole(req.user?.role);
 
 // Issue #1148: the local assertCompanyParam that stood here is now imported
 // from middleware/companyScope. It was one of NINE byte-equivalent copies

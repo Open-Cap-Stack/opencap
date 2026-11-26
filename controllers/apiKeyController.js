@@ -11,6 +11,11 @@ const zerodbService = require('../services/zerodbService');
 // Issue #1326: own module, because this suite (and 107 others) mock
 // zerodbService with a hand-written factory — see services/zerodbRowUnwrap.js.
 const rowUnwrap = require('../services/zerodbRowUnwrap');
+// Issue #1148: the platform-role predicate, imported rather than redefined.
+// See the long note on revokeApiKey below for why `admin` must NOT be in this
+// tier, and for how this file's own local copy of the set escaped #1007's
+// structural guard by listing the two members in the opposite order.
+const { isPlatformRole } = require('../middleware/companyScope');
 
 const TABLE = 'api_keys';
 const KEY_PREFIX = 'ocs_';
@@ -192,8 +197,20 @@ exports.listApiKeys = async (req, res) => {
  * The shared helper is the right tool for row-ownership checks, but its admin
  * exemption is a different question from "is this role platform-wide", and
  * conflating the two would reintroduce the bug while looking like a fix.
+ *
+ * Issue #1148 (follow-up to #1519): a local
+ * `new Set(['super_admin', 'superadmin'])` used to stand here. The note above
+ * is still entirely correct about WHY `admin` must not be in this tier — what
+ * changed is only that the SET is now imported, so a future correction to the
+ * platform tier reaches this site for free instead of having to be found again.
+ *
+ * This copy escaped #1007's structural guard TWICE over: two elements rather
+ * than the three that guard greps for, AND in the opposite order. Even a grep
+ * updated to the two-element form today would miss it unless someone thought
+ * to try both orderings — which is exactly why the replacement ratchet in
+ * tests/security/platformRoleSetSemanticRatchet.test.js matches the set's
+ * MEMBERS rather than any source form.
  */
-const PLATFORM_ROLES = new Set(['super_admin', 'superadmin']);
 exports.revokeApiKey = async (req, res) => {
   try {
     const userId = req.user.userId;
@@ -212,8 +229,9 @@ exports.revokeApiKey = async (req, res) => {
     // (super_admin) may revoke any key. Everyone else — including a plain
     // `admin`, which is the reported attack — must be in the key's company.
     const isOwnKey = String(key.userId) === String(userId);
-    const role = String(req.user.role || '').toLowerCase();
-    const isPlatformOperator = PLATFORM_ROLES.has(role);
+    // isPlatformRole owns the case normalisation that was hand-rolled here
+    // (#1175), so there is one definition of it rather than a fourth variant.
+    const isPlatformOperator = isPlatformRole(req.user.role);
     const callerCompanyId = req.user.companyId;
     const sameCompany = Boolean(callerCompanyId)
       && String(key.companyId) === String(callerCompanyId);

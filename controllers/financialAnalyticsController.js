@@ -10,10 +10,13 @@ const financialAnalyticsService = require('../services/financialAnalyticsService
 const { assertCompanyParam } = require('../middleware/companyScope');
 
 
-const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
 // Issue #1148: the local isPlatformCaller is gone with the local
-// assertCompanyParam that was its only caller. Use isPlatformRole from
-// middleware/companyScope if a platform check is needed here again.
+// assertCompanyParam that was its only caller, and the local
+// `PLATFORM_ROLES = new Set(['superadmin','super_admin'])` it read is gone with
+// it. #1519 removed the caller but left the declaration standing; a DEAD
+// tenancy role set is a trap, because the next person needing a platform check
+// in this file finds a local one already here and uses it instead of the shared
+// one. Use isPlatformRole from middleware/companyScope.
 
 // Issue #1148: the local assertCompanyParam that stood here is now imported
 // from middleware/companyScope. It was one of NINE byte-equivalent copies

@@ -22,11 +22,26 @@ const zipExtractionService = require('../services/zipExtractionService');
 // worse than a plain override: an unscoped caller was silently pooled into a
 // SHARED 'default' tenant, so unrelated companies' reconstruction jobs landed
 // in one bucket and listJobs returned all of them to anyone unscoped.
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
 
-const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
-const isPlatformCaller = (req) =>
-  PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase());
+// Issue #1148 (follow-up to #1519): this file used to carry its own
+// `const PLATFORM_ROLES = new Set(['superadmin', 'super_admin'])` here, read
+// via a bare `.has()` on a hand-lowercased role.
+//
+// #1007/#1008 spent PR #1076 eliminating local copies of the tenancy role set,
+// and tests/security/platformRoleBoundary.test.js guards against them — but
+// that guard greps for the THREE-element PRE-#1007 spelling
+// (`['admin','superadmin','super_admin']`). #1007's whole purpose was to drop
+// 'admin', so a copy written afterwards has two elements and is invisible to
+// it. Six controllers had escaped that way; the new semantic ratchet in
+// tests/security/platformRoleSetSemanticRatchet.test.js matches the set's
+// MEMBERS rather than one source form, so no third spelling can hide.
+//
+// Worth getting right HERE in particular: resolveOwnedJob below is the only
+// access gate on these handlers. `/reconstruct` is on app.js's skip-list for
+// both the global authenticateToken and verifyCompanyAccess gates, so there is
+// no middleware safety net underneath this check (#1045).
+const isPlatformCaller = (req) => isPlatformRole(req.user?.role);
 
 /**
  * Confirm the reconstruction job named by :jobId belongs to the caller's
