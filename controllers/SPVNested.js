@@ -31,6 +31,49 @@ const findSPVById = async (id) => {
 };
 
 /**
+ * Decide whether one SPVInvestment row belongs to the calling investor.
+ *
+ * Issue #883: requireLPMembership only establishes that the caller is *an* LP
+ * in this SPV — it does not scope what the handler returns. So any LP, even at
+ * the minimum ticket, received every other LP's investorName, exact
+ * investmentAmount and equityPercentage for the same deal.
+ *
+ * Ownership is matched across several identity fields because the two tables do
+ * not share a single key: spv_investments rows carry `investorId`, while the
+ * spv_investors (LP) rows requireLPMembership resolves carry an `email` and
+ * frequently no userId at all (verified against the production table). Matching
+ * on any of the caller's own identifiers — or on the resolved LP record's id —
+ * is therefore deliberate: failing to match would hide an LP's own investment
+ * from them, which is a worse outcome than it sounds for a portfolio view.
+ *
+ * Email comparison is case-insensitive, matching how the rest of this codebase
+ * treats addresses (registration lowercases them on write).
+ */
+const investmentBelongsToCaller = (inv, req) => {
+  const lp = req.lpRecord || {};
+  const candidates = new Set();
+  for (const v of [
+    req.user?.userId, req.user?.id, req.user?._id,
+    lp._id, lp.row_id, lp.investorId
+  ]) {
+    if (v) candidates.add(String(v));
+  }
+
+  const invIds = [inv?.investorId, inv?.userId, inv?.investorRecordId]
+    .filter(Boolean)
+    .map(String);
+  if (invIds.some((v) => candidates.has(v))) return true;
+
+  const emails = [req.user?.email, lp.email]
+    .filter(Boolean)
+    .map((e) => String(e).toLowerCase());
+  const invEmail = inv?.email || inv?.investorEmail;
+  if (invEmail && emails.includes(String(invEmail).toLowerCase())) return true;
+
+  return false;
+};
+
+/**
  * Get investments for an SPV
  * @route GET /api/v1/spvs/:id/investments
  * @param {string} req.params.id - SPV ID
@@ -50,12 +93,20 @@ exports.getSPVInvestments = async (req, res) => {
       return res.status(404).json({ message: 'SPV not found' });
     }
 
-    const investments = await SPVInvestment.find({ spvId: spv._id });
+    const allInvestments = await SPVInvestment.find({ spvId: spv._id });
 
-    const totalInvested = investments.reduce((sum, inv) => sum + inv.investmentAmount, 0);
-    const totalEquity = investments.reduce((sum, inv) => sum + inv.equityPercentage, 0);
+    // Issue #883: an investor sees only their own investment(s). Company-side
+    // roles (admin/founder/manager/service_provider) keep the full list — they
+    // need it for cap-table-style views, and hasRole already gates them.
+    const isInvestor = req.user?.role === 'investor';
+    const investments = isInvestor
+      ? (allInvestments || []).filter((inv) => investmentBelongsToCaller(inv, req))
+      : (allInvestments || []);
 
-    res.status(200).json({
+    const totalInvested = investments.reduce((sum, inv) => sum + (inv.investmentAmount || 0), 0);
+    const totalEquity = investments.reduce((sum, inv) => sum + (inv.equityPercentage || 0), 0);
+
+    const response = {
       spvId: spv._id,
       spvName: spv.Name,
       investments,
@@ -65,7 +116,17 @@ exports.getSPVInvestments = async (req, res) => {
         totalEquityAllocated: totalEquity
       },
       totalInvested
-    });
+    };
+
+    // The summary is derived from the rows above, so for an investor it already
+    // describes only their own position — the SPV-wide totals are themselves
+    // something an LP should not be able to infer. Flag the narrowing so a
+    // client cannot misread `totalInvestors` as the SPV-wide count.
+    if (isInvestor) {
+      response.scopedToCaller = true;
+    }
+
+    res.status(200).json(response);
   } catch (error) {
     res.status(500).json({ message: 'Failed to retrieve SPV investments', error: error.message });
   }
