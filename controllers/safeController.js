@@ -644,6 +644,37 @@ exports.markFunded = async (req, res) => {
   }
 };
 
+/**
+ * Issue #905 (bug 2): a filter that addresses the SAFE that `resolveSafe`
+ * actually found, rather than re-using the raw URL param.
+ *
+ * THE BUG. `resolveSafe` reaches a SAFE by `safeId` OR, failing that, by ZeroDB
+ * `row_id` (the #1353 fallback). `deleteSAFE` then wrote
+ * `findOneAndDelete({ safeId })` with the same URL string — so on the row_id
+ * path the filter was `{ safeId: '<a row_id>' }`, which matches no row. Nothing
+ * was deleted and the handler still answered 200 `{ success: true }`. That is
+ * #905's "Delete silently does not persist": the read and the write disagreed
+ * about what identifies the record.
+ *
+ * Deriving the filter from the resolved row closes that gap by construction —
+ * there is no second chance to pick the wrong key. `row_id` is preferred when
+ * the record carries one because it is ZeroDB's actual primary key and an exact
+ * match; the business `safeId` is a prefixed string that ZeroDB
+ * substring-matches, the same hazard databaseAdapter.findByIdAndDelete calls
+ * out for #964 ("deleting by the raw business id could match more than one
+ * row").
+ *
+ * Note this is a lookup-key change only, never an access change: the caller is
+ * already past `assertCompanyOwnership` on the resolved record before this is
+ * used. Widening a lookup without that ordering is how #1142 quietly became an
+ * access change.
+ */
+function identityFilterFor(safe, fallbackId) {
+  if (safe?.row_id) return { row_id: safe.row_id };
+  if (safe?.safeId) return { safeId: safe.safeId };
+  return { safeId: fallbackId };
+}
+
 // Delete a SAFE (hard delete)
 exports.deleteSAFE = async (req, res) => {
   try {
@@ -655,7 +686,21 @@ exports.deleteSAFE = async (req, res) => {
     }
     if (!assertCompanyOwnership(req, res, safe)) return;
 
-    await SAFE.findOneAndDelete({ safeId });
+    const deleted = await SAFE.findOneAndDelete(identityFilterFor(safe, safeId));
+
+    // Issue #905: the result was previously discarded, so a delete that matched
+    // no row still reported success. `findOneAndDelete` returns the deleted
+    // document, or null when nothing matched (ZeroDBModel: `findOne` then
+    // `deleteOne`, returning the doc only if one was found).
+    //
+    // This is the same false-200 shape the adapter's `findByIdAndDelete` was
+    // fixed for: a false 404 on a real record at least makes the caller retry,
+    // whereas a false 200 tells them the record is gone and they stop looking.
+    // 404 is the honest answer — by the time we get here the record was found
+    // and owned, so a no-op delete means it vanished between the two reads.
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'SAFE not found' });
+    }
 
     res.json({ success: true, message: 'SAFE deleted' });
   } catch (error) {
