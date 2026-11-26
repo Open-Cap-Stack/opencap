@@ -1034,17 +1034,87 @@ const resetPassword = async (req, res) => {
 
     // Hash and update password
     const hashedPassword = await bcrypt.hash(password, 10);
-    await User.findOneAndUpdate(
-      { userId: user.userId || user._id },
-      {
-        password: hashedPassword,
-        // Consumed in the same write that changes the password, so a
-        // concurrent replay cannot land between the two.
-        passwordResetToken: null,
-        passwordResetExpires: null
-      },
-      { new: true }
-    );
+
+    // Issue #1549: the write is now CONDITIONAL and GUARDED.
+    //
+    // THE BUG. The filter used to be `{ userId }` alone, and the comment here
+    // claimed "Consumed in the same write that changes the password, so a
+    // concurrent replay cannot land between the two." That is true of the gap
+    // WITHIN one request and false ACROSS two: both requests' `findOne` above
+    // land before either write, so both see a row that still carries the
+    // unconsumed `jti`, both pass `resetTokenIsUnused`, and both write. Both
+    // callers got 200 while only one password actually survived — so the other
+    // caller believes a password is live that is not.
+    //
+    // TWO PARTS, because on this datastore neither is sufficient alone.
+    //
+    // 1. `passwordResetToken: jti` in the FILTER re-asserts at write time the
+    //    fact the check established at read time. This is what reliably closes
+    //    the sequential case and shrinks the concurrent window. It is NOT a
+    //    compare-and-swap: ZeroDBModel.findOneAndUpdate is itself
+    //    findOne -> updateOne (models/base/ZeroDBModel.js:763-789), and
+    //    ZeroDBModel's own comment records that "a write is a read-then-PUT of
+    //    the whole row". So narrowing the filter moves the window; it does not
+    //    close it.
+    //
+    // 2. `requireVersionGuard: true` opts into #1264's write-identity token
+    //    (`__wtok`), which is the only thing here that actually discriminates
+    //    concurrent writers: each write stamps a value unique to THAT call, so
+    //    the read-after-write answers "is the stored row the one I wrote?"
+    //    rather than "is it at the number I predicted?". Of N concurrent
+    //    writers exactly one finds its own token and the rest raise
+    //    VERSION_CONFLICT instead of a false success. That is detect-and-report
+    //    rather than prevent, which is the honest guarantee a read-then-PUT
+    //    store can give — and it is precisely what this issue needs, since the
+    //    bug is two callers both being told they won.
+    //
+    // `requireVersionGuard` rather than `expectedVersion`: #1550 records that
+    // `expectedVersion` alone is not a reliable opt-in, because `guardedMerge`
+    // passes `current.__v`, which is `undefined` on exactly the versionless
+    // rows the guard exists for. Every production user row predating
+    // ZeroDBModel.create's `__v: 0` has no version, and those are the accounts
+    // that use password reset — so keying off `expectedVersion` would have made
+    // this fix inert on its real population. #1550 made a missing version
+    // behave as 0 for guarded callers and extended `__wtok` to that write,
+    // which is what makes this work on a legacy row at all.
+    //
+    // No `{ new: true }`: the post-write re-read at ZeroDBModel.js:785 reuses
+    // the NARROWED query, which no longer matches once this write has cleared
+    // `passwordResetToken` — so asking for the updated row back would return
+    // null and read as a failure on the successful path.
+    let updated;
+    try {
+      updated = await User.findOneAndUpdate(
+        {
+          userId: user.userId || user._id,
+          passwordResetToken: decoded.jti
+        },
+        {
+          password: hashedPassword,
+          passwordResetToken: null,
+          passwordResetExpires: null
+        },
+        { requireVersionGuard: true }
+      );
+    } catch (writeError) {
+      // A lost race is an expected outcome, not a server fault: answering 500
+      // would turn a correctly-detected concurrent redemption into a page.
+      // Narrow to the guard's own signal so a genuine datastore failure still
+      // surfaces as a 500 rather than being masked as a stale link.
+      if (writeError && writeError.code === 'VERSION_CONFLICT') {
+        return res.status(400).json({ message: 'Invalid or expired token' });
+      }
+      throw writeError;
+    }
+
+    // The conditional filter matched nothing: a concurrent request consumed
+    // the token between this request's read and its write. Same
+    // indistinguishable 400 as a forged token, preserving #1233's deliberate
+    // anti-enumeration choice — a consumed link must not be distinguishable
+    // from an invalid one, and it must not leak that a race occurred.
+    if (!updated) {
+      return res.status(400).json({ message: 'Invalid or expired token' });
+    }
 
     return res.status(200).json({ message: 'Password has been reset successfully' });
   } catch (error) {

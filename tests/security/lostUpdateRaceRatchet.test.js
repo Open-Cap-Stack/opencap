@@ -263,8 +263,22 @@ describe('#1333 — a VERSION_CONFLICT handler is never dead code', () => {
       // a dead handler when it is in fact the #1261 fix working — the exact
       // false positive this comment exists to stop someone "fixing" by
       // deleting a live handler.
+      //
+      // Issue #1549/#1550: `requireVersionGuard` is the OTHER opt-in signal
+      // and has to be listed, or this guard reports a LIVE handler as dead.
+      // #1550 added it precisely because `expectedVersion` is not a reliable
+      // opt-in: `guardedMerge` passes `current.__v`, which is `undefined` on
+      // exactly the versionless rows the guard exists for. So a caller wanting
+      // a guard on a legacy row passes `requireVersionGuard` and deliberately
+      // NOT `expectedVersion` — and that write raises VERSION_CONFLICT through
+      // the same `__wtok` read-after-write check as any other guarded write.
+      //
+      // Found by this guard firing on authController.js's #1549 fix: the guard
+      // working as intended on a pattern it had not been taught yet, which is
+      // the same false-positive shape the comment above warns against.
       const canRaise = new RegExp([
         'expectedVersion',
+        'requireVersionGuard',
         'guardedTransition',
         'guardedMerge',
         'appendToLedger',
