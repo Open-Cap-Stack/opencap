@@ -389,6 +389,7 @@ const routes = {
   googleIntegrationRoutes: safeRequire(path.join(__dirname, 'routes/v1/googleIntegrationRoutes')), // Issue #234: Google Drive/Gmail integration
   emailTemplateRoutes: safeRequire(path.join(__dirname, 'routes/v1/emailTemplateRoutes')), // Email template CRUD
   mercuryRoutes: safeRequire(path.join(__dirname, 'routes/v1/mercuryRoutes')), // Issue #671: Mercury banking integration
+  quickbooksRoutes: safeRequire(path.join(__dirname, 'routes/v1/quickbooksRoutes')), // Issue #763: QuickBooks transaction sync
   mercuryWebhookRoutes: safeRequire(path.join(__dirname, 'routes/v1/mercuryWebhookRoutes')), // Issue #678: Mercury webhooks
   investorPortalRoutes: safeRequire(path.join(__dirname, 'routes/v1/investorPortalRoutes')), // Issue #684: Investor portal summary, invite, access
   kycRoutes: safeRequire(path.join(__dirname, 'routes/v1/kycRoutes')), // KYC/Accredited Investor Verification
@@ -925,6 +926,8 @@ Object.entries(routes).forEach(([key, route]) => {
       path = '/api/v1/email-templates'; // Email template CRUD
     } else if (key === 'mercuryRoutes') {
       path = '/api/v1/integrations/mercury'; // Issue #671: Mercury banking integration
+    } else if (key === 'quickbooksRoutes') {
+      path = '/api/v1/integrations/quickbooks'; // Issue #763: QuickBooks transaction sync
     } else if (key === 'mercuryWebhookRoutes') {
       path = '/api/v1/webhooks/mercury'; // Issue #678: Mercury webhooks
     } else if (key === 'investorPortalRoutes') {
