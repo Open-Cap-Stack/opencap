@@ -7,6 +7,7 @@
  */
 
 const logger = require('../utils/logger');
+const { PLATFORM_ROLES } = require('./companyScope');
 
 /**
  * Extract companyId from various request locations
@@ -44,8 +45,18 @@ function verifyCompanyAccess(options = {}) {
             return res.status(401).json({ error: 'Authentication required' });
         }
 
-        // Admin users bypass company scope check
-        if (req.user.role === 'admin' || req.user.role === 'superadmin' || req.user.role === 'super_admin') {
+        // Issue #1007/#1008: this used to read "Admin users bypass company
+        // scope check" and exempted plain `admin` as well. That comment stated
+        // the intent accurately and the intent was wrong: `admin` is a
+        // per-company role in this product, since rbacMiddleware reserves
+        // `platform:manage_tenants` to super_admin alone. Only platform roles
+        // bypass company scope now.
+        //
+        // This middleware is the broadest of the three sites corrected, because
+        // it gates by request-supplied companyId across every route it is
+        // mounted on — so a plain admin bypassing it bypassed tenancy
+        // everywhere it applies, not just on one resource.
+        if (PLATFORM_ROLES.has(String(req.user.role || '').toLowerCase())) {
             return next();
         }
 

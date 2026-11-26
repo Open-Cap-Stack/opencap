@@ -6,7 +6,7 @@
 const SPV = require('../models/SPV');
 const SPVInvestor = require('../models/SPVInvestor');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
 /**
  * Helper function to check if ID looks like a UUID or ZeroDB row_id
  * @param {string} id - The ID to validate
@@ -32,11 +32,32 @@ const isValidId = (id) => {
  *   -> 403 "Only admin, founder, or the fund lead can cancel an SPV"
  *
  * The same omission applied to the dedicated transitionStatus endpoint and to
- * the generic update path, so both are routed through this helper. Spellings
- * match ADMIN_ROLES in middleware/companyScope.js.
+ * the generic update path, so both are routed through this helper.
+ *
+ * (Issue #1007 note: this comment previously ended "Spellings match ADMIN_ROLES
+ * in middleware/companyScope.js." That is no longer true and the mismatch is
+ * deliberate — see the next block.)
  */
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
-const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
+/**
+ * Issue #1007/#1008: `isAdminRole` here is a LIFECYCLE PERMISSION gate, not a
+ * tenancy gate. It answers "may this role perform this privileged SPV action" —
+ * transitionStatus's "only admin can go closing -> wired" (:731), "only admin
+ * or founder can go in_review -> raising" (:710), "only admin or the fund lead
+ * can go raising -> closing" (:722). Those guards contain NO company
+ * comparison; tenancy is enforced separately by the ownership checks.
+ *
+ * So this must NOT be PLATFORM_ROLES. Narrowing the platform tier to
+ * super_admin correctly removed `admin`'s ability to cross companies, but these
+ * call sites use the same set to ask an unrelated question — one where `admin`
+ * is legitimately a yes, as the error strings themselves say.
+ *
+ * This is exactly the drift the companyScope.js header warns about: the
+ * ADMIN_ROLES alias lets a call site inherit a changed meaning without review.
+ * Kept as a distinct local set, named for what it actually gates, so the next
+ * change to the platform tier cannot silently alter SPV lifecycle permissions.
+ */
+const SPV_LIFECYCLE_ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isAdminRole = (role) => SPV_LIFECYCLE_ADMIN_ROLES.has(String(role || '').toLowerCase());
 
 /**
  * Whitelist of fields that can be set on create or update (beyond the original fields).
@@ -137,9 +158,18 @@ exports.createSPV = async (req, res) => {
     // looks at `companyId`, and this payload carries the company as
     // `ParentCompanyID`/`parentCompanyId`, so relying on it alone would have
     // returned null for a legitimate admin and refused the request.
+    // Issue #1007/#1008: this is a TENANCY decision — "may this caller name a
+    // DIFFERENT company?" — not a lifecycle-permission one. It must therefore
+    // use the platform tier (super_admin only), NOT isAdminRole, which this
+    // file defines for SPV lifecycle actions where plain `admin` is legitimate.
+    //
+    // The two questions were sharing one helper, which is how narrowing the
+    // platform tier initially left a plain admin still able to create an SPV
+    // inside another company. Caught by the #996 regression test asserting
+    // exactly that.
     const callerCompanyId = req.user?.companyId || null;
     const requestedParent = req.body.ParentCompanyID || req.body.parentCompanyId || null;
-    const ParentCompanyID = isAdminRole(req.user?.role)
+    const ParentCompanyID = isPlatformRole(req.user?.role)
       ? (requestedParent || callerCompanyId)
       : callerCompanyId;
 

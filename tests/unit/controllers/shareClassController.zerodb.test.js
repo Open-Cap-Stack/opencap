@@ -376,9 +376,12 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
       expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
 
-    it('allows an admin to read/update/delete another company\'s share class (platform-wide access preserved)', async () => {
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to super_admin rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    it('allows a super_admin to read/update/delete another company\'s share class (platform-wide access preserved)', async () => {
       req.params.id = 'shareclass123';
-      req.user = { userId: 'admin_1', companyId: 'company_A', role: 'admin' };
+      req.user = { userId: 'superadmin_1', companyId: 'company_A', role: 'super_admin' };
       // Real ZeroDB rows never carry an `_id` field (only `row_id`). #818.
       const existing = { row_id: 'row-4', shareClassId: 'shareclass123', companyId: 'company_B' };
       databaseAdapter.find.mockResolvedValue([existing]);
@@ -388,6 +391,21 @@ describe('ShareClass Controller - ZeroDB Migration', () => {
 
       expect(res.status).toHaveBeenCalledWith(200);
       expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('ShareClass', 'row-4');
+    });
+
+    // Issue #1007/#1008: the inverted half — a plain `admin` is confined to its
+    // own company, so a cross-company delete is a 403 with no write attempted.
+    it('does NOT allow a plain admin to delete another company\'s share class', async () => {
+      req.params.id = 'shareclass123';
+      req.user = { userId: 'admin_1', companyId: 'company_A', role: 'admin' };
+      // Real ZeroDB rows never carry an `_id` field (only `row_id`). #818.
+      const existing = { row_id: 'row-4b', shareClassId: 'shareclass123', companyId: 'company_B' };
+      databaseAdapter.find.mockResolvedValue([existing]);
+
+      await deleteShareClassById(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
 
     it('allows same-company read/update/delete to proceed unaffected', async () => {

@@ -117,7 +117,10 @@ describe('Issue #876 — security issuance company ownership', () => {
       expect(res.body.data.issuanceId).toBe('ISS-2026-002');
     });
 
-    it.each(['admin', 'super_admin'])('allows "%s" platform-wide', async (role) => {
+        // Issue #1007/#1008: 'admin' removed — the product owner decided admin is
+    // COMPANY-SCOPED and only super_admin crosses company boundaries
+    // (rbacMiddleware reserves platform:manage_tenants to super_admin).
+    it.each(['super_admin'])('allows "%s" platform-wide', async (role) => {
       const res = mkRes();
       await controller.getSecurityIssuanceById(
         mkReq({ userId: 'a1', role, companyId: ATTACKER_CO }, { params: { id: ROW_ID } }),
@@ -243,7 +246,10 @@ describe('Issue #876 — security issuance company ownership', () => {
       );
     });
 
-    it.each(['admin', 'super_admin'])('allows "%s" to delete platform-wide', async (role) => {
+        // Issue #1007/#1008: 'admin' removed — the product owner decided admin is
+    // COMPANY-SCOPED and only super_admin crosses company boundaries
+    // (rbacMiddleware reserves platform:manage_tenants to super_admin).
+    it.each(['super_admin'])('allows "%s" to delete platform-wide', async (role) => {
       const res = mkRes();
       await controller.deleteSecurityIssuanceById(
         mkReq({ userId: 'a1', role, companyId: ATTACKER_CO }, { params: { id: ROW_ID } }),

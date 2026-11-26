@@ -141,7 +141,13 @@ describe('Issue #875 — audit log and notification company scoping', () => {
       expect(body.data).toHaveLength(2);
     });
 
-    it.each(['admin', 'super_admin', 'superadmin'])(
+    // Issue #1007/#1008: 'admin' was in this list, asserting it reads
+    // platform-wide. The product owner decided admin is COMPANY-SCOPED and
+    // only super_admin crosses — matching rbacMiddleware, which reserves
+    // platform:manage_tenants to super_admin alone. 'admin' removed here and
+    // given its own confinement case below, rather than the list quietly
+    // shrinking.
+    it.each(['super_admin', 'superadmin'])(
       'lets "%s" read platform-wide',
       async (role) => {
         const { res, body } = await run(kycController.getAuditLog, {
@@ -152,6 +158,18 @@ describe('Issue #875 — audit log and notification company scoping', () => {
         expect(body.data).toHaveLength(3);
       }
     );
+
+    // Issue #1007/#1008: the other half of the decision — a plain admin does
+    // NOT read platform-wide. Asserted explicitly so the narrowed boundary is
+    // pinned rather than merely un-asserted by the list above.
+    it('does NOT let a plain "admin" read platform-wide', async () => {
+      const { res, body } = await run(kycController.getAuditLog, {
+        user: { userId: 'a1', role: 'admin', companyId: null }
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(body.data).toHaveLength(0);
+    });
 
     it('lets an admin target a specific company via query param', async () => {
       const { body } = await run(kycController.getAuditLog, {

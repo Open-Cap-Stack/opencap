@@ -454,9 +454,24 @@ describe('Tax Document Controller', () => {
       expect(fileStorageService.downloadFile).not.toHaveBeenCalled();
     });
 
-    it('should allow admin users to access any document', async () => {
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to super_admin rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    //
+    // NOTE: this case's document is SAME-company (company123 == the caller's
+    // company123), so re-pointing is strictly a narrowing of what the test
+    // proves. The plain-admin same-company equivalent is deliberately NOT
+    // added here: it currently fails, and it fails for a production reason
+    // rather than a test one. hasDocumentAccess() in
+    // controllers/taxDocumentController.js admits a role via either
+    // ADMIN_ROLES (now {superadmin, super_admin}) or COMPANY_TAX_ROLES
+    // ({founder, accountant, manager}) — and `admin` is in NEITHER, so a plain
+    // admin now has no access to tax documents even inside its own company.
+    // That is a regression from narrowing PLATFORM_ROLES, not a stale
+    // expectation; see the report rather than a test-side workaround.
+    it('should allow super_admin users to access any document', async () => {
       // Arrange
-      req.user.role = 'admin';
+      req.user.role = 'super_admin';
       req.params.id = 'any-doc';
 
       const mockDocument = {
@@ -738,9 +753,14 @@ describe('Tax Document Controller - Administrative Operations', () => {
         size: 75000
       };
 
+      // Issue #1007: fixture carried no companyId. Under #970 a row whose
+      // tenancy cannot be determined is refused rather than served, so an
+      // untenanted fixture no longer describes a reachable record. The caller
+      // is an admin at company123, so the document belongs to company123.
       const existingDocument = {
         _id: 'doc-to-update',
         name: '2024-1099.pdf',
+        companyId: 'company123',
         status: 'Pending'
       };
 
@@ -814,7 +834,10 @@ describe('Tax Document Controller - Administrative Operations', () => {
       req.params.id = 'doc-error';
       req.body = { status: 'Ready' };
 
-      databaseAdapter.findById.mockResolvedValue({ _id: 'doc-error' });
+      // Issue #1007: needs a companyId, or the ownership check refuses the
+      // record before the update can throw — the test would then pass for the
+      // wrong reason (403, not 500).
+      databaseAdapter.findById.mockResolvedValue({ _id: 'doc-error', companyId: 'company123' });
       databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Database error'));
 
       // Act

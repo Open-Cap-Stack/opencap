@@ -306,8 +306,14 @@ describe('Payment Controller', () => {
   describe('getPayment', () => {
     it('should get a payment by ID', async () => {
       mockReq.params.id = 'pay-123';
+      // Issue #1007: this override replaces the beforeEach ownership-lookup
+      // default, and carried no companyId. Under #970 a row whose tenancy
+      // cannot be determined under any known field is refused, so an
+      // untenanted fixture no longer describes a reachable record. Owned by
+      // the caller's own company ('company-123', per the beforeEach user).
       const mockPayment = {
         paymentId: 'pay-123',
+        companyId: 'company-123',
         amount: 10000,
         status: 'succeeded'
       };

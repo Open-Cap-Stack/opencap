@@ -10,7 +10,7 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const webhookService = require('../services/webhookService');
 
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
 /**
  * Create a new webhook
  */
@@ -58,9 +58,11 @@ exports.getWebhooks = async (req, res) => {
     // resolved — the same falsy-fallback shape as #834/#845/#848/#875. Admins
     // are exempt: resolveTargetCompanyId returns null for an admin with no
     // company, and platform-wide access is legitimate for them.
-    const ADMIN_ROLES_950 = new Set(['admin', 'superadmin', 'super_admin']);
-    const isAdmin950 = ADMIN_ROLES_950.has(String(req.user?.role || '').toLowerCase());
-    if (!companyId && !isAdmin950) {
+    // Issue #1007/#1008: this was a FUNCTION-LOCAL `ADMIN_ROLES_950` set, which
+    // my name-based grep for `ADMIN_ROLES` missed entirely — the structural
+    // guard in tests/security/platformRoleBoundary.test.js caught it by
+    // matching the literal instead. Only platform roles get the unscoped read.
+    if (!companyId && !isPlatformRole(req.user?.role)) {
       return res.status(200).json({ success: true, data: [] });
     }
     const { status } = req.query;

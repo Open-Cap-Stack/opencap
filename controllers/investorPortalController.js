@@ -15,7 +15,13 @@ const crypto = require('crypto');
 
 const INVITE_TABLE = 'investor_portal_invites';
 
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+// Issue #1007/#1008: this file used to define its own
+// `ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
+// that identical literal, so narrowing the platform tier centrally would NOT
+// have reached any of them — the #984 drift pattern, on the role set. Now
+// imported, so there is exactly one definition: super_admin only.
+const { PLATFORM_ROLES } = require('../middleware/companyScope');
+const ADMIN_ROLES = PLATFORM_ROLES;
 const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
 
 /**

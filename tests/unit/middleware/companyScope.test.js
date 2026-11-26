@@ -155,8 +155,11 @@ describe('assertCompanyOwnership', () => {
     expect(res.status).toHaveBeenCalledWith(403);
   });
 
-  it('returns true for admin role even when resource.companyId differs (platform-wide access)', () => {
-    const req = { user: { companyId: 'company-a', role: 'admin' } };
+  // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+  // Re-pointed to super_admin rather than deleted, so the legitimate
+  // platform-override path stays covered.
+  it('returns true for super_admin role even when resource.companyId differs (platform-wide access)', () => {
+    const req = { user: { companyId: 'company-a', role: 'super_admin' } };
     const res = mockRes();
     const resource = { id: 'r-1', companyId: 'company-b' };
 
@@ -164,6 +167,22 @@ describe('assertCompanyOwnership', () => {
 
     expect(result).toBe(true);
     expect(res.status).not.toHaveBeenCalled();
+  });
+
+  // Issue #1007/#1008: the other half of the same decision. A plain `admin` is
+  // confined to its own company, per the product's permission model
+  // (rbacMiddleware reserves `platform:manage_tenants` to super_admin alone).
+  // Pinned explicitly so PLATFORM_ROLES cannot silently widen back to `admin`.
+  it('does NOT allow a plain admin to cross companies (admin is company-scoped)', () => {
+    const req = { user: { companyId: 'company-a', role: 'admin' } };
+    const res = mockRes();
+    const resource = { id: 'r-1', companyId: 'company-b' };
+
+    const result = assertCompanyOwnership(req, res, resource);
+
+    expect(result).toBe(false);
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(res.json).toHaveBeenCalledWith({ error: 'Access denied: resource belongs to another company' });
   });
 
   it('returns false and sends 403 when non-admin user has no companyId but resource has one', () => {

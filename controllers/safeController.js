@@ -6,9 +6,16 @@ const SAFE = require('../models/SAFE');
 const SignatureRequest = require('../models/SignatureRequest');
 const SAFEConversion = require('../models/SAFEConversion');
 const SAFEConversionService = require('../services/safeConversionService');
-const { assertCompanyOwnership } = require('../middleware/companyScope');
+const { assertCompanyOwnership,
+  PLATFORM_ROLES,
+} = require('../middleware/companyScope');
 
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+// Issue #1007/#1008: this file used to define its own
+// `ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
+// that identical literal, so narrowing the platform tier centrally would NOT
+// have reached any of them — the #984 drift pattern, on the role set. Now
+// imported, so there is exactly one definition: super_admin only.
+const ADMIN_ROLES = PLATFORM_ROLES;
 
 /**
  * Issue #898: the three SAFE conversion handlers were the only ones in this

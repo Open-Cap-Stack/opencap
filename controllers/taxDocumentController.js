@@ -20,7 +20,18 @@ const MODEL_NAME = 'TaxDocument';
 // accountant, investor, manager, employee, service_provider, client. So the
 // helper was matching three nonexistent roles while missing the two real
 // privileged ones (super_admin, founder), which the routes do admit.
-const COMPANY_TAX_ROLES = new Set(['founder', 'accountant', 'manager']);
+//
+// Issue #1007/#1008: 'admin' MUST be in this list. When admin was part of the
+// platform tier it got same-company access via that branch, so it was never
+// listed here. Narrowing the platform tier to super_admin removed admin's
+// cross-company access — correct — but as a side effect also removed its
+// SAME-company access, because admin had been relying on the platform branch
+// for both. A privileged company role losing access to its own company's
+// records is a functional break, not a security improvement.
+//
+// General lesson: when narrowing a role out of a privileged set, check whether
+// that set was the role's ONLY path to a legitimate, narrower permission.
+const COMPANY_TAX_ROLES = new Set(['admin', 'founder', 'accountant', 'manager']);
 
 /**
  * Sanitize filename to prevent path traversal attacks

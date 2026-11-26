@@ -262,13 +262,26 @@ describe('SAFE Controller', () => {
       expect(SAFE.find).not.toHaveBeenCalled();
     });
 
-    it('getCompanySAFEs: admin requesting another company\'s id is allowed', async () => {
-      req.user.role = 'admin';
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to super_admin rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    it('getCompanySAFEs: super_admin requesting another company\'s id is allowed', async () => {
+      req.user.role = 'super_admin';
       req.params.companyId = 'c2';
       SAFE.find.mockResolvedValue([]);
       SAFE.countDocuments.mockResolvedValue(0);
       await ctrl.getCompanySAFEs(req, res);
       expect(SAFE.find).toHaveBeenCalledWith({ companyId: 'c2' }, expect.objectContaining({ sort: { createdAt: -1 } }));
+    });
+
+    // Issue #1007/#1008: the inverted half — a plain `admin` is confined to its
+    // own company, so naming 'c2' is a 403 exactly as it is for a non-admin.
+    it('getCompanySAFEs: plain admin requesting another company\'s id is rejected with 403', async () => {
+      req.user.role = 'admin';
+      req.params.companyId = 'c2';
+      await ctrl.getCompanySAFEs(req, res);
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(SAFE.find).not.toHaveBeenCalled();
     });
 
     it('getSAFE: fetching another company\'s SAFE by id is rejected with 403', async () => {
@@ -278,13 +291,26 @@ describe('SAFE Controller', () => {
       expect(res.status).toHaveBeenCalledWith(403);
     });
 
-    it('getSAFE: admin can fetch another company\'s SAFE by id', async () => {
-      req.user.role = 'admin';
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to super_admin rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    it('getSAFE: super_admin can fetch another company\'s SAFE by id', async () => {
+      req.user.role = 'super_admin';
       req.params.safeId = 'safe_other';
       const safe = { safeId: 'safe_other', companyId: 'c2' };
       SAFE.findOne.mockResolvedValue(safe);
       await ctrl.getSAFE(req, res);
       expect(res.json).toHaveBeenCalledWith({ success: true, data: safe });
+    });
+
+    // Issue #1007/#1008: the inverted half — a plain `admin` fetching another
+    // company's SAFE by id is refused, same as any other company-scoped role.
+    it('getSAFE: plain admin cannot fetch another company\'s SAFE by id', async () => {
+      req.user.role = 'admin';
+      req.params.safeId = 'safe_other';
+      SAFE.findOne.mockResolvedValue({ safeId: 'safe_other', companyId: 'c2' });
+      await ctrl.getSAFE(req, res);
+      expect(res.status).toHaveBeenCalledWith(403);
     });
 
     it('deleteSAFE: deleting another company\'s SAFE by id is rejected with 403', async () => {

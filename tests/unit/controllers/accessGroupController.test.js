@@ -308,11 +308,17 @@ describe('Access Group Controller (ZeroDB)', () => {
         };
 
         zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
+        // Issue #1007: this override replaces the beforeEach ownership-lookup
+        // default, and its row_data carried no companyId. Under #970 a row
+        // whose tenancy cannot be determined under any known field is refused,
+        // so an untenanted fixture no longer describes a reachable record.
+        // Owned by the caller's company, which is what the update path needs.
         zerodbService.queryTable.mockResolvedValue({
           data: [{
             row_id: 'grp-001',
             row_data: {
               groupId: 'GRP-TEAM1',
+              companyId: 'company-123',
               name: 'Updated Team Name',
               description: 'Updated description',
               memberCount: 15

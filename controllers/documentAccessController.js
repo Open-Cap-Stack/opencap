@@ -14,12 +14,19 @@
 const zerodbService = require('../services/zerodbService');
 const { v4: uuidv4 } = require('uuid');
 
-const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, assertCompanyOwnership,
+  PLATFORM_ROLES,
+} = require('../middleware/companyScope');
 const TABLE_NAME = 'document_access';
 
 // Roles with legitimate platform-wide access. Matches the set
 // assertCompanyOwnership() and resolveTargetCompanyId() use.
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+// Issue #1007/#1008: this file used to define its own
+// `ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
+// that identical literal, so narrowing the platform tier centrally would NOT
+// have reached any of them — the #984 drift pattern, on the role set. Now
+// imported, so there is exactly one definition: super_admin only.
+const ADMIN_ROLES = PLATFORM_ROLES;
 
 /**
  * Resolve the access grant named by :id and confirm it belongs to the caller's

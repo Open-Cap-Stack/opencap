@@ -188,7 +188,10 @@ describe('issue #828 — data room sub-resource endpoints', () => {
       expect(res.status).toHaveBeenCalledWith(403);
     });
 
-    it.each(['admin', 'super_admin'])('allows cross-company role %s', async (role) => {
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to the platform roles rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    it.each(['super_admin', 'superadmin'])('allows cross-company role %s', async (role) => {
       DataRoom.findByDataRoomId.mockResolvedValue(room({ ownerCompany: 'other-company' }));
 
       const res = makeRes();
@@ -198,6 +201,20 @@ describe('issue #828 — data room sub-resource endpoints', () => {
       );
 
       expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    // Issue #1007/#1008: the inverted half — a plain `admin` from another
+    // company gets the same 403 as any other company-scoped role.
+    it('does NOT allow a plain admin from another company', async () => {
+      DataRoom.findByDataRoomId.mockResolvedValue(room({ ownerCompany: 'other-company' }));
+
+      const res = makeRes();
+      await dataRoomController.getDataRoomDocuments(
+        makeReq({ user: { userId: 'u', companyId: COMPANY, role: 'admin' } }),
+        res
+      );
+
+      expect(res.status).toHaveBeenCalledWith(403);
     });
   });
 

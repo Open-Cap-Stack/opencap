@@ -115,8 +115,20 @@ describe('Issue #893 — activity feed company scoping', () => {
     );
   });
 
-  it('lets an admin with no company read platform-wide', async () => {
+  // Issue #1007/#1008: this asserted that a scopeless *admin* read
+  // platform-wide. Admin is company-scoped now, so a scopeless admin resolves
+  // to the non-matching sentinel rather than an unconstrained query — which is
+  // the correct outcome: a caller with no company gets nothing, not everything
+  // (the #875 falsy-fallback rule this file exists to enforce).
+  it('does NOT let a scopeless plain admin read platform-wide', async () => {
     await call({ user: { userId: 'a1', role: 'admin', companyId: null } });
+
+    const used = databaseAdapter.find.mock.calls[0][1];
+    expect(used.companyId).toBe('__no_company_scope__');
+  });
+
+  it('still lets a scopeless super_admin read platform-wide', async () => {
+    await call({ user: { userId: 'sa', role: 'super_admin', companyId: null } });
 
     const used = databaseAdapter.find.mock.calls[0][1];
     expect(used.companyId).toBeUndefined();
@@ -189,7 +201,10 @@ describe('Issue #893 — activity feed company scoping', () => {
       expect(body.companyId).toBe(CO_A);
     });
 
-    it.each(['admin', 'super_admin'])('serves it to "%s" platform-wide', async (role) => {
+        // Issue #1007/#1008: 'admin' removed — the product owner decided admin is
+    // COMPANY-SCOPED and only super_admin crosses company boundaries
+    // (rbacMiddleware reserves platform:manage_tenants to super_admin).
+    it.each(['super_admin'])('serves it to "%s" platform-wide', async (role) => {
       const { res } = await byId({ userId: 'a1', role, companyId: CO_B });
       expect(res.statusCode).toBe(200);
     });
@@ -265,7 +280,10 @@ describe('Issue #893 — activity feed company scoping', () => {
       expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalled();
     });
 
-    it.each(['admin', 'super_admin'])('allows "%s" to update platform-wide', async (role) => {
+        // Issue #1007/#1008: 'admin' removed — the product owner decided admin is
+    // COMPANY-SCOPED and only super_admin crosses company boundaries
+    // (rbacMiddleware reserves platform:manage_tenants to super_admin).
+    it.each(['super_admin'])('allows "%s" to update platform-wide', async (role) => {
       const res = await call('updateActivity', { userId: 'a1', role, companyId: CO_B }, { description: 'x' });
       expect(res.statusCode).toBe(200);
     });

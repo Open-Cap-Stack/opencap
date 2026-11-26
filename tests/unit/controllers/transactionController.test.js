@@ -286,10 +286,13 @@ describe('Transaction Controller (ZeroDB)', () => {
       );
     });
 
-    it('lets an admin target another company explicitly', async () => {
-      // The cross-company override is deliberate for admin roles, which is why
-      // the param is honoured rather than stripped outright.
-      mockReq.user = { id: 'u1', userId: 'u1', role: 'admin', companyId: 'test-company' };
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to super_admin rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    it('lets a super_admin target another company explicitly', async () => {
+      // The cross-company override is deliberate for the platform tier, which
+      // is why the param is honoured rather than stripped outright.
+      mockReq.user = { id: 'u1', userId: 'u1', role: 'super_admin', companyId: 'test-company' };
       mockReq.query = { companyId: 'company-456' };
       zerodbService.queryTable.mockResolvedValue(mockTransactions);
 
@@ -299,6 +302,24 @@ describe('Transaction Controller (ZeroDB)', () => {
         'transactions',
         expect.objectContaining({
           filter: expect.objectContaining({ companyId: 'company-456' })
+        })
+      );
+    });
+
+    // Issue #1007/#1008: the inverted half — a plain `admin` naming another
+    // company in the query is pinned back to its own company rather than
+    // honoured, because `admin` no longer transcends company boundaries.
+    it('does NOT let a plain admin target another company explicitly', async () => {
+      mockReq.user = { id: 'u1', userId: 'u1', role: 'admin', companyId: 'test-company' };
+      mockReq.query = { companyId: 'company-456' };
+      zerodbService.queryTable.mockResolvedValue(mockTransactions);
+
+      await transactionController.listTransactions(mockReq, mockRes, mockNext);
+
+      expect(zerodbService.queryTable).toHaveBeenCalledWith(
+        'transactions',
+        expect.objectContaining({
+          filter: expect.objectContaining({ companyId: 'test-company' })
         })
       );
     });
@@ -582,8 +603,25 @@ describe('Transaction Controller (ZeroDB)', () => {
       expect(zerodbService.queryTable).not.toHaveBeenCalled();
     });
 
-    it('lets an admin read another company by path', async () => {
+    // Issue #1007/#1008: the inverted half — a plain `admin` reading another
+    // company by editing the URL path is now a 403, same as any other
+    // company-scoped role. Sits alongside the super_admin case below so both
+    // halves of the decision are pinned.
+    it('does NOT let a plain admin read another company by path', async () => {
       mockReq.user = { id: 'u1', userId: 'u1', role: 'admin', companyId: 'test-company' };
+      mockReq.params.companyId = 'company-456';
+
+      await transactionController.getTransactionsByCompany(mockReq, mockRes, mockNext);
+
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(zerodbService.queryTable).not.toHaveBeenCalled();
+    });
+
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to super_admin rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    it('lets a super_admin read another company by path', async () => {
+      mockReq.user = { id: 'u1', userId: 'u1', role: 'super_admin', companyId: 'test-company' };
       mockReq.params.companyId = 'company-456';
       zerodbService.queryTable.mockResolvedValue([]);
 

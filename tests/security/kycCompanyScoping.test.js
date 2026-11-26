@@ -165,7 +165,10 @@ describe('Issue #878 — KYC company scoping', () => {
       expect(KYCVerification.find).not.toHaveBeenCalled();
     });
 
-    it.each(['admin', 'super_admin', 'superadmin'])(
+        // Issue #1007/#1008: 'admin' removed — the product owner decided admin is
+    // COMPANY-SCOPED and only super_admin crosses company boundaries
+    // (rbacMiddleware reserves platform:manage_tenants to super_admin).
+    it.each(['super_admin', 'superadmin'])(
       'lets "%s" review platform-wide without a company filter',
       async (role) => {
         const { res, body } = await run(kycController.getVerificationHistory, {

@@ -5,7 +5,7 @@
 
 const DataRoom = require('../models/DataRoom');
 const zerodbService = require('../services/zerodbService');
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
+const { resolveTargetCompanyId, PLATFORM_ROLES } = require('../middleware/companyScope');
 
 exports.createDataRoom = async (req, res) => {
   try {
@@ -190,11 +190,22 @@ exports.getDataRoomStats = async (req, res) => {
 };
 
 // Shared view-access rule for a single data room: an explicit 'view'
-// permission, membership of the owning company, or an admin role.
+// permission, membership of the owning company, or a PLATFORM role.
+//
+// Issue #1007/#1008: the last clause was
+// `role === 'admin' || role === 'super_admin'`, which let a plain admin at any
+// company view any data room. `admin` is a per-company role in this product —
+// rbacMiddleware reserves `platform:manage_tenants` to super_admin — so only
+// platform roles may cross company boundaries.
+//
+// Note the company comparison above reads `ownerCompany`, not `companyId`.
+// That is the field #970 had to add to the alias list: data_rooms carry their
+// tenancy under it, and 19 real spacetime-industries rooms were readable by
+// everyone because the old rule did not know that.
 const canViewDataRoom = (dataRoom, user) => {
   if (DataRoom.hasPermission(dataRoom, user?.userId, 'view')) return true;
   if (dataRoom.ownerCompany === user?.companyId) return true;
-  return user?.role === 'admin' || user?.role === 'super_admin';
+  return PLATFORM_ROLES.has(String(user?.role || '').toLowerCase());
 };
 
 exports.getDataRoomById = async (req, res) => {
@@ -308,7 +319,9 @@ exports.inviteInvestor = async (req, res) => {
 
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
-    const isAdminRole = req.user?.role === 'admin' || req.user?.role === 'super_admin';
+    // Issue #1007/#1008: a plain admin at any company could previously claim
+    // data-room admin permission here. Only platform roles may cross.
+    const isAdminRole = PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase());
     if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && !isAdminRole) {
       return res.status(403).json({ message: 'Admin permission required' });
     }

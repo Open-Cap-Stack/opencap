@@ -396,7 +396,7 @@ describe('SecurityIssuance Controller', () => {
       // The URL id must first be resolved to a real row_id — these rows have
       // no top-level `id` field at all (#829).
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: issuanceId, row_data: { issuanceId: 'ISS-001' } }]
+        data: [{ row_id: issuanceId, row_data: { issuanceId: 'ISS-001', companyId: 'COMP-001' } }]
       });
       zerodbService.updateRows.mockResolvedValue({
         modified_count: 1,
@@ -458,7 +458,7 @@ describe('SecurityIssuance Controller', () => {
       mockReq.body = { status: 'transferred' };
 
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: 'zerodb-id-123', row_data: { issuanceId: 'ISS-001' } }]
+        data: [{ row_id: 'zerodb-id-123', row_data: { issuanceId: 'ISS-001', companyId: 'COMP-001' } }]
       });
       zerodbService.updateRows.mockRejectedValue(new Error('ZeroDB update error'));
 
@@ -478,7 +478,7 @@ describe('SecurityIssuance Controller', () => {
       mockReq.params.id = issuanceId;
 
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: issuanceId, row_data: { issuanceId: 'ISS-001' } }]
+        data: [{ row_id: issuanceId, row_data: { issuanceId: 'ISS-001', companyId: 'COMP-001' } }]
       });
       zerodbService.deleteRows.mockResolvedValue({
         deleted_count: 1
@@ -517,7 +517,7 @@ describe('SecurityIssuance Controller', () => {
       mockReq.params.id = 'zerodb-id-123';
 
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: 'zerodb-id-123', row_data: { issuanceId: 'ISS-001' } }]
+        data: [{ row_id: 'zerodb-id-123', row_data: { issuanceId: 'ISS-001', companyId: 'COMP-001' } }]
       });
       zerodbService.deleteRows.mockRejectedValue(new Error('ZeroDB delete error'));
 
@@ -935,8 +935,12 @@ describe('SecurityIssuance id resolution and result counts (#829)', () => {
     };
   });
 
+  // Issue #1007: these fixtures carried no companyId. Under #970's rule a row
+  // whose tenancy cannot be determined is refused rather than served, so an
+  // untenanted fixture no longer describes a reachable record. The caller is
+  // COMP-001, so the row belongs to COMP-001.
   const rowFor = (rowId, data = {}) => ({
-    data: [{ row_id: rowId, row_data: { issuanceId: 'ISS-0D50FD31', ...data } }],
+    data: [{ row_id: rowId, row_data: { issuanceId: 'ISS-0D50FD31', companyId: 'COMP-001', ...data } }],
   });
 
   describe('update', () => {

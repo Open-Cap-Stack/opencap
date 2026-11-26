@@ -268,10 +268,15 @@ describe('Access Policy Controller (ZeroDB)', () => {
       it('Then it should return the policy when found', async () => {
         mockReq.params.id = 'POL-001';
 
+        // Issue #1007: this fixture carried no companyId. Under #970 a row
+        // whose tenancy cannot be determined under any known field is refused,
+        // so an untenanted fixture no longer describes a reachable record.
+        // Owned by the caller's company, so the read path is exercised.
         const mockPolicy = {
           row_id: 'policy-001',
           row_data: {
             policyId: 'POL-001',
+            companyId: 'company-123',
             name: 'Document Access',
             resourceType: 'document',
             actions: ['read']
@@ -327,10 +332,15 @@ describe('Access Policy Controller (ZeroDB)', () => {
           modified_count: 1
         });
 
+        // Issue #1007: this fixture carried no companyId, and it also serves as
+        // the handler's ownership lookup. Under #970 a row whose tenancy cannot
+        // be determined under any known field is refused, so an untenanted
+        // fixture no longer describes a reachable record. Owned by the caller.
         const mockUpdatedPolicy = {
           row_id: 'policy-001',
           row_data: {
             policyId: 'POL-001',
+            companyId: 'company-123',
             name: 'Updated Document Access',
             actions: ['read', 'write', 'delete'],
             updatedAt: new Date().toISOString()

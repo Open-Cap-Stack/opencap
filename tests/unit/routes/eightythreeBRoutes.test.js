@@ -31,7 +31,20 @@ jest.mock('../../../services/eightythreeBService', () => ({
   sendManualReminder: jest.fn(),
 }));
 
+// Issue #1007: the two POST routes resolve the grant and confirm it belongs to
+// the caller's company before acting (the /83b-remind one SENDS EMAIL). The
+// mock user here is role `admin`, which #1007 makes company-scoped rather than
+// platform-wide, so that lookup now runs for real and hit the unmocked
+// databaseAdapter. Stub it with a grant owned by the caller's company
+// ('company-1', per the authenticateToken mock above) — under #970 a row whose
+// tenancy can't be determined under any known field is refused, so a grant
+// fixture without companyId would not describe a reachable record either.
+jest.mock('../../../services/databaseAdapter', () => ({
+  findOne: jest.fn(),
+}));
+
 const eightythreeBService = require('../../../services/eightythreeBService');
+const databaseAdapter = require('../../../services/databaseAdapter');
 const eightythreeBRoutes = require('../../../routes/v1/eightythreeBRoutes');
 
 function createApp() {
@@ -50,6 +63,13 @@ describe('83(b) Election Routes', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // Issue #1007: default the ownership lookup to a grant owned by the
+    // caller's company, so the assertions below exercise the post-authorization
+    // path. Set after clearAllMocks, which would otherwise wipe it.
+    databaseAdapter.findOne.mockResolvedValue({
+      _id: 'g1',
+      companyId: 'company-1',
+    });
   });
 
   // ── GET /83b-status ───────────────────────────────────────────────────────

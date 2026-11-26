@@ -361,18 +361,35 @@ describe('SPV.createSPV (#996) — client values were consulted first, on a writ
     expect(SPV.create).not.toHaveBeenCalled();
   });
 
-  it('an admin may still create on another company\'s behalf', async () => {
-    // The override is legitimate for admin tiers, and must keep working —
+  it('a super_admin may still create on another company\'s behalf', async () => {
+    // The override is legitimate for PLATFORM tiers and must keep working —
     // narrowing access is the goal, not breaking platform administration.
     // This also covers a bug in the first version of this fix: relying on
     // resolveTargetCompanyId alone returned null here, because it reads
-    // `companyId` while this payload carries `ParentCompanyID`.
+    // `companyId` while this payload carries `ParentCompanyID` (#1001).
+    //
+    // Issue #1007/#1008: this case used `admin`. The owner decided admin is
+    // COMPANY-SCOPED and only super_admin crosses, so changed to super_admin
+    // rather than deleted — the legitimate platform-override path stays
+    // covered, and the refusal gets its own case below.
+    await spv.createSPV(
+      req('super_admin', { body: body({ ParentCompanyID: VICTIM }), companyId: null }),
+      makeRes()
+    );
+
+    expect(JSON.stringify(SPV.create.mock.calls)).toContain(VICTIM);
+  });
+
+  it('a plain admin may NOT create on another company\'s behalf', async () => {
+    // Issue #1007/#1008 — the write-side half of the decision, and the half
+    // that matters most: a cross-company CREATE plants a record in a tenant
+    // the caller has no relationship with, rather than merely reading one.
     await spv.createSPV(
       req('admin', { body: body({ ParentCompanyID: VICTIM }), companyId: null }),
       makeRes()
     );
 
-    expect(JSON.stringify(SPV.create.mock.calls)).toContain(VICTIM);
+    expect(JSON.stringify(SPV.create.mock.calls)).not.toContain(VICTIM);
   });
 
   it('still answers 400 for a malformed body rather than 403', async () => {

@@ -222,6 +222,12 @@ describe('TaskController', () => {
 
     it('should filter by companyId', async () => {
       req.query = { companyId: 'company-001' };
+      // Issue #1007: `admin` is now company-scoped, so a caller is pinned to
+      // their OWN company and the query param can no longer name another one.
+      // The subject here is that the company reaches the filter, so put the
+      // caller at the company the fixture task belongs to rather than at the
+      // shared beforeEach default.
+      req.user = { ...req.user, companyId: 'company-001' };
       const mockTasks = [{ _id: 'task_1', title: 'Task 1', companyId: 'company-001' }];
 
       Task.find.mockResolvedValue(mockTasks);
@@ -485,6 +491,12 @@ describe('TaskController', () => {
 
     it('should return analytics filtered by companyId', async () => {
       req.query = { companyId: 'company-001' };
+      // Issue #1007: `admin` is now company-scoped, so a caller is pinned to
+      // their OWN company and the query param can no longer name another one.
+      // The subject here is that the company reaches the filter, so put the
+      // caller at the company the fixture tasks belong to rather than at the
+      // shared beforeEach default.
+      req.user = { ...req.user, companyId: 'company-001' };
       const mockTasks = [
         { _id: 'task_1', status: 'pending', priority: 'high', companyId: 'company-001' }
       ];

@@ -15,8 +15,15 @@ const { isValidObjectId } = require('../utils/inputSanitizer');
 // only for admin/super_admin; everyone else is pinned to their JWT company,
 // and a non-admin with no resolvable company gets nothing rather than
 // everything (the #834 falsy-fallback shape).
-const { resolveTargetCompanyId } = require('../middleware/companyScope');
-const SCOPE_ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const { resolveTargetCompanyId,
+  PLATFORM_ROLES,
+} = require('../middleware/companyScope');
+// Issue #1007/#1008: this file used to define its own
+// `SCOPE_ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
+// that identical literal, so narrowing the platform tier centrally would NOT
+// have reached any of them — the #984 drift pattern, on the role set. Now
+// imported, so there is exactly one definition: super_admin only.
+const SCOPE_ADMIN_ROLES = PLATFORM_ROLES;
 const isScopeAdmin = (req) =>
   SCOPE_ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
 

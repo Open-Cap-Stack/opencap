@@ -18,7 +18,54 @@ const requireCompanyScope = (req, res, next) => {
   return next();
 };
 
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+/**
+ * Issue #1007/#1008: roles that may act ACROSS companies.
+ *
+ * This used to be {admin, superadmin, super_admin}. It is now super_admin
+ * only, because the product's own permission model says so:
+ * middleware/rbacMiddleware.js gives `super_admin` three permissions that
+ * `admin` does not have —
+ *
+ *     'platform:manage_roles', 'platform:manage_tenants', 'platform:view_audit_logs'
+ *
+ * and the two roles' permission lists are otherwise identical. Both hold
+ * `admin:all`, which therefore means *all permissions*, not *all tenants*.
+ * `platform:manage_tenants` being super_admin-exclusive is the declaration
+ * that `admin` is a per-company role.
+ *
+ * Corroborated by call sites that already read it that way:
+ * controllers/auditLogController.js:21 gates on `role === 'super_admin'`
+ * (correct — `platform:view_audit_logs` is super_admin-only), and
+ * apiKeyController.listApiKeys confines an admin's company-wide view to
+ * req.user.companyId.
+ *
+ * NAMED `PLATFORM_ROLES` rather than kept as ADMIN_ROLES deliberately. The old
+ * name invited the reading "roles that are admins", which is true of `admin`
+ * and is exactly the wrong question. The question is "roles that transcend
+ * company boundaries". A rename forces every call site to be looked at rather
+ * than silently inheriting a changed meaning under a familiar name.
+ *
+ * ADMIN_ROLES remains exported as an alias so the 23 files that defined their
+ * own local copy can import one definition instead of each carrying a set that
+ * does not inherit corrections — the #984 drift, on the role set this time.
+ */
+const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
+
+/**
+ * Back-compatible alias. Same object, so there is exactly one definition.
+ * @deprecated prefer PLATFORM_ROLES — the name states the actual property.
+ */
+const ADMIN_ROLES = PLATFORM_ROLES;
+
+/**
+ * Issue #1007: the single role predicate. Normalises case, because roles come
+ * from a DB user record rather than a validated enum — authMiddleware resolves
+ * `role` from the stored user, so its casing is whatever was written.
+ *
+ * Use this rather than `PLATFORM_ROLES.has(role)` directly: a bare `.has()` is
+ * case-sensitive and silently denies a correctly-privileged caller.
+ */
+const isPlatformRole = (role) => PLATFORM_ROLES.has(String(role || '').toLowerCase());
 
 /**
  * Issue #970: alternate field names that carry a row's tenancy.
@@ -86,7 +133,13 @@ const resourceCompanyId = (resource) => {
  */
 const isCompanyScopeSatisfied = (resource, user) => {
   if (!resource) return false;
-  if (ADMIN_ROLES.has(user?.role)) return true;
+  // Issue #1007: this was `ADMIN_ROLES.has(user?.role)` — case-SENSITIVE.
+  // Roles arrive from a DB user record rather than a normalised enum, so a
+  // stored 'Super_Admin' or 'SUPER_ADMIN' would have been denied platform
+  // access. Every local copy of this check in the 23 rewired files normalised
+  // with toLowerCase(); the shared helper did not, which is the inverse of the
+  // #984 drift — the copies were stricter than the thing they copied.
+  if (isPlatformRole(user?.role)) return true;
 
   const owner = resourceCompanyId(resource);
   // Issue #970: tenancy that cannot be determined under ANY known field is
@@ -123,8 +176,10 @@ const assertCompanyOwnership = (req, res, resource) => {
     res.status(404).json({ error: 'Resource not found' });
     return false;
   }
-  // Admin roles have platform-wide access and bypass the company scope check
-  if (ADMIN_ROLES.has(req.user?.role)) {
+  // Issue #1007: platform roles bypass the company scope check — and only
+  // platform roles, which no longer includes plain `admin`. Uses the shared
+  // predicate rather than a bare .has() so casing cannot silently deny.
+  if (isPlatformRole(req.user?.role)) {
     return true;
   }
 
@@ -182,8 +237,10 @@ const assertUserOwnership = (req, res, resource, userIdField = 'userId') => {
  * @returns {string|null} The resolved companyId
  */
 const resolveTargetCompanyId = (req) => {
-  const userRole = (req.user?.role || '').toLowerCase();
-  const isAdmin = ADMIN_ROLES.has(userRole);
+  // Issue #1007: `isAdmin` here now means "platform role", so a plain `admin`
+  // can no longer name another company in the body or query. The variable name
+  // is kept to avoid churn across call sites, but the semantics changed.
+  const isAdmin = isPlatformRole(req.user?.role);
 
   // Admins can specify a target company in body or query
   if (isAdmin) {
@@ -231,5 +288,14 @@ module.exports = {
   // code had to copy the comparison — and then missed the #970 fix.
   resourceCompanyId,
   isCompanyScopeSatisfied,
+  // Issue #1007/#1008: PLATFORM_ROLES is the name that states the property
+  // being tested — "may act across companies" — and is super_admin only.
+  // ADMIN_ROLES is the same object, kept so the files that defined their own
+  // local copy can import one definition rather than each carrying a set that
+  // silently does not inherit corrections.
+  PLATFORM_ROLES,
   ADMIN_ROLES,
+  // Prefer this over a bare PLATFORM_ROLES.has(role) — it normalises casing,
+  // which roles read from a DB user record do not guarantee.
+  isPlatformRole,
 };

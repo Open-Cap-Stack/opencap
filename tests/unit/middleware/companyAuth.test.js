@@ -42,14 +42,30 @@ describe('verifyCompanyAccess middleware', () => {
     expect(next).not.toHaveBeenCalled();
   });
 
-  it('should allow admin users to access any company data', () => {
-    req.user.role = 'admin';
+  // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+  // Re-pointed to super_admin rather than deleted, so the legitimate
+  // platform-override path stays covered.
+  it('should allow super_admin users to access any company data', () => {
+    req.user.role = 'super_admin';
     req.query.companyId = 'company-B';
 
     verifyCompanyAccess()(req, res, next);
 
     expect(next).toHaveBeenCalled();
     expect(res.status).not.toHaveBeenCalled();
+  });
+
+  // Issue #1007/#1008: the inverted half. A plain `admin` naming another
+  // company in the query must now be refused, because `admin` is a per-company
+  // role — rbacMiddleware reserves `platform:manage_tenants` to super_admin.
+  it('should NOT allow a plain admin to access another company data', () => {
+    req.user.role = 'admin';
+    req.query.companyId = 'company-B';
+
+    verifyCompanyAccess()(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(next).not.toHaveBeenCalled();
   });
 
   it('should auto-inject user companyId when not in request', () => {

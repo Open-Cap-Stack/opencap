@@ -62,7 +62,11 @@ describe('issue #795 — companyId query override must respect company scoping',
       expect(options.filter.companyId).not.toBe(VICTIM_COMPANY);
     });
 
-    it.each(['founder', 'accountant', 'investor', 'stakeholder', 'manager'])(
+    // Issue #1007/#1008: `admin` moved into this list from the "honours the
+    // override" list below. It is a company-scoped role now — only
+    // super_admin/superadmin may act across companies — so an admin's
+    // cross-company override must be ignored just like a founder's.
+    it.each(['founder', 'accountant', 'investor', 'stakeholder', 'manager', 'admin'])(
       'ignores the override for role %s',
       async (role) => {
         const req = makeReq(role, { companyId: VICTIM_COMPANY });
@@ -73,7 +77,10 @@ describe('issue #795 — companyId query override must respect company scoping',
       }
     );
 
-    it.each(['admin', 'super_admin'])(
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to the platform roles rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    it.each(['super_admin', 'superadmin'])(
       'honours the override for cross-company role %s',
       async (role) => {
         const req = makeReq(role, { companyId: VICTIM_COMPANY });
@@ -102,11 +109,23 @@ describe('issue #795 — companyId query override must respect company scoping',
       expect(DataRoom.findByCompany.mock.calls[0][0]).toBe(OWN_COMPANY);
     });
 
-    it('honours the override for an admin caller', async () => {
-      const req = makeReq('admin', { companyId: VICTIM_COMPANY });
+    // Issue #1007/#1008: admin is company-scoped now; only super_admin crosses.
+    // Re-pointed to super_admin rather than deleted, so the legitimate
+    // platform-override path stays covered.
+    it('honours the override for a super_admin caller', async () => {
+      const req = makeReq('super_admin', { companyId: VICTIM_COMPANY });
       await dataRoomController.getDataRooms(req, makeRes());
 
       expect(DataRoom.findByCompany.mock.calls[0][0]).toBe(VICTIM_COMPANY);
+    });
+
+    // Issue #1007/#1008: the inverted half — a plain `admin` override is
+    // ignored and the caller is pinned to its own company.
+    it('ignores the override for a plain admin caller', async () => {
+      const req = makeReq('admin', { companyId: VICTIM_COMPANY });
+      await dataRoomController.getDataRooms(req, makeRes());
+
+      expect(DataRoom.findByCompany.mock.calls[0][0]).toBe(OWN_COMPANY);
     });
   });
 
@@ -124,6 +143,15 @@ describe('issue #795 — companyId query override must respect company scoping',
       await dataRoomController.getDataRoomStats(req, makeRes());
 
       expect(DataRoom.findByCompany.mock.calls[0][0]).toBe(VICTIM_COMPANY);
+    });
+
+    // Issue #1007/#1008: pins the other half here too — a plain `admin` is
+    // company-scoped, so its override is ignored on this endpoint as well.
+    it('ignores the override for a plain admin caller', async () => {
+      const req = makeReq('admin', { companyId: VICTIM_COMPANY });
+      await dataRoomController.getDataRoomStats(req, makeRes());
+
+      expect(DataRoom.findByCompany.mock.calls[0][0]).toBe(OWN_COMPANY);
     });
   });
 
