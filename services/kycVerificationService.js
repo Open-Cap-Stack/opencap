@@ -110,23 +110,154 @@ async function loadReviewableVerification(verificationId, reviewerCompanyId) {
 }
 
 /**
- * Check whether an investor currently holds valid accreditation.
- * If the accreditation has expired, the Investor record is updated
- * to reflect the new status and an audit entry is written.
+ * Issue #879: the "no Investor row" branch of checkAccreditationStatus.
  *
- * @param {string} investorId
- * @returns {Object} { isAccredited, status, expiresAt, daysUntilExpiry, verificationId }
+ * Derives accreditation from the KYCVerification table, which already carries
+ * everything needed (investorId, companyId, status, verificationId, expiresAt)
+ * and is the record the SEC Reg D attestation actually lives in.
+ *
+ * THIS WIDENS WHAT CAN GRANT ACCREDITATION, so every non-approved shape must
+ * still refuse. checkAccreditationStatus gates `requireAccreditation`, which
+ * gates real money movement, and a second source of truth is a second way to
+ * be wrong. Specifically:
+ *
+ *  - only `status === 'approved'` accredits; draft/submitted/under_review/
+ *    rejected/info_requested/expired do not;
+ *  - a missing `expiresAt` does NOT mean "never expires". Reg D accreditation
+ *    is time-bounded, and absent expiry is missing data, not permission —
+ *    treating it as perpetual would make the weakest record the strongest;
+ *  - the LATEST verification decides, so a later rejection is not masked by an
+ *    earlier approval (and vice versa);
+ *  - the investorId is re-compared exactly. ZeroDB substring-matches JSON
+ *    string fields on reads (#979), so the filter alone would let
+ *    'INV-SELFREG-1' be satisfied by a row for 'INV-SELFREG-12';
+ *  - when a companyId is supplied it must match exactly, so a verification
+ *    issued under one company cannot accredit elsewhere.
+ *
+ * Read-only: nothing is written here. The expiry TRANSITION (flipping the
+ * cached flag and writing an audit entry) stays on the cache path, because
+ * there is no cache row to transition and no row to attribute the write to.
  */
-async function checkAccreditationStatus(investorId) {
-  const investor = await Investor.findOne({ investorId });
-  if (!investor) {
+async function accreditationFromVerifications(investorId, companyId = null) {
+  const absent = {
+    isAccredited: false,
+    status: 'not_found',
+    expiresAt: null,
+    daysUntilExpiry: null,
+    verificationId: null
+  };
+
+  if (!investorId) return absent;
+
+  let rows = [];
+  try {
+    rows = await KYCVerification.find({ investorId });
+  } catch (err) {
+    // A failed lookup must not read as "no accreditation on file" in a way
+    // that silently grants anything; it already denies, which is the safe
+    // direction, but it should be visible.
+    console.error('[kyc #879] verification fallback lookup failed:', err.message);
+    return absent;
+  }
+
+  const mine = (Array.isArray(rows) ? rows : []).filter((row) => {
+    if (String(row?.investorId ?? '') !== String(investorId)) return false;
+    if (companyId && String(row?.companyId ?? '') !== String(companyId)) return false;
+    return true;
+  });
+
+  if (mine.length === 0) return absent;
+
+  // Latest decision wins. `reviewedAt` is when the outcome was reached;
+  // `submittedAt` is the fallback for a record never reviewed.
+  const when = (r) => new Date(r?.reviewedAt || r?.submittedAt || 0).getTime() || 0;
+  const latest = mine.slice().sort((a, b) => when(b) - when(a))[0];
+
+  const verificationId = latest.verificationId || null;
+
+  if (latest.status !== 'approved') {
     return {
       isAccredited: false,
-      status: 'not_found',
+      // 'expired' is a real lifecycle status on this model, so report it as
+      // itself rather than flattening every non-approval to 'not_verified'.
+      status: latest.status === 'expired' ? 'expired' : 'not_verified',
+      expiresAt: latest.expiresAt || null,
+      daysUntilExpiry: null,
+      verificationId
+    };
+  }
+
+  const expiresAt = latest.expiresAt ? new Date(latest.expiresAt) : null;
+
+  if (!expiresAt || Number.isNaN(expiresAt.getTime())) {
+    // Approved but with no usable expiry: deny rather than grant indefinitely.
+    return {
+      isAccredited: false,
+      status: 'not_verified',
       expiresAt: null,
       daysUntilExpiry: null,
-      verificationId: null
+      verificationId
     };
+  }
+
+  if (expiresAt < new Date()) {
+    return {
+      isAccredited: false,
+      status: 'expired',
+      expiresAt: expiresAt.toISOString(),
+      daysUntilExpiry: 0,
+      verificationId
+    };
+  }
+
+  return {
+    isAccredited: true,
+    status: 'verified',
+    expiresAt: expiresAt.toISOString(),
+    daysUntilExpiry: Math.max(0, Math.ceil((expiresAt - new Date()) / (1000 * 60 * 60 * 24))),
+    verificationId
+  };
+}
+
+/**
+ * Issue #879: read accreditation from the AUTHORITATIVE KYCVerification record
+ * when the denormalized Investor row does not exist.
+ *
+ * `Investor.accreditedInvestor` is a CACHE of the KYC outcome, and
+ * `Investor.updateByInvestorId` resolves to `ZeroDBModel.updateOne`, which is
+ * not an upsert: it returns `{ modifiedCount: 0, matchedCount: 0 }` with no
+ * error when nothing matches. So for an investor with no Investor row,
+ * `submitSelfCertification` wrote the KYCVerification correctly, silently
+ * failed to write the cache, answered 201, and then every later status call
+ * reported `not_found` — contradicting the 201, and leaving
+ * `requireAccreditation` (which gates real money movement) refusing them
+ * forever with no feedback loop.
+ *
+ * That population is not an edge case: `authController` never creates an
+ * Investor record, so every investor-role account from normal registration or
+ * an SPV invite link is in it.
+ *
+ * WHY NOT THE UPSERT #879 SUGGESTS. `Investor` is
+ * `createModel('stakeholders', ...)` — the cap table. Upserting would
+ * synthesise `name`/`investorType`/`companyId` for a holder of zero shares that
+ * nobody created, and that row would then appear in stakeholder listings,
+ * cap-table exports and ownership maths. Writing phantom rows into the cap
+ * table to cache a boolean is worse than the bug.
+ *
+ * So: cache first (preserving the existing expiry transition and its audit
+ * entry), source of truth second. Nothing is written on the fallback path.
+ *
+ * @param {string} investorId
+ * @param {string} [companyId] - optional scope. When given, a verification
+ *   issued under a different company does not accredit. Optional so existing
+ *   callers (middleware/kycVerification.js, kycController) are unchanged; this
+ *   is a narrowing a caller may opt into, never a widening.
+ * @returns {Object} { isAccredited, status, expiresAt, daysUntilExpiry, verificationId }
+ */
+async function checkAccreditationStatus(investorId, companyId = null) {
+  const investor = await Investor.findOne({ investorId });
+  if (!investor) {
+    return accreditationFromVerifications(investorId, companyId);
   }
 
   const accreditedField = investor.accreditedInvestor === true;
