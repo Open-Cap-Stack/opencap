@@ -296,7 +296,36 @@ exports.getSPVs = async (req, res) => {
       return res.status(200).json({ spvs: normalized });
     }
 
-    const parentCompanyId = req.user?.companyId || req.query.companyId;
+    // Issue #1003: this was `req.user?.companyId || req.query.companyId`, the
+    // client-supplied-companyId-override shape of #834/#950/#988/#989. Any
+    // caller whose JWT carried no companyId could list every SPV of an
+    // arbitrary company by passing ?companyId=<victim>, and both lookup
+    // branches below fed that value straight into SPV.find — a full list-level
+    // IDOR. #997 claims to have swept this file for exactly this pattern and
+    // missed this line, because its attention (like #911's) was on the by-id
+    // operations rather than the list handler.
+    //
+    // Mirrors createSPV's precedent in this same file rather than inventing a
+    // second convention: a platform caller may legitimately name a target
+    // company (that is how a platform admin acts on another company's behalf,
+    // and it is a real feature a blanket "ignore the query param" fix would
+    // have silently removed); everyone else is pinned to their JWT company,
+    // and an explicit query param never wins over it.
+    //
+    // isPlatformRole, NOT isAdminRole: this is a TENANCY decision — "may this
+    // caller name a DIFFERENT company?" — so it takes the platform tier
+    // (super_admin only). Plain `admin` is company-scoped (#1007/#1008), and
+    // createSPV's own comment records that conflating the two questions is what
+    // previously left a plain admin able to act inside another company.
+    const callerCompanyId = req.user?.companyId || null;
+    const requestedCompanyId = req.query?.companyId || null;
+    const parentCompanyId = isPlatformRole(req.user?.role)
+      ? (requestedCompanyId || callerCompanyId)
+      : callerCompanyId;
+
+    // Issue #1033: an undefined/null filter value serialises away and matches
+    // every tenant, so an unresolved company must short-circuit rather than
+    // reach the store.
     if (!parentCompanyId) return res.status(200).json({ message: 'No SPVs found', spvs: [] });
 
     const [byParent, byCompany] = await Promise.all([
@@ -325,7 +354,12 @@ exports.getSPVs = async (req, res) => {
 
     res.status(200).json({ spvs: normalized });
   } catch (error) {
-    res.status(500).json({ message: 'Failed to retrieve SPVs', error: error.message });
+    // Issue #1003 (secondary finding), #993 class: this returned error.message
+    // verbatim, so a driver-level failure handed the client connection strings,
+    // internal hostnames and anything else the underlying error carried. Log
+    // the detail server-side; tell the client only what failed.
+    console.error('getSPVs error:', error.message);
+    res.status(500).json({ message: 'Failed to retrieve SPVs' });
   }
 };
 
