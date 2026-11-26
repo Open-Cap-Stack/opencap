@@ -4,6 +4,18 @@
  */
 const express = require('express');
 const router = express.Router();
+
+// Issue #1339: the three catalog-mutation routes below are gated to
+// 'super_admin' ONLY. IntegrationMarketplaceItem is the shared platform
+// catalog every tenant browses and installs from, and it carries no tenancy
+// field — so mutating it is a platform action, and per #1007/#1008 plain
+// 'admin' is company-scoped. The handlers refuse independently as well, so
+// this gate is defence in depth rather than the sole control; narrowing it
+// here means a tenant admin gets a clear 403 from the gate instead of reaching
+// a handler that has to refuse them.
+//
+// The READ routes deliberately still admit company-scoped roles: a tenant
+// admin choosing an integration to install must be able to browse the catalog.
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const integrationMarketplaceController = require('../../controllers/integrationMarketplaceController');
@@ -57,7 +69,7 @@ router.get('/:id/config', hasRole(['super_admin', 'admin']), integrationMarketpl
 
 // Create a new marketplace item
 // POST /api/v1/integrations
-router.post('/', hasRole(['super_admin', 'admin']), integrationMarketplaceController.createMarketplaceItem);
+router.post('/', hasRole(['super_admin']), integrationMarketplaceController.createMarketplaceItem);
 
 // Install an integration
 // POST /api/v1/integrations/:id/install
@@ -69,7 +81,7 @@ router.post('/:id/test', hasRole(['super_admin', 'admin']), integrationMarketpla
 
 // Update a marketplace item
 // PUT /api/v1/integrations/:id
-router.put('/:id', hasRole(['super_admin', 'admin']), integrationMarketplaceController.updateMarketplaceItem);
+router.put('/:id', hasRole(['super_admin']), integrationMarketplaceController.updateMarketplaceItem);
 
 // Update configuration for an installed integration
 // PUT /api/v1/integrations/:id/config
@@ -77,7 +89,7 @@ router.put('/:id/config', hasRole(['super_admin', 'admin']), integrationMarketpl
 
 // Delete a marketplace item
 // DELETE /api/v1/integrations/:id
-router.delete('/:id', hasRole(['super_admin', 'admin']), integrationMarketplaceController.deleteMarketplaceItem);
+router.delete('/:id', hasRole(['super_admin']), integrationMarketplaceController.deleteMarketplaceItem);
 
 // Uninstall an integration
 // DELETE /api/v1/integrations/:id/uninstall

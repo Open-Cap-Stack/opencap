@@ -614,6 +614,29 @@ describe('IntegrationMarketplaceController', () => {
   });
 
   describe('createMarketplaceItem', () => {
+    // Issue #1339: this suite's caller is a plain `admin`, and these cases
+    // therefore asserted that a company-scoped role may mutate the SHARED
+    // platform catalog every tenant installs from — the bug itself, not a
+    // contract worth preserving. Catalog mutation is now platform-role-only,
+    // so these drive a super_admin: they are about the CRUD mechanics, and the
+    // authorisation rules have their own coverage in
+    // tests/security/marketplaceCatalogPlatformRole.test.js.
+    beforeEach(() => {
+      req.user = { ...req.user, role: 'super_admin' };
+    });
+
+    it('refuses a plain admin, and does not write to the catalog (#1339)', async () => {
+      req.user = { ...req.user, role: 'admin' };
+      req.body = { name: 'X', description: 'Y', category: 'crm', provider: 'Z' };
+
+      await integrationMarketplaceController.createMarketplaceItem(req, res, next);
+
+      expect(res.statusCode).toBe(403);
+      for (const call of databaseAdapter.create.mock.calls) {
+        expect(call[0]).not.toBe('IntegrationMarketplaceItem');
+      }
+    });
+
     const validIntegrationData = {
       name: 'New Integration',
       description: 'A new integration',
@@ -671,6 +694,17 @@ describe('IntegrationMarketplaceController', () => {
   });
 
   describe('updateMarketplaceItem', () => {
+    // Issue #1339: this suite's caller is a plain `admin`, and these cases
+    // therefore asserted that a company-scoped role may mutate the SHARED
+    // platform catalog every tenant installs from — the bug itself, not a
+    // contract worth preserving. Catalog mutation is now platform-role-only,
+    // so these drive a super_admin: they are about the CRUD mechanics, and the
+    // authorisation rules have their own coverage in
+    // tests/security/marketplaceCatalogPlatformRole.test.js.
+    beforeEach(() => {
+      req.user = { ...req.user, role: 'super_admin' };
+    });
+
     it('should update a marketplace item', async () => {
       req.params = { id: 'int1' };
       req.body = { description: 'Updated description', version: '1.1.0' };
@@ -706,6 +740,17 @@ describe('IntegrationMarketplaceController', () => {
   });
 
   describe('deleteMarketplaceItem', () => {
+    // Issue #1339: this suite's caller is a plain `admin`, and these cases
+    // therefore asserted that a company-scoped role may mutate the SHARED
+    // platform catalog every tenant installs from — the bug itself, not a
+    // contract worth preserving. Catalog mutation is now platform-role-only,
+    // so these drive a super_admin: they are about the CRUD mechanics, and the
+    // authorisation rules have their own coverage in
+    // tests/security/marketplaceCatalogPlatformRole.test.js.
+    beforeEach(() => {
+      req.user = { ...req.user, role: 'super_admin' };
+    });
+
     it('should delete a marketplace item', async () => {
       req.params = { id: 'int1' };
 

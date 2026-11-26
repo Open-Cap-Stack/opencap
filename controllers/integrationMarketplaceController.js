@@ -56,6 +56,54 @@ const resolveCompanyId = (req) => {
 const SCOPE_REQUIRED = { success: false, message: 'companyId is required' };
 
 /**
+ * Issue #1339: the shared catalog is a PLATFORM resource, so mutating it is a
+ * platform action and the role tier is the only available control.
+ *
+ * IntegrationMarketplaceItem carries no tenancy field — unlike
+ * InstalledIntegration, which #1176 correctly scoped per company in this same
+ * file. There is therefore no owner to compare a caller against, and ownership
+ * scoping is not available as a fix here.
+ *
+ * The three mutation routes were gated hasRole(['super_admin', 'admin']), and
+ * per #1007/#1008 plain `admin` is company-scoped. So any company's own admin
+ * could add, rewrite or delete listings that EVERY other tenant browses and
+ * installs from. Same shape as #1118/#1181/#1191.
+ *
+ * Not cosmetic: configurationSchema drives what the install UI asks a tenant
+ * for, and `provider`/`documentation` are what a tenant relies on to decide an
+ * integration is legitimate before handing it credentials. A writable catalog
+ * is a credential-phishing surface aimed at other tenants, and a deletable one
+ * is a platform-wide denial of the integration feature.
+ *
+ * Enforced HERE as well as on the route. Narrowing the route's hasRole list
+ * alone would leave these handlers correct only BY INHERITANCE — the exact
+ * criticism #1176 recorded about this file, where safety depended on a
+ * middleware staying mounted ahead of it with unchanged semantics. Refusing
+ * independently means a re-mount, a direct call from a job, or a second route
+ * pointing at the same handler cannot reopen it.
+ *
+ * isPlatformRole rather than a bare PLATFORM_ROLES.has(): roles read from a DB
+ * user record do not guarantee casing (#1252), and a casing miss here would
+ * lock the only tier that can curate the catalog out of doing so.
+ *
+ * Returns true when the response has already been sent and the caller must
+ * return without acting.
+ */
+const refuseNonPlatformCatalogWrite = (req, res) => {
+  if (isPlatformRole(req.user?.role)) return false;
+  res.status(403).json({
+    success: false,
+    message: 'Editing the integration marketplace catalog requires a platform role',
+    details:
+      'The marketplace catalog is shared by every tenant and has no ' +
+      'per-company owner, so it is curated by platform operators only ' +
+      '(issue #1339). Installing an integration for your own company is ' +
+      'unaffected.',
+  });
+  return true;
+};
+
+/**
  * Get all marketplace listings
  * GET /marketplace
  */
@@ -388,6 +436,8 @@ async function getIntegrationDetails(req, res, next) {
  */
 async function createMarketplaceItem(req, res, next) {
   try {
+    if (refuseNonPlatformCatalogWrite(req, res)) return undefined;
+
     const { name, description, category, configurationSchema, provider, icon, version, features, pricing, documentation } = req.body;
     
     if (!name || !description || !category || !provider) {
@@ -433,6 +483,8 @@ async function createMarketplaceItem(req, res, next) {
  */
 async function updateMarketplaceItem(req, res, next) {
   try {
+    if (refuseNonPlatformCatalogWrite(req, res)) return undefined;
+
     const { id } = req.params;
     const updates = req.body;
     
@@ -463,6 +515,8 @@ async function updateMarketplaceItem(req, res, next) {
  */
 async function deleteMarketplaceItem(req, res, next) {
   try {
+    if (refuseNonPlatformCatalogWrite(req, res)) return undefined;
+
     const { id } = req.params;
     
     const integration = await databaseAdapter.findById('IntegrationMarketplaceItem', id);
