@@ -281,24 +281,32 @@ describe('AdminController', () => {
   });
 
   describe('logoutAdmin', () => {
-    it('should logout admin successfully', async () => {
+    // Issue #1319: this asserted 200 "Admin logged out" from a handler that
+    // invalidated no session and no token — the test was locking in the lie.
+    it('reports that logout is not implemented rather than faking success', async () => {
       await adminController.logoutAdmin(req, res);
 
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(501);
       const data = JSON.parse(res._getData());
-      expect(data.message).toBe('Admin logged out');
+      expect(data.message).not.toMatch(/logged out/i);
+      expect(data.error).toBe('NOT_IMPLEMENTED');
     });
   });
 
   describe('changePassword', () => {
-    it('should return success for password change', async () => {
+    // Issue #1319: this asserted 200 "Password changed" from an empty handler.
+    // On a credential-rotation endpoint that is the most dangerous shape of
+    // this bug — a super_admin is told a suspected-compromised password is
+    // dead when it is untouched. The test was asserting the lie as behaviour.
+    it('reports that password change is not implemented rather than faking it', async () => {
       req.body = { currentPassword: 'old', newPassword: 'new' };
 
       await adminController.changePassword(req, res);
 
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(501);
       const data = JSON.parse(res._getData());
-      expect(data.message).toBe('Password changed');
+      expect(data.message).not.toMatch(/password changed/i);
+      expect(data.error).toBe('NOT_IMPLEMENTED');
     });
   });
 

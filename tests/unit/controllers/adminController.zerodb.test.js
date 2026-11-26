@@ -145,10 +145,12 @@ describe('AdminController', () => {
   });
 
   describe('logoutAdmin', () => {
-    it('should logout successfully', async () => {
+    // Issue #1319: see the note in adminController.test.js — logoutAdmin
+    // invalidated nothing, so a 200 was a success claim it never earned.
+    it('reports that logout is not implemented rather than faking success', async () => {
       await adminController.logoutAdmin(req, res);
 
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(501);
     });
   });
 });

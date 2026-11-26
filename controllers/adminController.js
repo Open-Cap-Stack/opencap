@@ -154,19 +154,59 @@ exports.loginAdmin = async (req, res) => {
  * @param {Object} req - Express request object
  * @param {Object} res - Express response object
  */
+/**
+ * Issue #1319: returned `200 {"message":"Admin logged out"}` having invalidated
+ * no session and no token. See changePassword below for why these stubs now
+ * answer 501 rather than a success they did not deliver.
+ */
 exports.logoutAdmin = async (req, res) => {
-  // Implement logout logic
-  res.status(200).json({ message: "Admin logged out" });
+  res.status(501).json({
+    message: 'Admin logout is not implemented',
+    error: 'NOT_IMPLEMENTED',
+  });
 };
 
 /**
  * Change admin password
  * @param {Object} req - Express request object
  * @param {Object} res - Express response object
+ *
+ * Issue #1319: this returned `200 {"message":"Password changed"}` from an EMPTY
+ * body — no lookup, no hashing, no write. A 200 on a no-op is worse than an
+ * error, and worse here than on the sibling stubs:
+ *
+ *   - A super_admin rotating a credential they believe is compromised is told
+ *     the old password is dead. It is not. A silent no-op is actively more
+ *     dangerous than a loud failure on a credential-rotation endpoint.
+ *   - Any runbook or automation built on this response reads 200 as
+ *     confirmation, so the gap propagates into operational assumptions.
+ *
+ * 501 rather than 404 or 410: the route exists, the caller was authorised to
+ * reach it, and the server has no implementation — which is precisely what 501
+ * means. 404 would imply the endpoint is gone (it is still mounted and still
+ * reachable) and 410 would imply it once worked; by #1319's evidence this CRUD
+ * has never functioned, so "gone" would be a second untruth. It also matches
+ * what loginAdmin already returns, so all three auth stubs agree.
+ *
+ * Deliberately NOT implemented, and deliberately not deleted. #1319 proposes
+ * removing the admins CRUD but gates that on inspecting the orphaned SINGULAR
+ * `admin` table — the model name 'Admin' resolves to `admin` (no tableNameMap
+ * entry) while the provisioned schema is `admins`, and databaseAdapter
+ * auto-creates the missing table, so past createAdmin calls may have written
+ * real records there. That check needs live ZeroDB access, which is
+ * unavailable, so the deletion stays open and this change only stops the
+ * endpoints lying.
  */
 exports.changePassword = async (req, res) => {
-  // Implement password change logic
-  res.status(200).json({ message: "Password changed" });
+  // A real, fully implemented password change already exists at
+  // PUT /api/v1/auth/change-password (authController.changePassword: verifies
+  // the current password, enforces strength rules, hashes and writes). Naming
+  // it here means the 501 tells the caller where to go instead of leaving them
+  // to discover that this endpoint was always a stub.
+  res.status(501).json({
+    message: 'Admin password change is not implemented; use PUT /api/v1/auth/change-password',
+    error: 'NOT_IMPLEMENTED',
+  });
 };
 
 /**

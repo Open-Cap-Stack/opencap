@@ -236,7 +236,7 @@ service_provider: [
 | `controllers/accountantController.js` | Accountant/admin role checks per method |
 | `controllers/taxDocumentController.js` | Admin + finance role checks |
 | `controllers/cacheController.js` | Admin-only checks |
-| `controllers/adminController.js` | Admin-only checks |
+| `controllers/adminController.js` | `super_admin` only, and enforced in `routes/v1/adminRoutes.js` rather than the controller (#1159 — plain `admin` is company-scoped per #1007/#1008, and the `admins` table has no tenancy column). The three auth stubs (`loginAdmin`, `logoutAdmin`, `changePassword`) enforce nothing and return 501 (#1319); the real password change is `PUT /api/v1/auth/change-password`. |
 | `client/components/Layout/Sidebar.jsx` | Frontend nav visibility per role — employee and service_provider gated |
 | `lib/AuthContext.jsx` | Stores `user.role` from JWT for frontend use |
 | `docs/rbac/EMPLOYEE_ROLE_SPEC.md` | Full employee role design spec |
