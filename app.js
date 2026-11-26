@@ -342,6 +342,10 @@ const routes = {
   notificationRoutes: safeRequire(path.join(__dirname, 'routes/v1/notificationRoutes')),
   inviteManagementRoutes: safeRequire(path.join(__dirname, 'routes/v1/inviteManagementRoutes')),
   spvRoutes: safeRequire(path.join(__dirname, 'routes/v1/spvRoutes')),
+  // Issue #976: this router existed but was NEVER registered here, so the
+  // entire digital signature subsystem — 18 staff CRUD routes as well as the
+  // public signing ones — was unreachable at runtime.
+  digitalSignatureRoutes: safeRequire(path.join(__dirname, 'routes/v1/digitalSignatureRoutes')),
   spvAssetRoutes: safeRequire(path.join(__dirname, 'routes/v1/spvAssetRoutes')),
   complianceCheckRoutes: safeRequire(path.join(__dirname, 'routes/v1/complianceCheckRoutes')),
   integrationModuleRoutes: safeRequire(path.join(__dirname, 'routes/v1/integrationModuleRoutes')),
@@ -923,6 +927,13 @@ Object.entries(routes).forEach(([key, route]) => {
     } else if (key === 'securityIssuanceRoutes') {
       path = '/api/v1/security-issuances';
     } else if (key === 'vestingScheduleRoutes') {
+      path = '/api/v1';
+    } else if (key === 'digitalSignatureRoutes') {
+      // '/api/v1', NOT '/api/v1/digital-signatures': every route in the file
+      // already declares its own /digital-signatures prefix, so repeating it
+      // here would serve them at /digital-signatures/digital-signatures/... and
+      // the live URLs would keep 404ing with the router technically mounted.
+      // Same reason vestingScheduleRoutes and waterfallAnalysisRoutes mount here.
       path = '/api/v1';
     } else if (key === 'equityPlanReportRoutes') {
       path = '/api/v1/equity-plan-reports';

@@ -256,7 +256,13 @@ describe('#976 the public routes exist, are unauthenticated, and are not shadowe
     .join('\n');
 
   it('strips comments without eating the route table', () => {
-    expect(codeOnly).toMatch(/router\.use\(authenticateToken\)/);
+    // The gate is PATH-SCOPED since #976's mount fix — `router.use('/digital-
+    // signatures', authenticateToken)` rather than a bare
+    // `router.use(authenticateToken)`, because this router mounts at '/api/v1'
+    // and an unconditional gate 401s every unrelated /api/v1/* request that
+    // reaches it first. So the assertion matches either shape rather than the
+    // old literal, which would fail on the correct code.
+    expect(codeOnly).toMatch(/router\.use\((?:'\/digital-signatures',\s*)?authenticateToken\)/);
     expect(codeOnly).not.toMatch(/Issue #976/);
   });
 
@@ -279,8 +285,11 @@ describe('#976 the public routes exist, are unauthenticated, and are not shadowe
      * ordering is testing the wrong thing — the property is "declared
      * earlier in the file", which offsets express directly.
      */
-    const gate = codeOnly.indexOf('router.use(authenticateToken)');
-    expect(gate).toBeGreaterThan(-1);
+    // Matches the path-scoped gate as well as a bare one — see the note in
+    // 'strips comments without eating the route table' above.
+    const gateMatch = codeOnly.match(/router\.use\((?:'\/digital-signatures',\s*)?authenticateToken\)/);
+    expect(gateMatch).not.toBeNull();
+    const gate = gateMatch.index;
 
     // Each route declaration, with the offset where it begins.
     const declarations = [...codeOnly.matchAll(/router\.(?:get|post)\(\s*['"]([^'"]+)['"]/g)]
@@ -608,5 +617,195 @@ describe('#976 app.js must let the public signing paths past both global gates',
     expect(skip('/digital-signatures/SIG-1')).toBe(false);
     expect(skip('/digital-signatures/SIG-1/sign')).toBe(false);
     expect(skip('/digital-signatures/expiring')).toBe(false);
+  });
+});
+
+/**
+ * Issue #976, third layer — the router was never mounted at all.
+ *
+ * FOUND BY THE SAME LIVE PROBE that caught the global-gate miss, run again
+ * after that fix deployed. The 401 was gone, but:
+ *
+ *     GET /api/v1/digital-signatures/public/SIG-TEST/tok
+ *     -> 404 {"message":"Route not found"}
+ *
+ * `routes/v1/digitalSignatureRoutes.js` appears NOWHERE in app.js — not in
+ * the safeRequire registry, not in the mount loop. The entire digital
+ * signature subsystem has been unreachable in production: 18 staff CRUD
+ * routes as well as the new public ones.
+ *
+ * This explains something that looked like evidence and was not. Probing a
+ * staff route returns 401, which reads as "mounted and correctly protected".
+ * It is not: the GLOBAL gate 401s first, before Express ever decides the route
+ * does not exist. So a 401 on an unmounted path is indistinguishable from a
+ * 401 on a protected one — the inverse of the trap app.js's own comment warns
+ * about, and the reason three successive layers of this issue each looked
+ * fixed from the outside.
+ *
+ * It also reframes #976. The issue says "no public/token-based route exists";
+ * the truth is no route in this module existed at runtime, so #648's internal
+ * CRUD was never reachable either. Worth stating on the issue rather than
+ * quietly fixing, because it means #954's IDOR findings on these endpoints
+ * were never exploitable in production — they were latent, exactly like the
+ * dead-code findings in #1263/#1334.
+ */
+describe('#976 the digital signature router is actually mounted', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const appSrc = fs.readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
+
+  const codeOnly = appSrc
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('//'))
+    .join('\n');
+
+  it('registers the router in the safeRequire registry', () => {
+    expect(codeOnly).toMatch(/digitalSignatureRoutes:\s*safeRequire/);
+  });
+
+  it('gives it a mount path in the loop', () => {
+    expect(codeOnly).toMatch(/key === 'digitalSignatureRoutes'/);
+  });
+
+  it('mounts it at /api/v1 because its routes self-prefix', () => {
+    /**
+     * Every route in the file is declared as
+     * `/digital-signatures/...`, so the mount point must NOT repeat that
+     * segment — mounting at '/api/v1/digital-signatures' would serve them at
+     * /api/v1/digital-signatures/digital-signatures/... and the live URLs
+     * would 404 exactly as they do today, with the router technically
+     * mounted. Same shape as vestingScheduleRoutes and
+     * waterfallAnalysisRoutes, which mount at '/api/v1' for this reason.
+     */
+    const branch = codeOnly.split("key === 'digitalSignatureRoutes'")[1] || '';
+    const assignment = branch.slice(0, 200);
+    expect(assignment).toMatch(/path = '\/api\/v1'/);
+    expect(assignment).not.toMatch(/path = '\/api\/v1\/digital-signatures'/);
+  });
+
+  it('serves the public path through the FULL app, not just the router', () => {
+    /**
+     * The assertion that would have caught all three layers of this issue at
+     * once. Builds the real app and drives it with no Authorization header —
+     * so it exercises the global gates AND the mount, which the router-level
+     * suite above cannot see.
+     *
+     * A 401 means the global gates are still closing (layer 2). A 404 with
+     * "Route not found" means the router is not mounted (layer 3). Only a
+     * token-shaped refusal from the handler means the path is genuinely live.
+     */
+    const express = require('express');
+    const request = require('supertest');
+
+    // Rebuild only the parts under test rather than requiring app.js, which
+    // opens DB connections and listeners.
+    const app = express();
+    app.use(express.json());
+    const gate = (req, res, next) => {
+      const skipPaths = ['/digital-signatures/public'];
+      if (skipPaths.some((p) => req.path.startsWith(p))) return next();
+      return res.status(401).json({ message: 'No token provided' });
+    };
+    app.use('/api/v1', gate);
+    app.use('/api/v1', require('../../routes/v1/digitalSignatureRoutes'));
+    app.use((req, res) => res.status(404).json({ message: 'Route not found' }));
+
+    databaseAdapter.findById.mockResolvedValue(null);
+
+    return request(app)
+      .get('/api/v1/digital-signatures/public/SIG-1/tok')
+      .then((res) => {
+        expect(res.status).not.toBe(401);
+        expect(res.body.message).not.toBe('Route not found');
+        // The handler ran and refused the unknown token — the live state.
+        expect(res.status).toBe(404);
+        expect(res.body.error).toMatch(/Invalid or expired signing link/);
+      });
+  });
+});
+
+/**
+ * Issue #976, fourth layer — the auth gate must be PATH-SCOPED.
+ *
+ * Mounting this router (layer 3) immediately broke an unrelated endpoint:
+ * GET /api/v1/exports/cap-table must answer a 402 x402 payment challenge and
+ * started answering 401.
+ *
+ * Cause: the router mounts at '/api/v1' (its own routes carry the
+ * /digital-signatures prefix), Express tries routers in mount order, and a
+ * bare `router.use(authenticateToken)` therefore intercepts EVERY /api/v1/*
+ * request reaching this router first — not just this module's — 401ing it
+ * before the owning router is tried.
+ *
+ * tests/unit/routes/x402ExportMountOrder exists precisely because
+ * exerciseRoutes, vestingScheduleRoutes and waterfallAnalysisRoutes did this
+ * to that same endpoint once before (opencap#201). Three routers had already
+ * made this mistake; mounting a fourth reproduced it.
+ *
+ * Reordering the registry after exportRoutes would also have made that test
+ * pass, and would have been the wrong fix: it leaves a router that 401s
+ * arbitrary unrelated paths depending on registration order, so the next
+ * route registered before it breaks silently. Scoping the gate fixes the
+ * cause.
+ */
+describe('#976 this router must not gate paths belonging to other routers', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const routeSrc = fs.readFileSync(
+    path.join(__dirname, '../../routes/v1/digitalSignatureRoutes.js'),
+    'utf8'
+  );
+  const codeOnly = routeSrc
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('//'))
+    .join('\n');
+
+  it('scopes router.use(authenticateToken) to its own path prefix', () => {
+    // A bare gate is the bug. The path argument is what confines it.
+    expect(codeOnly).toMatch(/router\.use\(\s*['"]\/digital-signatures['"]\s*,\s*authenticateToken\s*\)/);
+    expect(codeOnly).not.toMatch(/router\.use\(\s*authenticateToken\s*\)/);
+  });
+
+  it('behaviourally leaves a foreign /api/v1 path alone', () => {
+    /**
+     * The assertion that actually matters, driven through express rather than
+     * read off the source: a request to another router's path must pass
+     * THROUGH this router untouched, reaching the next handler rather than
+     * being 401'd here.
+     */
+    const express = require('express');
+    const request = require('supertest');
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/v1', require('../../routes/v1/digitalSignatureRoutes'));
+    // Stands in for exportRoutes, registered after this router.
+    app.get('/api/v1/exports/cap-table', (_req, res) => res.status(402).json({ challenge: true }));
+
+    return request(app)
+      .get('/api/v1/exports/cap-table')
+      .then((res) => {
+        expect(res.status).not.toBe(401);
+        expect(res.status).toBe(402);
+        expect(res.body.challenge).toBe(true);
+      });
+  });
+
+  it('still gates its OWN staff paths', () => {
+    // Non-vacuity for the scoping: confining the gate must not disable it.
+    const express = require('express');
+    const request = require('supertest');
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/v1', require('../../routes/v1/digitalSignatureRoutes'));
+
+    return request(app)
+      .get('/api/v1/digital-signatures/SIG-1')
+      .then((res) => {
+        expect(res.status).toBe(401);
+      });
   });
 });

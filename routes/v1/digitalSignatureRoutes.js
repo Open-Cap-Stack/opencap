@@ -78,8 +78,31 @@ router.post(
   digitalSignatureController.recordPublicDecline
 );
 
-// Apply authentication middleware to all routes below
-router.use(authenticateToken);
+/**
+ * Apply authentication to this module's own routes only.
+ *
+ * Issue #976: PATH-SCOPED, not bare `router.use(authenticateToken)`.
+ *
+ * This router mounts at '/api/v1' (its routes already carry the
+ * /digital-signatures prefix), and Express tries routers in mount order. An
+ * unconditional `router.use(authenticateToken)` here therefore intercepts
+ * EVERY /api/v1/* request that reaches this router first — not just this
+ * module's — and 401s it before the owning router is ever tried.
+ *
+ * That is not hypothetical: mounting this router (it had never been mounted at
+ * all) immediately broke GET /api/v1/exports/cap-table, which must answer a
+ * 402 payment challenge and started answering 401. Caught by
+ * tests/unit/routes/x402ExportMountOrder, which exists because
+ * exerciseRoutes, vestingScheduleRoutes and waterfallAnalysisRoutes did
+ * exactly this to that same endpoint once before (opencap#201).
+ *
+ * Scoping the gate to '/digital-signatures' fixes the cause rather than the
+ * symptom. Ordering this router after exportRoutes would also have made that
+ * one test pass, while leaving a router that 401s arbitrary unrelated paths
+ * depending on registration order — the next route added before it would
+ * break silently.
+ */
+router.use('/digital-signatures', authenticateToken);
 
 // CRUD operations
 router.post('/digital-signatures', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), digitalSignatureController.createSignatureRequest);
