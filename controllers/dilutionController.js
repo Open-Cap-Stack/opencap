@@ -11,6 +11,76 @@ const DilutionCalculatorService = require('../services/dilutionCalculationServic
 const SAFEDilutionService = require('../services/safeDilutionService');
 const OptionPoolCalculatorService = require('../services/optionPoolCalculatorService');
 const { parsePagination } = require('../middleware/pagination');
+const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
+
+// Roles with legitimate platform-wide access. Matches the set the shared
+// helpers in middleware/companyScope.js use.
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Confirm the caller may act on behalf of a companyId taken from the request
+ * (a `:companyId` path param, or a `companyId` in the body) — issue #945.
+ *
+ * Every route in routes/v1/dilutionRoutes.js is gated by
+ * hasRole(['super_admin','admin','founder','manager']), which only proves the
+ * caller holds one of those roles at SOME company. Six endpoints then read a
+ * company straight out of the URL and four more read one out of the body, with
+ * nothing comparing either to req.user.companyId — so a manager at Company A
+ * could request Company B's dilution history, option-pool summary, SAFE
+ * summary, scenario list, or complete fully-diluted cap table by substituting
+ * the id.
+ *
+ * Admin and super_admin keep cross-company access, consistent with
+ * assertCompanyOwnership() elsewhere.
+ *
+ * @param {Object} req - Express request
+ * @param {Object} res - Express response
+ * @param {string} companyId - The company named by the request
+ * @returns {boolean} true if allowed; false once a 403 was sent
+ */
+const assertCompanyParam = (req, res, companyId) => {
+  if (isAdminCaller(req)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    return false;
+  }
+  if (companyId !== callerCompanyId) {
+    res.status(403).json({
+      success: false,
+      error: 'Access denied: resource belongs to another company'
+    });
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Resolve a dilution scenario by its scenarioId and confirm the caller's
+ * company owns it (issue #945). Returns the scenario, or null once a 404/403
+ * has been sent — callers must bail out immediately on null.
+ */
+const resolveOwnedScenario = async (req, res, scenarioId) => {
+  if (!scenarioId) {
+    res.status(400).json({ success: false, error: 'Scenario ID is required' });
+    return null;
+  }
+
+  const scenario = await DilutionScenario.findByScenarioId(scenarioId);
+  if (!scenario) {
+    res.status(404).json({ success: false, error: 'Scenario not found' });
+    return null;
+  }
+  // Delegates to the shared helper rather than reimplementing the comparison,
+  // so this cannot drift out of sync with it the way the six local copies in
+  // #984 did.
+  if (!assertCompanyOwnership(req, res, scenario)) return null;
+
+  return scenario;
+};
 
 /**
  * Calculate dilution for a funding round
@@ -35,6 +105,10 @@ exports.calculate = async (req, res) => {
         error: 'Missing required fields: companyId, preMoney, newInvestment, existingShares'
       });
     }
+
+    // Issue #945: companyId arrived from the body unchecked, so a manager could
+    // run (and persist) a calculation against another company's figures.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     // Validate positive numbers to prevent division by zero and invalid calculations
     if (existingShares <= 0) {
@@ -94,6 +168,9 @@ exports.calculateSAFE = async (req, res) => {
         error: 'Missing required fields: companyId, safeAmount, existingShares'
       });
     }
+
+    // Issue #945: see calculate() above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     if (!valuationCap && !discountRate) {
       return res.status(400).json({
@@ -170,6 +247,9 @@ exports.calculateOptionPool = async (req, res) => {
       });
     }
 
+    // Issue #945: see calculate() above.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     // Validate positive numbers to prevent division by zero and invalid calculations
     if (currentTotalShares <= 0) {
       return res.status(400).json({
@@ -224,6 +304,9 @@ exports.calculateMultiRound = async (req, res) => {
         error: 'Missing required fields: companyId and rounds array'
       });
     }
+
+    // Issue #945: see calculate() above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     let currentShares = rounds[0].existingShares || 0;
     const results = [];
@@ -312,6 +395,15 @@ exports.compareScenarios = async (req, res) => {
       });
     }
 
+    // Issue #945: this took an arbitrary list of scenario ids and compared
+    // them with no check at all — the cross-tenant exfiltration path the issue
+    // names. A manager could pair one of their own scenarios with another
+    // company's and read the victim's figures out of the comparison. Every id
+    // must now resolve to a scenario the caller's company owns.
+    for (const scenarioId of scenarioIds) {
+      if (!(await resolveOwnedScenario(req, res, scenarioId))) return;
+    }
+
     const comparison = await DilutionCalculatorService.compareScenarios(scenarioIds);
 
     res.status(200).json({
@@ -340,6 +432,9 @@ exports.getHistory = async (req, res) => {
       });
     }
 
+    // Issue #945: the :companyId path param was trusted outright.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const history = await DilutionCalculatorService.getCompanyDilutionHistory(companyId);
 
     res.status(200).json({
@@ -360,7 +455,20 @@ exports.getHistory = async (req, res) => {
  */
 exports.createScenario = async (req, res) => {
   try {
-    const scenarioData = req.body;
+    // Issue #945: companyId was taken verbatim from the body, so a caller
+    // could create a scenario under another tenant. resolveTargetCompanyId
+    // honours a body override only for admin/super_admin (#795 shape).
+    const scenarioData = {
+      ...req.body,
+      companyId: resolveTargetCompanyId(req)
+    };
+
+    if (!scenarioData.companyId) {
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: no company scope'
+      });
+    }
 
     const scenario = await DilutionScenario.create(scenarioData);
 
@@ -384,14 +492,8 @@ exports.getScenario = async (req, res) => {
   try {
     const { scenarioId } = req.params;
 
-    const scenario = await DilutionScenario.findByScenarioId(scenarioId);
-
-    if (!scenario) {
-      return res.status(404).json({
-        success: false,
-        error: 'Scenario not found'
-      });
-    }
+    const scenario = await resolveOwnedScenario(req, res, scenarioId);
+    if (!scenario) return;
 
     res.status(200).json({
       success: true,
@@ -414,6 +516,9 @@ exports.getScenarios = async (req, res) => {
     const { companyId } = req.params;
     const { type } = req.query;
     const { limit, skip } = parsePagination(req.query);
+
+    // Issue #945: unchecked :companyId path param.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const query = { companyId };
     if (type) {
@@ -448,7 +553,16 @@ exports.getScenarios = async (req, res) => {
 exports.updateScenario = async (req, res) => {
   try {
     const { scenarioId } = req.params;
-    const updateData = req.body;
+
+    // Issue #945: authorize BEFORE the write. The previous code updated first
+    // and inferred "not found" from modifiedCount afterwards, so a
+    // cross-tenant write had already landed by the time anything was checked.
+    if (!(await resolveOwnedScenario(req, res, scenarioId))) return;
+
+    // Neither the tenant nor the record's own identity is client-assignable.
+    const updateData = { ...req.body };
+    delete updateData.companyId;
+    delete updateData.scenarioId;
 
     // ZeroDB: Use direct update without MongoDB $set operator
     const result = await DilutionScenario.updateOne(
@@ -484,6 +598,9 @@ exports.updateScenario = async (req, res) => {
 exports.deleteScenario = async (req, res) => {
   try {
     const { scenarioId } = req.params;
+
+    // Issue #945: authorize before destroying the row.
+    if (!(await resolveOwnedScenario(req, res, scenarioId))) return;
 
     const result = await DilutionScenario.deleteOne({ scenarioId });
 
@@ -523,6 +640,9 @@ exports.getCalculation = async (req, res) => {
       });
     }
 
+    // Issue #945: calculations carry a required companyId; check it.
+    if (!assertCompanyOwnership(req, res, calculation)) return;
+
     res.status(200).json({
       success: true,
       data: calculation
@@ -542,6 +662,10 @@ exports.getCalculation = async (req, res) => {
 exports.getScenarioCalculations = async (req, res) => {
   try {
     const { scenarioId } = req.params;
+
+    // Issue #945: a scenario's calculations are only as scoped as the
+    // scenario, so authorize the parent before listing its children.
+    if (!(await resolveOwnedScenario(req, res, scenarioId))) return;
 
     const calculations = await DilutionCalculation.findByScenario(scenarioId, {
       sort: { createdAt: -1 }
@@ -568,6 +692,10 @@ exports.getFullyDiluted = async (req, res) => {
   try {
     const { companyId } = req.params;
     const { includeOptions, includeWarrants, includeSAFEs } = req.query;
+
+    // Issue #945: this returns a company's COMPLETE fully-diluted cap table
+    // from a path param that was never checked against the caller's company.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const results = await DilutionCalculatorService.calculateFullyDiluted({
       companyId,
@@ -596,6 +724,9 @@ exports.getOptionPoolSummary = async (req, res) => {
   try {
     const { companyId } = req.params;
 
+    // Issue #945: unchecked :companyId path param.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const summary = await OptionPoolCalculatorService.getCompanyOptionPoolSummary(companyId);
 
     res.status(200).json({
@@ -617,6 +748,9 @@ exports.getOptionPoolSummary = async (req, res) => {
 exports.getSAFESummary = async (req, res) => {
   try {
     const { companyId } = req.params;
+
+    // Issue #945: unchecked :companyId path param.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const summary = await SAFEDilutionService.getCompanySAFEDilution(companyId);
 

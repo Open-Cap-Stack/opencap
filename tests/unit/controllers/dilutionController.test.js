@@ -24,6 +24,17 @@ describe('DilutionController', () => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    // Issue #945: these endpoints now verify the caller may act for the company
+    // named in the request. createRequest() has no `user` — a shape that cannot
+    // occur behind authenticateToken, and whose absence is precisely what let
+    // an unchecked companyId through. The fixtures below all use
+    // 'company-123', so give the caller that company.
+    req.user = {
+      _id: 'user-123',
+      userId: 'user-123',
+      role: 'founder',
+      companyId: 'company-123'
+    };
   });
 
   describe('calculate', () => {
