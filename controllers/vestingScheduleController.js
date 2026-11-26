@@ -15,6 +15,11 @@ const {
   stripTenancyFields,
 } = require('../middleware/companyScope');
 const VestingCalculatorService = require('../services/vestingCalculatorService');
+// Issue #1428: the four lifecycle writes (accelerate/pause/resume/terminate)
+// go through the model, which version-asserts them. They used to be composed
+// here from a stale snapshot and written unconditionally by id through
+// databaseAdapter, which has no version support at all.
+const VestingSchedule = require('../models/VestingSchedule');
 const { v4: uuidv4 } = require('uuid');
 
 /**
@@ -46,6 +51,46 @@ const { v4: uuidv4 } = require('uuid');
  * @param {Object} res
  * @returns {Promise<Object|null>} the schedule, or null if a response was sent
  */
+/**
+ * Issue #1428: map a guarded-write failure to the right status code, in one
+ * place for all four lifecycle handlers.
+ *
+ * Three outcomes have to stay distinguishable to the caller, and every one of
+ * them used to come back as a 500:
+ *
+ *   409  lost a race — the write did not land, and retrying is the correct
+ *        response. Reporting this as a 500 would make a transient conflict
+ *        look like a server fault; reporting it as a success is the bug this
+ *        issue is about.
+ *   400  a precondition genuinely failed (already terminated, not paused).
+ *        The caller's request was wrong, not the server.
+ *   500  anything else.
+ *
+ * One responder rather than four copies: four hand-rolled variants of the same
+ * mapping is the #984 drift that keeps reopening these bug classes.
+ */
+const respondToWriteError = (res, error) => {
+  const message = (error && error.message) || 'Unknown error';
+
+  if (error && error.code === 'TRANSITION_CONFLICT') {
+    return res.status(409).json({
+      error: 'Concurrent modification detected. Please retry.',
+      code: 'TRANSITION_CONFLICT'
+    });
+  }
+
+  // The precondition messages the model throws for a wrong-state request.
+  if (/Cannot pause a non-active|Cannot resume a non-paused|already terminated or completed|already been accelerated|Cannot accelerate a/.test(message)) {
+    return res.status(400).json({ message });
+  }
+
+  if (/Schedule not found/.test(message)) {
+    return res.status(404).json({ message });
+  }
+
+  return res.status(500).json({ error: message });
+};
+
 const resolveOwnedSchedule = async (req, res) => {
   const schedule = await databaseAdapter.findById('VestingSchedule', req.params.id);
 
@@ -263,29 +308,33 @@ exports.applyAcceleration = async (req, res) => {
       return res.status(400).json({ message: 'Acceleration not applicable' });
     }
 
-    // Update the schedule with acceleration
-    const updateData = {
+    // Issue #1428: the write goes through the model, which re-reads the row and
+    // version-asserts, instead of being composed here from the snapshot above
+    // and written unconditionally by id.
+    //
+    // This handler was the most consequential of the four:
+    // `accelerationResult.newVestedShares` is computed by
+    // VestingCalculatorService FROM the stale read, so an ordinary vesting tick
+    // landing between the read and the write was not merely raced — it was
+    // recalculated away, and the caller was told the acceleration succeeded.
+    //
+    // `unvestedShares` and the 'accelerated'/'active' decision are no longer
+    // derived here either: the model recomputes both against totalShares as
+    // stored at write time, so the two share fields cannot disagree with each
+    // other or with the row they describe.
+    const updatedSchedule = await VestingSchedule.accelerateGuarded(schedule.scheduleId, {
       vestedShares: accelerationResult.newVestedShares,
-      unvestedShares: schedule.totalShares - accelerationResult.newVestedShares,
-      status: accelerationResult.newVestedShares >= schedule.totalShares ? 'accelerated' : 'active',
-      accelerationDate: accelerationEvent.date,
       accelerationType: accelerationResult.accelerationType,
-      acceleratedShares: accelerationResult.acceleratedShares - accelerationResult.previousVestedShares
-    };
-
-    const updatedSchedule = await databaseAdapter.findByIdAndUpdate(
-      'VestingSchedule',
-      req.params.id,
-      updateData,
-      { new: true }
-    );
+      acceleratedShares:
+        accelerationResult.acceleratedShares - accelerationResult.previousVestedShares
+    });
 
     res.status(200).json({
       schedule: updatedSchedule,
       accelerationDetails: accelerationResult
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    return respondToWriteError(res, error);
   }
 };
 
@@ -332,23 +381,22 @@ exports.pauseVestingSchedule = async (req, res) => {
     const schedule = await resolveOwnedSchedule(req, res);
     if (!schedule) return undefined;
 
+    // Fast-fail for a clearer message. The authoritative check is inside
+    // pauseGuarded, evaluated against the row as re-read at write time — this
+    // one is against a snapshot and so cannot be relied on under concurrency.
     if (schedule.status !== 'active') {
       return res.status(400).json({ message: 'Cannot pause a non-active schedule' });
     }
 
-    const updatedSchedule = await databaseAdapter.findByIdAndUpdate(
-      'VestingSchedule',
-      req.params.id,
-      {
-        status: 'paused',
-        pausedAt: new Date()
-      },
-      { new: true }
-    );
+    // Issue #1428: version-asserted. Two concurrent pauses both passed the
+    // check above and both wrote, so the second overwrote the first's
+    // `pausedAt` — which is the timestamp the resume path later measures
+    // elapsed pause time from, so a lost pause silently corrupts pausedDays.
+    const updatedSchedule = await VestingSchedule.pauseGuarded(schedule.scheduleId);
 
     res.status(200).json(updatedSchedule);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    return respondToWriteError(res, error);
   }
 };
 
@@ -360,29 +408,33 @@ exports.resumeVestingSchedule = async (req, res) => {
     const schedule = await resolveOwnedSchedule(req, res);
     if (!schedule) return undefined;
 
+    // Fast-fail for a clearer message; resumeGuarded re-checks against the
+    // freshly-read row, which is what actually enforces this.
     if (schedule.status !== 'paused') {
       return res.status(400).json({ message: 'Cannot resume a non-paused schedule' });
     }
 
-    // Calculate paused duration
-    const pausedDays = schedule.pausedAt
-      ? Math.floor((new Date() - new Date(schedule.pausedAt)) / (1000 * 60 * 60 * 24))
-      : 0;
-
-    const updatedSchedule = await databaseAdapter.findByIdAndUpdate(
-      'VestingSchedule',
-      req.params.id,
-      {
-        status: 'active',
-        pausedAt: null,
-        pausedDays: (schedule.pausedDays || 0) + pausedDays
-      },
-      { new: true }
-    );
+    // Issue #1428: the pausedDays arithmetic moved into the model, where it is
+    // computed from the row as re-read at write time.
+    //
+    // This was the textbook instance of the family:
+    //
+    //     pausedDays: (schedule.pausedDays || 0) + pausedDays
+    //
+    // an increment from a snapshot. Two concurrent resumes both read the same
+    // banked total, both added their own elapsed time to it, and one cycle's
+    // worth was lost — on a counter that is never recomputed from anything
+    // else, so the error is permanent and silent.
+    //
+    // Refusing the loser would be wrong here: elapsed pause time is a real
+    // fact. The model re-reads and re-derives instead, and its
+    // `status === 'paused'` precondition against that same fresh row is what
+    // makes a double resume bank the cycle exactly once rather than twice.
+    const updatedSchedule = await VestingSchedule.resumeGuarded(schedule.scheduleId);
 
     res.status(200).json(updatedSchedule);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    return respondToWriteError(res, error);
   }
 };
 
@@ -402,26 +454,24 @@ exports.terminateVestingSchedule = async (req, res) => {
     const terminationDate = req.body.terminationDate ? new Date(req.body.terminationDate) : new Date();
     const finalVesting = VestingCalculatorService.calculateVestedShares(schedule, terminationDate);
 
-    const updatedSchedule = await databaseAdapter.findByIdAndUpdate(
-      'VestingSchedule',
-      req.params.id,
-      {
-        status: 'terminated',
-        terminationDate,
-        terminationType: req.body.terminationType || 'voluntary',
-        vestedShares: finalVesting.vestedShares,
-        unvestedShares: schedule.totalShares - finalVesting.vestedShares,
-        nextVestingDate: null
-      },
-      { new: true }
-    );
+    // Issue #1428: version-asserted, and `unvestedShares` is no longer derived
+    // here from the snapshot's totalShares.
+    //
+    // Termination freezes the vested count permanently — it is the figure the
+    // cap table and any severance calculation read afterwards — so a lost
+    // update here writes a wrong number that nothing later corrects.
+    const updatedSchedule = await VestingSchedule.terminateGuarded(schedule.scheduleId, {
+      vestedShares: finalVesting.vestedShares,
+      terminationType: req.body.terminationType || 'voluntary',
+      terminationDate: terminationDate.toISOString()
+    });
 
     res.status(200).json({
       schedule: updatedSchedule,
       finalVesting
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    return respondToWriteError(res, error);
   }
 };
 

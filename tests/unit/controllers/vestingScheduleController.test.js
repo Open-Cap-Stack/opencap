@@ -27,9 +27,21 @@ jest.mock('../../../services/vestingCalculatorService', () => ({
   getVisualizationData: jest.fn()
 }));
 
+// Issue #1428: accelerate/pause/resume/terminate no longer write through
+// databaseAdapter — they delegate to the model, which version-asserts the
+// write. Mocked so these stay controller-level cases; the concurrency
+// behaviour itself is covered by tests/unit/models/vestingScheduleRace.test.js.
+jest.mock('../../../models/VestingSchedule', () => ({
+  accelerateGuarded: jest.fn(),
+  pauseGuarded: jest.fn(),
+  resumeGuarded: jest.fn(),
+  terminateGuarded: jest.fn()
+}));
+
 const httpMocks = require('node-mocks-http');
 const vestingScheduleController = require('../../../controllers/vestingScheduleController');
 const databaseAdapter = require('../../../services/databaseAdapter');
+const VestingScheduleModel = require('../../../models/VestingSchedule');
 const VestingCalculatorService = require('../../../services/vestingCalculatorService');
 
 /**
@@ -63,6 +75,13 @@ describe('VestingSchedule Controller', () => {
     req.user = { ...TEST_USER };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
+
+    // Issue #1428: the guarded model writes resolve to the post-write row.
+    // Individual cases override these where they assert on the payload.
+    VestingScheduleModel.accelerateGuarded.mockResolvedValue({ scheduleId: 'VS-1', status: 'active' });
+    VestingScheduleModel.pauseGuarded.mockResolvedValue({ scheduleId: 'VS-1', status: 'paused' });
+    VestingScheduleModel.resumeGuarded.mockResolvedValue({ scheduleId: 'VS-1', status: 'active' });
+    VestingScheduleModel.terminateGuarded.mockResolvedValue({ scheduleId: 'VS-1', status: 'terminated' });
   });
 
   describe('createVestingSchedule', () => {
@@ -321,6 +340,9 @@ describe('VestingSchedule Controller', () => {
       };
       const mockSchedule = {
         _id: 'schedule123',
+        // Issue #1428: the write is keyed on the authorized schedule's own
+        // business id now, not on req.params.id.
+        scheduleId: 'VS-001',
         companyId: TEST_COMPANY_ID,
         totalShares: 10000,
         accelerationTerms: {
@@ -330,9 +352,11 @@ describe('VestingSchedule Controller', () => {
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       VestingCalculatorService.calculateAcceleration.mockReturnValue({
         acceleratedShares: 10000,
+        newVestedShares: 10000,
+        previousVestedShares: 0,
         accelerationType: 'single_trigger'
       });
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue({
+      VestingScheduleModel.accelerateGuarded.mockResolvedValue({
         ...mockSchedule,
         vestedShares: 10000,
         status: 'accelerated'
@@ -341,7 +365,17 @@ describe('VestingSchedule Controller', () => {
       await vestingScheduleController.applyAcceleration(req, res);
 
       expect(VestingCalculatorService.calculateAcceleration).toHaveBeenCalled();
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
+      // Issue #1428: unvestedShares and the accelerated/active decision are no
+      // longer computed here from the stale snapshot — the model derives both
+      // against totalShares as stored at write time — so the handler forwards
+      // only the figures it is responsible for.
+      expect(VestingScheduleModel.accelerateGuarded).toHaveBeenCalledWith(
+        'VS-001',
+        expect.objectContaining({
+          vestedShares: 10000,
+          accelerationType: 'single_trigger'
+        })
+      );
       expect(res.statusCode).toBe(200);
     });
 
@@ -416,18 +450,18 @@ describe('VestingSchedule Controller', () => {
   describe('pauseVestingSchedule', () => {
     it('should pause active vesting schedule', async () => {
       req.params = { id: 'schedule123' };
-      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, status: 'active' };
+      // Issue #1428: scheduleId added — the write is keyed on the authorized
+      // schedule's own business id now, not on req.params.id, so a fixture
+      // without one is a shape production never produces.
+      const mockSchedule = {
+        _id: 'schedule123', scheduleId: 'VS-001', companyId: TEST_COMPANY_ID, status: 'active'
+      };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ ...mockSchedule, status: 'paused' });
+      VestingScheduleModel.pauseGuarded.mockResolvedValue({ ...mockSchedule, status: 'paused' });
 
       await vestingScheduleController.pauseVestingSchedule(req, res);
 
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
-        'VestingSchedule',
-        'schedule123',
-        expect.objectContaining({ status: 'paused' }),
-        { new: true }
-      );
+      expect(VestingScheduleModel.pauseGuarded).toHaveBeenCalledWith('VS-001');
       expect(res.statusCode).toBe(200);
     });
 
@@ -448,16 +482,13 @@ describe('VestingSchedule Controller', () => {
       req.params = { id: 'schedule123' };
       const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, status: 'paused' };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ ...mockSchedule, status: 'active' });
+      VestingScheduleModel.resumeGuarded.mockResolvedValue({ ...mockSchedule, status: 'active' });
 
       await vestingScheduleController.resumeVestingSchedule(req, res);
 
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
-        'VestingSchedule',
-        'schedule123',
-        expect.objectContaining({ status: 'active' }),
-        { new: true }
-      );
+      // Issue #1428: the pausedDays arithmetic moved into the model, which
+      // re-derives it from the freshly-read row.
+      expect(VestingScheduleModel.resumeGuarded).toHaveBeenCalledWith(mockSchedule.scheduleId);
       expect(res.statusCode).toBe(200);
     });
   });
@@ -522,27 +553,36 @@ describe('VestingSchedule Controller', () => {
     it('should terminate vesting schedule successfully', async () => {
       req.params = { id: 'schedule123' };
       req.body = { terminationType: 'voluntary' };
-      const mockSchedule = { _id: 'schedule123', companyId: TEST_COMPANY_ID, totalShares: 10000, status: 'active' };
+      const mockSchedule = {
+        _id: 'schedule123',
+        // Issue #1428: see the note on the pause case.
+        scheduleId: 'VS-001',
+        companyId: TEST_COMPANY_ID,
+        totalShares: 10000,
+        status: 'active'
+      };
       databaseAdapter.findById.mockResolvedValue(mockSchedule);
       VestingCalculatorService.calculateVestedShares.mockReturnValue({
         vestedShares: 2500,
         unvestedShares: 7500
       });
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue({
+      VestingScheduleModel.terminateGuarded.mockResolvedValue({
         ...mockSchedule,
         status: 'terminated'
       });
 
       await vestingScheduleController.terminateVestingSchedule(req, res);
 
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
-        'VestingSchedule',
-        'schedule123',
+      // Issue #1428: the final vested count is forwarded and the status plus
+      // unvested complement are derived by the model from the re-read row.
+      // Termination FREEZES the vested figure the cap table reads afterwards,
+      // so a lost update here writes a wrong number nothing later corrects.
+      expect(VestingScheduleModel.terminateGuarded).toHaveBeenCalledWith(
+        'VS-001',
         expect.objectContaining({
-          status: 'terminated',
+          vestedShares: 2500,
           terminationType: 'voluntary'
-        }),
-        { new: true }
+        })
       );
       expect(res.statusCode).toBe(200);
     });

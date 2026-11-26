@@ -11,6 +11,7 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+const { guardedTransition, guardedMerge } = require('./base/guardedTransition');
 const { v4: uuidv4 } = require('uuid');
 
 // Valid grant types
@@ -276,20 +277,234 @@ const VestingSchedule = {
   },
 
   /**
+   * Issue #1428: the four vesting lifecycle writes, version-asserted.
+   *
+   * `controllers/vestingScheduleController.js` performed each of these inline:
+   * read the schedule, compute new share counts from that snapshot, then write
+   * unconditionally through `databaseAdapter.findByIdAndUpdate` filtered only
+   * by the row id. Two concurrent calls both read the same base and the second
+   * clobbered the first — on the permanent count of how many shares a
+   * stakeholder has actually vested.
+   *
+   * `applyAcceleration` was the worst of the four: `newVestedShares` is
+   * computed by `VestingCalculatorService` FROM the stale read, so an ordinary
+   * vesting tick that landed in between was not merely raced, it was
+   * recalculated away.
+   *
+   * The pre-existing `pause`/`resume`/`terminate`/`accelerate` methods below
+   * had the same race AND no status preconditions at all — `pause` would
+   * happily pause a terminated schedule. They are kept as thin delegations to
+   * these guarded versions rather than left as a second, racy path, since a
+   * duplicate unguarded entry point is how #1234's model-only fix got bypassed
+   * by its own controller (#1291).
+   *
+   * Which primitive, chosen by shape rather than uniformly — the distinction
+   * this bug family keeps turning on:
+   *
+   *   accelerate / terminate / pause   one-shot transitions; of N concurrent
+   *                                   callers exactly one SHOULD win and the
+   *                                   rest genuinely lost -> guardedTransition
+   *
+   *   resume                          banks a CUMULATIVE pausedDays counter;
+   *                                   refusing the loser would discard real
+   *                                   elapsed pause time -> guardedMerge, which
+   *                                   re-reads and re-derives instead
+   *
+   * @param {string} scheduleId
+   * @param {Object} acceleration - { vestedShares, accelerationType, acceleratedShares }
+   * @returns {Object} the schedule after the write
+   */
+  async accelerateGuarded(scheduleId, acceleration = {}) {
+    const newVested = Number(acceleration.vestedShares);
+    if (!Number.isFinite(newVested) || newVested < 0) {
+      throw new Error('Acceleration requires a non-negative vestedShares figure');
+    }
+
+    // `guardedMerge` rather than `guardedTransition` here even though this IS a
+    // one-shot transition, for a mechanical reason worth stating: the resulting
+    // status ('accelerated' when fully vested, otherwise 'active') depends on
+    // the FRESH row's totalShares, and guardedTransition takes `nextStatus` as
+    // a fixed value applied after `buildFields` — so a status computed from the
+    // re-read row cannot be expressed through it. Single-winner semantics are
+    // preserved because this merge is not cumulative: the precondition below
+    // refuses a schedule already accelerated, so of two concurrent callers only
+    // one finds an acceleratable row.
+    return guardedMerge({
+      model: baseModel,
+      filter: { scheduleId },
+      notFoundMessage: 'Schedule not found',
+      // Re-evaluated on every attempt, so a schedule terminated or accelerated
+      // by a concurrent call mid-retry is refused rather than overwritten.
+      precondition: (s) => {
+        if (s.status === 'terminated' || s.status === 'completed') {
+          return `Cannot accelerate a ${s.status} schedule`;
+        }
+        if (s.status === 'accelerated') {
+          return 'Schedule has already been accelerated';
+        }
+        return null;
+      },
+      // Derived from the FRESH row, never the caller's snapshot — so the
+      // unvested complement and the status decision are computed against
+      // totalShares as stored at write time.
+      merge: (s) => {
+        const total = Number(s.totalShares) || 0;
+        const vested = Math.min(newVested, total);
+        const accelerated = Number(acceleration.acceleratedShares) || 0;
+
+        const fields = {
+          vestedShares: vested,
+          // Written in the SAME row write as vestedShares. Splitting them would
+          // let a torn write leave the schedule claiming a share total it does
+          // not have.
+          unvestedShares: total - vested,
+          status: vested >= total ? 'accelerated' : 'active',
+          accelerationDate: new Date().toISOString(),
+          accelerationType: acceleration.accelerationType || null,
+          acceleratedShares: accelerated
+        };
+
+        // Optional history entry, APPEND-MERGED onto the freshly re-read array
+        // rather than onto a snapshot — otherwise a concurrent vesting event
+        // that landed in between would be erased by the `$set` of the whole
+        // array, which is the half of this bug class that destroys records
+        // rather than merely drifting a number.
+        if (acceleration.historyEntry) {
+          fields.vestingHistory = [
+            ...(Array.isArray(s.vestingHistory) ? s.vestingHistory : []),
+            { ...acceleration.historyEntry, cumulativeVested: vested }
+          ];
+        }
+
+        return fields;
+      }
+    });
+  },
+
+  /**
+   * Issue #1428: terminate, version-asserted. Freezes the vested count as of
+   * the termination date, which is the figure the cap table and any severance
+   * calculation read afterwards.
+   *
+   * @param {string} scheduleId
+   * @param {Object} termination - { vestedShares, terminationType, terminationDate }
+   */
+  async terminateGuarded(scheduleId, termination = {}) {
+    const finalVested = Number(termination.vestedShares);
+    if (!Number.isFinite(finalVested) || finalVested < 0) {
+      throw new Error('Termination requires a non-negative vestedShares figure');
+    }
+
+    return guardedMerge({
+      model: baseModel,
+      filter: { scheduleId },
+      notFoundMessage: 'Schedule not found',
+      precondition: (s) => (
+        s.status === 'terminated' || s.status === 'completed'
+          ? 'Schedule is already terminated or completed'
+          : null
+      ),
+      merge: (s) => {
+        const total = Number(s.totalShares) || 0;
+        const vested = Math.min(finalVested, total);
+        return {
+          status: 'terminated',
+          terminationDate: termination.terminationDate || new Date().toISOString(),
+          terminationType: termination.terminationType || 'voluntary',
+          vestedShares: vested,
+          unvestedShares: total - vested,
+          nextVestingDate: null
+        };
+      }
+    });
+  },
+
+  /**
+   * Issue #1428: pause, version-asserted.
+   *
+   * A plain status transition — of two concurrent pauses exactly one should
+   * establish the pause, and the loser must be told rather than silently
+   * overwriting the winner's `pausedAt` (which is what the resume path later
+   * measures elapsed time from).
+   */
+  async pauseGuarded(scheduleId) {
+    return guardedTransition({
+      model: baseModel,
+      filter: { scheduleId },
+      notFoundMessage: 'Schedule not found',
+      precondition: (s) => (
+        s.status === 'active' ? null : 'Cannot pause a non-active schedule'
+      ),
+      nextStatus: 'paused',
+      fields: { pausedAt: new Date().toISOString() }
+    });
+  },
+
+  /**
+   * Issue #1428: resume, with the cumulative counter re-derived on retry.
+   *
+   * This is the one of the four that could NOT be a plain status transition.
+   * The controller had:
+   *
+   *     pausedDays: (schedule.pausedDays || 0) + pausedDays
+   *
+   * an increment computed from a stale read — the textbook shape of this bug
+   * family. But refusing the loser is not right either: the elapsed pause time
+   * is a real fact that has to be banked, not discarded.
+   *
+   * `guardedMerge` re-reads and re-derives, so the already-banked total comes
+   * from the fresh row each attempt. Resuming twice concurrently banks the
+   * cycle exactly once, because the `status === 'paused'` precondition is
+   * re-checked against that same fresh row: the second caller finds the
+   * schedule already active and is refused rather than adding its own elapsed
+   * time a second time.
+   */
+  async resumeGuarded(scheduleId) {
+    return guardedMerge({
+      model: baseModel,
+      filter: { scheduleId },
+      notFoundMessage: 'Schedule not found',
+      precondition: (s) => (
+        s.status === 'paused' ? null : 'Cannot resume a non-paused schedule'
+      ),
+      merge: (s) => {
+        // Both the banked total and this cycle's elapsed time come from the
+        // freshly-read row.
+        const banked = Number(s.pausedDays) || 0;
+        let elapsed = 0;
+        if (s.pausedAt) {
+          const ms = Date.now() - new Date(s.pausedAt).getTime();
+          // Guarded against a bad/future pausedAt: NaN or a negative would
+          // poison this cumulative counter permanently, and it is never
+          // recomputed from anything else.
+          elapsed = Number.isFinite(ms) && ms > 0
+            ? Math.floor(ms / (1000 * 60 * 60 * 24))
+            : 0;
+        }
+        return {
+          status: 'active',
+          pausedAt: null,
+          pausedDays: banked + elapsed
+        };
+      }
+    });
+  },
+
+  /**
    * Pause vesting
+   *
+   * Issue #1428: delegates to `pauseGuarded` rather than keeping its own
+   * unguarded write. This method had the same race AND no status precondition
+   * at all — it would happily pause a terminated schedule. Leaving a second
+   * unguarded entry point beside a guarded one is how #1234's model-only fix
+   * got bypassed by its own controller (#1291), so the racy body is removed
+   * rather than merely supplemented.
+   *
    * @param {string} scheduleId - Schedule ID
    * @returns {Object} Updated schedule
    */
   async pause(scheduleId) {
-    return baseModel.updateOne.call(baseModel,
-      { scheduleId },
-      {
-        $set: {
-          status: 'paused',
-          pausedAt: new Date().toISOString()
-        }
-      }
-    );
+    return this.pauseGuarded(scheduleId);
   },
 
   /**
@@ -297,47 +512,39 @@ const VestingSchedule = {
    * @param {string} scheduleId - Schedule ID
    * @returns {Object} Updated schedule
    */
+  /**
+   * Issue #1428: delegates to `resumeGuarded`. The body here was the textbook
+   * increment-from-a-stale-read — `pausedDays += elapsed` computed from a
+   * snapshot — and is replaced rather than kept alongside the guarded version.
+   */
   async resume(scheduleId) {
-    const schedule = await this.findByScheduleId(scheduleId);
-    if (!schedule) {
-      throw new Error('Schedule not found');
-    }
-
-    let pausedDays = schedule.pausedDays || 0;
-    if (schedule.pausedAt) {
-      const pausedTime = new Date() - new Date(schedule.pausedAt);
-      pausedDays += Math.floor(pausedTime / (1000 * 60 * 60 * 24));
-    }
-
-    return baseModel.updateOne.call(baseModel,
-      { scheduleId },
-      {
-        $set: {
-          status: 'active',
-          pausedAt: null,
-          pausedDays
-        }
-      }
-    );
+    return this.resumeGuarded(scheduleId);
   },
 
   /**
    * Terminate vesting
+   *
+   * Issue #1428: delegates to `terminateGuarded`. Note this signature takes
+   * only a termination TYPE and never froze the vested count, so a schedule
+   * terminated through here kept accruing on paper. `terminateGuarded` requires
+   * the final vested figure, which is what the cap table reads afterwards; the
+   * current count is passed through so this entry point stays behaviour-
+   * compatible while becoming race-safe.
+   *
    * @param {string} scheduleId - Schedule ID
    * @param {string} terminationType - Termination type
    * @returns {Object} Updated schedule
    */
   async terminate(scheduleId, terminationType) {
-    return baseModel.updateOne.call(baseModel,
-      { scheduleId },
-      {
-        $set: {
-          status: 'terminated',
-          terminationDate: new Date().toISOString(),
-          terminationType
-        }
-      }
-    );
+    const schedule = await this.findByScheduleId(scheduleId);
+    if (!schedule) {
+      throw new Error('Schedule not found');
+    }
+    return this.terminateGuarded(scheduleId, {
+      vestedShares: Number(schedule.vestedShares) || 0,
+      terminationType,
+      terminationDate: new Date().toISOString()
+    });
   },
 
   /**
@@ -347,6 +554,21 @@ const VestingSchedule = {
    * @param {number} sharesToAccelerate - Number of shares to accelerate
    * @returns {Object} Updated schedule
    */
+  /**
+   * Issue #1428: delegates to `accelerateGuarded`.
+   *
+   * The body here was the fullest instance of the bug in this file: it computed
+   * `newVestedShares` from a snapshot AND rebuilt `vestingHistory` from that
+   * same snapshot with `push` + `$set` of the whole array — so a concurrent
+   * vesting event landing in between was not merely raced, its history entry
+   * was deleted while its caller was told the write succeeded.
+   *
+   * The share arithmetic stays here because it is this entry point's contract
+   * (accelerate N of the remaining unvested shares); only the write moves. The
+   * re-read inside `accelerateGuarded` means the figures are re-validated
+   * against the current row before they land, and the history entry is
+   * append-merged onto the freshly-read array rather than a stale copy.
+   */
   async accelerate(scheduleId, accelerationType, sharesToAccelerate) {
     const schedule = await this.findByScheduleId(scheduleId);
     if (!schedule) {
@@ -354,33 +576,19 @@ const VestingSchedule = {
     }
 
     const acceleratedShares = Math.min(sharesToAccelerate, schedule.unvestedShares);
-    const newVestedShares = schedule.vestedShares + acceleratedShares;
-    const newUnvestedShares = schedule.totalShares - newVestedShares;
+    const newVestedShares = (Number(schedule.vestedShares) || 0) + acceleratedShares;
 
-    // Add acceleration event to history
-    const vestingHistory = schedule.vestingHistory || [];
-    vestingHistory.push({
-      eventDate: new Date().toISOString(),
-      eventType: 'acceleration',
-      sharesVested: acceleratedShares,
-      cumulativeVested: newVestedShares,
-      notes: `Accelerated via ${accelerationType}`
-    });
-
-    return baseModel.updateOne.call(baseModel,
-      { scheduleId },
-      {
-        $set: {
-          status: 'accelerated',
-          accelerationDate: new Date().toISOString(),
-          accelerationType,
-          acceleratedShares,
-          vestedShares: newVestedShares,
-          unvestedShares: newUnvestedShares,
-          vestingHistory
-        }
+    return this.accelerateGuarded(scheduleId, {
+      vestedShares: newVestedShares,
+      accelerationType,
+      acceleratedShares,
+      historyEntry: {
+        eventDate: new Date().toISOString(),
+        eventType: 'acceleration',
+        sharesVested: acceleratedShares,
+        notes: `Accelerated via ${accelerationType}`
       }
-    );
+    });
   },
 
   // Expose base model methods

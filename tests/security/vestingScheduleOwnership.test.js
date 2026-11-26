@@ -54,8 +54,26 @@ jest.mock('../../services/vestingCalculatorService', () => ({
   getUpcomingVestingEvents: jest.fn(() => [{ eventDate: '2027-01-01', shares: 250 }])
 }));
 
+// Issue #1428: the four lifecycle writes (accelerate/pause/resume/terminate)
+// now go through the model, which version-asserts them, rather than being
+// written here through databaseAdapter. Mocked so these cases stay focused on
+// the #908 ownership question; the model's concurrency behaviour is covered by
+// tests/unit/models/vestingScheduleRace.test.js.
+//
+// The ownership guarantee this suite protects is unaffected and arguably
+// stronger: `resolveOwnedSchedule` still runs first, and the write is now keyed
+// on the authorized schedule's own `scheduleId` rather than on `req.params.id`,
+// so a handler cannot write to an id other than the one it authorized.
+jest.mock('../../models/VestingSchedule', () => ({
+  accelerateGuarded: jest.fn(),
+  pauseGuarded: jest.fn(),
+  resumeGuarded: jest.fn(),
+  terminateGuarded: jest.fn()
+}));
+
 const controller = require('../../controllers/vestingScheduleController');
 const databaseAdapter = require('../../services/databaseAdapter');
+const VestingScheduleModel = require('../../models/VestingSchedule');
 
 const VICTIM_CO = 'victim-company';
 const ATTACKER_CO = 'attacker-company';
@@ -126,7 +144,32 @@ describe('Issue #908 — vesting schedule company ownership', () => {
     databaseAdapter.findByIdAndDelete.mockResolvedValue(victimSchedule());
     databaseAdapter.find.mockResolvedValue([victimSchedule()]);
     databaseAdapter.create.mockImplementation(async (m, d) => ({ ...d, row_id: 'row-new' }));
+
+    // Issue #1428: the guarded model writes resolve to the post-write row.
+    VestingScheduleModel.accelerateGuarded.mockResolvedValue(victimSchedule());
+    VestingScheduleModel.pauseGuarded.mockResolvedValue({ ...victimSchedule(), status: 'paused' });
+    VestingScheduleModel.resumeGuarded.mockResolvedValue({ ...victimSchedule(), status: 'active' });
+    VestingScheduleModel.terminateGuarded.mockResolvedValue({ ...victimSchedule(), status: 'terminated' });
   });
+
+  /**
+   * Issue #1428: no write of any kind may have reached the data layer.
+   *
+   * The refusal cases below used to assert only
+   * `databaseAdapter.findByIdAndUpdate` was not called. Four of the handlers no
+   * longer call it — they write through the model — so that assertion would now
+   * pass vacuously on exactly the handlers it was written to protect. Both
+   * paths are checked.
+   */
+  const expectNoWrite = () => {
+    expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
+    expect(databaseAdapter.create).not.toHaveBeenCalled();
+    expect(VestingScheduleModel.accelerateGuarded).not.toHaveBeenCalled();
+    expect(VestingScheduleModel.pauseGuarded).not.toHaveBeenCalled();
+    expect(VestingScheduleModel.resumeGuarded).not.toHaveBeenCalled();
+    expect(VestingScheduleModel.terminateGuarded).not.toHaveBeenCalled();
+  };
 
   describe.each([
     ['founder at another company', ATTACKER_FOUNDER],
@@ -162,7 +205,7 @@ describe('Issue #908 — vesting schedule company ownership', () => {
       await controller.applyAcceleration(req, res);
 
       // The damaging part of this handler is the write, not the response.
-      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
+      expectNoWrite();
     });
 
     it('terminateVestingSchedule does not terminate another company\'s schedule', async () => {
@@ -171,7 +214,7 @@ describe('Issue #908 — vesting schedule company ownership', () => {
 
       await controller.terminateVestingSchedule(req, res);
 
-      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
+      expectNoWrite();
     });
 
     it('deleteVestingSchedule does not delete another company\'s schedule', async () => {
@@ -228,7 +271,9 @@ describe('Issue #908 — vesting schedule company ownership', () => {
       await controller.resumeVestingSchedule(req, res);
 
       expect(res.statusCode).toBe(200);
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
+      // Issue #1428: the write goes through the model now, keyed on the
+      // scheduleId that authorization resolved rather than on req.params.id.
+      expect(VestingScheduleModel.resumeGuarded).toHaveBeenCalledWith(SCHEDULE_ID);
     });
 
     it('terminateVestingSchedule', async () => {
@@ -238,7 +283,10 @@ describe('Issue #908 — vesting schedule company ownership', () => {
       await controller.terminateVestingSchedule(req, res);
 
       expect(res.statusCode).toBe(200);
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
+      expect(VestingScheduleModel.terminateGuarded).toHaveBeenCalledWith(
+        SCHEDULE_ID,
+        expect.objectContaining({ terminationType: 'voluntary' })
+      );
     });
 
     it('deleteVestingSchedule actually deletes for the owner', async () => {
