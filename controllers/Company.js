@@ -580,12 +580,52 @@ exports.getCompanyByCompanyId = async (req, res) => {
     // because ZeroDB cannot filter inside row_data (hence this handler's
     // existence), and is a performance problem to be fixed with an indexed
     // lookup rather than a security one now that the caller is pinned.
-    const result = await zerodbService.queryTable(TABLE_NAME, {});
-    const rows = unwrapZeroDBResponse(result);
+    // Issue #1419: this was `queryTable(TABLE_NAME, {})` with NO limit, and
+    // zerodbService.queryTable defaults `limit` to 100. So the in-memory
+    // `.find()` below could only ever see the first page, and any company past
+    // it was reported as 404 — a NOT-FOUND ON A ROW THAT EXISTS.
+    //
+    // That failure is byte-identical to the row genuinely being absent, to
+    // #1091's ownership early-out refusing a foreign identifier, and to a
+    // pending_claim row being correctly hidden. #1419 notes this is what made
+    // #1104 expensive to diagnose, and that a future fix to #1104 could be
+    // tested and appear not to work.
+    //
+    // Made worse by the shared table (#1188): four models declare `companies`
+    // (Company, Migration, integrationModel, investmentTrackerModel), so
+    // migration bookkeeping consumed slots in the same page and the effective
+    // capacity for real companies was BELOW 100.
+    //
+    // PAGED, NOT JUST WIDENED. Raising the limit to 1000 — the convention
+    // elsewhere in this file's neighbours for read-then-filter-in-JS — would
+    // have moved the cliff rather than removed it, leaving the same silent 404
+    // waiting at a different row count.
+    //
+    // Stops at the first match, so the common case still costs one request:
+    // continuing to page an endpoint that already has its answer is a
+    // self-inflicted load problem. MAX_PAGES bounds the walk so a store that
+    // ignores `skip` degrades to a 404 rather than spinning forever.
+    const PAGE_SIZE = 500;
+    const MAX_PAGES = 40; // 20k companies; beyond that this needs a real index
+    let found = null;
 
-    // This path reads the whole table, so filtering unclaimed companies out
-    // here is load-bearing, not just defence in depth.
-    const found = excludePendingClaim(rows).find(row => row.companyId === companyId) || null;
+    for (let page = 0; page < MAX_PAGES && !found; page += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const result = await zerodbService.queryTable(TABLE_NAME, {
+        limit: PAGE_SIZE,
+        skip: page * PAGE_SIZE
+      });
+      const rows = unwrapZeroDBResponse(result);
+      if (!Array.isArray(rows) || rows.length === 0) break;
+
+      // This path reads the whole table, so filtering unclaimed companies out
+      // here is load-bearing, not just defence in depth.
+      found = excludePendingClaim(rows).find(row => row.companyId === companyId) || null;
+
+      // A short page means the table is exhausted.
+      if (rows.length < PAGE_SIZE) break;
+    }
+
     const company = found ? stripClaimFields(found) : null;
 
     if (!company) {

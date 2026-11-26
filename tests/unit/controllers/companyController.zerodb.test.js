@@ -595,7 +595,19 @@ describe('Company Controller - ZeroDB Migration', () => {
 
       await companyController.getCompanyByCompanyId(mockReq, mockRes);
 
-      expect(zerodbService.queryTable).toHaveBeenCalledWith('companies', {});
+      // Issue #1419: this asserted the literal call shape `('companies', {})`,
+      // which PINNED THE BUG — an unlimited read whose limit silently defaults
+      // to 100 in zerodbService, so any company past the first page 404'd on a
+      // row that exists. The handler now pages.
+      //
+      // Asserting the INTENT (right table, bounded page larger than the
+      // default) rather than the exact options object, so a future change of
+      // page size is not a spurious failure while a return to the unpaged form
+      // still is.
+      expect(zerodbService.queryTable).toHaveBeenCalled();
+      const [table, options] = zerodbService.queryTable.mock.calls[0];
+      expect(table).toBe('companies');
+      expect(options.limit).toBeGreaterThan(100);
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(mockCompany);
     });
