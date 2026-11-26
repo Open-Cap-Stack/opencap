@@ -466,41 +466,163 @@ class FinancialDataService {
 
   /**
    * Fetch transactions for export
+   *
+   * Issue #1185: was
+   *
+   *     Transaction.find(filter).populate('companyId','name').sort({date:-1}).limit(n)
+   *
+   * `ZeroDBModel.find()` is `async` and resolves to a plain array
+   * (models/base/ZeroDBModel.js:162-187), so `.populate` was called on the
+   * PROMISE the async call returns and threw a TypeError before anything
+   * resolved. GET /api/v1/export 500'd for every caller on all three of its
+   * data-backed export types. Same family as #931 (SAFE.find().populate), #971
+   * (custom report preview) and #1164 (analyticsController) — this file was
+   * missed by that sweep.
+   *
+   * `.populate('companyId','name')` is DROPPED rather than re-implemented as a
+   * Company lookup: getExportColumns('transactions') emits
+   * ['date','description','amount','type','category','account'], so the company
+   * name never reached the output. Re-adding a join for a field no format emits
+   * would be read amplification with no observable effect.
    */
   async fetchTransactionsForExport(query) {
-    const filter = this.buildMongoFilter(query);
-    return await Transaction.find(filter)
-      .populate('companyId', 'name')
-      .sort({ date: -1 })
-      .limit(query.limit || 10000);
+    const { filter, dateRange } = this.buildStoreFilter(query);
+    const rows = await Transaction.find(filter, { limit: this.storeFetchLimit(query) });
+    return this.narrowSortAndLimit(rows, {
+      dateRange, dateField: 'date', sortBy: 'date', limit: query.limit || 10000
+    });
   }
 
   /**
    * Fetch financial reports for export
+   *
+   * Issue #1185: same chained-Mongoose defect. `.populate` dropped for the same
+   * reason — getExportColumns('financial_reports') emits only
+   * period/revenue/expenses/netIncome/assets/liabilities/equity.
+   *
+   * Sorted on `period`, whose values look like '2026-Q3'; descending string
+   * comparison is correct for that format and is what `.sort({period:-1})`
+   * asked for.
    */
   async fetchFinancialReportsForExport(query) {
-    const filter = this.buildMongoFilter(query);
-    return await FinancialReport.find(filter)
-      .populate('companyId', 'name')
-      .sort({ period: -1 })
-      .limit(query.limit || 1000);
+    const { filter, dateRange } = this.buildStoreFilter(query);
+    const rows = await FinancialReport.find(filter, { limit: this.storeFetchLimit(query) });
+    return this.narrowSortAndLimit(rows, {
+      dateRange, dateField: 'date', sortBy: 'period', limit: query.limit || 1000
+    });
   }
 
   /**
    * Fetch SPV performance for export
+   *
+   * Issue #1185: same chained-Mongoose defect, PLUS `spv.toObject()` — a ZeroDB
+   * row is already a plain object and has no such method, so this threw a
+   * second time even once the chaining was removed.
+   *
+   * `.populate('assets')` / `.populate('investors')` are dropped: neither is a
+   * field on the SPV model (verified — assets live in spv_assets, LPs in
+   * spv_investors), so under Mongoose these populated nothing, and
+   * getExportColumns('spv_performance') emits only
+   * name/totalCapital/currentValue/totalReturn/irr/multiple. Fabricating two
+   * joins to preserve calls that never returned anything would add two queries
+   * per SPV for no column.
    */
   async fetchSPVPerformanceForExport(query) {
-    const filter = this.buildMongoFilter(query);
-    const spvs = await SPV.find(filter)
-      .populate('assets')
-      .populate('investors')
-      .limit(query.limit || 1000);
+    const { filter, dateRange } = this.buildStoreFilter(query);
+    const rows = await SPV.find(filter, { limit: this.storeFetchLimit(query) });
+    const spvs = this.narrowSortAndLimit(rows, {
+      dateRange, dateField: 'createdAt', limit: query.limit || 1000
+    });
 
-    // Calculate performance metrics
     return spvs.map(spv => ({
-      ...spv.toObject(),
+      ...spv,
       performanceMetrics: this.calculateSPVPerformance(spv)
     }));
+  }
+
+  /**
+   * Issue #1185: how many rows to ask the store for.
+   *
+   * The date window and the sort are both applied in memory below, so the store
+   * cannot do the narrowing — asking it for exactly `query.limit` rows would
+   * let it truncate before either runs, and the caller would get the
+   * newest-N-of-an-arbitrary-subset rather than the newest N overall.
+   * Over-fetch, then narrow, sort and slice locally. Capped so a large `limit`
+   * cannot turn one export into an unbounded read.
+   */
+  storeFetchLimit(query) {
+    const requested = parseInt(query?.limit, 10);
+    const target = Number.isFinite(requested) && requested > 0 ? requested : 10000;
+    return Math.min(Math.max(target, 1000) * 2, 50000);
+  }
+
+  /**
+   * Issue #1185 (second defect, found while fixing the first): split the query
+   * into a filter the STORE can honour and a date window applied in memory.
+   *
+   * `buildMongoFilter` emits `filter.date = { $gte: Date, $lte: Date }`, and
+   * that object went straight to ZeroDB as an equality filter.
+   * `zerodbService.queryTable` supports NO query operators — #972 implemented
+   * UPDATE operators only — so the filter was JSON-serialised and
+   * substring-matched remotely (#979). The range therefore did not fail loudly:
+   * it matched nothing, and a date-ranged export returned an EMPTY result.
+   *
+   * That is strictly worse than the 500 this issue reports. A 200 with a
+   * plausible empty CSV is indistinguishable from "this company had no
+   * transactions in that period" — a wrong answer to a financial question,
+   * where the 500 was at least a visible outage. So the window is extracted
+   * here and evaluated in memory. `buildMongoFilter` itself is left untouched
+   * for its other callers.
+   */
+  buildStoreFilter(query) {
+    const full = this.buildMongoFilter(query) || {};
+    const { date, ...filter } = full;
+
+    const dateRange = (date && typeof date === 'object' && ('$gte' in date || '$lte' in date))
+      ? { from: date.$gte ?? null, to: date.$lte ?? null }
+      : null;
+
+    return { filter, dateRange };
+  }
+
+  /**
+   * Issue #1185: apply the date window, then the sort, then the limit.
+   *
+   * Order matters. Limiting before sorting yields the newest N of an arbitrary
+   * subset instead of the newest N overall — the opposite of what a
+   * `sort({x:-1})` + `limit(n)` pair means, and it would silently omit the most
+   * recent records from a financial export.
+   *
+   * A row whose date cannot be parsed is KEPT, not dropped. In an export a
+   * dropped row is a missing financial record, and "unparseable" is not
+   * evidence that the row falls outside the requested window.
+   */
+  narrowSortAndLimit(rows, { dateRange, dateField, sortBy, limit }) {
+    let out = Array.isArray(rows) ? rows.slice() : [];
+
+    if (dateRange && dateField) {
+      const from = dateRange.from ? new Date(dateRange.from).getTime() : null;
+      const to = dateRange.to ? new Date(dateRange.to).getTime() : null;
+
+      out = out.filter((row) => {
+        const raw = row?.[dateField];
+        if (raw === undefined || raw === null || raw === '') return true;
+        const t = new Date(raw).getTime();
+        if (Number.isNaN(t)) return true;
+        if (from !== null && t < from) return false;
+        if (to !== null && t > to) return false;
+        return true;
+      });
+    }
+
+    if (sortBy) {
+      out.sort((a, b) =>
+        String(b?.[sortBy] ?? '').localeCompare(String(a?.[sortBy] ?? ''))
+      );
+    }
+
+    const max = parseInt(limit, 10);
+    return Number.isFinite(max) && max > 0 ? out.slice(0, max) : out;
   }
 
   /**
@@ -509,18 +631,52 @@ class FinancialDataService {
   async generateComplianceReport(query) {
     // This would generate a comprehensive compliance report
     // Implementation would depend on specific compliance requirements
-    
-    const companies = await Company.find(query.companyFilter || {});
+    //
+    // Issue #1185, from the issue's own "also noted in passing": this was
+    //
+    //     const companies = await Company.find(query.companyFilter || {});
+    //
+    // — the "absent filter = return everything" shape fixed repeatedly
+    // (#845/#846/#848/#849/#854/#856). A caller supplying neither a
+    // `companyFilter` nor a `companyId` got EVERY company on the platform, and
+    // the default was the platform-wide read rather than the scoped one.
+    //
+    // FIXED HERE RATHER THAN DEFERRED because the chained-Mongoose crash above
+    // is what made this path unreachable. Fixing only the crash would have
+    // turned a dead code path into a live cross-tenant read in the same
+    // release — the leak would have shipped as a side effect of the bug fix.
+    //
+    // A cross-company report is still reachable, because the export route
+    // (#1069) deliberately omits companyId for a platform operator — but it now
+    // has to be asked for (`allCompanies`, or an explicit `companyFilter`)
+    // rather than being what happens when nothing was specified at all.
+    let companyFilter;
+    if (query?.companyFilter && Object.keys(query.companyFilter).length > 0) {
+      companyFilter = query.companyFilter;
+    } else if (query?.companyId) {
+      companyFilter = { companyId: query.companyId };
+    } else if (query?.allCompanies === true) {
+      companyFilter = {};
+    } else {
+      throw new Error(
+        'Compliance report requires a company scope: pass companyId, a non-empty '
+        + 'companyFilter, or allCompanies:true to deliberately report across every company.'
+      );
+    }
+
+    const companies = (await Company.find(companyFilter)) || [];
     const reports = [];
 
     for (const company of companies) {
       const complianceData = {
-        companyId: company._id,
+        // ZeroDB rows carry `row_id`, not `_id` (#1178), so reading only `_id`
+        // put `undefined` in every row of the report.
+        companyId: company.companyId || company.row_id || company._id || company.id,
         companyName: company.name,
         reportDate: new Date(),
         // Add compliance metrics here
       };
-      
+
       reports.push(complianceData);
     }
 

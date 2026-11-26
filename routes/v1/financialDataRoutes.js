@@ -283,6 +283,16 @@ router.get('/export', hasRole(['super_admin', 'admin', 'founder', 'accountant', 
     // an unscoped caller accidentally doing so.
     if (targetCompanyId) {
       query.companyId = targetCompanyId;
+    } else {
+      // Issue #1185: state that intent EXPLICITLY instead of leaving it implied
+      // by an absent key. `generateComplianceReport` used to read a missing
+      // scope as "every company" by default — the
+      // #845/#846/#848/#849/#854/#856 shape — and now refuses unless the
+      // cross-company read is actually requested. Reaching this branch requires
+      // the isPlatformRole check above to have passed, so the flag is derived
+      // from a decision already made and validated here; it is never read from
+      // client input.
+      query.allCompanies = true;
     }
 
     // Perform export
