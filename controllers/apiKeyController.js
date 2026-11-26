@@ -8,19 +8,43 @@
 
 const crypto = require('crypto');
 const zerodbService = require('../services/zerodbService');
+// Issue #1326: own module, because this suite (and 107 others) mock
+// zerodbService with a hand-written factory — see services/zerodbRowUnwrap.js.
+const rowUnwrap = require('../services/zerodbRowUnwrap');
 
 const TABLE = 'api_keys';
 const KEY_PREFIX = 'ocs_';
 const MAX_KEYS_PER_USER = 10;
 
+/**
+ * Issue #1326: unwrap rows, PRESERVING #1082's queryFailed marker.
+ *
+ * This copy of the unwrap-and-map idiom cannot simply delegate to
+ * the shared rowUnwrap.unwrapRows, because it also synthesises an `id` field the API
+ * response shape depends on. So it keeps its own map and re-marks afterwards.
+ *
+ * The marker matters here more than almost anywhere else: `api_keys` is the
+ * table whose ambiguous row count motivated #1082 in the first place, and
+ * createApiKey's quota check reads `existing.length >= MAX_KEYS_PER_USER`. A
+ * 404 used to produce a bare `[]`, so that comparison evaluated false and the
+ * quota silently did not apply — a false clean result on exactly the question
+ * #1082 exists to protect.
+ */
 function unwrap(result) {
   if (!result) return [];
   const raw = result.data || result.rows || result || [];
   if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
+  const flat = raw.map((item) => {
     if (item.row_data) return { ...item.row_data, id: item.row_id || item.row_data.id, row_id: item.row_id };
     return item;
   });
+  // `.map` returns a new array, so the non-enumerable marker does not carry.
+  // Re-attach it, checking both placements (bare array and wrapper).
+  const failed = result.queryFailed || raw.queryFailed;
+  if (!failed) return flat;
+  return rowUnwrap.markRowsFailed(
+    flat, result.error || raw.error || rowUnwrap.TABLE_NOT_FOUND, TABLE
+  );
 }
 
 function hashKey(plaintext) {
@@ -48,6 +72,14 @@ exports.createApiKey = async (req, res) => {
 
     // Enforce per-user limit
     const existing = unwrap(await zerodbService.queryTable(TABLE, { filter: { userId } }));
+
+    // Issue #1326: a FAILED read must not be mistaken for "this user has no
+    // keys yet". Without this the quota comparison below evaluates false on a
+    // 404 and the limit silently does not apply. assertRealQuery throws with
+    // the "do not conclude nothing-to-migrate" message, which is exactly the
+    // right framing for a count whose conclusion is being acted on.
+    rowUnwrap.assertRealRows(existing, TABLE);
+
     if (existing.length >= MAX_KEYS_PER_USER) {
       return res.status(400).json({ message: `Maximum ${MAX_KEYS_PER_USER} API keys per user. Revoke one first.` });
     }

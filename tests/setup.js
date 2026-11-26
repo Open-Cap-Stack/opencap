@@ -93,6 +93,70 @@ jest.mock('../services/zerodbService', () => {
       return Promise.resolve({ data: results });
     }),
     queryTable: jest.fn().mockResolvedValue([]),
+
+    // Issue #1326: these are PURE helpers on the real service, not I/O. Mocking
+    // them away is what turns a consolidation onto a shared helper into
+    // "zerodbService.unwrapRows is not a function" in every suite that mocks
+    // this module — and, worse, it hid #1082's assertRealQuery/markQueryFailed
+    // from every mocked suite, so the guarantee they provide was untestable
+    // anywhere the mock was in play (the #1355 family).
+    //
+    // Implemented for real rather than stubbed: a jest.fn() returning [] would
+    // make every unwrap silently yield nothing, which is a far more confusing
+    // failure than a missing function.
+    markQueryFailed: (rows, errorCode, tableName) => {
+      const marked = Array.isArray(rows) ? rows : [];
+      const hidden = (key, value) => Object.defineProperty(marked, key, {
+        value, enumerable: false, writable: true, configurable: true,
+      });
+      hidden('queryFailed', true);
+      hidden('error', errorCode);
+      hidden('tableName', tableName);
+      return marked;
+    },
+    TABLE_NOT_FOUND: 'TABLE_NOT_FOUND',
+    queryDidFail: (result) => Boolean(
+      result && (result.queryFailed || (result.data && result.data.queryFailed))
+    ),
+    assertRealQuery: (result, tableName) => {
+      if (result && result.queryFailed) {
+        throw new Error(
+          `[ZeroDB #1082] Refusing to treat a failed query as data: table ` +
+          `'${tableName || result.tableName || 'unknown'}' returned ` +
+          `${result.error || 'QUERY_FAILED'}.`
+        );
+      }
+      return result;
+    },
+    unwrapRows: (result, tableName, options = {}) => {
+      const raw = (result && result.data) || (result && result.rows) || result || [];
+      const rows = Array.isArray(raw) ? raw : [];
+      const { idFields = [], preferRowDataId = false } = options;
+      const flat = rows.map((item) => {
+        if (!item || !item.row_data) return item;
+        const out = { ...item.row_data, row_id: item.row_id };
+        for (const field of idFields) {
+          const fromRow = item.row_data[field] !== undefined
+            ? item.row_data[field]
+            : item.row_data.id;
+          out[field] = preferRowDataId ? (fromRow || item.row_id) : (item.row_id || fromRow);
+        }
+        return out;
+      });
+      const failed = (result && result.queryFailed) || (raw && raw.queryFailed);
+      if (!failed) return flat;
+      const marked = flat;
+      for (const [k, v] of [
+        ['queryFailed', true],
+        ['error', (result && result.error) || (raw && raw.error) || 'TABLE_NOT_FOUND'],
+        ['tableName', (result && result.tableName) || (raw && raw.tableName) || tableName],
+      ]) {
+        Object.defineProperty(marked, k, {
+          value: v, enumerable: false, writable: true, configurable: true,
+        });
+      }
+      return marked;
+    },
     queryRows: jest.fn().mockResolvedValue([]),
     updateRows: jest.fn().mockResolvedValue({ modified_count: 1, matched_count: 1 }),
     updateRowsByQuery: jest.fn().mockResolvedValue({ modified_count: 1, matched_count: 1 }),

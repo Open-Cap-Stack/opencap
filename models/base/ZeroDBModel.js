@@ -6,6 +6,9 @@
  */
 
 const zerodbService = require('../../services/zerodbService');
+// Issue #1326: own module — zerodbService is mocked by 108 test files with
+// hand-written factories, so a pure helper on it is absent in all of them.
+const rowUnwrap = require('../../services/zerodbRowUnwrap');
 const { v4: uuidv4 } = require('uuid');
 const logger = require('../../utils/logger');
 
@@ -405,19 +408,21 @@ class ZeroDBModel {
         });
 
         // ZeroDB returns data nested in row_data - unwrap it but preserve row_id
-        const rawData = result.data || result || [];
-        if (Array.isArray(rawData)) {
-            return rawData.map(item => {
-                if (item.row_data) {
-                    return {
-                        ...item.row_data,
-                        row_id: item.row_id  // Preserve row_id for updates/deletes
-                    };
-                }
-                return item;
-            });
-        }
-        return rawData;
+        // Issue #1326: the shared unwrap, which carries #1082's queryFailed
+        // marker across the map instead of discarding it.
+        //
+        // This is the base class for ~122 models — the second major
+        // data-access path alongside databaseAdapter — and it dropped the
+        // marker unconditionally. #1320's reasoning for propagating it inside
+        // _findInZeroDB was that "almost every controller reaches ZeroDB
+        // through this adapter"; this is the other half of that surface, and
+        // until now the two halves disagreed about whether a missing table is
+        // distinguishable from an empty one.
+        //
+        // The marker stays NON-enumerable, so .length, iteration, spread and
+        // JSON.stringify are unchanged for every existing caller — the
+        // property that made #1082 safe to ship at all.
+        return rowUnwrap.unwrapRows(result, this.tableName);
     }
 
     /**

@@ -209,6 +209,12 @@ const resolveFilterPath = (row, key) => {
   return current;
 };
 
+// Issue #1326: the row unwrap and failure-marker helpers live in
+// services/zerodbRowUnwrap.js, NOT here, because 108 test files mock this
+// module with hand-written factories — a pure helper reached through it is
+// absent in every one of them. Re-exported below for convenience only.
+const { unwrapRows, queryDidFail } = require('./zerodbRowUnwrap');
+
 class ZeroDBService {
   constructor() {
     this.baseURL = normalizeBaseURL(process.env.ZERODB_BASE_URL);
@@ -1114,6 +1120,30 @@ class ZeroDBService {
 
       // First, find matching rows to get their row_ids
       const queryResult = await this.queryTable(tableName, { filter });
+
+      // Issue #1326: refuse to report a FAILED query as a successful no-op.
+      //
+      // This is the worst instance of the dropped-marker family, and it sits
+      // two methods below #1082's own fix in this same file. `queryTable`
+      // RESOLVES with a marked empty array for a missing table rather than
+      // throwing, and the `rows.filter(...)` below returns a NEW array that
+      // does not carry the marker — so a 404 reached
+      // `if (rows.length === 0) return { modified_count: 0, matched_count: 0 };`
+      // and the caller got a 200 reporting that nothing matched. A missing
+      // table is a configuration or migration fault; swallowing it as "matched
+      // nothing" is how #1020's table split stayed invisible.
+      //
+      // Checked BEFORE the unwrap, because the unwrap is where the marker dies.
+      if (queryDidFail(queryResult)) {
+        throw new Error(
+          `[ZeroDB #1326] updateRows refused: the query for table '${tableName}' ` +
+          `FAILED (${queryResult.error || TABLE_NOT_FOUND}) rather than matching no rows. ` +
+          `Reporting this as a no-op write would hide a missing table. Verify the ` +
+          `table name — see #1023 for the model-to-table drift and #1020 for what ` +
+          `an orphaned table costs.`
+        );
+      }
+
       let rows = queryResult.data || queryResult || [];
 
       // ZeroDB does substring matching on JSON fields. ALWAYS post-filter
@@ -1215,6 +1245,30 @@ class ZeroDBService {
 
       // First, find matching rows to get their row_ids
       const queryResult = await this.queryTable(tableName, { filter });
+
+      // Issue #1326: refuse to report a FAILED query as a successful no-op.
+      //
+      // This is the worst instance of the dropped-marker family, and it sits
+      // two methods below #1082's own fix in this same file. `queryTable`
+      // RESOLVES with a marked empty array for a missing table rather than
+      // throwing, and the `rows.filter(...)` below returns a NEW array that
+      // does not carry the marker — so a 404 reached
+      // `if (rows.length === 0) return { deleted_count: 0 };`
+      // and the caller got a 200 reporting that nothing matched. A missing
+      // table is a configuration or migration fault; swallowing it as "matched
+      // nothing" is how #1020's table split stayed invisible.
+      //
+      // Checked BEFORE the unwrap, because the unwrap is where the marker dies.
+      if (queryDidFail(queryResult)) {
+        throw new Error(
+          `[ZeroDB #1326] deleteRows refused: the query for table '${tableName}' ` +
+          `FAILED (${queryResult.error || TABLE_NOT_FOUND}) rather than matching no rows. ` +
+          `Reporting this as a no-op write would hide a missing table. Verify the ` +
+          `table name — see #1023 for the model-to-table drift and #1020 for what ` +
+          `an orphaned table costs.`
+        );
+      }
+
       let rows = queryResult.data || queryResult || [];
 
       // ALWAYS post-filter for exact match to prevent deleting unrelated rows
@@ -1783,6 +1837,11 @@ const instance = new ZeroDBService();
 // changing the export shape (which the ~150 `require('./zerodbService')` call
 // sites would all have to be checked against).
 instance.markQueryFailed = markQueryFailed;
+// Issue #1326: the shared unwrap, so the ~15 hand-rolled copies of the
+// unwrap-and-map idiom can be replaced by one implementation that propagates
+// #1082's marker instead of silently discarding it.
+instance.unwrapRows = unwrapRows;
+instance.queryDidFail = queryDidFail;
 instance.TABLE_NOT_FOUND = TABLE_NOT_FOUND;
 instance.normalizeBaseURL = normalizeBaseURL;
 // Issue #1260: exported so any future caller resolves a dotted filter key the

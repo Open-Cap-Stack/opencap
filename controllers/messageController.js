@@ -6,6 +6,10 @@
  */
 
 const zerodbService = require('../services/zerodbService');
+// Issue #1326: the shared row unwrap lives in its OWN module, not on
+// zerodbService, because 108 test files mock that module with hand-written
+// factories — so a pure helper reached through it is absent in any of them.
+const rowUnwrap = require('../services/zerodbRowUnwrap');
 const crypto = require('crypto');
 
 const CONV_TABLE = 'conversations';
@@ -36,16 +40,16 @@ function generateUUID() {
   return crypto.randomUUID();
 }
 
+/**
+ * Issue #1326: delegates to the shared rowUnwrap helper, which carries #1082's
+ * non-enumerable queryFailed marker across the map. The hand-rolled version
+ * here returned a NEW array from `.map(...)`, silently discarding it — so a
+ * missing table read as "no rows", which is the exact failure mode #1082 was
+ * filed to end. `idFields` preserves this caller's response shape byte for
+ * byte; see services/zerodbRowUnwrap.js for why it is its own module.
+ */
 function unwrap(result) {
-  const rawData = result.data || result.rows || result || [];
-  if (!Array.isArray(rawData)) return [];
-  return rawData.map((item) => {
-    if (item.row_data) {
-      // Prefer the application-level id stored in row_data over the ZeroDB row_id
-      return { ...item.row_data, id: item.row_data.id || item.row_id, row_id: item.row_id };
-    }
-    return item;
-  });
+  return rowUnwrap.unwrapRows(result, undefined, { idFields: ['id'], preferRowDataId: true });
 }
 
 /**

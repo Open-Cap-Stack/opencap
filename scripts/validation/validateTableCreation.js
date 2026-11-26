@@ -13,6 +13,8 @@
 
 const jwt = require('jsonwebtoken');
 const zerodbService = require('../../services/zerodbService');
+// Issue #1326: share the error-code constant rather than repeating the string.
+const { TABLE_NOT_FOUND } = require('../../services/zerodbRowUnwrap');
 
 // Configuration
 const config = {
@@ -119,8 +121,13 @@ class TableValidator {
         return { exists: true, table: tables.find(t => t.table_name === tableName) };
       } else {
         console.error(`❌ Table '${tableName}' does not exist`);
+        // Issue #1326: the same spelling as zerodbRowUnwrap.TABLE_NOT_FOUND,
+        // imported rather than restated so the two cannot drift. They mean the
+        // same thing from different angles — this one is "listTables did not
+        // include it", the marker is "a query against it failed" — and a
+        // consumer grepping for one should find both.
         this.errors.push({
-          type: 'TABLE_NOT_FOUND',
+          type: TABLE_NOT_FOUND,
           table: tableName,
           message: `Required table '${tableName}' not found in ZeroDB`
         });
