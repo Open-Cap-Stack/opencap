@@ -14,6 +14,7 @@
 const zerodbService = require('../services/zerodbService');
 const { v4: uuidv4 } = require('uuid');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const TABLE_NAME = 'document_access';
 
 /**
@@ -67,7 +68,7 @@ exports.createDocumentAccess = async (req, res) => {
  */
 exports.getDocumentAccesses = async (req, res) => {
     try {
-        const companyId = req.query.companyId || req.user?.companyId;
+        const companyId = resolveTargetCompanyId(req);
         const filter = {};
         if (companyId) filter.companyId = companyId;
 

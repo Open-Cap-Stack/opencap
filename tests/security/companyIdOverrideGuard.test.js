@@ -87,45 +87,27 @@ const ACCEPTED = {
 /**
  * KNOWN_UNFIXED — a ratchet, not an allowlist.
  *
- * These are the occurrences that existed when this guard was introduced
- * (2026-11-26), captured so the guard can merge green and then burn the number
- * down. They are all tracked under #950. This is deliberately a COUNT per file,
- * not a blanket exemption: adding a new occurrence to a listed file still
- * fails, and fixing one requires lowering the number here, so the ratchet only
- * turns one way.
+ * This held the occurrences that existed when the guard was introduced
+ * (2026-11-26) so it could merge green while the backlog was worked down. The
+ * #950 sweep has since emptied it: every occurrence was replaced with
+ * resolveTargetCompanyId(req).
  *
- * Fixing a file means replacing the expression with `resolveTargetCompanyId(req)`
- * and deleting its line below. When this object is empty, delete it and this
- * comment.
+ * It is kept as an empty object, rather than deleted, so the mechanism stays
+ * documented — if this pattern ever needs a temporary baseline again, the shape
+ * and the one-way rule are already here. A COUNT per file, never a blanket
+ * exemption.
  *
  * Do NOT add new entries here. A newly written override is a bug, not a
  * baseline — the guard exists to stop exactly that.
  */
 const KNOWN_UNFIXED = {
-  'controllers/Communication.js': 1,
-  'controllers/ComplianceCheck.js': 1,
-  'controllers/SPV.js': 3,
-  'controllers/SPVasset.js': 1,
-  'controllers/TaxCalculator.js': 1,
-  'controllers/digitalSignatureController.js': 1,
-  'controllers/documentAccessController.js': 1,
-  'controllers/documentEmbeddingController.js': 1,
-  'controllers/employeeController.js': 1,
-  'controllers/equityGrantController.js': 1,
-  'controllers/equityPlanController.js': 1,
-  'controllers/financialReportCrudController.js': 1,
-  'controllers/financialReportingController.js': 1,
-  'controllers/fundraisingRoundController.js': 1,
-  'controllers/investorRightsController.js': 1,
-  'controllers/inviteManagementController.js': 1,
-  'controllers/kycController.js': 2,
-  'controllers/searchController.js': 2,
-  'controllers/shareClassController.js': 2,
-  'controllers/subscriptionController.js': 1,
-  'controllers/taskController.js': 1,
-  'controllers/userController.js': 1,
-  'controllers/v1/shareClassController.js': 2,
-  'controllers/webhookController.js': 1,
+  // EMPTY — the #950 sweep is complete. All 30 occurrences across 24 files were
+  // replaced with resolveTargetCompanyId(req). Leaving a stale count here would
+  // mask a real regression, so the ledger is emptied rather than kept for
+  // comfort.
+  //
+  // Do NOT add entries here. A newly written override is a bug, not a baseline:
+  // the guard exists to fail on it immediately.
 };
 
 function walk(dir, acc = []) {

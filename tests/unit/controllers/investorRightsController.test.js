@@ -30,6 +30,11 @@ describe('InvestorRightsController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     req = httpMocks.createRequest();
+    // Issue #950: these routes are authenticated and company-scoped, so a
+    // caller always arrives with a role and companyId in production. Using an
+    // admin here keeps the `companyId` query-param cases meaningful — that
+    // override is legitimate for admin tiers and ignored for everyone else.
+    req.user = { _id: 'u1', userId: 'u1', role: 'super_admin', companyId: 'COMP-001' };
     res = httpMocks.createResponse();
   });
 
@@ -103,6 +108,9 @@ describe('InvestorRightsController', () => {
     it('should return 400 when companyId is missing', async () => {
       expect(investorRightsController).not.toBeNull();
 
+      // Issue #950: a caller WITH a company now has it resolved for them, so
+      // the 400 is only reachable when there is genuinely no company scope.
+      req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: null };
       req.body = {
         rightId: 'RIGHT-001',
         investorId: 'INV-001',

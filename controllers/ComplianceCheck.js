@@ -4,6 +4,7 @@
  */
 const databaseAdapter = require('../services/databaseAdapter');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 // Create a new compliance check
 exports.createComplianceCheck = async (req, res) => {
   try {
@@ -51,7 +52,7 @@ exports.createComplianceCheck = async (req, res) => {
 exports.getComplianceChecks = async (req, res) => {
   try {
     const query = {};
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (companyId) query.companyId = companyId;
     const complianceChecks = await databaseAdapter.find('ComplianceCheck', query);
     res.status(200).json({ complianceChecks });

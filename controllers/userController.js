@@ -77,7 +77,7 @@ const createUser = async (req, res) => {
 
   try {
     // Enforce user seat limit for free plan
-    const companyId = req.body.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (companyId) {
       const planId = await getCompanyPlanId(companyId);
       const seatCheck = await checkUserSeatLimit(companyId, planId);

@@ -8,6 +8,7 @@ const databaseAdapter = require('../services/databaseAdapter');
 const User = require('../models/User');
 const { getPlanById } = require('../config/stripe');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const MODEL_NAME = 'Invite';
 
 async function getCompanyPlanId(companyId) {
@@ -63,7 +64,7 @@ exports.createInvite = async (req, res) => {
 exports.getAllInvites = async (req, res) => {
   try {
     const query = {};
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (companyId) query.companyId = companyId;
     const invites = await databaseAdapter.find(MODEL_NAME, query);
     res.status(200).json(invites);

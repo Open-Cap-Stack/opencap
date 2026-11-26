@@ -8,6 +8,7 @@
 
 const ShareClass = require('../../models/ShareClass');
 
+const { resolveTargetCompanyId } = require('../../middleware/companyScope');
 /**
  * Helper function to validate ID format (UUID or row_id)
  * @param {string} id - The ID to validate
@@ -110,7 +111,7 @@ exports.getAllShareClasses = async (req, res) => {
     const filter = {};
 
     // Multi-tenant: scope to company
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (companyId) filter.companyId = companyId;
 
     // Name filter (exact match)
@@ -368,7 +369,7 @@ exports.getShareClassAnalytics = async (req, res) => {
   try {
     // Fetch all share classes for analytics calculation
     const analyticsQuery = {};
-    const analyticsCompanyId = req.query.companyId || req.user?.companyId;
+    const analyticsCompanyId = resolveTargetCompanyId(req);
     if (analyticsCompanyId) analyticsQuery.companyId = analyticsCompanyId;
     const shareClasses = await ShareClass.find(analyticsQuery);
 

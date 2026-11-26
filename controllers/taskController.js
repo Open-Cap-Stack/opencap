@@ -9,6 +9,7 @@
 
 const Task = require('../models/Task');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 /**
  * Create a new task
  * @param {Object} req - Express request object
@@ -52,7 +53,7 @@ exports.getTasks = async (req, res) => {
     // A falsy companyId must mean "return nothing" — applying it only when the
     // caller supplied it left an unconstrained filter that returned every
     // company's tasks (#856).
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (!companyId) {
       return res.status(200).json({ tasks: [] });
     }

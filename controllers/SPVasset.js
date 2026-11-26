@@ -5,7 +5,7 @@
  */
 const SPVAsset = require('../models/SPVasset');
 const SPV = require('../models/SPV');
-const { assertCompanyOwnership } = require('../middleware/companyScope');
+const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
 
 /**
  * Helper function to validate ID format (UUID or row_id)
@@ -60,7 +60,7 @@ exports.getSPVAssets = async (req, res) => {
     const query = {};
     // A falsy companyId must mean "return nothing" — leaving it off the query
     // returned every company's SPV assets (#858).
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (!companyId) return res.status(200).json([]);
     query.companyId = companyId;
     const assets = await SPVAsset.find(query);

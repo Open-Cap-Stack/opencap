@@ -4,6 +4,7 @@
  */
 const databaseAdapter = require('../services/databaseAdapter');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 exports.createEquityPlan = async (req, res) => {
     try {
         req.body.companyId = req.user?.companyId || req.body.companyId;
@@ -17,7 +18,7 @@ exports.createEquityPlan = async (req, res) => {
 exports.getEquityPlans = async (req, res) => {
     try {
         const query = {};
-        const companyId = req.query.companyId || req.user?.companyId;
+        const companyId = resolveTargetCompanyId(req);
         if (!companyId) return res.status(200).json([]);
         query.companyId = companyId;
         const plans = await databaseAdapter.find('EquityPlan', query);

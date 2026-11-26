@@ -6,7 +6,7 @@
 
 const databaseAdapter = require('../services/databaseAdapter');
 const { errorResponse } = require('../middleware/errorResponse');
-const { assertCompanyOwnership } = require('../middleware/companyScope');
+const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
 
 const MODEL_NAME = 'ShareClass';
 
@@ -40,7 +40,7 @@ const createShareClass = async (req, res) => {
     return errorResponse(res, 400, 'Name is required');
   }
 
-  const companyId = body.companyId || req.user?.companyId || null;
+  const companyId = resolveTargetCompanyId(req);
 
   try {
     // Build the record from the shared field list rather than a hand-written
@@ -68,7 +68,7 @@ const getAllShareClasses = async (req, res) => {
     const query = {};
     // Scope by companyId: prefer explicit query param, fall back to the
     // authenticated user's companyId so users only see their own data.
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (!companyId) return res.status(200).json({ shareClasses: [] });
     query.companyId = companyId;
     const shareClasses = await databaseAdapter.find(MODEL_NAME, query);

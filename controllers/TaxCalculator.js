@@ -6,6 +6,7 @@
 
 const TaxCalculator = require('../models/TaxCalculator');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 // Calculate tax and create a new tax calculation record
 exports.calculateTax = async (req, res) => {
   try {
@@ -46,7 +47,7 @@ exports.calculateTax = async (req, res) => {
 exports.getTaxCalculations = async (req, res) => {
   try {
     const query = {};
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (companyId) query.companyId = companyId;
     const taxCalculations = await TaxCalculator.find(query);
     // Return 200 with empty array for consistent REST API behavior

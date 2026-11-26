@@ -5,6 +5,7 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const { parsePagination } = require('../middleware/pagination');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 // Create a new communication
 exports.createCommunication = async (req, res) => {
     const { communicationId, MessageType, Sender, Recipient, Timestamp, Content } = req.body;
@@ -37,7 +38,7 @@ exports.getCommunications = async (req, res) => {
     try {
         const { limit, skip } = parsePagination(req.query);
         const query = {};
-        const companyId = req.query.companyId || req.user?.companyId;
+        const companyId = resolveTargetCompanyId(req);
         if (companyId) query.companyId = companyId;
         const communications = await databaseAdapter.find('Communication', query, { limit, skip });
         if (communications.length === 0) {

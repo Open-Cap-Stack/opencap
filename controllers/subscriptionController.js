@@ -10,6 +10,7 @@
 
 const SubscriptionService = require('../services/subscriptionService');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 /**
  * Create a new subscription
  */
@@ -42,7 +43,7 @@ exports.getSubscription = async (req, res) => {
  */
 exports.getSubscriptions = async (req, res) => {
   try {
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     const { status } = req.query;
     const filters = {};
     if (status) filters.status = status;

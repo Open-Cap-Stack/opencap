@@ -11,6 +11,7 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const DigitalSignatureService = require('../services/digitalSignatureService');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 /**
  * Create a new signature request
  */
@@ -35,7 +36,19 @@ exports.createSignatureRequest = async (req, res) => {
 exports.getSignatureRequests = async (req, res) => {
   try {
     const { status, documentId, documentType, provider } = req.query;
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
+
+    // Issue #950 / #832: a falsy companyId must mean "return nothing", never
+    // "return every company's rows". `if (companyId) query.companyId = ...`
+    // silently produced an unconstrained read whenever the company could not be
+    // resolved — the same falsy-fallback shape as #834/#845/#848/#875. Admins
+    // are exempt: resolveTargetCompanyId returns null for an admin with no
+    // company, and platform-wide access is legitimate for them.
+    const ADMIN_ROLES_950 = new Set(['admin', 'superadmin', 'super_admin']);
+    const isAdmin950 = ADMIN_ROLES_950.has(String(req.user?.role || '').toLowerCase());
+    if (!companyId && !isAdmin950) {
+      return res.status(200).json({ success: true, data: [] });
+    }
     const query = {};
 
     if (companyId) query.companyId = companyId;

@@ -9,6 +9,7 @@ const kycService = require('../services/kycVerificationService');
 const KYCVerification = require('../models/KYCVerification');
 const KYCAuditLog = require('../models/KYCAuditLog');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
 
 /**
@@ -270,7 +271,7 @@ exports.listPendingVerifications = async (req, res) => {
     // A falsy companyId must mean "return nothing" — applying it only when the
     // caller supplied it returned every company's KYC verifications, which
     // carry identity-document review data (#850).
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (!companyId) {
       return res.status(200).json({ success: true, data: [] });
     }
@@ -308,7 +309,7 @@ exports.getAuditLog = async (req, res) => {
     const role = (req.user?.role || '').toLowerCase();
     const isAdmin = ADMIN_ROLES.has(role);
     const companyId = isAdmin
-      ? (req.query.companyId || req.user?.companyId)
+      ? (resolveTargetCompanyId(req))
       : req.user?.companyId;
 
     if (!companyId && !isAdmin) {

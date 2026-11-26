@@ -39,6 +39,11 @@ describe('WebhookController', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+    // Issue #950: these routes are authenticated and company-scoped, so a
+    // caller always arrives with a role and companyId in production. Using an
+    // admin here keeps the `companyId` query-param cases meaningful — that
+    // override is legitimate for admin tiers and ignored for everyone else.
+    req.user = { _id: 'u1', userId: 'u1', role: 'super_admin', companyId: 'company-123' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
   });
@@ -65,7 +70,11 @@ describe('WebhookController', () => {
 
       await webhookController.createWebhook(req, res);
 
-      expect(webhookService.registerWebhook).toHaveBeenCalledWith(validWebhookData);
+      // Issue #950: companyId is now resolved server-side rather than taken
+      // from the client, so the payload carries the caller's company.
+      expect(webhookService.registerWebhook).toHaveBeenCalledWith(
+        expect.objectContaining(validWebhookData)
+      );
       expect(res.statusCode).toBe(201);
       const responseData = JSON.parse(res._getData());
       expect(responseData).toHaveProperty('webhookId', 'WH-12345678');

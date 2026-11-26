@@ -45,7 +45,9 @@ describe('DigitalSignatureController', () => {
       body: {},
       params: {},
       query: {},
-      user: { _id: 'user-123' }
+      // Issue #950: a caller always has a role and companyId in production;
+      // admin keeps the companyId query-param cases meaningful.
+      user: { _id: 'user-123', userId: 'user-123', role: 'super_admin', companyId: 'company-123' }
     };
 
     res = {

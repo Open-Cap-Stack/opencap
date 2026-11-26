@@ -2,6 +2,7 @@ const FinancialReport = require("../models/financialReport");
 const jwt = require('jsonwebtoken');
 const config = require('../config');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 // Constants
 const METHOD_PERMISSION_MAP = {
   GET: 'read:reports',
@@ -342,7 +343,7 @@ class FinancialReportController {
 
       // Scope by companyId: prefer explicit query param, fall back to the
       // authenticated user's companyId so users only see their own data.
-      const companyId = req.query.companyId || req.user?.companyId;
+      const companyId = resolveTargetCompanyId(req);
       const query = {};
       if (companyId) query.companyId = companyId;
 

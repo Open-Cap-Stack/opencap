@@ -2,6 +2,7 @@
 const FinancialReport = require("../models/financialReport");
 const { validateFinancialReport } = require("./financialReportBusinessController");
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const createFinancialReport = async (req, res, next) => {
   try {
     const validation = validateFinancialReport(req.body);
@@ -37,7 +38,7 @@ const listFinancialReports = async (req, res, next) => {
 
     // Scope by companyId: prefer explicit query param, fall back to the
     // authenticated user's companyId so users only see their own data.
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     const query = {};
     if (companyId) query.companyId = companyId;
 

@@ -21,6 +21,7 @@ const sharp = require('sharp');
 const mammoth = require('mammoth');
 const { OpenAI } = require('openai');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const DOCUMENTS_TABLE = 'documents';
 const EMBEDDINGS_TABLE = 'document_embeddings';
 
@@ -909,7 +910,7 @@ const createDocumentEmbedding = async (req, res) => {
 
 const getDocumentEmbeddings = async (req, res) => {
   try {
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     const filter = {};
     if (companyId) filter.companyId = companyId;
 

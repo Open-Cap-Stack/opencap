@@ -6,6 +6,7 @@
 const SPV = require('../models/SPV');
 const SPVInvestor = require('../models/SPVInvestor');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 /**
  * Helper function to check if ID looks like a UUID or ZeroDB row_id
  * @param {string} id - The ID to validate
@@ -507,7 +508,7 @@ exports.getSPVsByStatus = async (req, res) => {
       });
     }
 
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     const filter = { Status: normalizedStatus };
     if (companyId) filter.ParentCompanyID = companyId;
 
@@ -539,7 +540,7 @@ exports.getSPVsByComplianceStatus = async (req, res) => {
       });
     }
 
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     const filter = { ComplianceStatus: status };
     if (companyId) filter.ParentCompanyID = companyId;
 
@@ -760,7 +761,7 @@ exports.transitionStatus = async (req, res) => {
  */
 exports.getSPVAnalytics = async (req, res) => {
   try {
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
 
     // Build filter — scope by companyId when available
     const filter = {};

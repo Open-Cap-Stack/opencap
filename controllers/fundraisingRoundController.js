@@ -9,6 +9,7 @@
 
 const databaseAdapter = require('../services/databaseAdapter');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 /**
  * Create a new fundraising round
  * @param {Object} req - Express request object
@@ -36,7 +37,7 @@ exports.getFundraisingRounds = async (req, res) => {
     // authenticated user's companyId so users only see their own data.
     // A falsy companyId must mean "return nothing" — leaving it off the query
     // produced an unconstrained read across every company (see #834).
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     if (!companyId) return res.status(200).json([]);
     query.companyId = companyId;
     const rounds = await databaseAdapter.find('FundraisingRound', query, {});

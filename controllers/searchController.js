@@ -22,6 +22,7 @@ const Valuation409A = require('../models/Valuation409A');
 const Communication = require('../models/Communication');
 const SemanticSearchService = require('../services/semanticSearchService');
 
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 /**
  * Configuration constants
  */
@@ -404,7 +405,7 @@ const globalSearch = async (req, res) => {
 
   try {
     const { q, types, limit, offset } = req.query;
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
 
     // Validate query parameter
     if (!q && q !== '') {
@@ -610,7 +611,7 @@ const getSearchSuggestions = async (req, res) => {
     }
 
     const sanitizedQuery = sanitizeQuery(q);
-    const companyId = req.query.companyId || req.user?.companyId;
+    const companyId = resolveTargetCompanyId(req);
     const limit = 10; // Fixed limit for suggestions
 
     // A caller with no company scope must match nothing — an empty filter here
