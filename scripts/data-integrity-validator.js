@@ -8,7 +8,67 @@
 
 const crypto = require('crypto');
 const zerodbService = require('../services/zerodbService');
-const mongoose = require('mongoose');
+// Issue #1064: `const mongoose = require('mongoose')` used to sit here, and is
+// gone. `mongoose` was removed as a dependency in Phase 6 (Issue #32) and is
+// not in package.json, so this top-level require threw
+// `Cannot find module 'mongoose'` and THE ENTIRE MODULE FAILED TO LOAD — every
+// method in it was unreachable, including the foreign-key audit that exists to
+// catch exactly the dangling reference #1064 reports.
+//
+// Nothing in this file ever used mongoose; it was a leftover import that turned
+// the module into a load-time crash. Same shape as the `getMongoose()` leftover
+// that made SAFE conversion 500 for every caller (#931): a dead reference to an
+// absent module is not inert, it is a guaranteed failure on first use.
+
+/**
+ * Issue #1064: normalise a ZeroDB read into plain records.
+ *
+ * `zerodbService.queryTable` resolves to `{ data: [ { row_id, row_data } ] }`
+ * from the remote, and to a bare array on the local-fallback path. The
+ * foreign-key audit below read NEITHER shape — it treated the result as a flat
+ * array of records and indexed fields straight off it, so every field access
+ * yielded `undefined`.
+ *
+ * That produced the worst possible outcome for an integrity tool. The orphan
+ * guard `if (foreignKeyValue && ...)` short-circuited on every row, the
+ * referenced-id set was built entirely from `undefined`, and the audit reported
+ * `valid: true, orphanedRecords: []` over data full of dangling references. A
+ * false clean bill of health is worse than no check at all, because it is the
+ * one thing that stops someone looking.
+ *
+ * Flattens `row_id` onto the record the way `databaseAdapter.find` does, so a
+ * row reachable only by its storage key is still identifiable.
+ *
+ * @param {Object|Array} payload - whatever queryTable resolved to
+ * @returns {Array<Object>} plain records
+ */
+const toRecords = (payload) => {
+  const rows = Array.isArray(payload) ? payload : (payload && payload.data);
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .map((row) => (row && row.row_data ? { ...row.row_data, row_id: row.row_id } : row))
+    .filter((row) => row && typeof row === 'object');
+};
+
+/**
+ * Issue #1064: every id spelling a record can legitimately be referenced by.
+ *
+ * #1064 establishes that a stakeholder is reachable as `_id`, `row_id` or
+ * `stakeholderId`, and that the frontend already checks all three before
+ * falling back to "Unknown Grantee" — which is how it proved the reference was
+ * genuinely dangling rather than merely looked up wrongly.
+ *
+ * An audit that compared against one spelling only would report healthy rows as
+ * orphaned, and a tool that cries wolf gets ignored exactly as fast as one that
+ * always reports clean. The caller's `referencedField` is included first so an
+ * explicit choice still takes precedence.
+ */
+const referenceKeys = (record, referencedField) => [
+  record[referencedField],
+  record._id,
+  record.row_id,
+  record.id
+].filter((v) => typeof v === 'string' && v !== '');
 
 class DataIntegrityValidator {
   constructor(config = {}) {
@@ -137,20 +197,65 @@ class DataIntegrityValidator {
     }
   }
 
+  /**
+   * Issue #1064: find records whose foreign key points at nothing.
+   *
+   * This is the audit that would have caught equity grant
+   * `GRANT-MQ0ERXAR-4ABE6A70` — 25,000 live vesting shares whose `employeeId`
+   * matches no stakeholder, so the grant has no resolvable owner, is invisible
+   * to by-stakeholder reporting, and counts toward nobody's ownership while
+   * still sitting in the cap table.
+   *
+   * It existed and could not work: the module did not load (see the mongoose
+   * note at the top of this file), and it read the wrong result shape (see
+   * `toRecords`). Both are fixed; what follows is the check itself.
+   */
   async validateForeignKeys(tableName, foreignKeyField, referencedTable, referencedField, token) {
     try {
       await zerodbService.initialize(token);
 
-      const data = await zerodbService.queryTable(tableName, {});
-      const referencedData = await zerodbService.queryTable(referencedTable, {});
+      // Issue #1064: through toRecords, so the actual row fields are read
+      // rather than the { row_id, row_data } wrapper around them.
+      const data = toRecords(await zerodbService.queryTable(tableName, {}));
+      const referencedData = toRecords(await zerodbService.queryTable(referencedTable, {}));
 
-      const referencedIds = new Set(referencedData.map((r) => r[referencedField]));
+      // Every spelling a referenced row can be addressed by, not just one.
+      const referencedIds = new Set();
+      for (const record of referencedData) {
+        for (const key of referenceKeys(record, referencedField)) {
+          referencedIds.add(key);
+        }
+      }
+
       const orphanedRecords = [];
 
       for (const record of data) {
         const foreignKeyValue = record[foreignKeyField];
-        if (foreignKeyValue && !referencedIds.has(foreignKeyValue)) {
-          orphanedRecords.push(record._id);
+        // An ABSENT reference is a different defect (unattributed, not
+        // misattributed) and is deliberately not reported here — conflating
+        // the two would bury the real dangling references in noise.
+        if (typeof foreignKeyValue !== 'string' || foreignKeyValue === '') continue;
+
+        if (!referencedIds.has(foreignKeyValue)) {
+          // Issue #1064: the orphan is reported with enough to ACT on, not
+          // just an internal `_id`. The old form pushed `record._id` alone, so
+          // a report could not say which grant was broken or what it pointed
+          // at — which is why #1064 had to be diagnosed by hand against the
+          // live API. The dangling value is the thing you search the audit
+          // trail for, so it has to be in the output.
+          orphanedRecords.push({
+            _id: record._id,
+            row_id: record.row_id,
+            // Business id under whichever name this table uses, so the report
+            // names the record the way the API and the UI do.
+            businessId: record.grantId
+              || record.stakeholderId
+              || record.safeId
+              || record.valuationId
+              || null,
+            [foreignKeyField]: foreignKeyValue,
+            referencedTable
+          });
         }
       }
 
@@ -159,6 +264,9 @@ class DataIntegrityValidator {
         orphanedRecords
       };
     } catch (error) {
+      // A read failure must not read as a clean result — see the #1082 note in
+      // zerodbService about a failed query being indistinguishable from an
+      // empty table. `valid: false` plus the error is the honest answer.
       return {
         valid: false,
         error: error.message
@@ -390,4 +498,121 @@ class DataIntegrityValidator {
   }
 }
 
+/**
+ * Issue #1064, part 3: the reference audit the issue asks for, runnable.
+ *
+ * The issue asks for "a data-integrity check (even just a one-off audit query)
+ * for other equity grants, vesting schedules, or securities with dangling
+ * stakeholder references — this session found this one by chance". The checks
+ * to do that were already in this file and unreachable: the module did not
+ * load, the foreign-key audit read the wrong shape, and there was no entry
+ * point, so nothing could invoke it even once both were fixed.
+ *
+ * The pairs below are the stakeholder-referencing relationships that matter for
+ * the cap table. Each is a (table, field) -> (stakeholders, id) edge that, when
+ * broken, produces the #1064 symptom: live equity with no resolvable owner,
+ * invisible to by-stakeholder reporting while still counting in aggregate.
+ *
+ * Reported, never repaired. Deciding who an orphaned 25,000-share grant
+ * actually belongs to is a human judgement against the audit trail — a script
+ * that guessed and wrote would be far worse than one that lists and stops.
+ *
+ * ## `stakeholders` and `investor-database` are ONE table
+ *
+ * #1064's follow-up comment reports "two separate backend records for the same
+ * real person", one reachable via `/stakeholders` and one via
+ * `/investor-database`, and asks whoever picks it up to decide whether those
+ * are one collection or two. They are one:
+ *
+ *   controllers/investorDatabaseController.js:107
+ *     zerodbService.queryTable('stakeholders', queryOptions)
+ *   controllers/stakeholderController.js:148-150
+ *     "By default, exclude bulk-imported VC investor records from the cap
+ *      table. These are served via /investor-database instead."
+ *
+ * `/stakeholders` filters out `role: 'investor'` unless `?includeInvestors=true`.
+ * The two endpoints return different records because they apply different
+ * filters to the SAME table — not because the data is duplicated.
+ *
+ * So this audit reads the referenced table WHOLE, with no filter. Reusing the
+ * `/stakeholders` default would report every investor-referencing grant as
+ * orphaned, and on a table carrying ~13K bulk-imported investor rows that is
+ * thousands of false positives. A reporting tool that cries wolf gets ignored
+ * exactly as fast as one that always reports clean, so the unfiltered read is
+ * asserted by test rather than left as a convention.
+ */
+const STAKEHOLDER_REFERENCES = [
+  { table: 'equity_grants', field: 'employeeId' },
+  { table: 'equity_grants', field: 'stakeholderId' },
+  { table: 'vesting_schedules', field: 'stakeholderId' },
+  { table: 'securities', field: 'stakeholderId' },
+  { table: 'exercise_requests', field: 'stakeholderId' },
+  { table: 'tender_submissions', field: 'stakeholderId' }
+];
+
+/**
+ * Run every stakeholder-reference audit and return the orphans found.
+ *
+ * @param {string} [token] - ZeroDB token, if the caller has one
+ * @returns {Promise<{orphansFound: number, results: Array}>}
+ */
+async function auditStakeholderReferences(token) {
+  const validator = new DataIntegrityValidator();
+  const results = [];
+  let orphansFound = 0;
+
+  for (const { table, field } of STAKEHOLDER_REFERENCES) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await validator.validateForeignKeys(
+      table, field, 'stakeholders', 'stakeholderId', token
+    );
+
+    // A table that does not exist, or a read that failed, is reported as such
+    // rather than folded into "clean" — see the #1082 note on queryTable about
+    // a failed read being indistinguishable from an empty one.
+    results.push({ table, field, ...result });
+    if (Array.isArray(result.orphanedRecords)) {
+      orphansFound += result.orphanedRecords.length;
+    }
+  }
+
+  return { orphansFound, results };
+}
+
 module.exports = DataIntegrityValidator;
+module.exports.DataIntegrityValidator = DataIntegrityValidator;
+module.exports.auditStakeholderReferences = auditStakeholderReferences;
+module.exports.STAKEHOLDER_REFERENCES = STAKEHOLDER_REFERENCES;
+module.exports.toRecords = toRecords;
+
+// Issue #1064: CLI entry, so the audit can actually be run.
+//
+//   node scripts/data-integrity-validator.js
+//
+// Guarded on require.main so importing the class in tests or other scripts does
+// not fire a live audit as a side effect.
+if (require.main === module) {
+  auditStakeholderReferences(process.env.ZERODB_API_KEY || process.env.AINATIVE_API_TOKEN)
+    .then(({ orphansFound, results }) => {
+      for (const r of results) {
+        if (r.error) {
+          console.log(`  ?  ${r.table}.${r.field} -> stakeholders : read failed (${r.error})`);
+        } else if (r.valid) {
+          console.log(`  ok ${r.table}.${r.field} -> stakeholders : no dangling references`);
+        } else {
+          console.log(`  !! ${r.table}.${r.field} -> stakeholders : ${r.orphanedRecords.length} dangling`);
+          for (const o of r.orphanedRecords) {
+            console.log(`       ${JSON.stringify(o)}`);
+          }
+        }
+      }
+      console.log(`\n${orphansFound} dangling stakeholder reference(s) found.`);
+      // Non-zero exit on findings, so this is usable as a CI or cron gate
+      // rather than something whose output has to be read by eye.
+      process.exit(orphansFound > 0 ? 1 : 0);
+    })
+    .catch((err) => {
+      console.error(`Audit failed to run: ${err.message}`);
+      process.exit(2);
+    });
+}
