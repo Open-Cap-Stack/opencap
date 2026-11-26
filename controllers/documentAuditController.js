@@ -51,12 +51,35 @@ exports.getDocumentAuditTrail = async (req, res) => {
       });
     }
 
+    // Issue #1214: this handler had NO company scoping at all — not an
+    // override to pin, simply nothing. #989 and #1134 both passed through this
+    // file and fixed the handlers that DID read a client companyId;
+    // getDocumentAuditTrail has no companyId parameter to look suspicious, so
+    // neither sweep stopped on it. A missing check has no greppable signature
+    // the way a wrong one does — #1033's lesson applied to a whole handler.
+    //
+    // The route gate admits founder/manager/service_provider — ordinary
+    // company-scoped roles, not platform admins — so any tenant user could
+    // read any other tenant's full document trail by naming a documentId.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      // A company-scoped caller with no resolvable company gets nothing rather
+      // than everything (#834's falsy-fallback shape). Without this branch,
+      // companyId: undefined would reach scopeEntriesToCompany, which reads an
+      // absent company as "platform caller, do not filter".
+      return res.status(404).json({
+        success: false,
+        error: 'Document audit trail not found'
+      });
+    }
+
     const options = {};
     if (actionType) options.actionType = actionType;
     if (startDate) options.startDate = startDate;
     if (endDate) options.endDate = endDate;
     if (limit) options.limit = parseInt(limit, 10);
     if (skip) options.skip = parseInt(skip, 10);
+    if (scopedCompanyId) options.companyId = scopedCompanyId;
 
     const auditTrail = await DocumentAuditService.getAuditTrail(documentId, options);
 
@@ -99,6 +122,21 @@ exports.getAuditByUser = async (req, res) => {
       });
     }
 
+    // Issue #1214: `{ 'actor.userId': userId }` with no company constraint, so
+    // naming any userId at any company returned which documents that person
+    // opened, downloaded or signed, when, and from which IP address.
+    //
+    // This one is a 200-with-empty rather than a 404, unlike the by-document
+    // handlers below: a userId is not a per-tenant secret (it appears in every
+    // stakeholder listing the caller legitimately sees), so there is nothing to
+    // anti-enumerate, and a service_provider's user id legitimately appears in
+    // several companies' trails. The caller sees that user's actions inside
+    // their own tenant and nothing else.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      return res.status(200).json({ success: true, data: [], count: 0 });
+    }
+
     const options = {};
     if (actionType) options.actionType = actionType;
     if (documentId) options.documentId = documentId;
@@ -106,6 +144,7 @@ exports.getAuditByUser = async (req, res) => {
     if (endDate) options.endDate = endDate;
     if (limit) options.limit = parseInt(limit, 10);
     if (skip) options.skip = parseInt(skip, 10);
+    if (scopedCompanyId) options.companyId = scopedCompanyId;
 
     const auditEntries = await DocumentAuditService.getAuditByUser(userId, options);
 
@@ -345,10 +384,24 @@ exports.getDocumentAuditStats = async (req, res) => {
       });
     }
 
+    // Issue #1214: same total absence of scoping as getDocumentAuditTrail
+    // above, over the same unscoped `{ documentId }` query — and "statistics"
+    // is not a weaker disclosure: firstAction/lastAction carry the full `actor`
+    // object (name, email, role), so this returned named individuals at the
+    // target company alongside the unique-user count and action breakdown.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId && !isScopeAdmin(req)) {
+      return res.status(404).json({
+        success: false,
+        error: 'Document audit statistics not found'
+      });
+    }
+
     const stats = await DocumentAuditService.getDocumentActionStats(
       documentId,
       startDate,
-      endDate
+      endDate,
+      scopedCompanyId ? { companyId: scopedCompanyId } : {}
     );
 
     res.status(200).json({

@@ -134,6 +134,61 @@ class DocumentAuditService {
   }
 
   /**
+   * Issue #1214: keep only the entries belonging to one company.
+   *
+   * WHY THIS IS A POST-FETCH FILTER AND NOT A `metadata.companyId` QUERY KEY
+   *
+   * getAuditByDateRange and searchAuditTrail scope themselves by adding
+   * `query['metadata.companyId'] = companyId` and handing that to
+   * databaseAdapter.find, which passes the object straight through to
+   * zerodbService.queryTable as a ZeroDB `filter`. Whether ZeroDB resolves a
+   * DOTTED key into the stored JSON blob, or treats 'metadata.companyId' as a
+   * literal top-level column name that no row has, is a server-side behaviour
+   * this codebase does not control and cannot assert locally.
+   *
+   * Those two outcomes are indistinguishable from the caller's side in exactly
+   * the direction that hides a bug: if the dotted key does NOT resolve, every
+   * request returns an empty array, which reads as "correctly scoped, this
+   * tenant has no audit entries" while actually being a total functional
+   * outage of the compliance trail. #1007's taxDocumentController/SPV.js trap
+   * and #1023's pluralisation fallback are both this shape — a narrowing that
+   * looked right and silently removed legitimate access.
+   *
+   * So the tenancy decision is made HERE, in JavaScript, over rows that have
+   * already been read back and whose `metadata` object is a real nested object
+   * (databaseAdapter unwraps `row_data` for us). It is correct whether or not
+   * ZeroDB honours dotted filters, and it also sidesteps #979 — ZeroDB read
+   * filters substring-match, so a dotted companyId filter could over-match a
+   * tenant whose id is a prefix of another's.
+   *
+   * The company lives at `metadata.companyId`, written by both audit write
+   * paths (documentAuditMiddleware.buildMetadata and
+   * documentAuditController.logAuditEntry), each falling back to
+   * `req.user.companyId`. Nested, so isCompanyScopeSatisfied cannot be handed
+   * the raw row — it would find no tenancy under any #970 alias and correctly
+   * deny everything. Lifted out first, the same way fileStorageController's
+   * resolveOwnedFile does for `file_metadata`.
+   *
+   * A row with NO resolvable company is dropped for a company-scoped caller
+   * rather than shown, per #970: undeterminable tenancy denies.
+   *
+   * @param {Array} entries - rows already read from the store
+   * @param {string|null} companyId - the caller's company, or null/undefined
+   *   for a platform caller who is deliberately reading across tenants
+   * @returns {Array} entries visible to that caller
+   */
+  static scopeEntriesToCompany(entries, companyId) {
+    if (!Array.isArray(entries)) return [];
+    // No companyId means a platform caller reading deliberately across
+    // tenants. Controllers are responsible for only passing null for a
+    // platform role — a company-scoped caller with no resolvable company is
+    // refused at the controller, not widened here.
+    if (!companyId) return entries;
+
+    return entries.filter((entry) => entry?.metadata?.companyId === companyId);
+  }
+
+  /**
    * Get full audit trail for a document
    * @param {string} documentId - Document ID
    * @param {Object} options - Query options
@@ -149,6 +204,12 @@ class DocumentAuditService {
       throw new Error('documentId is required');
     }
 
+    // Issue #1214: the guard lives in the SERVICE, not only in the controller.
+    // #973's lesson, reinforced by #1137: a controller-only check is walked
+    // past by every other caller — a job, a script, an MCP tool, a future
+    // route. getAuditTrail is a public static with no notion of a request, so
+    // an unscoped call site would reintroduce the IDOR with no code change
+    // here to notice.
     const query = { documentId };
 
     if (options.actionType) {
@@ -177,7 +238,13 @@ class DocumentAuditService {
       queryOptions.skip = options.skip;
     }
 
-    return await databaseAdapter.find('DocumentAuditTrail', query, queryOptions);
+    const entries = await databaseAdapter.find('DocumentAuditTrail', query, queryOptions);
+
+    // A documentId belongs to exactly one company, so this either keeps the
+    // whole page or drops it entirely — it does not produce a half-page the
+    // way a cross-document query would, and the caller's pagination stays
+    // meaningful.
+    return DocumentAuditService.scopeEntriesToCompany(entries, options.companyId);
   }
 
   /**
@@ -189,6 +256,8 @@ class DocumentAuditService {
    * @param {Date} options.endDate - End date filter
    * @param {number} options.limit - Maximum results
    * @param {number} options.skip - Number to skip for pagination
+   * @param {string} options.companyId - Issue #1214: restrict to one company.
+   *   Required for a company-scoped caller; omitted only for a platform role.
    * @returns {Array} Audit entries
    */
   static async getAuditByUser(userId, options = {}) {
@@ -196,6 +265,13 @@ class DocumentAuditService {
       throw new Error('userId is required');
     }
 
+    // Issue #1214: this query was `{ 'actor.userId': userId }` alone, so naming
+    // ANY userId at ANY company returned every document that user touched,
+    // when, and from which IP. Unlike the by-document endpoints, a single
+    // userId CAN legitimately span companies (a service_provider acting for
+    // several clients), so this one genuinely needs the post-filter rather than
+    // an all-or-nothing 404 — the caller sees that user's actions inside their
+    // own tenant and nothing else.
     const query = { 'actor.userId': userId };
 
     if (options.actionType) {
@@ -228,7 +304,9 @@ class DocumentAuditService {
       queryOptions.skip = options.skip;
     }
 
-    return await databaseAdapter.find('DocumentAuditTrail', query, queryOptions);
+    const entries = await databaseAdapter.find('DocumentAuditTrail', query, queryOptions);
+
+    return DocumentAuditService.scopeEntriesToCompany(entries, options.companyId);
   }
 
   /**
@@ -503,13 +581,22 @@ class DocumentAuditService {
    * @param {string} documentId - Document ID
    * @param {Date} startDate - Optional start date
    * @param {Date} endDate - Optional end date
+   * @param {Object} options - Issue #1214: `options.companyId` restricts the
+   *   statistics to one company. Added as a trailing argument so the existing
+   *   positional call signature keeps working.
    * @returns {Object} Action statistics
    */
-  static async getDocumentActionStats(documentId, startDate = null, endDate = null) {
+  static async getDocumentActionStats(documentId, startDate = null, endDate = null, options = {}) {
     if (!documentId) {
       throw new Error('documentId is required');
     }
 
+    // Issue #1214: unscoped, this handed over a competitor's document activity
+    // in aggregate — unique user count, first/last action with the actor
+    // object attached, and the full action breakdown. Aggregation is not
+    // anonymisation: firstAction/lastAction carry `actor` verbatim, so the
+    // "statistics" endpoint discloses named individuals just as the raw trail
+    // does.
     const query = { documentId };
 
     if (startDate || endDate) {
@@ -522,7 +609,8 @@ class DocumentAuditService {
       }
     }
 
-    const entries = await databaseAdapter.find('DocumentAuditTrail', query, {});
+    const rows = await databaseAdapter.find('DocumentAuditTrail', query, {});
+    const entries = DocumentAuditService.scopeEntriesToCompany(rows, options.companyId);
 
     const stats = {
       documentId,

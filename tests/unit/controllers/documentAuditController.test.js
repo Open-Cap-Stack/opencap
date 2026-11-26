@@ -407,10 +407,16 @@ describe('DocumentAuditController', () => {
 
       await documentAuditController.getDocumentAuditStats(req, res);
 
+      // Issue #1214 added a trailing options argument carrying the caller's
+      // company. This assertion previously pinned the three-argument call,
+      // which is the UNSCOPED shape — so it is updated rather than relaxed:
+      // dropping to objectContaining or arrayContaining here would stop the
+      // suite noticing if the company were ever dropped again.
       expect(DocumentAuditService.getDocumentActionStats).toHaveBeenCalledWith(
         'doc-123',
         '2024-01-01',
-        '2024-01-31'
+        '2024-01-31',
+        { companyId: req.user.companyId }
       );
     });
   });
