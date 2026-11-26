@@ -18,13 +18,26 @@ jest.mock('../../../services/databaseAdapter', () => ({
   update: jest.fn()
 }));
 
-// Mock axios for HTTP requests
-jest.mock('axios', () => ({
-  post: jest.fn(),
-  create: jest.fn(() => ({
-    post: jest.fn()
-  }))
-}));
+/**
+ * Mock axios for HTTP requests.
+ *
+ * Issue #1531: webhook delivery now goes through `utils/safeOutboundRequest`,
+ * which calls `axios(config)` so it can pin a checked DNS answer via the
+ * `lookup` option — `axios.post(url, data, config)` has nowhere to put that.
+ * So the mock has to be CALLABLE, not just an object with `.post`.
+ *
+ * `axiosPost` below preserves every assertion this suite already made: it
+ * re-expresses each `axios(config)` call in the old positional
+ * (url, data, config) shape, so the signature/header/payload expectations are
+ * unchanged rather than weakened to fit the new transport.
+ */
+jest.mock('axios', () => {
+  const fn = jest.fn();
+  fn.post = jest.fn();
+  fn.get = jest.fn();
+  fn.create = jest.fn(() => ({ post: jest.fn(), get: jest.fn() }));
+  return fn;
+});
 
 // Mock uuid
 jest.mock('uuid', () => ({
@@ -34,6 +47,46 @@ jest.mock('uuid', () => ({
 const databaseAdapter = require('../../../services/databaseAdapter');
 const axios = require('axios');
 const crypto = require('crypto');
+
+/**
+ * #1531: a view of the callable axios mock in the old positional shape.
+ *
+ * Delivery is now `axios({ method, url, data, headers, ... })`. This adapts
+ * each recorded call back to (url, data, config) so the existing expectations
+ * below still assert the same things — that the signed payload, the HMAC
+ * header and the webhook's custom headers reach the transport.
+ */
+const axiosPost = {
+  get mock() {
+    return {
+      calls: axios.mock.calls
+        .filter(([config]) => config && (config.method === 'post' || config.method === 'POST'))
+        .map(([{ url, data, ...rest }]) => [url, data, rest]),
+    };
+  },
+  mockResolvedValue: (value) => axios.mockResolvedValue(value),
+  mockRejectedValue: (value) => axios.mockRejectedValue(value),
+  mockResolvedValueOnce: (value) => axios.mockResolvedValueOnce(value),
+};
+
+/**
+ * #1531: resolve every hostname these fixtures use to a public address.
+ *
+ * `safeOutboundRequest` resolves the target before connecting and refuses
+ * internal answers. Without a stub, these tests depend on real DNS for
+ * `api.example.com` — a network dependency in a unit suite, and one that
+ * (correctly) denies delivery when it fails to resolve.
+ */
+jest.mock('dns', () => {
+  const actual = jest.requireActual('dns');
+  return {
+    ...actual,
+    promises: {
+      ...actual.promises,
+      lookup: jest.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+    },
+  };
+});
 
 describe('WebhookService', () => {
   let webhookService;
@@ -210,13 +263,13 @@ describe('WebhookService', () => {
 
     it('should trigger webhook successfully', async () => {
       databaseAdapter.find.mockResolvedValue([mockWebhook]);
-      axios.post.mockResolvedValue({ status: 200, data: { received: true } });
+      axiosPost.mockResolvedValue({ status: 200, data: { received: true } });
       databaseAdapter.create.mockResolvedValue({ deliveryId: 'DEL-123' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockWebhook);
 
       const result = await webhookService.triggerWebhook('stakeholder.created', eventPayload.data, 'company123');
 
-      expect(axios.post).toHaveBeenCalledWith(
+      expect(axiosPost.mock.calls[0]).toEqual([
         mockWebhook.url,
         expect.objectContaining({
           event: 'stakeholder.created',
@@ -228,17 +281,18 @@ describe('WebhookService', () => {
             'X-Webhook-Signature': expect.any(String)
           })
         })
+      ]
       );
     });
 
     it('should include HMAC signature in request headers', async () => {
       databaseAdapter.find.mockResolvedValue([mockWebhook]);
-      axios.post.mockResolvedValue({ status: 200 });
+      axiosPost.mockResolvedValue({ status: 200 });
       databaseAdapter.create.mockResolvedValue({ deliveryId: 'DEL-123' });
 
       await webhookService.triggerWebhook('stakeholder.created', eventPayload.data, 'company123');
 
-      expect(axios.post).toHaveBeenCalledWith(
+      expect(axiosPost.mock.calls[0]).toEqual([
         expect.any(String),
         expect.any(Object),
         expect.objectContaining({
@@ -246,12 +300,13 @@ describe('WebhookService', () => {
             'X-Webhook-Signature': expect.any(String)
           })
         })
+      ]
       );
     });
 
     it('should create delivery record on success', async () => {
       databaseAdapter.find.mockResolvedValue([mockWebhook]);
-      axios.post.mockResolvedValue({ status: 200, data: { received: true } });
+      axiosPost.mockResolvedValue({ status: 200, data: { received: true } });
       databaseAdapter.create.mockResolvedValue({ deliveryId: 'DEL-123', status: 'success' });
 
       await webhookService.triggerWebhook('stakeholder.created', eventPayload.data, 'company123');
@@ -268,7 +323,7 @@ describe('WebhookService', () => {
 
     it('should create delivery record with failed status on error', async () => {
       databaseAdapter.find.mockResolvedValue([mockWebhook]);
-      axios.post.mockRejectedValue(new Error('Connection timeout'));
+      axiosPost.mockRejectedValue(new Error('Connection timeout'));
       databaseAdapter.create.mockResolvedValue({ deliveryId: 'DEL-123', status: 'failed' });
 
       await webhookService.triggerWebhook('stakeholder.created', eventPayload.data, 'company123');
@@ -295,7 +350,7 @@ describe('WebhookService', () => {
 
       const result = await webhookService.triggerWebhook('stakeholder.created', eventPayload.data, 'company123');
 
-      expect(axios.post).not.toHaveBeenCalled();
+      expect(axiosPost.mock.calls).toHaveLength(0);
     });
 
     it('should skip paused webhooks', async () => {
@@ -305,13 +360,13 @@ describe('WebhookService', () => {
 
       const result = await webhookService.triggerWebhook('stakeholder.created', eventPayload.data, 'company123');
 
-      expect(axios.post).not.toHaveBeenCalled();
+      expect(axiosPost.mock.calls).toHaveLength(0);
       expect(result.triggered).toBe(0);
     });
 
     it('should update webhook lastTriggeredAt on successful delivery', async () => {
       databaseAdapter.find.mockResolvedValue([mockWebhook]);
-      axios.post.mockResolvedValue({ status: 200 });
+      axiosPost.mockResolvedValue({ status: 200 });
       databaseAdapter.create.mockResolvedValue({ deliveryId: 'DEL-123' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockWebhook);
 
@@ -329,7 +384,7 @@ describe('WebhookService', () => {
 
     it('should increment failureCount on failed delivery', async () => {
       databaseAdapter.find.mockResolvedValue([mockWebhook]);
-      axios.post.mockRejectedValue(new Error('Connection timeout'));
+      axiosPost.mockRejectedValue(new Error('Connection timeout'));
       databaseAdapter.create.mockResolvedValue({ deliveryId: 'DEL-123' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockWebhook);
 
@@ -348,22 +403,22 @@ describe('WebhookService', () => {
     it('should trigger multiple webhooks for the same event', async () => {
       const webhook2 = { ...mockWebhook, _id: 'webhook456', webhookId: 'WH-87654321' };
       databaseAdapter.find.mockResolvedValue([mockWebhook, webhook2]);
-      axios.post.mockResolvedValue({ status: 200 });
+      axiosPost.mockResolvedValue({ status: 200 });
       databaseAdapter.create.mockResolvedValue({ deliveryId: 'DEL-123' });
 
       await webhookService.triggerWebhook('stakeholder.created', eventPayload.data, 'company123');
 
-      expect(axios.post).toHaveBeenCalledTimes(2);
+      expect(axiosPost.mock.calls).toHaveLength(2);
     });
 
     it('should include custom headers in request', async () => {
       databaseAdapter.find.mockResolvedValue([mockWebhook]);
-      axios.post.mockResolvedValue({ status: 200 });
+      axiosPost.mockResolvedValue({ status: 200 });
       databaseAdapter.create.mockResolvedValue({ deliveryId: 'DEL-123' });
 
       await webhookService.triggerWebhook('stakeholder.created', eventPayload.data, 'company123');
 
-      expect(axios.post).toHaveBeenCalledWith(
+      expect(axiosPost.mock.calls[0]).toEqual([
         expect.any(String),
         expect.any(Object),
         expect.objectContaining({
@@ -371,6 +426,7 @@ describe('WebhookService', () => {
             'X-Custom-Header': 'value'
           })
         })
+      ]
       );
     });
   });
@@ -443,7 +499,7 @@ describe('WebhookService', () => {
       databaseAdapter.find
         .mockResolvedValueOnce([mockFailedDelivery]) // Find failed deliveries
         .mockResolvedValueOnce([mockWebhook]); // Find webhook
-      axios.post.mockResolvedValue({ status: 200 });
+      axiosPost.mockResolvedValue({ status: 200 });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
         ...mockFailedDelivery,
         status: 'success',
@@ -452,7 +508,7 @@ describe('WebhookService', () => {
 
       const result = await webhookService.retryFailedDeliveries();
 
-      expect(axios.post).toHaveBeenCalled();
+      expect(axiosPost.mock.calls.length).toBeGreaterThanOrEqual(1);
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'WebhookDelivery',
         mockFailedDelivery._id,
@@ -468,7 +524,7 @@ describe('WebhookService', () => {
       databaseAdapter.find
         .mockResolvedValueOnce([mockFailedDelivery])
         .mockResolvedValueOnce([mockWebhook]);
-      axios.post.mockRejectedValue(new Error('Still failing'));
+      axiosPost.mockRejectedValue(new Error('Still failing'));
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
         ...mockFailedDelivery,
         attempts: 2
@@ -492,7 +548,7 @@ describe('WebhookService', () => {
       databaseAdapter.find
         .mockResolvedValueOnce([deliveryWith1Attempt])
         .mockResolvedValueOnce([mockWebhook]);
-      axios.post.mockRejectedValue(new Error('Still failing'));
+      axiosPost.mockRejectedValue(new Error('Still failing'));
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
       await webhookService.retryFailedDeliveries();
@@ -513,7 +569,7 @@ describe('WebhookService', () => {
       databaseAdapter.find
         .mockResolvedValueOnce([maxRetriesDelivery])
         .mockResolvedValueOnce([mockWebhook]);
-      axios.post.mockRejectedValue(new Error('Still failing'));
+      axiosPost.mockRejectedValue(new Error('Still failing'));
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
       await webhookService.retryFailedDeliveries();
@@ -537,14 +593,14 @@ describe('WebhookService', () => {
 
       await webhookService.retryFailedDeliveries();
 
-      expect(axios.post).not.toHaveBeenCalled();
+      expect(axiosPost.mock.calls).toHaveLength(0);
     });
 
     it('should return count of successful retries', async () => {
       databaseAdapter.find
         .mockResolvedValueOnce([mockFailedDelivery])
         .mockResolvedValueOnce([mockWebhook]);
-      axios.post.mockResolvedValue({ status: 200 });
+      axiosPost.mockResolvedValue({ status: 200 });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({
         ...mockFailedDelivery,
         status: 'success'

@@ -54,13 +54,53 @@ jest.mock('axios', () => {
     patch: jest.fn(), delete: jest.fn(),
     interceptors: { request: { use: jest.fn() }, response: { use: jest.fn() } },
   };
-  return { ...instance, create: jest.fn(() => instance) };
+  return Object.assign(jest.fn(), { ...instance, create: jest.fn(() => instance) });
+});
+
+/**
+ * Issue #1531: resolve the fixture hostnames to a public address.
+ *
+ * `loadFromAPI` now goes through `utils/safeOutboundRequest`, which resolves
+ * the target and refuses internal answers before connecting. Without this
+ * stub these tests would depend on real DNS for `api.legit-partner.test`,
+ * which does not resolve — and the guard would (correctly) refuse delivery,
+ * failing the "a legitimate external API is still reached" cases for a reason
+ * that has nothing to do with what they assert.
+ */
+jest.mock('dns', () => {
+  const actual = jest.requireActual('dns');
+  return {
+    ...actual,
+    promises: {
+      ...actual.promises,
+      lookup: jest.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+    },
+  };
 });
 jest.mock('../../../services/streamingService', () => ({
   publishEvent: jest.fn(async () => ({})),
 }));
 
 const axios = require('axios');
+/**
+ * Issue #1531: a view of the callable axios mock in the old positional shape.
+ *
+ * Delivery is now `axios({ method: 'get', url, params })`, because
+ * safeOutboundRequest needs a config object to pass the pinned `lookup`.
+ * This adapts each recorded call back to (url, config) so every assertion
+ * below keeps its original meaning instead of being relaxed to fit.
+ */
+const axiosGet = {
+  get mock() {
+    return {
+      calls: axios.mock.calls
+        .filter(([c]) => c && (c.method === 'get' || c.method === 'GET'))
+        .map(([{ url, params }]) => [url, { params }]),
+    };
+  },
+  mockResolvedValue: (v) => axios.mockResolvedValue(v),
+};
+
 const { DataFrame } = require('data-forge');
 const dataProcessing = require('../../../services/dataProcessing');
 
@@ -128,7 +168,7 @@ describe('#1480 each loader returns a usable DataFrame instead of throwing', () 
   beforeEach(() => jest.clearAllMocks());
 
   it('loadFromAPI returns a DataFrame for an array payload', async () => {
-    axios.get.mockResolvedValue({ data: [{ id: 1 }, { id: 2 }] });
+    axiosGet.mockResolvedValue({ data: [{ id: 1 }, { id: 2 }] });
 
     const df = await dataProcessing.loadFromAPI('https://example.com/data');
 
@@ -144,7 +184,7 @@ describe('#1480 each loader returns a usable DataFrame instead of throwing', () 
      * null must not crash the loader.
      */
     for (const payload of [{ id: 1 }, 'nope', null, undefined, 42]) {
-      axios.get.mockResolvedValue({ data: payload });
+      axiosGet.mockResolvedValue({ data: payload });
       // eslint-disable-next-line no-await-in-loop
       const df = await dataProcessing.loadFromAPI('https://example.com/data');
       expect(isDataFrame(df)).toBe(true);
@@ -155,7 +195,7 @@ describe('#1480 each loader returns a usable DataFrame instead of throwing', () 
   it('loadFromAPI wraps a single returned object as one row', async () => {
     // Discarding it would silently lose data; a lone record is the common
     // shape for a detail endpoint.
-    axios.get.mockResolvedValue({ data: { id: 7, name: 'one' } });
+    axiosGet.mockResolvedValue({ data: { id: 7, name: 'one' } });
 
     const df = await dataProcessing.loadFromAPI('https://example.com/data');
 
@@ -227,7 +267,7 @@ describe('#1480 each loader returns a usable DataFrame instead of throwing', () 
   });
 
   it('tolerates an empty array everywhere rather than special-casing it', async () => {
-    axios.get.mockResolvedValue({ data: [] });
+    axiosGet.mockResolvedValue({ data: [] });
     const df = await dataProcessing.loadFromAPI('https://example.com/data');
     expect(df.toArray()).toEqual([]);
 
@@ -258,7 +298,7 @@ describe('#1480 the #1444 SSRF guard still runs BEFORE the fetch', () => {
     ]) {
       // eslint-disable-next-line no-await-in-loop
       await expect(dataProcessing.loadFromAPI(bad)).rejects.toThrow();
-      expect(axios.get).not.toHaveBeenCalled();
+      expect(axiosGet.mock.calls).toHaveLength(0);
     }
   });
 });

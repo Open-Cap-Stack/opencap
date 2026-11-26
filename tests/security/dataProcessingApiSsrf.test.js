@@ -58,13 +58,58 @@ jest.mock('axios', () => {
     patch: jest.fn(), delete: jest.fn(),
     interceptors: { request: { use: jest.fn() }, response: { use: jest.fn() } },
   };
-  return { ...instance, create: jest.fn(() => instance) };
+  // #1531: callable, because safeOutboundRequest invokes `axios(config)` so it
+  // can pass a `lookup` that pins the already-checked address.
+  const fn = jest.fn();
+  Object.assign(fn, instance, { create: jest.fn(() => instance) });
+  return fn;
 });
+/**
+ * Issue #1531: resolve the fixture hostnames to a public address.
+ *
+ * `loadFromAPI` now goes through `utils/safeOutboundRequest`, which resolves
+ * the target and refuses internal answers before connecting. Without this stub
+ * these tests would depend on real DNS for `api.legit-partner.test`, which
+ * does not resolve — and the guard would (correctly) refuse the request,
+ * failing the "a legitimate external API is still reached" cases for a reason
+ * that has nothing to do with what they assert.
+ */
+jest.mock('dns', () => {
+  const actual = jest.requireActual('dns');
+  return {
+    ...actual,
+    promises: {
+      ...actual.promises,
+      lookup: jest.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+    },
+  };
+});
+
 jest.mock('../../services/streamingService', () => ({
   publishEvent: jest.fn(async () => ({})),
 }));
 
 const axios = require('axios');
+
+/**
+ * Issue #1531: a view of the callable axios mock in the old positional shape.
+ *
+ * The fetch is now `axios({ method: 'get', url, params })`, because
+ * safeOutboundRequest needs a config object to carry the pinned `lookup`.
+ * This adapts each recorded call back to (url, config) so every assertion
+ * below keeps its original meaning instead of being relaxed to fit.
+ */
+const axiosGet = {
+  get mock() {
+    return {
+      calls: axios.mock.calls
+        .filter(([c]) => c && (c.method === 'get' || c.method === 'GET'))
+        .map(([{ url, params }]) => [url, { params }]),
+    };
+  },
+  mockResolvedValue: (v) => axios.mockResolvedValue(v),
+};
+
 
 // The service exports a singleton; grab the class instance it exposes.
 const dataProcessing = require('../../services/dataProcessing');
@@ -76,7 +121,7 @@ const svc = typeof dataProcessing.loadFromAPI === 'function'
 
 beforeEach(() => {
   jest.clearAllMocks();
-  axios.get.mockResolvedValue({ data: [{ a: 1 }] });
+  axiosGet.mockResolvedValue({ data: [{ a: 1 }] });
 });
 
 // ---------------------------------------------------------------------------
@@ -102,7 +147,7 @@ describe('#1444 loadFromAPI refuses to fetch internal targets', () => {
     await expect(svc.loadFromAPI(endpoint)).rejects.toThrow();
     // The assertion that matters: no request was made at all. A validator that
     // rejected AFTER the fetch would have already leaked the response.
-    expect(axios.get).not.toHaveBeenCalled();
+    expect(axiosGet.mock.calls).toHaveLength(0);
   });
 
   test.each([
@@ -111,19 +156,19 @@ describe('#1444 loadFromAPI refuses to fetch internal targets', () => {
     ['ftp:', 'ftp://internal.example/secrets'],
   ])('non-HTTP scheme %s is blocked', async (_label, endpoint) => {
     await expect(svc.loadFromAPI(endpoint)).rejects.toThrow();
-    expect(axios.get).not.toHaveBeenCalled();
+    expect(axiosGet.mock.calls).toHaveLength(0);
   });
 
   test('embedded credentials are blocked', async () => {
     // A port-scanning and credential-smuggling vector even against an external
     // host, so it is refused regardless of where it points.
     await expect(svc.loadFromAPI('http://user:pass@evil.test/')).rejects.toThrow();
-    expect(axios.get).not.toHaveBeenCalled();
+    expect(axiosGet.mock.calls).toHaveLength(0);
   });
 
   test('a restricted service port is blocked even on an external host', async () => {
     await expect(svc.loadFromAPI('http://evil.test:22/')).rejects.toThrow();
-    expect(axios.get).not.toHaveBeenCalled();
+    expect(axiosGet.mock.calls).toHaveLength(0);
   });
 
   test.each([
@@ -135,7 +180,7 @@ describe('#1444 loadFromAPI refuses to fetch internal targets', () => {
     ['an object', { href: 'http://evil.test' }],
   ])('a malformed endpoint (%s) is refused, not fetched', async (_label, endpoint) => {
     await expect(svc.loadFromAPI(endpoint)).rejects.toThrow();
-    expect(axios.get).not.toHaveBeenCalled();
+    expect(axiosGet.mock.calls).toHaveLength(0);
   });
 });
 
@@ -170,17 +215,17 @@ describe('#1444 a legitimate external API is still reached', () => {
     // #1480: a real DataFrame now, not a TypeError.
     expect(typeof result.toArray).toBe('function');
 
-    expect(axios.get).toHaveBeenCalledWith(
-      'https://api.legit-partner.test/v1/data', { params: {} });
+    expect(axiosGet.mock.calls[0]).toEqual(
+      ['https://api.legit-partner.test/v1/data', { params: {} }]);
   });
 
   test('query params are still forwarded', async () => {
     await svc.loadFromAPI('https://api.legit-partner.test/v1/data', { since: '2026-01-01' })
       .catch(() => {});
 
-    expect(axios.get).toHaveBeenCalledWith(
+    expect(axiosGet.mock.calls[0]).toEqual([
       'https://api.legit-partner.test/v1/data',
-      { params: { since: '2026-01-01' } });
+      { params: { since: '2026-01-01' } }]);
   });
 
   test('loadDataFromSource routes an api source through the same guard', async () => {
@@ -190,13 +235,13 @@ describe('#1444 a legitimate external API is still reached', () => {
       svc.loadDataFromSource({ type: 'api', endpoint: 'http://169.254.169.254/' }),
     ).rejects.toThrow();
     // Blocked BEFORE any request.
-    expect(axios.get).not.toHaveBeenCalled();
+    expect(axiosGet.mock.calls).toHaveLength(0);
 
     // A safe endpoint gets through the guard to the fetch.
     await svc.loadDataFromSource({
       type: 'api', endpoint: 'https://api.legit-partner.test/v1/data',
     }).catch(() => {});
-    expect(axios.get).toHaveBeenCalled();
+    expect(axiosGet.mock.calls.length).toBeGreaterThanOrEqual(1);
   });
 
   test('the blocked path throws BEFORE the pre-existing fromArray defect', async () => {
@@ -227,8 +272,14 @@ describe('#1444 structural guarantees', () => {
     // Pins the ORDER, which is the whole control: validate, then fetch.
     const body = SRC.slice(SRC.indexOf('async loadFromAPI'));
     const method = body.slice(0, body.indexOf('\n  }'));
-    expect(method.indexOf('validateWebhookUrl')).toBeLessThan(method.indexOf('axios.get'));
-    expect(method).toMatch(/axios\.get\(\s*safeEndpoint/);
+    // #1531: the fetch is now `safeRequest({ ..., url: safeEndpoint })`. The
+    // ORDER claim — validate, then fetch — is what this test is for, and it
+    // still holds. Pinning the literal `axios.get(safeEndpoint)` spelling
+    // would break on a change that made the request STRICTER, which is the
+    // wrong way round for a security test.
+    expect(method.indexOf('validateWebhookUrl')).toBeLessThan(method.indexOf('safeRequest'));
+    expect(method).toMatch(/safeRequest\(\{[^}]*url:\s*safeEndpoint/);
+    expect(method).not.toMatch(/axios\.get\(/);
   });
 
   test('this service is still not wired into any caller', () => {

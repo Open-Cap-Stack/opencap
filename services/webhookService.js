@@ -13,6 +13,13 @@ const axios = require('axios');
 const { v4: uuidv4 } = require('uuid');
 const databaseAdapter = require('./databaseAdapter');
 const { validateWebhookUrl } = require('../utils/urlValidator');
+// Issue #1531: request-time SSRF enforcement. `validateWebhookUrl` above is the
+// CREATION-time check on user input; it matches the hostname string, so it
+// cannot see a DNS rebind or a redirect. `safeRequest` resolves the name,
+// refuses internal addresses, and pins the approved address for the
+// connection, with redirects refused. Both are needed — see
+// utils/safeOutboundRequest.js.
+const { safeRequest } = require('../utils/safeOutboundRequest');
 
 class WebhookService {
   /**
@@ -140,7 +147,12 @@ class WebhookService {
     let deliveryRecord;
 
     try {
-      const response = await axios.post(webhook.url, payload, {
+      // #1531: via safeRequest, not axios.post directly — the resolved address
+      // is checked and pinned, and a 3xx is refused rather than followed.
+      const response = await safeRequest({
+        method: 'post',
+        url: webhook.url,
+        data: payload,
         headers,
         timeout: 30000, // 30 second timeout
         validateStatus: () => true // Accept any status code
@@ -376,7 +388,13 @@ class WebhookService {
     const startTime = Date.now();
 
     try {
-      const response = await axios.post(webhook.url, delivery.payload, {
+      // #1531: same request-time guard on the retry path. A rebind is MORE
+      // likely here, not less — a retry happens minutes or hours after the URL
+      // was validated, which is exactly the window a low-TTL record exploits.
+      const response = await safeRequest({
+        method: 'post',
+        url: webhook.url,
+        data: delivery.payload,
         headers,
         timeout: 30000,
         validateStatus: () => true

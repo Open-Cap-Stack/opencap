@@ -207,7 +207,9 @@ const csv = require('csv-parser');
 const { createReadStream, createWriteStream } = require('fs');
 const streamingService = require('./streamingService');
 // #1444: SSRF guard for loadFromAPI — the same validator #345 added for webhooks.
+// #1531: plus request-time enforcement, since the validator checks a string.
 const { validateWebhookUrl } = require('../utils/urlValidator');
+const { safeRequest } = require('../utils/safeOutboundRequest');
 const memoryService = require('./memoryService');
 const vectorService = require('./vectorService');
 const databaseAdapter = require('./databaseAdapter');
@@ -984,7 +986,18 @@ class DataProcessingService {
      */
     const safeEndpoint = validateWebhookUrl(endpoint);
 
-    const response = await axios.get(safeEndpoint, { params });
+    /**
+     * Issue #1531 — the same request-time gap, at a call site #1531's own text
+     * does not mention. It names only webhookService, but `validateWebhookUrl`
+     * has a SECOND caller, and this one has both findings too: the hostname is
+     * checked as a string (so a rebind passes) and `axios.get` followed
+     * redirects by default.
+     *
+     * This site is arguably worse than the webhook one, because `endpoint`
+     * comes from a job configuration — so the gap between "URL was checked"
+     * and "request is made" can be as long as the job's schedule.
+     */
+    const response = await safeRequest({ method: 'get', url: safeEndpoint, params });
     return toDataFrame(response.data);
   }
 
