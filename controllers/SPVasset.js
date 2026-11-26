@@ -234,10 +234,26 @@ exports.updateSPVAsset = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV Asset ID format' });
     }
 
-    // Verify ownership before mutating (only enforces when record is found)
+    // Issue #1202: unconditional. This was
+    // `if (precheck && !assertCompanyOwnership(...)) return;` — the same
+    // conditional-guard bug as deleteSPVAsset below, and a SIXTH site that
+    // #1202's write-up did not list, because it spells the variable `precheck`
+    // rather than `existing`. That is the whole argument for the structural
+    // test in tests/security/conditionalOwnershipGuard.test.js matching the
+    // SHAPE (`if (<anything> && !assertCompanyOwnership`) instead of the
+    // identifier: #1081 learned the same lesson when a name-based search for
+    // ADMIN_ROLES missed the bare `role === 'admin'` comparisons.
+    //
+    // As below, the read and the write use different lookups that can
+    // disagree (findByAssetID vs findOneAndUpdate on an uppercased AssetID),
+    // so a miss-then-hit reached the write with no check at all — here on a
+    // PUT that can rewrite an asset's Value.
     let precheck = await SPVAsset.findByAssetID(assetId);
     if (!precheck) precheck = await SPVAsset.findById(assetId);
-    if (precheck && !assertCompanyOwnership(req, res, precheck)) return;
+    if (!precheck) {
+      return res.status(404).json({ message: 'SPVAsset not found' });
+    }
+    if (!assertCompanyOwnership(req, res, precheck)) return;
 
     // Issue #1209: `companyId` was not in the immutable list below, so the
     // ownership check above correctly refused a FOREIGN asset and then let the
@@ -306,10 +322,37 @@ exports.deleteSPVAsset = async (req, res) => {
       return res.status(400).json({ message: 'Invalid SPV Asset ID format' });
     }
 
-    // Verify ownership before deleting (only enforces when record is found)
+    // Issue #1202: the ownership check is now UNCONDITIONAL. It used to read
+    // `if (existing && !assertCompanyOwnership(...)) return;`, which made the
+    // check conditional on the pre-fetch succeeding while the delete below ran
+    // regardless. Read it as a truth table rather than as English: the guard
+    // fired only on `existing && NOT-owned`, so "could not find the record"
+    // silently became "no authorization required" — and the delete was then
+    // attempted anyway.
+    //
+    // That is reachable here rather than theoretical, because the read and the
+    // write use DIFFERENT lookups which can disagree: the pre-fetch is
+    // `findByAssetID` -> `findOne({ AssetID })`, while the delete is
+    // `findOneAndDelete({ AssetID: assetId.toUpperCase() })` — a different
+    // predicate AND different casing. Per #979, ZeroDB `findOne`/`find` do
+    // SUBSTRING matching with no exact-match post-filter; per #978, `_id` vs
+    // `row_id` mismatches make `find()` lookups miss rows other accessors
+    // reach; and per #818 an unresolved id reaching a ZeroDB delete can read as
+    // "match every row", which was a real data-loss incident in
+    // shareClassController.
+    //
+    // Refusing an unresolvable id is what #970 already requires (tenancy that
+    // cannot be established is denied, not assumed) and what this file's own
+    // READ handlers already do. 404 rather than 403 keeps anti-enumeration
+    // intact: another company's id stays indistinguishable from a nonexistent
+    // one, and it is the same status this handler already returned when the
+    // delete found nothing.
     let existing = await SPVAsset.findByAssetID(assetId);
     if (!existing) existing = await SPVAsset.findById(assetId);
-    if (existing && !assertCompanyOwnership(req, res, existing)) return;
+    if (!existing) {
+      return res.status(404).json({ message: 'SPVAsset not found' });
+    }
+    if (!assertCompanyOwnership(req, res, existing)) return;
 
     // Try to delete by AssetID first, then by row_id
     let deletedAsset = await SPVAsset.findOneAndDelete({ AssetID: assetId.toUpperCase() });

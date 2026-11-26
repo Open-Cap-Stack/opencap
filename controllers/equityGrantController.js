@@ -234,10 +234,20 @@ exports.getEquityGrantById = async (req, res) => {
  */
 exports.updateEquityGrant = async (req, res) => {
   try {
-    const resolvedId = await resolveGrantId(req.params.id);
-    // Fetch first to verify ownership before mutating
-    const existing = await databaseAdapter.findById('EquityGrant', resolvedId);
-    if (existing && !assertCompanyOwnership(req, res, existing)) return;
+    // Issue #1202: this was `if (existing && !assertCompanyOwnership(...))`,
+    // which made the check conditional on the pre-fetch succeeding while the
+    // write below ran regardless. Read as a truth table, the guard fired only
+    // on `existing && NOT-owned` — so "could not find the grant" silently
+    // became "no authorization required", and the update was attempted anyway.
+    // #978 documents `_id`/`row_id` mismatches letting a `findById` miss a row
+    // other accessors reach, which is the miss-then-hit precondition.
+    //
+    // resolveOwnedGrant (added for #913) already does resolve-then-authorize
+    // unconditionally and returns the resolved id, so these two handlers reuse
+    // it rather than carrying a third local variant of the same rule — the
+    // #984 lesson: one definition, so the next correction reaches every caller.
+    const owned = await resolveOwnedGrant(req, res);
+    if (!owned) return undefined;
 
     // Issue #1168: the ownership check above answers "may this caller edit this
     // grant?" — not "may this caller change which company owns it?". req.body
@@ -247,7 +257,7 @@ exports.updateEquityGrant = async (req, res) => {
     // ownership comparison agrees the new company owns it.
     const grant = await databaseAdapter.findByIdAndUpdate(
       'EquityGrant',
-      resolvedId,
+      owned.resolvedId,
       stripTenancyFields(req.body, req.user),
       { new: true }
     );
@@ -265,12 +275,13 @@ exports.updateEquityGrant = async (req, res) => {
  */
 exports.deleteEquityGrant = async (req, res) => {
   try {
-    const resolvedId = await resolveGrantId(req.params.id);
-    // Fetch first to verify ownership before deleting
-    const existing = await databaseAdapter.findById('EquityGrant', resolvedId);
-    if (existing && !assertCompanyOwnership(req, res, existing)) return;
+    // Issue #1202: unconditional, and ahead of an irreversible delete. See the
+    // longer note in updateEquityGrant for why the `existing &&` form was a
+    // bypass rather than a defensive nicety.
+    const owned = await resolveOwnedGrant(req, res);
+    if (!owned) return undefined;
 
-    const grant = await databaseAdapter.findByIdAndDelete('EquityGrant', resolvedId);
+    const grant = await databaseAdapter.findByIdAndDelete('EquityGrant', owned.resolvedId);
     if (!grant) {
       return res.status(404).json({ message: 'Equity grant not found' });
     }

@@ -118,6 +118,14 @@ describe('SPVAsset Controller', () => {
       req.params = { id: 'ASSET001' };
       req.body = { Value: 150000, Description: 'Updated description' };
       const mockUpdated = { _id: 'a123', Value: 150000, Description: 'Updated description' };
+      // Issue #1202: this fixture was the miss-then-hit case verbatim — the
+      // pre-fetch was left UNSTUBBED (so it resolved undefined, and the old
+      // `if (precheck && ...)` guard absented itself) while findOneAndUpdate
+      // succeeded. That is precisely the bypass, recorded as the happy path.
+      // The pre-fetch now has to resolve an asset in the caller's company.
+      SPVAsset.findByAssetID.mockResolvedValue({
+        _id: 'a123', AssetID: 'ASSET001', companyId: 'COMP-SPV', Value: 100000,
+      });
       SPVAsset.findOneAndUpdate.mockResolvedValue(mockUpdated);
       await spvAssetController.updateSPVAsset(req, res);
       expect(res.statusCode).toBe(200);
@@ -144,6 +152,11 @@ describe('SPVAsset Controller', () => {
   describe('deleteSPVAsset', () => {
     it('should delete SPV asset successfully', async () => {
       req.params = { id: 'ASSET001' };
+      // Issue #1202: as in updateSPVAsset above, the pre-fetch was unstubbed
+      // while the delete succeeded — the miss-then-hit bypass as the happy path.
+      SPVAsset.findByAssetID.mockResolvedValue({
+        _id: 'a123', AssetID: 'ASSET001', companyId: 'COMP-SPV',
+      });
       SPVAsset.findOneAndDelete.mockResolvedValue({ _id: 'a123', AssetID: 'ASSET001', companyId: 'COMP-SPV' });
       await spvAssetController.deleteSPVAsset(req, res);
       expect(res.statusCode).toBe(200);

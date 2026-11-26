@@ -310,8 +310,16 @@ describe('EquityGrant Controller', () => {
         grantId: 'GRANT-001',
         numberOfShares: 15000
       };
-      // Pre-fetch returns null → ownership guard skips (no existing record to check)
-      databaseAdapter.findById.mockResolvedValue(null);
+      // Issue #1202: this fixture used to stub the pre-fetch as `null`, with the
+      // comment "ownership guard skips (no existing record to check)" — the
+      // bypass written down as though it were the intended contract. An
+      // unresolvable id no longer reaches the write at all (#970: tenancy that
+      // cannot be established is denied, not assumed), so the happy path must
+      // resolve a real grant in the caller's own company, which is what
+      // production always has.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'grant123', grantId: 'GRANT-001', companyId: 'COMP-001', numberOfShares: 10000,
+      });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedGrant);
 
       await equityGrantController.updateEquityGrant(req, res);
@@ -341,6 +349,13 @@ describe('EquityGrant Controller', () => {
     it('should return 400 on validation error', async () => {
       req.params = { id: 'grant123' };
       req.body = { numberOfShares: -1000 };
+      // Issue #1202: the grant has to RESOLVE for the write to be reached at
+      // all, so the validation error this case is about can only come from the
+      // write. Previously the pre-fetch was left unstubbed (undefined), which
+      // the old conditional guard treated as "skip the check".
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'grant123', grantId: 'GRANT-001', companyId: 'COMP-001',
+      });
       databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Validation error'));
 
       await equityGrantController.updateEquityGrant(req, res);
@@ -354,8 +369,12 @@ describe('EquityGrant Controller', () => {
     it('should delete equity grant successfully', async () => {
       req.params = { id: 'grant123' };
       const mockDeletedGrant = { _id: 'grant123', grantId: 'GRANT-001', companyId: 'COMP-001' };
-      // Pre-fetch returns null → ownership guard skips (no existing record to check)
-      databaseAdapter.findById.mockResolvedValue(null);
+      // Issue #1202: see updateEquityGrant above — the pre-fetch must resolve
+      // an owned grant for the delete to be reached, rather than being stubbed
+      // null to make the old conditional guard absent itself.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'grant123', grantId: 'GRANT-001', companyId: 'COMP-001',
+      });
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockDeletedGrant);
 
       await equityGrantController.deleteEquityGrant(req, res);
@@ -378,6 +397,11 @@ describe('EquityGrant Controller', () => {
 
     it('should return 500 on database error', async () => {
       req.params = { id: 'grant123' };
+      // Issue #1202: the grant must resolve for the delete to be reached, so
+      // the database error under test can only come from the delete itself.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'grant123', grantId: 'GRANT-001', companyId: 'COMP-001',
+      });
       databaseAdapter.findByIdAndDelete.mockRejectedValue(new Error('Database error'));
 
       await equityGrantController.deleteEquityGrant(req, res);
