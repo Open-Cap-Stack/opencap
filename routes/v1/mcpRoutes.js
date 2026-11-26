@@ -4,8 +4,14 @@
  * Hosts the SSE transport for the @opencapstack/mcp-server at /api/v1/mcp/sse.
  * The MCP package handles tool dispatch; this route just wires the transport.
  *
- * Usage: Set OPENCAP_API_KEY in env and connect any MCP client to:
+ * Usage: connect any MCP client to
  *   https://api.opencapstack.com/api/v1/mcp/sse
+ * passing your own token as `Authorization: Bearer <token>` (or `?api_key=`).
+ *
+ * Each connection is authenticated per-request and its token is threaded
+ * through to the MCP client as a parameter. OPENCAP_API_KEY is NOT read or
+ * written here — that env var belongs to the stdio CLI mode
+ * (npx @opencapstack/mcp-server), which is single-user. See issue #1079.
  */
 
 const express = require('express');
@@ -85,7 +91,22 @@ router.get('/sse', async (req, res) => {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
 
-    process.env.OPENCAP_API_KEY = token;
+    // Issue #1079: the caller's token is deliberately NOT assigned into
+    // process.env here (it used to be, on this line).
+    //
+    // process.env is process-wide global state, so writing the connecting
+    // caller's own token to it on every request is a cross-tenant race: tenant
+    // A's long-lived SSE session is still in flight when tenant B's connection
+    // overwrites the global. Nothing on this path reads it — getApiKey()
+    // (packages/opencap-mcp/src/auth.ts) is called only from index.ts, the
+    // stdio CLI entrypoint, which legitimately sources its key from env — so
+    // the write was dead code inherited from adapting that stdio tool to this
+    // multi-tenant HTTP server. It is removed rather than left in place because
+    // any future `OPENCAP_API_KEY` fallback added downstream would silently
+    // turn it into a live credential leak.
+    //
+    // The token is threaded explicitly instead: createClient binds it into the
+    // axios Authorization header via closure, per connection.
     const client = createClient(token);
     const server = createServer(client);
     const transport = new SSEServerTransport('/api/v1/mcp/messages', res);
