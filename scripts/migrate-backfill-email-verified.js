@@ -80,13 +80,35 @@ async function run() {
   let failed = 0;
 
   for (const u of needsBackfill) {
+    // Not every row has an `_id`. ZeroDB rows are keyed by `row_id`, and some
+    // older rows carry no `_id` in row_data at all (toby@opencapstack.com is
+    // one). Filtering such a row by { _id: undefined } matches nothing, and the
+    // update then silently no-ops while still resolving — so it would be
+    // reported as success having written nothing. Prefer row_id, which always
+    // exists, and fall back to _id only when row_id is missing.
+    if (!u.row_id && !u._id) {
+      console.error(`  ERR ${u.email}: row has neither row_id nor _id — cannot address`);
+      failed++;
+      continue;
+    }
+
     try {
-      // Update by _id — ZeroDB cannot reliably filter an update by arbitrary
-      // fields, which is why the invite flows resolve to _id first too.
-      await User.updateOne(
-        { _id: u._id },
-        { $set: { emailVerified: true, updatedAt: new Date() } }
-      );
+      if (u.row_id) {
+        // row_id is a top-level ZeroDB column, not a field inside row_data, so
+        // queryTable cannot match on it. updateRows has a dedicated fast path
+        // for a lone row_id filter that fetches the row, merges, and PUTs it
+        // back — this is the only reliable way to address a row by row_id.
+        // Note the options-object call shape: updateRows(table, {filter, update}).
+        await zerodbService.updateRows('users', {
+          filter: { row_id: u.row_id },
+          update: { $set: { emailVerified: true, updatedAt: new Date().toISOString() } }
+        });
+      } else {
+        await User.updateOne(
+          { _id: u._id },
+          { $set: { emailVerified: true, updatedAt: new Date() } }
+        );
+      }
       console.log(`  ok  ${u.email}`);
       updated++;
     } catch (err) {
@@ -95,7 +117,23 @@ async function run() {
     }
   }
 
+  // Read back and confirm the writes actually landed. A silent no-op is the
+  // failure mode this backfill is most exposed to, so success is verified
+  // rather than assumed.
+  const after = await User.find({}, { limit: PAGE_SIZE });
+  const stillUnverified = after.filter((u) => u.emailVerified !== true);
+
   console.log(`\nDone. Backfilled: ${updated}, Failed: ${failed}`);
+  console.log(`Verified by read-back: ${after.length - stillUnverified.length}/${after.length} rows now emailVerified=true`);
+
+  if (stillUnverified.length > 0) {
+    console.log('\nStill not verified:');
+    for (const u of stillUnverified) {
+      console.log(`  ${u.email} (status=${u.status}) row_id=${u.row_id} _id=${u._id}`);
+    }
+    console.log('\nNote: accounts that are legitimately awaiting verification are expected here.');
+  }
+
   if (failed > 0) process.exitCode = 1;
 }
 
