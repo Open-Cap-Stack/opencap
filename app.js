@@ -446,6 +446,7 @@ const routes = {
   emailTemplateRoutes: safeRequire(path.join(__dirname, 'routes/v1/emailTemplateRoutes')), // Email template CRUD
   mercuryRoutes: safeRequire(path.join(__dirname, 'routes/v1/mercuryRoutes')), // Issue #671: Mercury banking integration
   quickbooksRoutes: safeRequire(path.join(__dirname, 'routes/v1/quickbooksRoutes')), // Issue #763: QuickBooks transaction sync
+  capitalReconciliationRoutes: safeRequire(path.join(__dirname, 'routes/v1/capitalReconciliationRoutes')), // Issue #766: capital reconciliation actions
   // Issue #1336: mercuryWebhookRoutes is NOT listed here. It is mounted far
   // earlier, before express.json(), because its HMAC signature check needs the
   // raw request bytes. Registering it here as well would leave a second
@@ -1064,6 +1065,9 @@ Object.entries(routes).forEach(([key, route]) => {
       path = '/api/v1/integrations/mercury'; // Issue #671: Mercury banking integration
     } else if (key === 'quickbooksRoutes') {
       path = '/api/v1/integrations/quickbooks'; // Issue #763: QuickBooks transaction sync
+        } else if (key === 'capitalReconciliationRoutes') {
+      // Issue #766: confirm/reject/ignore/link on #764's suggested matches.
+      path = '/api/v1/capital-reconciliation';
     } else if (key === 'investorPortalRoutes') {
       path = '/api/v1/investor-portal'; // Issue #684: Investor portal summary, invite, access
     } else if (key === 'kycRoutes') {
