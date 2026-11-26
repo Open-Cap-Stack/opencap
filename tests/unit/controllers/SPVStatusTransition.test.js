@@ -234,6 +234,81 @@ describe('SPV Status Transition (Issue #580)', () => {
         expect(localRes.statusCode).toBe(200);
       }
     });
+
+    // Issue #881 follow-up: every guard here tested `role !== 'admin'`
+    // literally, which excluded super_admin — the strictly MORE privileged
+    // role. Confirmed live: a Super Admin got 403 cancelling an SPV while a
+    // plain admin succeeded, which blocked admin SPV cleanup entirely.
+    describe('super_admin has the same authority as admin', () => {
+      it.each(['super_admin', 'superadmin'])('allows "%s" to cancel', async (role) => {
+        const spv = mockSPV({ Status: 'raising' });
+        req.params = { id: spv.SPVID };
+        req.body = { status: 'canceled' };
+        req.user = { id: 'sa-1', role };
+
+        SPV.findOne.mockResolvedValue(spv);
+        SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'canceled' });
+
+        await spvController.transitionStatus(req, res);
+        expect(res.statusCode).toBe(200);
+      });
+
+      it('allows super_admin to go closing -> wired', async () => {
+        const spv = mockSPV({ Status: 'closing' });
+        req.params = { id: spv.SPVID };
+        req.body = { status: 'wired' };
+        req.user = { id: 'sa-1', role: 'super_admin' };
+
+        SPV.findOne.mockResolvedValue(spv);
+        SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'wired' });
+
+        await spvController.transitionStatus(req, res);
+        expect(res.statusCode).toBe(200);
+      });
+
+      it('allows super_admin to go in_review -> raising', async () => {
+        const spv = mockSPV({ Status: 'in_review' });
+        req.params = { id: spv.SPVID };
+        req.body = { status: 'raising' };
+        req.user = { id: 'sa-1', role: 'super_admin' };
+
+        SPV.findOne.mockResolvedValue(spv);
+        SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'raising' });
+
+        await spvController.transitionStatus(req, res);
+        expect(res.statusCode).toBe(200);
+      });
+
+      it('allows super_admin to go raising -> closing without being fund lead', async () => {
+        const spv = mockSPV({ Status: 'raising', fundLead: 'someone-else' });
+        req.params = { id: spv.SPVID };
+        req.body = { status: 'closing' };
+        req.user = { id: 'sa-1', role: 'super_admin' };
+
+        SPV.findOne.mockResolvedValue(spv);
+        SPV.findOneAndUpdate.mockResolvedValue({ ...spv, Status: 'closing' });
+
+        await spvController.transitionStatus(req, res);
+        expect(res.statusCode).toBe(200);
+      });
+
+      // The guards must still actually guard.
+      it.each(['manager', 'service_provider', 'investor', 'employee'])(
+        'still refuses a cancel by "%s"',
+        async (role) => {
+          const spv = mockSPV({ Status: 'raising' });
+          req.params = { id: spv.SPVID };
+          req.body = { status: 'canceled' };
+          req.user = { id: 'u-1', role };
+
+          SPV.findOne.mockResolvedValue(spv);
+
+          await spvController.transitionStatus(req, res);
+          expect(res.statusCode).toBe(403);
+          expect(SPV.findOneAndUpdate).not.toHaveBeenCalled();
+        }
+      );
+    });
   });
 
   describe('Invalid transitions return 400', () => {

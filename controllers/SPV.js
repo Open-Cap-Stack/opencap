@@ -19,6 +19,25 @@ const isValidId = (id) => {
 };
 
 /**
+ * Does this role have platform-admin authority over SPV lifecycle actions?
+ *
+ * Issue #881 follow-up: the lifecycle guards below each tested
+ * `role !== 'admin'` literally, which silently excluded `super_admin` — the
+ * strictly MORE privileged role. So a Super Admin could not cancel an SPV,
+ * advance in_review -> raising, raising -> closing, or closing -> wired, while
+ * a plain `admin` could. Confirmed live against production before fixing:
+ *
+ *   PUT /api/v1/spv/spv_9a097271-.../status {"status":"canceled"}  as super_admin
+ *   -> 403 "Only admin, founder, or the fund lead can cancel an SPV"
+ *
+ * The same omission applied to the dedicated transitionStatus endpoint and to
+ * the generic update path, so both are routed through this helper. Spellings
+ * match ADMIN_ROLES in middleware/companyScope.js.
+ */
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
+
+/**
  * Whitelist of fields that can be set on create or update (beyond the original fields).
  * All new fields added in issue #579 for expanded SPV data model.
  */
@@ -406,7 +425,7 @@ exports.updateSPV = async (req, res) => {
         }
 
         if (currentStatus === 'closing' && normalizedStatus === 'wired'
-            && req.user?.role !== 'admin') {
+            && !isAdminRole(req.user?.role)) {
           return res.status(403).json({
             message: 'Only admin users can transition an SPV from closing to wired'
           });
@@ -416,7 +435,7 @@ exports.updateSPV = async (req, res) => {
           const role = req.user?.role;
           const userId = req.user?.id || req.user?.userId;
           const isFundLead = existing.fundLead && userId && existing.fundLead === userId;
-          if (!role || (role !== 'admin' && role !== 'founder' && !isFundLead)) {
+          if (!role || (!isAdminRole(role) && role !== 'founder' && !isFundLead)) {
             return res.status(403).json({
               message: 'Only admin, founder, or the fund lead can cancel an SPV'
             });
@@ -653,7 +672,7 @@ exports.transitionStatus = async (req, res) => {
     // Guard: in_review -> raising requires admin or founder role
     if (currentStatus === 'in_review' && targetStatus === 'raising') {
       const role = req.user?.role;
-      if (!role || (role !== 'admin' && role !== 'founder')) {
+      if (!role || (!isAdminRole(role) && role !== 'founder')) {
         return res.status(403).json({
           message: 'Only admin or founder users can transition an SPV from in_review to raising'
         });
@@ -665,7 +684,7 @@ exports.transitionStatus = async (req, res) => {
       const role = req.user?.role;
       const userId = req.user?.id || req.user?.userId;
       const isFundLead = spv.fundLead && userId && spv.fundLead === userId;
-      if (!role || (role !== 'admin' && !isFundLead)) {
+      if (!role || (!isAdminRole(role) && !isFundLead)) {
         return res.status(403).json({
           message: 'Only admin or the fund lead can transition an SPV from raising to closing'
         });
@@ -674,7 +693,7 @@ exports.transitionStatus = async (req, res) => {
 
     // Guard: closing -> wired requires admin only
     if (currentStatus === 'closing' && targetStatus === 'wired') {
-      if (!req.user || req.user.role !== 'admin') {
+      if (!req.user || !isAdminRole(req.user.role)) {
         return res.status(403).json({
           message: 'Only admin users can transition an SPV from closing to wired'
         });
@@ -686,7 +705,7 @@ exports.transitionStatus = async (req, res) => {
       const role = req.user?.role;
       const userId = req.user?.id || req.user?.userId;
       const isFundLead = spv.fundLead && userId && spv.fundLead === userId;
-      if (!role || (role !== 'admin' && role !== 'founder' && !isFundLead)) {
+      if (!role || (!isAdminRole(role) && role !== 'founder' && !isFundLead)) {
         return res.status(403).json({
           message: 'Only admin, founder, or the fund lead can cancel an SPV'
         });

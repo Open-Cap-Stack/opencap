@@ -194,10 +194,25 @@ describe('Issue #881 — updateSPV accepts camelCase fields', () => {
       }
     );
 
-    it.each(['admin', 'founder'])('allows a cancel by "%s"', async (role) => {
+    // super_admin is strictly MORE privileged than admin, but every lifecycle
+    // guard tested `role !== 'admin'` literally and so excluded it. Confirmed
+    // live: a Super Admin got 403 cancelling an SPV on both this path and the
+    // dedicated /status endpoint, while a plain admin succeeded.
+    it.each(['admin', 'super_admin', 'superadmin', 'founder'])(
+      'allows a cancel by "%s"',
+      async (role) => {
+        const { res } = await call(
+          { status: 'canceled' },
+          { current: { SPVID, Status: 'raising' }, user: { userId: 'u1', role } }
+        );
+        expect(res.statusCode).toBe(200);
+      }
+    );
+
+    it('allows super_admin to go closing -> wired', async () => {
       const { res } = await call(
-        { status: 'canceled' },
-        { current: { SPVID, Status: 'raising' }, user: { userId: 'u1', role } }
+        { status: 'wired' },
+        { current: { SPVID, Status: 'closing' }, user: { userId: 'sa1', role: 'super_admin' } }
       );
       expect(res.statusCode).toBe(200);
     });
