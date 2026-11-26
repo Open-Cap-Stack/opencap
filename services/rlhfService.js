@@ -378,6 +378,17 @@ class RLHFService {
    */
   async getConsentSettings(userId) {
     try {
+      // Issue #1120: an absent userId used to flow into `filter: { userId:
+      // undefined }`, which is the #1146 shape — the key carries no value, the
+      // query is effectively unfiltered, and `results[0]` then returns SOME
+      // OTHER user's consent row. Consent settings are personal data under
+      // GDPR-style regimes, so refuse rather than guess an identity. The
+      // controllers no longer accept a client-supplied userId, so arriving here
+      // without one means the token carried no subject at all.
+      if (!userId) {
+        throw new Error('A userId is required to read consent settings');
+      }
+
       const results = await zerodbService.queryTable(TABLES.CONSENT, {
         filter: { userId }
       });
