@@ -28,7 +28,16 @@ describe('AgentMemoryController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockRes = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis(), set: jest.fn().mockReturnThis() };
-    mockReq = { body: {}, params: {}, query: {}, user: { id: mockUserId } };
+    // Issue #1040: the fixture user had no companyId, so every request modelled
+    // a caller with no company — a shape that cannot occur on these routes,
+    // which are all gated hasRole(['super_admin','admin']). That absence is why
+    // a client-supplied companyId selecting the memory NAMESPACE went unnoticed.
+    // The corpus tests below pass mockCompanyId as a path param, so the caller
+    // belongs to it.
+    mockReq = {
+      body: {}, params: {}, query: {},
+      user: { id: mockUserId, userId: mockUserId, role: 'admin', companyId: mockCompanyId }
+    };
   });
 
   describe('storeMemory', () => {

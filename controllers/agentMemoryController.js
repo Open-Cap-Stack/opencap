@@ -7,12 +7,48 @@
 
 const agentMemoryService = require('../services/agentMemoryService');
 const { isValidObjectId } = require('../utils/inputSanitizer');
+const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/companyScope');
+
+/**
+ * Issue #1040: agent memory IS tenant data, and `companyId` selects which
+ * tenant's store you touch.
+ *
+ * I checked whether a company check was even the right control here before
+ * adding one — agent memory could plausibly be keyed per-agent or per-user, in
+ * which case a company filter would be the wrong axis entirely (the mistake
+ * avoided on Mercury's userId-scoped reads, and on the accountant marketplace
+ * queue in #1089). It is not. agentMemoryService.buildNamespace reads:
+ *
+ *     if (companyId) namespace = DEFAULT_NAMESPACE + '_' + companyId;
+ *
+ * so a client-supplied companyId picks the NAMESPACE the memory is read from or
+ * written into. Passing another tenant's id reads their agent memory, and
+ * WRITING with it plants content inside their namespace — which an AI feature
+ * then recalls as its own context. That is worse than a read leak: it is
+ * context injection into another tenant's agent.
+ *
+ * All 14 routes are gated hasRole(['super_admin','admin']), which mattered
+ * before #1007 and does not now: `admin` is company-scoped as of d29647d, so a
+ * plain admin at any company could reach every company's store. A role gate
+ * proves the caller is an admin SOMEWHERE, never HERE.
+ *
+ * resolveTargetCompanyId honours a client-supplied target for platform callers
+ * only; everyone else is pinned to their JWT company. A caller with no company
+ * resolves to null, which buildNamespace treats as "fall back to the user or
+ * agent namespace" — correct, since that is a genuinely non-company-scoped
+ * store rather than an unfiltered one.
+ */
 
 const storeMemory = async (req, res) => {
   try {
-    const { agentId, content, type, tags, companyId, ttl, sessionId, category } = req.body;
+    const { agentId, content, type, tags, ttl, sessionId, category } = req.body;
     if (!agentId) return res.status(400).json({ error: 'Agent ID is required' });
     if (!content) return res.status(400).json({ error: 'Content is required' });
+
+    // Validation first, so a malformed body still answers 400 rather than 403.
+    // The company is resolved server-side: a client value here would choose
+    // which tenant's namespace the memory is PLANTED in.
+    const companyId = resolveTargetCompanyId(req);
 
     const memoryData = { agentId, content, type, tags, companyId, ttl, sessionId, category, userId: req.user?.userId };
     const result = await agentMemoryService.storeMemory(memoryData);
@@ -25,8 +61,14 @@ const storeMemory = async (req, res) => {
 
 const getMemories = async (req, res) => {
   try {
-    const { agentId, userId, companyId, type, tags, page, pageSize, pinnedFirst } = req.query;
+    const { agentId, userId, type, tags, page, pageSize, pinnedFirst } = req.query;
     if (!agentId) return res.status(400).json({ error: 'Agent ID is required' });
+
+    // Resolved server-side: a client companyId here selects which tenant's
+    // namespace is read. `userId` stays client-supplied on purpose — it
+    // narrows WITHIN the resolved namespace rather than selecting one, so it
+    // cannot cross a tenant boundary once the namespace is pinned.
+    const companyId = resolveTargetCompanyId(req);
 
     const options = {
       agentId, userId, companyId, type,
@@ -135,6 +177,26 @@ const getCorpusMemories = async (req, res) => {
   try {
     const { companyId } = req.params;
     if (!isValidObjectId(companyId)) return res.status(400).json({ error: 'Invalid company ID format' });
+
+    // Issue #1040: the company arrived as a PATH PARAM, which the global gate
+    // cannot read at all — req.params is empty when app.use('/api/v1') runs
+    // (#1050) — so there was no mitigating control. isValidObjectId checks the
+    // SHAPE of the id, never the caller's right to it: a well-formed id for
+    // another tenant passed cleanly.
+    //
+    // resolveTargetCompanyId is not used here because it does not read params;
+    // on a path-param route it returns null for a platform caller with no
+    // company of their own, which would refuse the one role meant to cross
+    // companies (the bug my #1093 fix had, caught by its test).
+    if (!isPlatformRole(req.user?.role)) {
+      const callerCompanyId = req.user?.companyId;
+      if (!callerCompanyId || String(companyId) !== String(callerCompanyId)) {
+        // 404 rather than 403, so a foreign company id is indistinguishable
+        // from one with no corpus.
+        return res.status(404).json({ error: 'Corpus not found' });
+      }
+    }
+
     const result = await agentMemoryService.getCorpusMemories(companyId);
     return res.status(200).json(result);
   } catch (error) {
@@ -147,6 +209,26 @@ const getCorpusStats = async (req, res) => {
   try {
     const { companyId } = req.params;
     if (!isValidObjectId(companyId)) return res.status(400).json({ error: 'Invalid company ID format' });
+
+    // Issue #1040: the company arrived as a PATH PARAM, which the global gate
+    // cannot read at all — req.params is empty when app.use('/api/v1') runs
+    // (#1050) — so there was no mitigating control. isValidObjectId checks the
+    // SHAPE of the id, never the caller's right to it: a well-formed id for
+    // another tenant passed cleanly.
+    //
+    // resolveTargetCompanyId is not used here because it does not read params;
+    // on a path-param route it returns null for a platform caller with no
+    // company of their own, which would refuse the one role meant to cross
+    // companies (the bug my #1093 fix had, caught by its test).
+    if (!isPlatformRole(req.user?.role)) {
+      const callerCompanyId = req.user?.companyId;
+      if (!callerCompanyId || String(companyId) !== String(callerCompanyId)) {
+        // 404 rather than 403, so a foreign company id is indistinguishable
+        // from one with no corpus.
+        return res.status(404).json({ error: 'Corpus not found' });
+      }
+    }
+
     const result = await agentMemoryService.getCorpusStats(companyId);
     return res.status(200).json(result);
   } catch (error) {

@@ -28,8 +28,31 @@ describe('EquityPlan Controller', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+
+    // Issue #894: httpMocks.createRequest() produces NO `req.user`, so every
+    // request in this suite was unauthenticated — a shape that cannot occur
+    // behind authenticateToken. That absence is exactly why the client-trusting
+    // behaviour read as correct: with no JWT to compare against, taking
+    // req.body.companyId has no tell. 'company_123' matches the fixtures used
+    // by the already-scoped list tests below.
+    req.user = { _id: 'u1', userId: 'u1', id: 'u1', role: 'founder', companyId: 'company_123' };
+
     res = httpMocks.createResponse();
+
+    // clearAllMocks MUST precede the default stub: it resets implementations,
+    // so stub-then-clear leaves an undefined-returning mock and every by-ID
+    // handler 404s.
     jest.clearAllMocks();
+
+    // The by-ID handlers now resolve-then-authorize, so findById is on the path
+    // of update and delete too — those previously stubbed only the mutator,
+    // because the old code wrote first and never read.
+    databaseAdapter.findById.mockResolvedValue({
+      _id: 'plan_123',
+      planId: 'plan_123',
+      companyId: 'company_123',
+      name: 'Test Plan'
+    });
   });
 
   describe('createEquityPlan', () => {
@@ -104,7 +127,7 @@ describe('EquityPlan Controller', () => {
 
   describe('getEquityPlanById', () => {
     it('should return equity plan by ID', async () => {
-      const mockPlan = { _id: 'plan123', planName: 'Plan A', totalShares: 1000000 };
+      const mockPlan = { _id: 'plan123', companyId: 'company_123', planName: 'Plan A', totalShares: 1000000 };
       req.params = { id: 'plan123' };
       databaseAdapter.findById.mockResolvedValue(mockPlan);
 
@@ -153,7 +176,12 @@ describe('EquityPlan Controller', () => {
     it('should return 404 when plan not found', async () => {
       req.params = { id: 'nonexistent' };
       req.body = { planName: 'Updated Plan Name' };
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
+      // Issue #894: this stubbed the MUTATOR to null and expected a 404, but
+      // databaseAdapter's findByIdAndUpdate/Delete return the raw ZeroDB result
+      // (a count object), always truthy — so `if (!plan)` was dead code and
+      // acting on a nonexistent id reported success. Now driven from findById,
+      // which runs before the write, so the 404 is real for the first time.
+      databaseAdapter.findById.mockResolvedValue(null);
 
       await equityPlanController.updateEquityPlan(req, res);
 
@@ -188,7 +216,12 @@ describe('EquityPlan Controller', () => {
 
     it('should return 404 when plan not found', async () => {
       req.params = { id: 'nonexistent' };
-      databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
+      // Issue #894: this stubbed the MUTATOR to null and expected a 404, but
+      // databaseAdapter's findByIdAndUpdate/Delete return the raw ZeroDB result
+      // (a count object), always truthy — so `if (!plan)` was dead code and
+      // acting on a nonexistent id reported success. Now driven from findById,
+      // which runs before the write, so the 404 is real for the first time.
+      databaseAdapter.findById.mockResolvedValue(null);
 
       await equityPlanController.deleteEquityPlan(req, res);
 
