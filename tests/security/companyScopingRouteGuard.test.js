@@ -259,9 +259,19 @@ const KNOWN_UNSCOPED = {
   'communicationRoutes.js|GET /thread/:threadId': true,
   'communicationRoutes.js|GET /user/:userId': true,
   // companyRoutes.js
-  'companyRoutes.js|GET /:id': true,
+  // #1091 turned GET /:id and PUT /:id (verified: both 200 before, 404 after;
+  // GET /by-company-id/:companyId and DELETE /:id too, though neither showed as
+  // 2xx in this baseline — the former because 'guard-probe-id' matches no row's
+  // business identifier, the latter because its role gate answered first. Both
+  // were unscoped all the same, which is why absence from this ledger is not
+  // evidence of scoping).
+  //
+  // GET /:id/settings STAYS: it is settingsController, not Company.js, and its
+  // bug is a different shape — the handler HAS an access check, but that check
+  // ORs in `user.permissions.includes('read:companies')`, a permission held by
+  // all nine role blocks, so the condition is unconditionally true for every
+  // caller. Filed separately rather than folded in here.
   'companyRoutes.js|GET /:id/settings': true,
-  'companyRoutes.js|PUT /:id': true,
   // dataRoomReconstructRoutes.js
   'dataRoomReconstructRoutes.js|GET /status/:jobId': true,
   // dataRoomRoutes.js

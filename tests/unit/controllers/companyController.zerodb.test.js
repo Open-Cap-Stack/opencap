@@ -32,9 +32,18 @@ describe('Company Controller - ZeroDB Migration', () => {
     zerodbService.queryTable.mockResolvedValue([]);
 
     // Setup mock request and response
+    // Issue #1091: Company.js's by-id/by-identifier handlers now require the
+    // resolved row to be the caller's OWN company (it is the root tenant
+    // entity), so these tests must model a real authenticated caller. The
+    // fixtures below are all companyId 'COMP-001', so the caller is scoped to
+    // it. Cross-company refusal, the enumeration paths, the write-before-check
+    // ordering and the platform-tier exemption are covered in
+    // tests/security/companyRootTenantOwnership.test.js.
     mockReq = {
       body: {},
-      params: {}
+      params: {},
+      query: {},
+      user: { userId: 'test-founder', role: 'founder', companyId: 'COMP-001' }
     };
 
     mockRes = {
@@ -420,6 +429,10 @@ describe('Company Controller - ZeroDB Migration', () => {
       mockReq.params.id = 'some-id';
       mockReq.body = updateData;
 
+      // #1091: the handler now resolves and ownership-checks the row BEFORE
+      // writing, so the row must exist and belong to the caller for the
+      // updateRows rejection to be what produces the 500.
+      zerodbService.queryTable.mockResolvedValue([{ _id: 'some-id', companyId: 'COMP-001' }]);
       zerodbService.updateRows.mockRejectedValue(new Error('Update failed'));
 
       await companyController.updateCompanyById(mockReq, mockRes);
@@ -524,7 +537,13 @@ describe('Company Controller - ZeroDB Migration', () => {
     it('should return 500 when ZeroDB delete fails', async () => {
       mockReq.params.id = 'some-id';
 
-      zerodbService.queryTable.mockResolvedValue([{ _id: 'some-id' }]);
+      // #1091/#970: an untenanted row is denied, not served, so the company
+      // fixture carries the caller's own companyId. The child-table probes must
+      // return empty, or the cascade guard answers 409 and deleteRows — the
+      // call whose rejection this test is about — is never reached.
+      zerodbService.queryTable.mockImplementation((table) =>
+        Promise.resolve(table === 'companies' ? [{ _id: 'some-id', companyId: 'COMP-001' }] : [])
+      );
       zerodbService.deleteRows.mockRejectedValue(new Error('Delete failed'));
 
       await companyController.deleteCompanyById(mockReq, mockRes);
@@ -593,6 +612,15 @@ describe('Company Controller - ZeroDB Migration', () => {
   });
 
   describe('getCompaniesByType', () => {
+    // Issue #1091: "every company of type X" is a platform-operator directory
+    // query with no legitimate per-tenant use, so it is now reserved to the
+    // platform tier rather than scoped down to one company. These tests model
+    // that caller; the refusal of every other role is asserted in
+    // tests/security/companyRootTenantOwnership.test.js.
+    beforeEach(() => {
+      mockReq.user = { userId: 'test-sa', role: 'super_admin', companyId: 'COMP-001' };
+    });
+
     it('should return companies by type successfully', async () => {
       const mockCompanies = [
         { _id: 'id-1', companyId: 'COMP-001', CompanyType: 'startup' },
@@ -788,6 +816,15 @@ describe('Company Controller - ZeroDB Migration', () => {
   });
 
   describe('getCompaniesByType - Additional Coverage', () => {
+    // Issue #1091: "every company of type X" is a platform-operator directory
+    // query with no legitimate per-tenant use, so it is now reserved to the
+    // platform tier rather than scoped down to one company. These tests model
+    // that caller; the refusal of every other role is asserted in
+    // tests/security/companyRootTenantOwnership.test.js.
+    beforeEach(() => {
+      mockReq.user = { userId: 'test-sa', role: 'super_admin', companyId: 'COMP-001' };
+    });
+
     it('should return 500 when ZeroDB query fails', async () => {
       mockReq.params.type = 'startup';
       zerodbService.queryTable.mockRejectedValue(new Error('Database error'));
@@ -1025,16 +1062,19 @@ describe('Company Controller - ZeroDB Migration', () => {
       expect(zerodbService.insertRow).toHaveBeenCalledWith('companies', expect.any(Object));
 
       // Test read all
+      // #1091: rows must carry the caller's tenancy — an untenanted row is
+      // denied rather than served (#970), and getAllCompanies now post-filters
+      // for exact tenancy because ZeroDB's read filter substring-matches (#979).
       jest.clearAllMocks();
-      mockReq.user = { companyId: 'COMP-001' };
-      zerodbService.queryTable.mockResolvedValue([{ _id: 'id-1' }]);
+      mockReq.user = { userId: 'test-founder', role: 'founder', companyId: 'COMP-001' };
+      zerodbService.queryTable.mockResolvedValue([{ _id: 'id-1', companyId: 'COMP-001' }]);
       await companyController.getAllCompanies(mockReq, mockRes);
       expect(zerodbService.queryTable).toHaveBeenCalledWith('companies', { filter: { companyId: 'COMP-001' } });
 
       // Test read by ID
       jest.clearAllMocks();
       mockReq.params.id = 'id-1';
-      zerodbService.queryTable.mockResolvedValue([{ _id: 'id-1' }]);
+      zerodbService.queryTable.mockResolvedValue([{ _id: 'id-1', companyId: 'COMP-001' }]);
       await companyController.getCompanyById(mockReq, mockRes);
       expect(zerodbService.queryTable).toHaveBeenCalledWith('companies', { filter: { _id: 'id-1' } });
 
@@ -1043,7 +1083,7 @@ describe('Company Controller - ZeroDB Migration', () => {
       mockReq.params.id = 'id-1';
       mockReq.body = { CompanyName: 'Updated' };
       zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
-      zerodbService.queryTable.mockResolvedValue([{ _id: 'id-1' }]);
+      zerodbService.queryTable.mockResolvedValue([{ _id: 'id-1', companyId: 'COMP-001' }]);
       await companyController.updateCompanyById(mockReq, mockRes);
       expect(zerodbService.updateRows).toHaveBeenCalledWith('companies', expect.objectContaining({ filter: expect.any(Object), update: expect.any(Object) }));
 
@@ -1054,7 +1094,10 @@ describe('Company Controller - ZeroDB Migration', () => {
       let deleteCallCount = 0;
       zerodbService.queryTable.mockImplementation(() => {
         deleteCallCount++;
-        if (deleteCallCount === 1) return Promise.resolve([{ _id: 'id-1', companyId: 'comp-1' }]);
+        // #1091: was companyId 'comp-1', a DIFFERENT tenant from the caller's
+        // 'COMP-001', which is now correctly refused. Aligned so this test
+        // still exercises the delete path it is actually about.
+        if (deleteCallCount === 1) return Promise.resolve([{ _id: 'id-1', companyId: 'COMP-001' }]);
         return Promise.resolve([]); // No children
       });
       zerodbService.deleteRows.mockResolvedValue({ deletedCount: 1 });

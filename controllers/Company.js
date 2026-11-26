@@ -4,6 +4,11 @@
 
 const zerodbService = require('../services/zerodbService');
 const emailService = require('../services/emailService');
+const {
+  isCompanyScopeSatisfied,
+  isPlatformRole,
+  resolveTargetCompanyId
+} = require('../middleware/companyScope');
 
 const TABLE_NAME = 'companies';
 const VALID_COMPANY_TYPES = ['startup', 'corporation', 'non-profit', 'government'];
@@ -75,6 +80,61 @@ function stripClaimFields(company) {
 function excludePendingClaim(companies) {
   return (companies || []).filter(c => !c || c.status !== 'pending_claim');
 }
+
+/**
+ * Issue #1091: the ownership gate for the ROOT TENANT ENTITY.
+ *
+ * Every by-id and by-identifier handler in this file resolved a company row and
+ * acted on it with no comparison against the caller at all. The routes gate on
+ * `hasPermission`, which reads as restrictive but is not: `read:companies` is
+ * granted to all NINE role blocks in middleware/rbacMiddleware.js, `investor`,
+ * `employee` and `client` included, so the read path was open to the platform's
+ * lowest-privilege accounts. `write:companies` reaches founder and manager;
+ * `delete:companies` reaches the admin tiers, which post-#1007 are company-
+ * scoped and therefore must not be able to touch another tenant.
+ *
+ * Why this file is not just another by-ID IDOR. A company row IS the tenant.
+ * The record holds TaxID/EIN, registered agent, state and date of
+ * incorporation, entity type and authorized shares — and deleteCompanyById
+ * cascade-deletes stakeholders, equity_grants, securities, valuations,
+ * documents, activities, notifications and transactions. A successful write
+ * here does not corrupt one domain object, it can erase a company's entire
+ * presence on the platform.
+ *
+ * The tenancy comparison has a twist specific to this table. For every other
+ * resource, `row.companyId` points AT the owning tenant; here it IS the
+ * tenant's own identity, and the same row is addressable three ways — by
+ * business `companyId`, by ZeroDB `row_id`, and by the `_id` that
+ * unwrapZeroDBResponse derives from row_id. So a caller may legitimately
+ * address their own company by an id that is not equal to their
+ * `req.user.companyId`, and a comparison against the PATH PARAMETER would
+ * wrongly refuse them. The decision is therefore always made against the
+ * RESOLVED ROW, never against the id in the URL.
+ *
+ * isCompanyScopeSatisfied is used rather than a local comparison so that the
+ * #970 rule (tenancy that cannot be determined under any known field is DENIED,
+ * not allowed) and the post-#1007 super_admin-only platform scope are inherited
+ * here instead of being reimplemented and then drifting — the #984 failure.
+ * Note `_id` is deliberately not one of its aliases, so a row's surrogate key
+ * can never be mistaken for a tenancy value.
+ *
+ * Returns true when the request has been answered and the caller must stop.
+ *
+ * 404 rather than 403, deliberately. These endpoints are directly enumerable:
+ * `GET /by-company-id/:companyId` takes a guessable business identifier, and a
+ * 403-vs-404 split would turn either endpoint into a confirmed-existence oracle
+ * over the platform's full tenant list. A cross-tenant id is therefore made
+ * indistinguishable from one that does not exist. This is the same
+ * anti-enumeration reasoning #984 documents for the controllers that keep their
+ * own 404 shape, which is why the shared helper exposes the decision separately
+ * from assertCompanyOwnership's 403 wrapper.
+ */
+const denyForeignCompany = (req, res, companyRow) => {
+  if (isCompanyScopeSatisfied(companyRow, req.user)) {
+    return false;
+  }
+  return !!res.status(404).json({ message: 'Company not found' });
+};
 
 /**
  * Create a new company
@@ -209,7 +269,15 @@ exports.createCompany = async (req, res) => {
 exports.getAllCompanies = async (req, res) => {
   try {
     // Scope to the authenticated user's company — never return all companies.
-    const userCompanyId = req.query?.companyId || req.user?.companyId;
+    //
+    // Issue #1091: this was `req.query?.companyId || req.user?.companyId`, the
+    // client-supplied-override shape #950 swept elsewhere. The comment above
+    // already claimed the endpoint was scoped, and the fallback made it read
+    // that way, but the override came FIRST and had no role check — so any
+    // role could name another tenant in the query string and be served that
+    // tenant's company record. resolveTargetCompanyId honours an override only
+    // for the platform tier and otherwise pins to the caller's own company.
+    const userCompanyId = resolveTargetCompanyId(req);
     if (!userCompanyId) {
       return res.status(200).json([]);
     }
@@ -217,9 +285,25 @@ exports.getAllCompanies = async (req, res) => {
     const result = await zerodbService.queryTable(TABLE_NAME, { filter: { companyId: userCompanyId } });
     const rows = unwrapZeroDBResponse(result);
 
+    // Issue #1091 / #979: post-filter for EXACT tenancy, because the filter
+    // above is not exact. ZeroDB substring-matches JSON (row_data) fields, and
+    // zerodbService's write paths (updateRows/deleteRows) already carry an
+    // exact-match post-filter with a comment citing this defect — queryTable,
+    // the read path, does not. On this table that is not hypothetical: a filter
+    // for 'ainative-studio' also matches 'ainative-studio-team', and both are
+    // real tenants on this platform, so even the correctly-scoped query could
+    // hand a caller a NEIGHBOURING company's legal record.
+    //
+    // Compared against userCompanyId rather than req.user.companyId because
+    // that is the TARGET this request resolved to — for a platform-tier caller
+    // using the override legitimately, the rows belong to another tenant by
+    // design, and comparing against the caller's own company would discard
+    // exactly the rows they asked for.
+    const exact = rows.filter(row => String(row?.companyId) === String(userCompanyId));
+
     // Defence in depth: drop unclaimed companies and strip claim secrets, even
     // though the query above is already scoped to the caller's own companyId.
-    const companies = excludePendingClaim(rows).map(stripClaimFields);
+    const companies = excludePendingClaim(exact).map(stripClaimFields);
 
     if (!companies || companies.length === 0) {
       return res.status(200).json([]);
@@ -255,6 +339,11 @@ exports.getCompanyById = async (req, res) => {
       return res.status(404).json({ message: 'Company not found' });
     }
 
+    // Issue #1091: the resolved row must be the caller's own company.
+    if (denyForeignCompany(req, res, company)) {
+      return undefined;
+    }
+
     res.status(200).json(company);
   } catch (error) {
     console.error('Error getting company by ID:', error.message);
@@ -278,6 +367,38 @@ exports.updateCompanyById = async (req, res) => {
       });
     }
 
+    // Issue #1091: resolve the target BEFORE writing, then check ownership.
+    //
+    // The old order was update-then-fetch-then-404: the write went out first
+    // and the 404 was decided from the read that followed it. So the "company
+    // not found" path had already mutated the row, and an unscoped caller's
+    // write to another tenant landed regardless of what was returned. Fetching
+    // first makes the authorization decision precede the side effect, which is
+    // the whole point — a refusal after the write is not a refusal.
+    const existingResult = await zerodbService.queryTable(TABLE_NAME, {
+      filter: { _id: id }
+    });
+    const existingRows = excludePendingClaim(unwrapZeroDBResponse(existingResult));
+    const existingCompany = existingRows.length > 0 ? existingRows[0] : null;
+
+    if (!existingCompany) {
+      return res.status(404).json({ message: 'Company not found' });
+    }
+
+    if (denyForeignCompany(req, res, existingCompany)) {
+      return undefined;
+    }
+
+    // Issue #1091: a company's own tenancy identity is not client-editable.
+    // Letting `companyId` through would let an authorized caller re-point
+    // their own company row at another tenant's identifier, which both
+    // hijacks that identifier and detaches every child row that referenced
+    // this one. The surrogate keys are stripped for the same reason.
+    delete updateData.companyId;
+    delete updateData._id;
+    delete updateData.id;
+    delete updateData.row_id;
+
     // Update in ZeroDB
     await zerodbService.updateRows(TABLE_NAME, { filter: { _id: id }, update: updateData });
 
@@ -287,7 +408,7 @@ exports.updateCompanyById = async (req, res) => {
     });
     const rows = unwrapZeroDBResponse(result);
 
-    const updatedCompany = rows.length > 0 ? rows[0] : null;
+    const updatedCompany = rows.length > 0 ? stripClaimFields(rows[0]) : null;
 
     if (!updatedCompany) {
       return res.status(404).json({ message: 'Company not found' });
@@ -318,6 +439,17 @@ exports.deleteCompanyById = async (req, res) => {
 
     if (!existingCompany) {
       return res.status(404).json({ message: 'Company not found' });
+    }
+
+    // Issue #1091: checked before the cascade probe, and well before any
+    // deletion. This handler cascade-deletes stakeholders, equity_grants,
+    // securities, valuations, documents, activities, notifications and
+    // transactions under `?force=true` — the single most destructive operation
+    // in the API. It is also checked before the 409 that lists which child
+    // tables hold data, because that response would otherwise disclose the
+    // shape of a foreign tenant's records to a caller being refused.
+    if (denyForeignCompany(req, res, existingCompany)) {
+      return undefined;
     }
 
     // T1-2: Cascade-aware delete - check for and remove child entities
@@ -385,7 +517,33 @@ exports.getCompanyByCompanyId = async (req, res) => {
   try {
     const { companyId } = req.params;
 
+    // Issue #1091: refuse a foreign identifier BEFORE touching the datastore.
+    //
+    // This endpoint takes a BUSINESS identifier, which is guessable in a way an
+    // opaque surrogate key is not ('ainative-studio', 'spacetime-industries'),
+    // so it was the cheapest enumeration path in the API: no id-guessing, just
+    // iterate plausible company names. Deciding here, on the parameter, is safe
+    // and correct for this one handler precisely because the parameter IS the
+    // tenancy value being asked for — unlike the by-id handlers, where the path
+    // parameter is a surrogate key and the decision must be made against the
+    // resolved row instead.
+    //
+    // The row-level check still runs below. This is the early-out, not the gate.
+    if (!isPlatformRole(req.user?.role)
+        && (!req.user?.companyId || companyId !== req.user.companyId)) {
+      return res.status(404).json({ message: 'Company not found' });
+    }
+
     // Query all companies and filter in-memory (ZeroDB filters don't search inside row_data)
+    //
+    // Issue #1091: the empty filter here reads the ENTIRE companies table into
+    // memory on every call. The in-memory `.find()` then narrows it to one row,
+    // so the leak was not in what was RETURNED — it was that any authenticated
+    // caller of any role could name any tenant and be handed that tenant's
+    // record. The guard above closes that; the whole-table read itself remains
+    // because ZeroDB cannot filter inside row_data (hence this handler's
+    // existence), and is a performance problem to be fixed with an indexed
+    // lookup rather than a security one now that the caller is pinned.
     const result = await zerodbService.queryTable(TABLE_NAME, {});
     const rows = unwrapZeroDBResponse(result);
 
@@ -396,6 +554,13 @@ exports.getCompanyByCompanyId = async (req, res) => {
 
     if (!company) {
       return res.status(404).json({ message: 'Company not found' });
+    }
+
+    // Issue #1091: belt-and-braces against the resolved row, so this handler
+    // does not depend solely on the parameter comparison above being the only
+    // way the row could have been selected.
+    if (denyForeignCompany(req, res, company)) {
+      return undefined;
     }
 
     res.status(200).json(company);
@@ -417,6 +582,25 @@ exports.getCompaniesByType = async (req, res) => {
     if (!VALID_COMPANY_TYPES.includes(type)) {
       return res.status(400).json({
         message: `CompanyType must be one of: ${VALID_COMPANY_TYPES.join(', ')}`
+      });
+    }
+
+    // Issue #1091: "every company of type X" is a platform-operator directory
+    // query, not a per-tenant filter — there is no legitimate single-company
+    // use for it, so it is not scoped down to one company, it is reserved to
+    // the platform tier outright.
+    //
+    // This handler is currently EXPORTED BUT NOT MOUNTED (no route references
+    // it, confirmed by grep over routes/ and app.js), so it is not presently
+    // exploitable. It is fixed rather than left alone, and rather than deleted,
+    // for the reason #949/#1009 record: an unscoped handler sitting in a
+    // controller is a landmine that detonates the day someone wires a route to
+    // it, and whoever does that will not re-audit its body. Deleting it would
+    // change the module's export surface for a handler a route may be intended
+    // to use; scoping it keeps that option open and safe.
+    if (!isPlatformRole(req.user?.role)) {
+      return res.status(403).json({
+        message: 'Listing companies by type requires platform-operator access'
       });
     }
 
