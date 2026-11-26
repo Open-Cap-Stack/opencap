@@ -6,10 +6,19 @@
 const SPV = require('../models/SPV');
 const SPVInvestor = require('../models/SPVInvestor');
 
+const { v4: uuidv4 } = require('uuid');
+
+// opencap-frontend#267: used by notifyLPsOfStatusChange to write the in-app
+// LP notification alongside the existing email.
+const databaseAdapter = require('../services/databaseAdapter');
+
 const {
   resolveTargetCompanyId,
   isPlatformRole,
-  assertCompanyOwnership
+  assertCompanyOwnership,
+  // #267: reads the SPV's tenancy under whichever alias the row carries
+  // (ParentCompanyID here), rather than hand-rolling the fallback.
+  resourceCompanyId
 } = require('../middleware/companyScope');
 
 // Issue #1344: used by getSPVById ONLY. #1340 built this helper for the three
@@ -1196,6 +1205,9 @@ async function notifyLPsOfStatusChange(spv, targetStatus) {
     const spvId = spv.SPVID || spv.spvId;
     if (!spvId) return;
 
+    const spvName = spv.Name || spv.name;
+    const spvCompanyId = resourceCompanyId(spv) || null;
+
     const lps = await SPVInvestor.find({ spvId });
     for (const lp of lps || []) {
       if (!lp.email || lp.email.endsWith('@invite.invalid')) continue;
@@ -1205,11 +1217,51 @@ async function notifyLPsOfStatusChange(spv, targetStatus) {
         await emailService.sendSPVStatusChange({
           to: lp.email,
           lpName: lp.name,
-          spvName: spv.Name || spv.name,
+          spvName,
           status: targetStatus,
         });
       } catch (perRecipientErr) {
         // One bad address must not stop the rest of the list.
+      }
+
+      // opencap-frontend#267: an IN-APP notification alongside the email.
+      //
+      // Written inside this loop rather than as a second pass, so the rules
+      // about WHO hears about a transition — notifiable statuses, no
+      // @invite.invalid placeholders, no declined LPs — are stated once.
+      // Duplicating that judgement in a parallel function is how the email and
+      // in-app audiences drift apart.
+      //
+      // SKIPPED FOR AN LP WITH NO userId. An invited LP who has not registered
+      // has an email but no account, so there is no `recipient` to address a
+      // notification to. Keying one on their email would create a row nobody
+      // can ever read — notificationController scopes an investor's feed by
+      // `recipient` matched against their token id (#267). Email is the
+      // channel that works for them, and it already fired above.
+      const recipient = lp.userId || lp.userID || null;
+      if (!recipient) continue;
+
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await databaseAdapter.create('Notification', {
+          notificationId: `ntf_${uuidv4()}`,
+          notificationType: 'system',
+          title: `${spvName} is now ${targetStatus}`,
+          message: `The SPV "${spvName}" has moved to ${targetStatus}.`,
+          recipient: String(recipient),
+          // The SPONSOR's company, so the sponsor's own staff feed can surface
+          // it too. The LP reaches it by `recipient`, which is their axis — an
+          // LP has no company of their own to match on (#851).
+          companyId: spvCompanyId,
+          RelatedObjects: spvId,
+          UserInvolved: String(recipient),
+          Timestamp: new Date().toISOString(),
+          isRead: false,
+        });
+      } catch (perRecipientErr) {
+        // Same contract as the email above: one bad row must not stop the
+        // rest of the list, and none of this may fail the transition that has
+        // already been written.
       }
     }
   } catch (err) {

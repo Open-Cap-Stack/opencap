@@ -31,18 +31,67 @@ const {
  * @param {Object} user - Authenticated user
  * @returns {Object} MongoDB-style query filter
  */
+/**
+ * opencap-frontend#267 / #752: may this caller act on this notification row?
+ *
+ * Staff keep `isCompanyScopeSatisfied` exactly as before. An INVESTOR is
+ * authorised by being the row's `recipient` instead, because an LP can never
+ * satisfy a company comparison against the sponsor's company (#851: they may
+ * have no company at all) — so `getNotificationById` and the per-id branch of
+ * `markNotificationsRead` would have answered a guaranteed 404 on rows that
+ * genuinely belong to them.
+ *
+ * Recipient identity is strictly NARROWER than company scope here, not a
+ * relaxation of it: it authorises exactly one row per LP rather than every row
+ * at a company.
+ */
+const mayActOnNotification = (notification, user) => {
+  if (String(user?.role || '').toLowerCase() === 'investor') {
+    const ownId = user?.userId || user?.id || user?._id;
+    if (!ownId) return false;
+    return String(notification?.recipient ?? '') === String(ownId);
+  }
+  return isCompanyScopeSatisfied(notification, user);
+};
+
 const buildNotificationFilter = (query, user) => {
   const filter = {};
 
   const isAdmin = ADMIN_ROLES.has((user?.role || '').toLowerCase());
-  const companyId = isAdmin ? (query.companyId || user?.companyId) : user?.companyId;
 
-  if (companyId) {
-    filter.companyId = companyId;
-  } else if (!isAdmin) {
-    // No resolvable company and not an admin. Return a filter that cannot
-    // match any row rather than an empty one that matches every row.
-    filter.companyId = '__no_company_scope__';
+  // opencap-frontend#267 / #752: an INVESTOR is scoped by RECIPIENT IDENTITY,
+  // not by company.
+  //
+  // An LP is by definition at a different company from the SPV sponsor — or,
+  // since #851 made self-registration default to `role: investor` with no
+  // company, at none at all. So the company branch below handed them
+  // `companyId = '__no_company_scope__'`, a filter that matches nothing, and
+  // merely adding `investor` to notificationRoutes' hasRole list would have
+  // shipped a permanently-empty notification centre. Same trap #896 hit on
+  // /documents and #1393's `stakeholderId` dead end: a filter that cannot
+  // match, returning a confident empty answer.
+  //
+  // `recipient` is the right axis and the model already supports it — a
+  // REQUIRED field on models/Notification.js with its own findByRecipient
+  // accessor. It is also strictly NARROWER than company scoping: an LP sees
+  // only rows addressed to them, never a co-investor's and never the sponsor's
+  // staff notifications.
+  const isInvestor = String(user?.role || '').toLowerCase() === 'investor';
+  if (isInvestor) {
+    const ownId = user?.userId || user?.id || user?._id;
+    // No resolvable identity means no rows, never all rows — the same rule the
+    // company branch applies below.
+    filter.recipient = ownId ? String(ownId) : '__no_recipient_scope__';
+  } else {
+    const companyId = isAdmin ? (query.companyId || user?.companyId) : user?.companyId;
+
+    if (companyId) {
+      filter.companyId = companyId;
+    } else if (!isAdmin) {
+      // No resolvable company and not an admin. Return a filter that cannot
+      // match any row rather than an empty one that matches every row.
+      filter.companyId = '__no_company_scope__';
+    }
   }
 
   // Filter by notification type
@@ -61,8 +110,14 @@ const buildNotificationFilter = (query, user) => {
     filter.isRead = !isUnread;
   }
 
-  // Filter by recipient
-  if (query.recipient) {
+  // Filter by recipient.
+  //
+  // #267: NOT honoured for an investor. Their `recipient` term above IS their
+  // scope, so letting the query string replace it would turn this endpoint
+  // into a reader of any other user's entire notification feed — a worse hole
+  // than the empty list it is fixing. For staff the override stays a
+  // convenience filter WITHIN their already-established company scope.
+  if (query.recipient && !isInvestor) {
     filter.recipient = query.recipient;
   }
 
@@ -203,7 +258,7 @@ exports.getNotificationById = async (req, res) => {
     if (!notification) {
       return res.status(404).json({ message: 'Notification not found' });
     }
-    if (!isCompanyScopeSatisfied(notification, req.user)) {
+    if (!mayActOnNotification(notification, req.user)) {
       return res.status(404).json({ message: 'Notification not found' });
     }
     res.status(200).json({ notification });
@@ -265,22 +320,51 @@ exports.markNotificationsRead = async (req, res) => {
       // resolveTargetCompanyId returns the caller's own company for an
       // ordinary role and honours a named company only for platform roles, so
       // the legitimate platform-maintenance case keeps working.
-      const scopedCompanyId = resolveTargetCompanyId(req);
+      // opencap-frontend#267 / #752: an INVESTOR's markAll is scoped by
+      // RECIPIENT, not by company.
+      //
+      // This branch is a MULTI-ROW WRITE, which makes the scoping choice more
+      // consequential than on the read paths. A company scope here would mark
+      // every unread notification at the SPONSOR's company as read — the
+      // #1123 mass-write bug in a new disguise — and an LP has no company of
+      // their own to narrow by anyway (#851). Their own recipient id is both
+      // the correct scope and the narrowest possible one: it can only ever
+      // touch rows addressed to them.
+      const isInvestorCaller = String(req.user?.role || '').toLowerCase() === 'investor';
 
-      // #970: tenancy that cannot be established is DENIED, not assumed. A
-      // scopeless token must not fall through to the unscoped mass write that
-      // was the whole bug.
-      if (!scopedCompanyId) {
-        return res.status(403).json({ message: 'Access denied: no company scope' });
+      if (isInvestorCaller) {
+        const ownId = req.user?.userId || req.user?.id || req.user?._id;
+        // #970 applied to identity rather than tenancy: an unresolvable
+        // caller is DENIED, never allowed to fall through to a wider write.
+        if (!ownId) {
+          return res.status(403).json({ message: 'Access denied: unable to identify the caller' });
+        }
+
+        const result = await databaseAdapter.update(
+          'Notification',
+          { isRead: false, recipient: String(ownId) },
+          { isRead: true, readAt: now },
+          { multi: true }
+        );
+        updatedCount = result.modifiedCount || result.nModified || 0;
+      } else {
+        const scopedCompanyId = resolveTargetCompanyId(req);
+
+        // #970: tenancy that cannot be established is DENIED, not assumed. A
+        // scopeless token must not fall through to the unscoped mass write
+        // that was the whole bug.
+        if (!scopedCompanyId) {
+          return res.status(403).json({ message: 'Access denied: no company scope' });
+        }
+
+        const result = await databaseAdapter.update(
+          'Notification',
+          { isRead: false, companyId: scopedCompanyId },
+          { isRead: true, readAt: now },
+          { multi: true }
+        );
+        updatedCount = result.modifiedCount || result.nModified || 0;
       }
-
-      const result = await databaseAdapter.update(
-        'Notification',
-        { isRead: false, companyId: scopedCompanyId },
-        { isRead: true, readAt: now },
-        { multi: true }
-      );
-      updatedCount = result.modifiedCount || result.nModified || 0;
     }
     // Mark specific notifications as read
     else if (notificationIds && Array.isArray(notificationIds) && notificationIds.length > 0) {
@@ -298,7 +382,7 @@ exports.markNotificationsRead = async (req, res) => {
         notificationIds.map(async (id) => {
           const existing = await databaseAdapter.findById('Notification', id);
           if (!existing) return false;
-          if (!isCompanyScopeSatisfied(existing, req.user)) return false;
+          if (!mayActOnNotification(existing, req.user)) return false;
 
           await databaseAdapter.findByIdAndUpdate(
             'Notification',

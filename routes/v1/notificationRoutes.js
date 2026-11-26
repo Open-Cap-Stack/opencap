@@ -30,7 +30,7 @@ router.post('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service
  * - limit: Number of results (default: 100)
  * - offset: Number to skip (default: 0)
  */
-router.get('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), notificationController.getNotifications);
+router.get('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), notificationController.getNotifications);
 
 /**
  * POST /api/v1/notifications/mark-read
@@ -41,13 +41,13 @@ router.get('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_
  * - markAll: Boolean to mark all unread notifications as read
  * - companyId: Optional company ID filter when markAll is true
  */
-router.post('/mark-read', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), notificationController.markNotificationsRead);
+router.post('/mark-read', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), notificationController.markNotificationsRead);
 
 /**
  * GET /api/v1/notifications/:id
  * Get a notification by ID
  */
-router.get('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), notificationController.getNotificationById);
+router.get('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider', 'investor']), notificationController.getNotificationById);
 
 /**
  * DELETE /api/v1/notifications/:id
