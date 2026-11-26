@@ -408,7 +408,13 @@ const deleteSecurityIssuanceById = async (req, res) => {
       });
     }
 
-    const result = await zerodbService.deleteRows(TABLE_NAME, { row_id: resolved.row_id });
+    // deleteRows takes (tableName, { filter }) — passing the filter directly
+    // as the second argument left `options.filter` undefined, so the
+    // no-constraint guard threw and surfaced as a 500 (#829).
+    const result = await zerodbService.deleteRows(
+      TABLE_NAME,
+      { filter: { row_id: resolved.row_id } }
+    );
 
     // zerodbService returns snake_case counts (deleted_count); the camelCase
     // check alone was always undefined, so a successful delete still 404'd.

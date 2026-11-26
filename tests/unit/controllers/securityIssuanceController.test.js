@@ -484,7 +484,7 @@ describe('SecurityIssuance Controller', () => {
 
       expect(zerodbService.deleteRows).toHaveBeenCalledWith(
         'security_issuances',
-        { row_id: issuanceId }
+        { filter: { row_id: issuanceId } }
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -985,9 +985,11 @@ describe('SecurityIssuance id resolution and result counts (#829)', () => {
       await securityIssuanceController.deleteSecurityIssuanceById(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
-      const filter = zerodbService.deleteRows.mock.calls[0][1];
-      expect(filter).toEqual({ row_id: req.params.id });
-      expect(filter).not.toHaveProperty('id');
+      // deleteRows takes (tableName, { filter }) — passing the filter
+      // directly as the second arg left options.filter undefined (#829).
+      const opts = zerodbService.deleteRows.mock.calls[0][1];
+      expect(opts.filter).toEqual({ row_id: req.params.id });
+      expect(opts.filter).not.toHaveProperty('id');
     });
 
     it('accepts a snake_case deleted_count as success', async () => {
