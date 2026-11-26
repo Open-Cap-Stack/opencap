@@ -92,7 +92,7 @@ async function authenticateDownloadToken(req, res) {
 // other company's SPVs. Three controllers each had a copy (two byte-identical),
 // which is the #984 shape: one definition now, so the next correction reaches
 // all three.
-const { verifySPVOwnership } = require('../middleware/spvAccessMiddleware');
+const { verifySPVOwnership, resolveSPVForLPOrStaff } = require('../middleware/spvAccessMiddleware');
 
 /**
  * GET /api/v1/spv/:id/documents
@@ -106,11 +106,14 @@ exports.listDocuments = async (req, res) => {
       return res.status(400).json({ message: 'SPV ID is required' });
     }
 
-    const { error } = await verifySPVOwnership(req, res, spvId);
+    // Issue #892: an LP proved by requireLPMembership is authorised by that
+    // membership, not by a company match against the SPONSOR's company — which
+    // no LP has. The helper also returns the row filter, because the previous
+    // `companyId ? { companyId } : {}` narrowed super_admin to its own company
+    // and would have left a fixed-403 LP with a permanently empty list, which
+    // reads as "this SPV has no documents" rather than as a bug.
+    const { filter, error } = await resolveSPVForLPOrStaff(req, res, spvId);
     if (error) return;
-
-    const companyId = req.user?.companyId;
-    const filter = companyId ? { companyId } : {};
 
     const documents = await SPVDocument.findBySPV(spvId, filter);
 

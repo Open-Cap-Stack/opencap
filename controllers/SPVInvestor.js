@@ -69,7 +69,33 @@ async function resolveSPV(spvId) {
 // other company's SPVs. Three controllers each had a copy (two byte-identical),
 // which is the #984 shape: one definition now, so the next correction reaches
 // all three.
-const { verifySPVOwnership } = require('../middleware/spvAccessMiddleware');
+const { verifySPVOwnership, resolveSPVForLPOrStaff } = require('../middleware/spvAccessMiddleware');
+
+/**
+ * Issue #892: what a FELLOW LP may see about the other LPs in their SPV.
+ *
+ * `sanitizeInvestor` strips only `inviteToken`, leaving every other LP's email
+ * address, committed and wired amounts, and the sponsor's free-text notes about
+ * them. That is the sponsor's view of their own cap table and is correct for
+ * staff; handing it to one LP would turn "let a real LP into this endpoint"
+ * into a disclosure of every co-investor's cheque size.
+ *
+ * So the LP path gets a co-investor roster instead: enough to see who else is
+ * in the deal and how far along the raise is, with no amounts, no contact
+ * details and no internal notes. Allowlist, not denylist — an SPVInvestor row
+ * keeps gaining fields, and a denylist would leak each new one by default
+ * (the same reasoning as #748's projectInvestorSPVView).
+ */
+const CO_INVESTOR_VIEW_FIELDS = ['name', 'investorName', 'entityName', 'status'];
+
+function projectCoInvestor(inv) {
+  if (!inv || typeof inv !== 'object') return null;
+  const view = { id: inv.row_id || inv._id || inv.id || null };
+  for (const field of CO_INVESTOR_VIEW_FIELDS) {
+    if (inv[field] !== undefined) view[field] = inv[field];
+  }
+  return view;
+}
 
 /**
  * GET /api/v1/spv/:id/investors
@@ -84,7 +110,10 @@ exports.listInvestors = async (req, res) => {
       return res.status(400).json({ message: 'SPV ID is required' });
     }
 
-    const { error } = await verifySPVOwnership(req, res, spvId);
+    // Issue #892: an LP proved by requireLPMembership is authorised by that
+    // membership, not by a company match against the SPONSOR's company — which
+    // no LP has. #885's audit already recorded this endpoint refusing a real LP.
+    const { error } = await resolveSPVForLPOrStaff(req, res, spvId);
     if (error) return;
 
     const filter = {};
@@ -98,7 +127,16 @@ exports.listInvestors = async (req, res) => {
     }
 
     const investors = await SPVInvestor.findBySPV(spvId, filter);
-    res.status(200).json({ investors: investors.map(sanitizeInvestor) });
+
+    // An LP sees a co-investor roster; the sponsor's staff see their own full
+    // records. Letting the LP in must not also hand them every co-investor's
+    // cheque size, email and internal notes.
+    const isLP = req.user?.role === 'investor' && !!req.lpRecord;
+    const projected = isLP
+      ? (investors || []).map(projectCoInvestor).filter(Boolean)
+      : (investors || []).map(sanitizeInvestor);
+
+    res.status(200).json({ investors: projected });
   } catch (error) {
     res.status(500).json({ message: 'Failed to list investors', error: error.message });
   }

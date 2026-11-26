@@ -135,4 +135,101 @@ async function verifySPVOwnership(req, res, spvId) {
   return { spv, error: false };
 }
 
-module.exports = { requireLPMembership, verifySPVOwnership };
+/**
+ * Issue #892: resolve an SPV for a caller who may be EITHER the sponsor's staff
+ * or one of the SPV's own LPs, and return the row filter appropriate to them.
+ *
+ * THE BUG THIS FIXES. An SPV's tenancy (`ParentCompanyID`) is the SPONSOR's
+ * company. An LP is by definition at a *different* company — and a
+ * self-registered investor has had no `companyId` at all since #851. So
+ * `verifySPVOwnership`'s company comparison denies every legitimate LP, on
+ * routes that exist specifically to serve them. #885 established the correct
+ * carve-out on the `/investors/me` family and on `downloadDocument`; the three
+ * older endpoints #892 names (`/documents`, `/timeline`, `/investors`) kept
+ * calling `verifySPVOwnership` unconditionally and 403'd their own audience.
+ *
+ * THE CARVE-OUT KEYS ON PROVED MEMBERSHIP, NOT ON THE ROLE NAME. #892 suggested
+ * skipping the company branch "when role === 'investor'", which would make a
+ * self-asserted role claim a bypass of all tenancy on these routes. The gate is
+ * `req.lpRecord` — set only by `requireLPMembership` after it has matched a real
+ * `spv_investors` row for THIS spvId and this caller's userId/email. Role alone
+ * proves nothing; a matched LP row proves exactly the scoping the company
+ * comparison was trying and failing to re-derive.
+ *
+ * IT ALSO RETURNS THE FILTER, which is the second, independent half of #892.
+ * These handlers each built their row filter from `req.user.companyId`:
+ *
+ *     const filter = companyId ? { companyId } : {};
+ *
+ * For an LP that yields `{}` — but the post-filter variants
+ * (`events.filter(e => e.companyId === companyId)`) instead dropped every row,
+ * so a fixed 403 would have become a permanent empty list reading as "this SPV
+ * has no documents". And for a PLATFORM role it was worse than cosmetic:
+ * `super_admin` passed the ownership check and was then narrowed to rows
+ * carrying its own company, so a platform operator saw an empty timeline on
+ * every SPV they did not themselves own. Returning one filter alongside the
+ * resolution keeps the two decisions from drifting apart again.
+ *
+ * Both LP and platform callers get `{}` — the spvId is already the scope, and
+ * it was established by LP membership or by platform role respectively.
+ *
+ * Returns { spv, filter, error }. When `error` is true the response has already
+ * been sent and the caller must return immediately.
+ *
+ * @param {Object} req - express request, for req.user and req.lpRecord
+ * @param {Object} res - express response, written to on refusal
+ * @param {string} spvId - the SPVID or row id from the route
+ */
+async function resolveSPVForLPOrStaff(req, res, spvId) {
+  // An LP proved by requireLPMembership is authorised by that membership.
+  // Anything else — including an unproved `role: 'investor'` — goes through
+  // the ordinary company check.
+  const isProvedLP = req.user?.role === 'investor' && !!req.lpRecord;
+
+  if (!isProvedLP) {
+    const { spv, error } = await verifySPVOwnership(req, res, spvId);
+    if (error) return { spv: null, filter: null, error: true };
+
+    // A platform role crossed the company boundary legitimately; narrowing its
+    // rows to its own company would undo that and return nothing.
+    const filter = isPlatformRole(req.user?.role)
+      ? {}
+      : { companyId: req.user.companyId };
+    return { spv, filter, error: false };
+  }
+
+  // LP path: membership is the scope, so resolve the SPV without comparing
+  // companies. Still 404 on an absent SPV — requireLPMembership matched an LP
+  // row by spvId, which does not guarantee the SPV row itself still exists.
+  let spv = await SPV.findBySPVID(spvId);
+  if (!spv) {
+    spv = await SPV.findById(spvId).catch(() => null);
+  }
+  if (!spv) {
+    res.status(404).json({ message: 'SPV not found' });
+    return { spv: null, filter: null, error: true };
+  }
+
+  return { spv, filter: {}, error: false };
+}
+
+/**
+ * Apply a filter returned by resolveSPVForLPOrStaff to rows already fetched.
+ *
+ * Some callers can push the filter into the query (`findBySPV(spvId, filter)`);
+ * the timeline cannot, because it passes `{ limit }` instead. An empty filter
+ * means "no further narrowing" — NOT "match rows whose companyId is undefined",
+ * which is the #1033 trap that made these post-filters drop everything.
+ */
+function applyCompanyFilter(rows, filter) {
+  const companyId = filter && filter.companyId;
+  if (!companyId) return rows || [];
+  return (rows || []).filter((r) => String(r?.companyId) === String(companyId));
+}
+
+module.exports = {
+  requireLPMembership,
+  verifySPVOwnership,
+  resolveSPVForLPOrStaff,
+  applyCompanyFilter,
+};
