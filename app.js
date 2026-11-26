@@ -377,6 +377,19 @@ const routes = {
   // requirePaymentOrAuth() (issue #201) is ever reached. Object key order
   // here is mount order; do not move this entry below those three.
   exportRoutes: safeRequire(path.join(__dirname, 'routes/v1/exportRoutes')), // CSV/XLSX export endpoints
+  // Issue #1474: this family was built, hardened for #899/#970/#984/#1352, and
+  // never mounted — so document version history, download, restore, delete and
+  // comparison were all unreachable. Its sibling families (documentRoutes,
+  // documentEmbeddingRoutes, documentAccessRoutes) were all registered, which
+  // is what made the omission a plain oversight rather than a deliberate gap.
+  //
+  // Registered HERE, after exportRoutes, and not with those siblings: this is a
+  // FOURTH router mounted at the bare '/api/v1' prefix with an unconditional
+  // router.use(authenticateToken), so registering it earlier intercepted
+  // /exports/cap-table and turned x402's 402 payment challenge into a 401.
+  // x402ExportMountOrder.test.js caught exactly that. See the note above
+  // exportRoutes — object key order is mount order.
+  documentVersionRoutes: safeRequire(path.join(__dirname, 'routes/v1/documentVersionRoutes')),
   exerciseRoutes: safeRequire(path.join(__dirname, 'routes/v1/exerciseRoutes')), // Issue #79: Exercise Management System
   terminationRoutes: safeRequire(path.join(__dirname, 'routes/v1/terminationRoutes')), // Issue #81: Termination Equity Workflow
   bulkMessageRoutes: safeRequire(path.join(__dirname, 'routes/v1/bulkMessageRoutes')), // Issue #86: Bulk Messaging System
@@ -852,6 +865,15 @@ Object.entries(routes).forEach(([key, route]) => {
       path = '/api/v1/document-embeddings';
     } else if (key === 'documentAccessRoutes') {
       path = '/api/v1/document-accesses';
+    } else if (key === 'documentVersionRoutes') {
+      // Issue #1474: '/api/v1', NOT '/api/v1/document-versions'. The route file
+      // declares full paths of its own — '/document-versions/:versionId' AND
+      // '/documents/:documentId/versions' — so a sub-prefix here would serve
+      // them at /document-versions/document-versions/... and every live URL
+      // would keep 404ing with the router technically mounted. That is the
+      // #976 failure mode, which is why digitalSignatureRoutes carries the
+      // same note.
+      path = '/api/v1';
     } else if (key === 'fundraisingRoundRoutes') {
       path = '/api/v1/fundraising-rounds';
     } else if (key === 'equityPlanRoutes') {
