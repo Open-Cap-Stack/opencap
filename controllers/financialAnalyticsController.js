@@ -7,6 +7,41 @@
 
 const financialAnalyticsService = require('../services/financialAnalyticsService');
 
+
+const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
+const isPlatformCaller = (req) =>
+  PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Confirm the caller may act for the company named in the request.
+ *
+ * Context, so this is not mistaken for the only protection: these routes sit
+ * behind a global `app.use('/api/v1', verifyCompanyAccess())` (app.js:719)
+ * which reads req.params/body/query `companyId` and 403s on mismatch. For the
+ * handlers taking a singular `companyId`, that gate is what blocks cross-tenant
+ * access today and this is defence in depth — the global protection is one
+ * `app.use` or skip-list entry away from vanishing, with nothing here to catch
+ * it, and `extractRequestCompanyId` reads only that one key name.
+ *
+ * `admin` is deliberately NOT platform-wide, per #1007/#1008: rbacMiddleware
+ * reserves platform:manage_tenants to super_admin alone.
+ *
+ * @returns {boolean} true if allowed; false once a 403 was sent
+ */
+const assertCompanyParam = (req, res, companyId) => {
+  if (isPlatformCaller(req)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+  if (companyId !== callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+    return false;
+  }
+  return true;
+};
 /**
  * Analyze financial trends
  * POST /api/v1/financial-analytics/trends
@@ -18,6 +53,9 @@ const analyzeTrends = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
     }
+
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const options = {
       metric: metric || 'revenue',
@@ -50,6 +88,9 @@ const getTrends = async (req, res) => {
       return res.status(400).json({ error: 'Company ID is required' });
     }
 
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const options = {
       metric: metric || 'revenue',
       startDate: startDate ? new Date(startDate) : undefined,
@@ -81,6 +122,9 @@ const calculateRatios = async (req, res) => {
       return res.status(400).json({ error: 'Company ID is required' });
     }
 
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const options = { category };
 
     const result = await financialAnalyticsService.calculateRatios(companyId, options);
@@ -111,6 +155,9 @@ const benchmarkPerformance = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
     }
+
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const options = {
       industry,
@@ -149,6 +196,9 @@ const getBenchmark = async (req, res) => {
       return res.status(400).json({ error: 'Company ID is required' });
     }
 
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const options = { industry };
 
     const result = await financialAnalyticsService.benchmarkPerformance(companyId, options);
@@ -179,6 +229,9 @@ const getFinancialSummary = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
     }
+
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const result = await financialAnalyticsService.getFinancialSummary(companyId);
 

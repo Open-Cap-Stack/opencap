@@ -266,9 +266,30 @@ class RiskAssessmentService {
    * @param {Object} resolution - Resolution details
    * @returns {Object} Updated alert
    */
-  async resolveAlert(alertId, resolution = {}) {
+  async resolveAlert(alertId, resolution = {}, companyId = null) {
     if (!alertId) {
       throw new Error('Alert ID is required');
+    }
+
+    // Issue #1011: this took an alertId and wrote, with no company anywhere in
+    // the request — so app.js:719's global verifyCompanyAccess() had nothing to
+    // check (extractRequestCompanyId resolved null and took its "no company in
+    // the request" branch), and any privileged caller could resolve ANOTHER
+    // company's risk alert. Same class as #1019's batchGetMetrics: the real gap
+    // is a handler whose company the shared resolver cannot see.
+    //
+    // The check lives HERE rather than only in the controller because the
+    // service is the enforcement point — any other caller of resolveAlert()
+    // would bypass a controller-only guard. That is #973's lesson, where I
+    // closed an issue having guarded the controller and left the service open.
+    if (companyId) {
+      const existing = await databaseAdapter.findById('RiskAlert', alertId);
+      if (!existing) {
+        throw new Error('Alert not found');
+      }
+      if (existing.companyId && existing.companyId !== companyId) {
+        throw new Error('Alert not found');
+      }
     }
 
     const updatedAlert = await databaseAdapter.findByIdAndUpdate(

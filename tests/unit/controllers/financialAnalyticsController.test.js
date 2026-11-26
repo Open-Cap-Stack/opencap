@@ -19,6 +19,12 @@ describe('Financial Analytics Controller', () => {
     jest.clearAllMocks();
 
     mockReq = {
+      // Issues #1011/#1017: each handler now verifies the request's company
+      // against the caller's, and resolveAlert additionally requires a company
+      // scope. These fixtures all use 'COMP001', so the caller belongs to it.
+      // A request with no companyId cannot occur behind the global /api/v1
+      // verifyCompanyAccess gate, which is why the gap went unnoticed.
+      user: { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'COMP001' },
       params: {},
       query: {},
       body: {}

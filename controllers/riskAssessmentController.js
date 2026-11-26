@@ -7,6 +7,41 @@
 
 const riskAssessmentService = require('../services/riskAssessmentService');
 
+
+const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
+const isPlatformCaller = (req) =>
+  PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+/**
+ * Confirm the caller may act for the company named in the request.
+ *
+ * Context, so this is not mistaken for the only protection: these routes sit
+ * behind a global `app.use('/api/v1', verifyCompanyAccess())` (app.js:719)
+ * which reads req.params/body/query `companyId` and 403s on mismatch. For the
+ * handlers taking a singular `companyId`, that gate is what blocks cross-tenant
+ * access today and this is defence in depth — the global protection is one
+ * `app.use` or skip-list entry away from vanishing, with nothing here to catch
+ * it, and `extractRequestCompanyId` reads only that one key name.
+ *
+ * `admin` is deliberately NOT platform-wide, per #1007/#1008: rbacMiddleware
+ * reserves platform:manage_tenants to super_admin alone.
+ *
+ * @returns {boolean} true if allowed; false once a 403 was sent
+ */
+const assertCompanyParam = (req, res, companyId) => {
+  if (isPlatformCaller(req)) return true;
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: no company scope' });
+    return false;
+  }
+  if (companyId !== callerCompanyId) {
+    res.status(403).json({ error: 'Access denied: resource belongs to another company' });
+    return false;
+  }
+  return true;
+};
 /**
  * Calculate risk score for a company
  * GET /api/v1/risk-assessment/score/:companyId
@@ -18,6 +53,9 @@ const getRiskScore = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
     }
+
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const result = await riskAssessmentService.calculateRiskScore(companyId);
 
@@ -47,6 +85,9 @@ const calculateRiskScore = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
     }
+
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const result = await riskAssessmentService.calculateRiskScore(companyId, options || {});
 
@@ -78,6 +119,9 @@ const getAnomalies = async (req, res) => {
       return res.status(400).json({ error: 'Company ID is required' });
     }
 
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const options = {
       period,
       detectionType: detectionType || 'all'
@@ -106,6 +150,9 @@ const detectAnomalies = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
     }
+
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const options = {
       period,
@@ -136,6 +183,9 @@ const createAlert = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
     }
+
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     if (!type) {
       return res.status(400).json({ error: 'Alert type is required' });
@@ -181,6 +231,9 @@ const getAlerts = async (req, res) => {
       return res.status(400).json({ error: 'Company ID is required' });
     }
 
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
+
     const options = {
       status: status || 'active',
       severity,
@@ -212,12 +265,30 @@ const resolveAlert = async (req, res) => {
       return res.status(400).json({ error: 'Alert ID is required' });
     }
 
+    // A non-platform caller with no company of their own would otherwise pass
+    // undefined downstream, and the service only enforces when it receives a
+    // concrete company — so the check would silently not happen. Refuse here.
+    // (Same "pinning is not refusing" distinction as #1030.)
+    if (!isPlatformCaller(req) && !req.user?.companyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
     const resolution = {
       resolvedBy: resolvedBy || req.user?.userId,
       notes
     };
 
-    const result = await riskAssessmentService.resolveAlert(alertId, resolution);
+    // Issue #1011: resolveAlert is the one handler here with NO company in the
+    // request at all, so the global verifyCompanyAccess() gate had nothing to
+    // check and this cross-tenant WRITE was reachable. The company is passed
+    // down and enforced in the service (the enforcement point — a
+    // controller-only guard would be bypassed by any other caller, which is
+    // #973's lesson).
+    const result = await riskAssessmentService.resolveAlert(
+      alertId,
+      resolution,
+      isPlatformCaller(req) ? null : req.user?.companyId
+    );
 
     res.status(200).json(result);
   } catch (error) {
@@ -245,6 +316,9 @@ const getRiskSummary = async (req, res) => {
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
     }
+
+    // Defence in depth (#1011/#1017) — see assertCompanyParam above.
+    if (!assertCompanyParam(req, res, companyId)) return;
 
     const result = await riskAssessmentService.getRiskSummary(companyId);
 
