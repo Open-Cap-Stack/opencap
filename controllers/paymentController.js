@@ -239,6 +239,19 @@ const getPaymentHistory = async (req, res, next) => {
     // same shape as #795).
     const resolvedCompanyId = resolveTargetCompanyId(req);
 
+    // Issue #1029 (gap-4 shape, found in my own #943 fix): pinning the company
+    // is not sufficient on its own. resolveTargetCompanyId returns null for a
+    // non-admin with no JWT company, and getPaymentHistory builds its filter as
+    // `if (companyId) filter.companyId = companyId` — so a null company means
+    // NO company filter, i.e. every tenant's payment history for that customer.
+    // A falsy scope must mean "nothing", never "everything".
+    const isAdminTier = ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+    if (!resolvedCompanyId && !isAdminTier) {
+      return res.status(200).json({
+        payments: [], totalCount: 0, currentPage: 1, totalPages: 0, limit: 0
+      });
+    }
+
     const result = await paymentService.getPaymentHistory({
       customerId,
       companyId: resolvedCompanyId,

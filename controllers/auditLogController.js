@@ -25,6 +25,14 @@ async function getAuditLogs(req, res, next) {
       ? (req.query.companyId || undefined)
       : req.user?.companyId;
 
+    // Issue #1029: the super_admin gate above is correct, but a NON-super_admin
+    // with no companyId yielded undefined, and auditLogService builds its
+    // filter as `if (companyId) filter.companyId = companyId` — so that caller
+    // read every tenant's audit log. A falsy scope must mean "nothing".
+    if (!companyId && !isSuperAdmin) {
+      return res.status(200).json({ logs: [], total: 0 });
+    }
+
     const filters = {
       companyId,
       userId: req.query.userId || undefined,

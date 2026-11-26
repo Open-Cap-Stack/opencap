@@ -214,7 +214,17 @@ exports.handleWebhook = async (req, res) => {
  */
 exports.getAnalytics = async (req, res) => {
   try {
-    const { companyId, startDate, endDate, groupBy } = req.query;
+    const { startDate, endDate, groupBy } = req.query;
+
+    // Issue #1029: companyId came raw from the query and reached a service that
+    // builds `if (companyId) query.companyId = companyId` — so supplying
+    // another tenant's id read their analytics, and OMITTING the parameter read
+    // every tenant's. My #988 fix guarded listEmailTracking in this file and
+    // missed this handler, which is the same class one function away.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId && !isScopeAdmin(req)) {
+      return res.status(200).json({});
+    }
 
     const dateRange = {};
     if (startDate) dateRange.startDate = startDate;
