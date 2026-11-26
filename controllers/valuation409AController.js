@@ -7,6 +7,71 @@
 const Valuation409A = require('../models/Valuation409A');
 const { resolveTargetCompanyId } = require('../middleware/companyScope');
 
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
+
+/**
+ * Issue #897: this file had no company-ownership check anywhere — not on the
+ * single-record handlers, which looked a valuation up by valuationId alone, and
+ * not on the company-scoped list, which trusted a path param without ever
+ * comparing it to the caller's own company.
+ *
+ * The route gates are hasRole(['super_admin','admin','founder','accountant']),
+ * so a founder or accountant at Company A reached every one of them with
+ * nothing but a known or guessed valuationId. 409A data is unusually sensitive:
+ * it discloses the fair market value options are priced against, the valuation
+ * firm's contact details, and — through downloadPDF, which sources ShareClass
+ * and EquityGrant rows from the VALUATION's companyId rather than the caller's
+ * — the company's full option-pool cap table.
+ *
+ * Same fix shape as #847 (board records), #876 (security issuances) and #894.
+ *
+ * Returns true when access is allowed. Otherwise it has already sent the
+ * response, using this controller's { success, error } envelope.
+ *
+ * 404 rather than 403 on a cross-company record, so these endpoints cannot be
+ * used to probe which valuationIds exist at other companies — the ids are
+ * guessable, and the mere existence of a company's 409A is itself a signal.
+ *
+ * A record with no companyId belongs to no tenant and is allowed through,
+ * matching assertCompanyOwnership's rule of rejecting only on a positive
+ * mismatch.
+ */
+const assertValuationOwnership = (req, res, valuation) => {
+  if (isAdminRole(req.user?.role)) {
+    return true;
+  }
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    return false;
+  }
+
+  if (valuation?.companyId && valuation.companyId !== callerCompanyId) {
+    res.status(404).json({ success: false, error: 'Valuation not found' });
+    return false;
+  }
+
+  return true;
+};
+
+/**
+ * Issue #897: resolve the companyId a request may act on.
+ *
+ * A caller-supplied companyId (path param or query) is honoured only for
+ * admins. Everyone else is pinned to their JWT companyId regardless of what
+ * they asked for, which is what closes the path-param IDOR on the list
+ * endpoints. Returns null when there is no company scope at all.
+ */
+const resolveScopedCompanyId = (req, requestedCompanyId) => {
+  if (isAdminRole(req.user?.role)) {
+    return requestedCompanyId || req.user?.companyId || null;
+  }
+  return req.user?.companyId || null;
+};
+
 // Create a new valuation request
 exports.createValuationRequest = async (req, res) => {
   try {
@@ -17,7 +82,16 @@ exports.createValuationRequest = async (req, res) => {
     // Model requires: companyId, requestedBy, reason (enum), status
     const body = req.body;
 
-    const companyId = body.companyId || req.user?.companyId || 'default';
+    // Issue #897: the body could set companyId for anyone, so a caller could
+    // create a valuation inside another company — and the 'default' fallback is
+    // how unscoped legacy rows get created in the first place (the backfill
+    // problem referenced in getAllValuations). A body companyId is now honoured
+    // only for admins; everyone else is pinned to their own company.
+    const companyId = resolveScopedCompanyId(req, body.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
+
     const reason = body.reason || 'other';
     const fairMarketValue = body.fairMarketValue !== undefined ? Number(body.fairMarketValue) : undefined;
     const effectiveDate = body.valuationDate || body.effectiveDate;
@@ -60,7 +134,17 @@ exports.createValuationRequest = async (req, res) => {
 // Get all valuations for a company
 exports.getCompanyValuations = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #897: pin the target company to the caller's own unless they are
+    // an admin. The path/query param was used verbatim, so a founder or
+    // accountant could read another company's 409A data by substituting an id.
+    // A global verifyCompanyAccess middleware backstops this, but it skips the
+    // comparison entirely when the caller's own companyId is null
+    // (middleware/companyAuth.js: `if (requestCompanyId && userCompanyId)`),
+    // and it depends on an app.js skip-list. Enforce it here too.
+    const companyId = resolveScopedCompanyId(req, req.params.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
     const { status, page = 1, limit = 20 } = req.query;
 
     const query = { companyId };
@@ -108,6 +192,10 @@ exports.getValuation = async (req, res) => {
       });
     }
 
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
     res.json({
       success: true,
       data: valuation
@@ -140,6 +228,10 @@ exports.updateValuation = async (req, res) => {
         error: 'Valuation not found'
       });
     }
+
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
 
     // Reject updates for approved valuations
     if (valuation.status === 'approved') {
@@ -187,15 +279,35 @@ exports.updateValuation = async (req, res) => {
 exports.deleteValuation = async (req, res) => {
   try {
     const { valuationId } = req.params;
-    // Try by valuationId field first, then by _id / row_id
-    let deleted = await Valuation409A.findOneAndDelete({ valuationId });
-    if (!deleted) {
-      deleted = await Valuation409A.findByIdAndDelete(valuationId);
+
+    // Issue #897: this deleted FIRST and checked nothing, so an ownership check
+    // placed after the delete would be worthless — the row would already be
+    // gone. Resolve and authorize before destroying anything.
+    let existing = await Valuation409A.findOne({ valuationId });
+    if (!existing) existing = await Valuation409A.findOne({ row_id: valuationId });
+    if (!existing) existing = await Valuation409A.findOne({ _id: valuationId });
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Valuation not found' });
+    }
+    if (!assertValuationOwnership(req, res, existing)) return undefined;
+
+    // Delete by whichever key actually resolved the record, so the lookup and
+    // the delete cannot disagree (the #829 lesson on these ZeroDB rows).
+    let deleted = null;
+    if (existing.valuationId) {
+      deleted = await Valuation409A.findOneAndDelete({ valuationId: existing.valuationId });
+    }
+    if (!deleted && existing.row_id) {
+      deleted = await Valuation409A.findOneAndDelete({ row_id: existing.row_id });
+    }
+    if (!deleted && existing._id) {
+      deleted = await Valuation409A.findByIdAndDelete(existing._id);
     }
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Valuation not found' });
     }
-    res.json({ success: true, message: 'Valuation deleted' });
+
+    return res.json({ success: true, message: 'Valuation deleted' });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -214,6 +326,10 @@ exports.assignValuationFirm = async (req, res) => {
         error: 'Valuation not found'
       });
     }
+
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
 
     const updated = await Valuation409A.assignValuationFirm(
       valuationId,
@@ -247,6 +363,10 @@ exports.receiveDraft = async (req, res) => {
       });
     }
 
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
     const updated = await Valuation409A.receiveDraft(
       valuationId,
       { fairMarketValue, valuationMethod, effectiveDate, notes },
@@ -279,6 +399,10 @@ exports.startReview = async (req, res) => {
       });
     }
 
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
     const updated = await Valuation409A.startReview(valuationId, req.user._id, notes);
 
     res.json({
@@ -306,6 +430,10 @@ exports.approveValuation = async (req, res) => {
         error: 'Valuation not found'
       });
     }
+
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
 
     const updated = await Valuation409A.approve(valuationId, req.user._id, resolution ? { resolution } : null);
 
@@ -340,6 +468,10 @@ exports.cancelValuation = async (req, res) => {
         error: 'Valuation not found'
       });
     }
+
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
 
     if (!Valuation409A.canTransitionTo(valuation.status, 'cancelled')) {
       return res.status(400).json({
@@ -376,6 +508,10 @@ exports.addDocument = async (req, res) => {
       });
     }
 
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
     const updated = await Valuation409A.addDocument(valuationId, { documentId, type, name }, req.user._id);
 
     res.json({
@@ -393,7 +529,17 @@ exports.addDocument = async (req, res) => {
 // Get current valuation for a company
 exports.getCurrentValuation = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #897: pin the target company to the caller's own unless they are
+    // an admin. The path/query param was used verbatim, so a founder or
+    // accountant could read another company's 409A data by substituting an id.
+    // A global verifyCompanyAccess middleware backstops this, but it skips the
+    // comparison entirely when the caller's own companyId is null
+    // (middleware/companyAuth.js: `if (requestCompanyId && userCompanyId)`),
+    // and it depends on an app.js skip-list. Enforce it here too.
+    const companyId = resolveScopedCompanyId(req, req.params.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
 
     const valuation = await Valuation409A.findCurrentValuation(companyId);
 
@@ -422,7 +568,16 @@ exports.getExpiringValuations = async (req, res) => {
   try {
     const { days = 60 } = req.query;
 
-    const valuations = await Valuation409A.findExpiringValuations(parseInt(days));
+    // Issue #897: findExpiringValuations scans every company. The route admits
+    // founder and accountant, so this disclosed other tenants' valuation
+    // records and their expiry dates. Scope to the caller's own company.
+    const scopedCompanyId = resolveTargetCompanyId(req);
+    if (!scopedCompanyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
+
+    const all = await Valuation409A.findExpiringValuations(parseInt(days));
+    const valuations = (all || []).filter((v) => v.companyId === scopedCompanyId);
 
     res.json({
       success: true,
@@ -440,7 +595,17 @@ exports.getExpiringValuations = async (req, res) => {
 // Get valuation history for a company
 exports.getValuationHistory = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #897: pin the target company to the caller's own unless they are
+    // an admin. The path/query param was used verbatim, so a founder or
+    // accountant could read another company's 409A data by substituting an id.
+    // A global verifyCompanyAccess middleware backstops this, but it skips the
+    // comparison entirely when the caller's own companyId is null
+    // (middleware/companyAuth.js: `if (requestCompanyId && userCompanyId)`),
+    // and it depends on an app.js skip-list. Enforce it here too.
+    const companyId = resolveScopedCompanyId(req, req.params.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
 
     const history = await Valuation409A.getCompanyValuationHistory(companyId);
 
@@ -459,7 +624,17 @@ exports.getValuationHistory = async (req, res) => {
 // Get company valuation summary
 exports.getCompanySummary = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #897: pin the target company to the caller's own unless they are
+    // an admin. The path/query param was used verbatim, so a founder or
+    // accountant could read another company's 409A data by substituting an id.
+    // A global verifyCompanyAccess middleware backstops this, but it skips the
+    // comparison entirely when the caller's own companyId is null
+    // (middleware/companyAuth.js: `if (requestCompanyId && userCompanyId)`),
+    // and it depends on an app.js skip-list. Enforce it here too.
+    const companyId = resolveScopedCompanyId(req, req.params.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
 
     const [valuations, currentValuation] = await Promise.all([
       Valuation409A.find({ companyId }),
@@ -537,6 +712,10 @@ exports.submitInputs = async (req, res) => {
     if (!valuation) valuation = await Valuation409A.findOne({ row_id: valuationId });
     if (!valuation) return res.status(404).json({ success: false, error: 'Valuation not found' });
 
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
     const fk = valuation.valuationId ? { valuationId: valuation.valuationId } : { row_id: valuation.row_id };
     const now = new Date().toISOString();
 
@@ -566,6 +745,10 @@ exports.createPaymentSession = async (req, res) => {
     let valuation = await Valuation409A.findOne({ valuationId });
     if (!valuation) valuation = await Valuation409A.findOne({ row_id: valuationId });
     if (!valuation) return res.status(404).json({ success: false, error: 'Valuation not found' });
+
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
 
     if (!['data_collection', 'requested'].includes(valuation.status)) {
       return res.status(400).json({ success: false, error: 'Valuation is not in a payable state' });
@@ -622,6 +805,10 @@ exports.markPaid = async (req, res) => {
     if (!valuation) valuation = await Valuation409A.findOne({ row_id: valuationId });
     if (!valuation) return res.status(404).json({ success: false, error: 'Valuation not found' });
 
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
     const fk = valuation.valuationId ? { valuationId: valuation.valuationId } : { row_id: valuation.row_id };
     await Valuation409A.updateOne(fk, {
       $set: {
@@ -646,6 +833,10 @@ exports.runAI = async (req, res) => {
     let valuation = await Valuation409A.findOne({ valuationId });
     if (!valuation) valuation = await Valuation409A.findOne({ row_id: valuationId });
     if (!valuation) return res.status(404).json({ success: false, error: 'Valuation not found' });
+
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
 
     if (valuation.paymentStatus !== 'paid' && req.user?.role !== 'admin') {
       return res.status(402).json({ success: false, error: 'Payment required before running AI valuation' });
@@ -684,6 +875,10 @@ exports.getAIStatus = async (req, res) => {
     if (!valuation) valuation = await Valuation409A.findOne({ row_id: valuationId });
     if (!valuation) return res.status(404).json({ success: false, error: 'Valuation not found' });
 
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
     res.json({
       success: true,
       data: {
@@ -708,6 +903,10 @@ exports.downloadPDF = async (req, res) => {
     let val = await Valuation409A.findOne({ valuationId });
     if (!val) val = await Valuation409A.findOne({ row_id: valuationId });
     if (!val) return res.status(404).json({ success: false, error: 'Valuation not found' });
+
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, val)) return undefined;
 
     if (!val.aiReport) {
       return res.status(404).json({ success: false, error: 'Report not yet generated' });
@@ -759,6 +958,10 @@ exports.getAIReport = async (req, res) => {
     if (!valuation) valuation = await Valuation409A.findOne({ row_id: valuationId });
     if (!valuation) return res.status(404).json({ success: false, error: 'Valuation not found' });
 
+    // Issue #897: confirm the record belongs to the caller's company before
+    // reading or mutating it. The route gate only establishes a role.
+    if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
     if (!valuation.aiReport) {
       return res.status(404).json({ success: false, error: 'AI report not yet generated' });
     }
@@ -792,6 +995,18 @@ exports.getValuationAuditTrail = async (req, res) => {
   try {
     const { valuationId } = req.params;
 
+    // Issue #897: this handler never fetched the record locally, so there was
+    // nothing to compare a company against — it passed the id straight to the
+    // service. Resolve the valuation first and check ownership, otherwise the
+    // audit trail (status transitions, who changed what, FMV history) was
+    // readable for any company's valuation by id.
+    let auditValuation = await Valuation409A.findOne({ valuationId });
+    if (!auditValuation) auditValuation = await Valuation409A.findOne({ row_id: valuationId });
+    if (!auditValuation) {
+      return res.status(404).json({ success: false, error: 'Valuation not found' });
+    }
+    if (!assertValuationOwnership(req, res, auditValuation)) return undefined;
+
     const auditTrail = await ValuationAuditService.getValuationAuditTrail(valuationId);
 
     res.json({
@@ -809,7 +1024,17 @@ exports.getValuationAuditTrail = async (req, res) => {
 // Generate IRS compliance report
 exports.generateIRSComplianceReport = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #897: pin the target company to the caller's own unless they are
+    // an admin. The path/query param was used verbatim, so a founder or
+    // accountant could read another company's 409A data by substituting an id.
+    // A global verifyCompanyAccess middleware backstops this, but it skips the
+    // comparison entirely when the caller's own companyId is null
+    // (middleware/companyAuth.js: `if (requestCompanyId && userCompanyId)`),
+    // and it depends on an app.js skip-list. Enforce it here too.
+    const companyId = resolveScopedCompanyId(req, req.params.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
     const { fiscalYear } = req.query;
 
     const report = await ValuationAuditService.generateIRSComplianceReport(
@@ -832,7 +1057,17 @@ exports.generateIRSComplianceReport = async (req, res) => {
 // Generate GAAP compliance report (ASC 718)
 exports.generateGAAPComplianceReport = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #897: pin the target company to the caller's own unless they are
+    // an admin. The path/query param was used verbatim, so a founder or
+    // accountant could read another company's 409A data by substituting an id.
+    // A global verifyCompanyAccess middleware backstops this, but it skips the
+    // comparison entirely when the caller's own companyId is null
+    // (middleware/companyAuth.js: `if (requestCompanyId && userCompanyId)`),
+    // and it depends on an app.js skip-list. Enforce it here too.
+    const companyId = resolveScopedCompanyId(req, req.params.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
     const { fiscalYear } = req.query;
 
     const report = await ValuationAuditService.generateGAAPComplianceReport(
@@ -855,7 +1090,17 @@ exports.generateGAAPComplianceReport = async (req, res) => {
 // Generate comprehensive audit report
 exports.generateAuditReport = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #897: pin the target company to the caller's own unless they are
+    // an admin. The path/query param was used verbatim, so a founder or
+    // accountant could read another company's 409A data by substituting an id.
+    // A global verifyCompanyAccess middleware backstops this, but it skips the
+    // comparison entirely when the caller's own companyId is null
+    // (middleware/companyAuth.js: `if (requestCompanyId && userCompanyId)`),
+    // and it depends on an app.js skip-list. Enforce it here too.
+    const companyId = resolveScopedCompanyId(req, req.params.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
     const { fiscalYear, startDate, endDate } = req.query;
 
     const report = await ValuationAuditService.generateAuditReport(companyId, {
@@ -879,7 +1124,17 @@ exports.generateAuditReport = async (req, res) => {
 // Export audit data for external systems
 exports.exportAuditData = async (req, res) => {
   try {
-    const { companyId } = req.params;
+    // Issue #897: pin the target company to the caller's own unless they are
+    // an admin. The path/query param was used verbatim, so a founder or
+    // accountant could read another company's 409A data by substituting an id.
+    // A global verifyCompanyAccess middleware backstops this, but it skips the
+    // comparison entirely when the caller's own companyId is null
+    // (middleware/companyAuth.js: `if (requestCompanyId && userCompanyId)`),
+    // and it depends on an app.js skip-list. Enforce it here too.
+    const companyId = resolveScopedCompanyId(req, req.params.companyId);
+    if (!companyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
     const { format = 'json' } = req.query;
 
     const data = await ValuationAuditService.exportAuditData(companyId, format);
@@ -955,9 +1210,27 @@ exports.getAllValuations = async (req, res) => {
 // Get valuation analytics
 exports.getValuationAnalytics = async (req, res) => {
   try {
+    // Issue #897: this read was entirely unscoped — find({}) returned every
+    // tenant's valuations, and recentActivity below echoes valuationId, status
+    // and fairMarketValue, so a founder or accountant saw other companies' FMV.
+    // Same class as #846, which was fixed in getAllValuations; this sibling was
+    // missed. Scoped the same way, via resolveTargetCompanyId.
+    const analyticsCompanyId = resolveTargetCompanyId(req);
+    if (!analyticsCompanyId) {
+      return res.status(403).json({ success: false, error: 'Access denied: no company scope' });
+    }
+
     let valuations = [];
     try {
-      valuations = await Valuation409A.find({}, { sort: { createdAt: -1 } });
+      valuations = await Valuation409A.find(
+        { companyId: analyticsCompanyId },
+        { sort: { createdAt: -1 } }
+      );
+      // ZeroDB substring-matches string fields and does not post-filter reads,
+      // so a companyId that prefixes another tenant's would match theirs too.
+      valuations = (valuations || []).filter(
+        (v) => !v.companyId || v.companyId === analyticsCompanyId
+      );
     } catch (dbErr) {
       console.warn('getValuationAnalytics: DB error:', dbErr.message);
     }
@@ -1014,7 +1287,9 @@ exports.getValuationAnalytics = async (req, res) => {
 // Get latest valuation for a company
 exports.getLatestValuation = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #897: same pinning as the path-param handlers — a non-admin always
+    // reads their own company regardless of the companyId they asked for.
+    const companyId = resolveScopedCompanyId(req, req.query.companyId);
 
     if (!companyId) {
       return res.status(400).json({

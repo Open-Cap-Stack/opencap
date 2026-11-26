@@ -149,7 +149,13 @@ router.get('/expiring', hasRole(['super_admin', 'admin', 'founder', 'accountant'
  *       200:
  *         description: Expired valuations processed
  */
-router.post('/process-expired', hasRole(['super_admin', 'admin', 'founder', 'accountant']), valuation409AController.processExpiredValuations);
+// Issue #897: narrowed to admin tiers. This is a platform-wide maintenance
+// sweep — findExpiredValuations() scans every company, markExpired() mutates
+// their rows, and the response echoes other tenants' valuationId, companyId and
+// expirationDate. It cannot be company-scoped without defeating its purpose, so
+// the route is narrowed instead: founder and accountant could previously
+// trigger a cross-tenant write and read the resulting list.
+router.post('/process-expired', hasRole(['super_admin', 'admin']), valuation409AController.processExpiredValuations);
 
 /**
  * @swagger

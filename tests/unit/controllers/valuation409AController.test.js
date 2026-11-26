@@ -44,7 +44,12 @@ describe('Valuation409A Controller', () => {
       body: {},
       params: {},
       query: {},
-      user: { _id: 'user_123' }
+      // Issue #897: these routes are role-gated and now company-scoped, so a
+      // caller always arrives with a role and a companyId in production. The
+      // fixture previously carried neither, which stopped reflecting reality
+      // once ownership was enforced — a caller with no company scope is now
+      // correctly denied. 'company_123' is the companyId these cases already use.
+      user: { _id: 'user_123', userId: 'user_123', role: 'founder', companyId: 'company_123' }
     };
     mockRes = {
       status: jest.fn().mockReturnThis(),
@@ -311,14 +316,39 @@ describe('Valuation409A Controller', () => {
   describe('getExpiringValuations', () => {
     it('should return expiring valuations', async () => {
       mockReq.query = { days: 30 };
+      // Issue #897: findExpiringValuations scans every company, so the result is
+      // now filtered to the caller's. These rows need the caller's companyId or
+      // they are correctly dropped as another tenant's.
       Valuation409A.findExpiringValuations.mockResolvedValue([
-        { valuationId: 'val_1', expirationDate: new Date() },
-        { valuationId: 'val_2', expirationDate: new Date() }
+        { valuationId: 'val_1', companyId: 'company_123', expirationDate: new Date() },
+        { valuationId: 'val_2', companyId: 'company_123', expirationDate: new Date() }
       ]);
 
       await valuation409AController.getExpiringValuations(mockReq, mockRes);
       expect(Valuation409A.findExpiringValuations).toHaveBeenCalledWith(30);
       expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ success: true, count: 2 }));
+    });
+
+    it('drops another company\'s expiring valuations (#897)', async () => {
+      mockReq.query = { days: 30 };
+      Valuation409A.findExpiringValuations.mockResolvedValue([
+        { valuationId: 'mine', companyId: 'company_123', expirationDate: new Date() },
+        { valuationId: 'theirs', companyId: 'other-co', expirationDate: new Date() }
+      ]);
+
+      await valuation409AController.getExpiringValuations(mockReq, mockRes);
+      const payload = mockRes.json.mock.calls[0][0];
+      expect(payload.count).toBe(1);
+      expect(payload.data[0].valuationId).toBe('mine');
+    });
+
+    it('denies a caller with no company scope (#897)', async () => {
+      mockReq.user = { _id: 'u', userId: 'u', role: 'founder', companyId: null };
+      mockReq.query = { days: 30 };
+
+      await valuation409AController.getExpiringValuations(mockReq, mockRes);
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(Valuation409A.findExpiringValuations).not.toHaveBeenCalled();
     });
   });
 
@@ -376,11 +406,35 @@ describe('Valuation409A Controller', () => {
       expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ success: true, valuation: null }));
     });
 
-    it('should return 400 when companyId is missing', async () => {
+    // Issue #897: a non-admin caller is now pinned to their own companyId, so
+    // omitting the query param no longer leaves the company unresolved — it
+    // falls back to the caller's own, which is the safe behaviour. The 400 is
+    // reachable only when there is genuinely no company scope at all.
+    it('falls back to the caller\'s own company when the param is omitted', async () => {
       mockReq.query = {};
+      Valuation409A.find.mockResolvedValue([]);
+
+      await valuation409AController.getLatestValuation(mockReq, mockRes);
+      expect(mockRes.status).not.toHaveBeenCalledWith(400);
+      expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+    });
+
+    it('returns 400 when there is no company scope at all', async () => {
+      mockReq.user = { _id: 'u', userId: 'u', role: 'founder', companyId: null };
+      mockReq.query = {};
+
       await valuation409AController.getLatestValuation(mockReq, mockRes);
       expect(mockRes.status).toHaveBeenCalledWith(400);
-      expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ success: false, error: 'companyId query parameter is required' }));
+    });
+
+    it('ignores a cross-company companyId from a non-admin (#897)', async () => {
+      mockReq.query = { companyId: 'other-co' };
+      Valuation409A.find.mockResolvedValue([]);
+
+      await valuation409AController.getLatestValuation(mockReq, mockRes);
+      // Pinned to the caller's own company, never the one requested.
+      const q = Valuation409A.find.mock.calls[0][0];
+      expect(q.companyId).toBe('company_123');
     });
   });
 });
