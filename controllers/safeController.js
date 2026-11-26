@@ -126,6 +126,37 @@ function normalizeSafeType(safe) {
   };
 }
 
+/**
+ * Issue #905: ONE projection for a SAFE, shared by the list and the detail
+ * endpoint.
+ *
+ * THE BUG. `getCompanySAFEs` backfilled `issueDate` from `createdAt` inline;
+ * `getSAFE` did not. So for every SAFE created through the "New SAFE" form —
+ * which sets no explicit issueDate — the list showed a date and the detail
+ * served `issueDate: undefined`. #905's "Date renders as a dash on the detail
+ * view" is therefore a real backend inconsistency, not a frontend mapping bug:
+ * there was nothing for the frontend to map.
+ *
+ * Centralised rather than copied into the second handler. Two endpoints
+ * serving the same record through two projections is exactly how this drifted,
+ * and the next consumer would inherit the same trap.
+ * tests/unit/controllers/safeDetailShapeParity.test.js asserts the two agree on
+ * the SAME row, not merely that each is individually plausible.
+ *
+ * `issueDate` is NOT invented when there is nothing to derive it from. Falling
+ * back to `new Date()` would date a legal instrument to whenever someone
+ * happened to open the page, which is worse than rendering a dash.
+ */
+function projectSafe(safe) {
+  if (!safe || typeof safe !== 'object') return safe;
+
+  const normalized = normalizeSafeType(safe);
+  if (!normalized.issueDate && normalized.createdAt) {
+    return { ...normalized, issueDate: normalized.createdAt };
+  }
+  return normalized;
+}
+
 // Create a new SAFE
 exports.createSAFE = async (req, res) => {
   try {
@@ -253,13 +284,9 @@ exports.getCompanySAFEs = async (req, res) => {
     const total = safes.length;
 
     // Normalize each SAFE: ensure issueDate is present (fallback to createdAt)
-    const normalizedSafes = safes.map(s => {
-      const normalized = normalizeSafeType(s);
-      if (!normalized.issueDate && normalized.createdAt) {
-        normalized.issueDate = normalized.createdAt;
-      }
-      return normalized;
-    });
+    // #905: the issueDate backfill that used to live inline here now lives in
+    // projectSafe, so the detail endpoint gets it too and the two cannot drift.
+    const normalizedSafes = safes.map(projectSafe);
 
     res.json({
       success: true,
@@ -306,7 +333,9 @@ exports.getSAFE = async (req, res) => {
 
     res.json({
       success: true,
-      data: normalizeSafeType(safe)
+      // #905: projectSafe, not normalizeSafeType — the detail endpoint was
+      // missing the issueDate backfill the list already applied.
+      data: projectSafe(safe)
     });
   } catch (error) {
     res.status(500).json({
