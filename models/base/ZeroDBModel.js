@@ -53,6 +53,26 @@ const logger = require('../../utils/logger');
  */
 
 /** Fields the adapter synthesises; never caller-supplied, never validated. */
+/**
+ * Issue #1222: bounds for the client-side fallback scan in findOne/findById.
+ *
+ * The fallback exists because ZeroDB cannot filter inside `row_data`, so when
+ * the server-side filter returns nothing the model re-reads and matches in JS.
+ * That scan was a single `find({}, { limit: 200 })`, which silently reported a
+ * genuinely-present row as absent on any table past ~200 rows.
+ *
+ * PAGE_SIZE is the per-request page. 200 was kept rather than raised: the
+ * problem was never the page size but the absence of a second page, and a
+ * larger single read costs more memory on every fallback for no benefit.
+ *
+ * MAX_SCAN_PAGES bounds the total work so a pathological table cannot spin
+ * forever — 50 pages is 10,000 rows, comfortably past every table in this
+ * deployment. Reaching it logs at ERROR and is reported as INCONCLUSIVE rather
+ * than as a confirmed absence, because a silent null is the #1222 bug itself.
+ */
+const ZERODB_SCAN_PAGE_SIZE = 200;
+const ZERODB_MAX_SCAN_PAGES = 50;
+
 const SYNTHESISED_FIELDS = new Set(['_id', '__v', 'row_id', 'createdAt', 'updatedAt']);
 
 /**
@@ -431,6 +451,65 @@ class ZeroDBModel {
      * @param {Object} options - Query options
      * @returns {Object|null} Found document or null
      */
+
+    /**
+     * Issue #1222: scan the table in pages until a match is found or the table
+     * is exhausted — instead of looking at an arbitrary first 200 rows.
+     *
+     * `findOne`/`findById` fall back to a client-side scan when the
+     * server-side filter returns nothing (ZeroDB cannot filter inside
+     * `row_data`). That fallback was `find({}, { limit: 200 })`, so on any
+     * table past ~200 rows a record that genuinely EXISTS was reported as "not
+     * found" — indistinguishable from a real absence, with only a warning log
+     * and no signal to the caller that the search was incomplete.
+     *
+     * Paginates rather than raising the cap, because any fixed cap is the same
+     * bug with a larger number: it fails silently the day the table outgrows
+     * it, and the failure mode is a false negative on a lookup, which upstream
+     * code reads as "create a duplicate" or "404". A bound is still enforced
+     * (MAX_SCAN_PAGES) so a pathological table cannot spin forever — but when
+     * that bound IS hit the scan logs loudly and says so, rather than returning
+     * a quiet null.
+     *
+     * @param {Function} predicate - returns true for the wanted row
+     * @param {Object} options - passed through to find()
+     * @param {string} describe - what is being looked for, for the log line
+     * @returns {Object|null}
+     */
+    async _scanPagesFor(predicate, options = {}, describe = '') {
+        const pageSize = ZERODB_SCAN_PAGE_SIZE;
+        let skip = 0;
+
+        for (let page = 0; page < ZERODB_MAX_SCAN_PAGES; page += 1) {
+            // Strip the caller's own limit/skip: those bound the RESULT the
+            // caller wanted, not the scan needed to find it.
+            const { limit: _ignoredLimit, skip: _ignoredSkip, ...rest } = options;
+            // eslint-disable-next-line no-await-in-loop
+            const batch = await this.find({}, { ...rest, limit: pageSize, skip });
+
+            if (!Array.isArray(batch) || batch.length === 0) return null;
+
+            const hit = batch.find(predicate);
+            if (hit) return hit;
+
+            // A short page means the table is exhausted; stop rather than
+            // issuing another request that can only come back empty.
+            if (batch.length < pageSize) return null;
+
+            skip += pageSize;
+        }
+
+        // The bound was reached with rows still unread. Say so: a silent null
+        // here is exactly the failure #1222 reports, and a caller treating it
+        // as "absent" may then create a duplicate.
+        logger.error(
+            `[ZeroDBModel] #1222 scan bound reached for ${this.tableName} ` +
+            `after ${ZERODB_MAX_SCAN_PAGES * pageSize} rows${describe ? ` seeking ${describe}` : ''}; ` +
+            'result is INCONCLUSIVE, not a confirmed absence.'
+        );
+        return null;
+    }
+
     async findOne(query = {}, options = {}) {
         await this._ensureInitialized();
 
@@ -444,10 +523,12 @@ class ZeroDBModel {
         // Use a smaller limit to avoid loading excessive records
         if (Object.keys(query).length > 0) {
             logger.warn(`[ZeroDBModel] findOne fallback to client-side filter for ${this.tableName}, query: ${JSON.stringify(query)}`);
-            const allResults = await this.find({}, { ...options, limit: 200 });
-            return allResults.find(item => {
-                return Object.entries(query).every(([key, value]) => item[key] === value);
-            }) || null;
+            // #1222: paginate instead of inspecting an arbitrary first 200 rows.
+            return this._scanPagesFor(
+                (item) => Object.entries(query).every(([key, value]) => item[key] === value),
+                options,
+                JSON.stringify(query),
+            );
         }
 
         return null;
@@ -470,8 +551,8 @@ class ZeroDBModel {
 
         // Fallback: fetch and filter client-side if ZeroDB filter not working
         logger.warn(`[ZeroDBModel] findById fallback to client-side filter for ${this.tableName}, id: ${id}`);
-        const allResults = await this.find({}, { ...options, limit: 200 });
-        return allResults.find(item => item._id === id) || null;
+        // #1222: paginate instead of inspecting an arbitrary first 200 rows.
+        return this._scanPagesFor((item) => item._id === id, options, `_id=${id}`);
     }
 
     /**
