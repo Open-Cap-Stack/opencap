@@ -76,8 +76,24 @@ describe('Analytics Controller', () => {
     }
 
     // Default mock service responses
-    memoryService.storeAnalytics = jest.fn().mockResolvedValue(true);
-    memoryService.getAnalytics = jest.fn().mockResolvedValue(null);
+    //
+    // Issue #1405: these two lines used to be
+    //
+    //     memoryService.storeAnalytics = jest.fn()...
+    //     memoryService.getAnalytics  = jest.fn()...
+    //
+    // and NEITHER method exists on services/memoryService.js. Assigning them
+    // onto the mock INVENTED the API the controller was calling, so every
+    // handler passed here while throwing
+    // `TypeError: memoryService.storeAnalytics is not a function` in
+    // production. That is how this file kept 50+ green tests over a controller
+    // whose five handlers all returned 500: the mock was asserting the bug
+    // rather than the behaviour.
+    //
+    // Now stubbed on methods memoryService really exposes, so a future rename
+    // of that surface fails here instead of being papered over.
+    memoryService.cacheData = jest.fn().mockResolvedValue(true);
+    memoryService.getCachedData = jest.fn().mockResolvedValue(null);
     streamingService.publishEvent = jest.fn().mockResolvedValue(true);
   });
 
@@ -158,15 +174,31 @@ describe('Analytics Controller', () => {
       await analyticsController.predictiveFinancialModeling(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
-      expect(memoryService.storeAnalytics).toHaveBeenCalledWith(
-        companyId,
-        'financial_predictions',
+      // Issue #1405: asserts the REAL memoryService API. The snapshot is
+      // written through `cacheData(key, data, ttlMs)` under a
+      // company-scoped key, so one tenant's snapshot cannot be served to
+      // another out of what is a flat, shared keyspace.
+      expect(memoryService.cacheData).toHaveBeenCalledWith(
+        `analytics:${companyId}:financial_predictions`,
         expect.objectContaining({
           predictions: expect.any(Array),
           riskMetrics: expect.any(Object),
           benchmarkData: expect.any(Object)
-        })
+        }),
+        expect.any(Number)
       );
+    });
+
+    it('still answers 200 when the snapshot write fails (#1405)', async () => {
+      // The missing method took the whole handler down via its own catch. A
+      // snapshot is derived data kept for monitoring, so a cache failure must
+      // not turn a successful analysis into a 500.
+      memoryService.cacheData = jest.fn().mockRejectedValue(new Error('cache down'));
+      const { req, res } = createMockReqRes({ companyId, periods: 3, modelType: 'linear' });
+
+      await analyticsController.predictiveFinancialModeling(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
     });
 
     it('should publish analytics events', async () => {
@@ -544,7 +576,7 @@ describe('Analytics Controller', () => {
       Document.find = jest.fn().mockReturnValue(
         createChainableMock(mockDocuments)
       );
-      memoryService.getAnalytics = jest.fn().mockResolvedValue(null);
+      memoryService.getCachedData = jest.fn().mockResolvedValue(null);
     });
 
     it('should detect comprehensive anomalies', async () => {
@@ -663,8 +695,8 @@ describe('Analytics Controller', () => {
         Document.find = jest.fn().mockReturnValue(
           createChainableMock(mockDocuments)
         );
-        memoryService.getAnalytics = jest.fn().mockResolvedValue(null);
-        memoryService.storeAnalytics = jest.fn().mockResolvedValue(true);
+        memoryService.getCachedData = jest.fn().mockResolvedValue(null);
+        memoryService.cacheData = jest.fn().mockResolvedValue(true);
         streamingService.publishEvent = jest.fn().mockResolvedValue(true);
 
         const { req, res } = createMockReqRes({
@@ -719,8 +751,18 @@ describe('Analytics Controller', () => {
         createChainableMock(mockFinancialData)
       );
 
-      // Then make memoryService fail
-      memoryService.storeAnalytics = jest.fn().mockRejectedValue(
+      // Issue #1405: a SNAPSHOT-WRITE failure no longer fails the request.
+      //
+      // This test used to assert 500 when memoryService rejected, which was
+      // accurate for the old code — but only because the snapshot write sat
+      // unguarded inside the handler's try, which is the mechanism that made
+      // the missing `storeAnalytics` method return 500 from all five handlers
+      // rather than merely skipping a cache write.
+      //
+      // The snapshot is derived data kept for monitoring and recomputable from
+      // the source rows, so losing it must not discard a completed analysis.
+      // The failure is logged and the result still returned.
+      memoryService.cacheData = jest.fn().mockRejectedValue(
         new Error('Service unavailable')
       );
 
@@ -728,6 +770,22 @@ describe('Analytics Controller', () => {
         companyId,
         periods: 3
       });
+
+      await analyticsController.predictiveFinancialModeling(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json.mock.calls[0][0]).toHaveProperty('predictions');
+    });
+
+    it('still answers 500 when the ANALYSIS itself fails (#1405)', async () => {
+      // The 500 path the test above used to cover must still exist — a
+      // non-fatal cache must not become a swallow-everything handler. A
+      // genuine data-layer failure is still a 500.
+      FinancialReport.find = jest.fn().mockImplementation(() => {
+        throw new Error('ZeroDB unavailable');
+      });
+
+      const { req, res } = createMockReqRes({ companyId, periods: 3 });
 
       await analyticsController.predictiveFinancialModeling(req, res);
 
@@ -797,11 +855,53 @@ describe('Analytics Controller', () => {
       await analyticsController.predictiveFinancialModeling(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
-      expect(memoryService.storeAnalytics).toHaveBeenCalledWith(
-        companyId,
-        'financial_predictions',
-        expect.any(Object)
+      // Issue #1405: the real API. This test is named "integrate with memory
+      // service", and before the fix it integrated with a method the service
+      // does not have — so it verified nothing about the integration.
+      expect(memoryService.cacheData).toHaveBeenCalledWith(
+        `analytics:${companyId}:financial_predictions`,
+        expect.any(Object),
+        expect.any(Number)
       );
+    });
+
+    it('calls only methods memoryService actually exposes (#1405)', async () => {
+      // The guard that would have caught this issue at the source. The mock
+      // previously had `storeAnalytics`/`getAnalytics` ASSIGNED onto it, so the
+      // controller could call anything at all and still pass here. Assert
+      // against the REAL module's surface instead of the mock's.
+      //
+      // memoryService exports a class instance, so methods live on the
+      // prototype — Object.keys() would return only its data fields
+      // (sessionTimeoutMs, …), which is how the first draft of this test
+      // failed on a method that does exist.
+      // eslint-disable-next-line global-require
+      const actual = jest.requireActual('../../../services/memoryService');
+      const realSurface = [
+        ...Object.keys(actual),
+        ...Object.getOwnPropertyNames(Object.getPrototypeOf(actual) || {}),
+      ];
+      expect(realSurface).toContain('cacheData');
+
+      const { req, res } = createMockReqRes({ companyId, periods: 3 });
+      await analyticsController.predictiveFinancialModeling(req, res);
+      expect(res.status).toHaveBeenCalledWith(200);
+
+      // Strip comments before scanning, or this file's own explanatory note
+      // naming the removed methods would be read as a call site.
+      const src = require('fs')
+        .readFileSync(
+          require('path').join(__dirname, '../../../controllers/analyticsController.js'),
+          'utf8'
+        )
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+
+      const called = [...src.matchAll(/memoryService\.([a-zA-Z]+)\(/g)].map((m) => m[1]);
+      expect(called.length).toBeGreaterThan(0);
+      for (const method of new Set(called)) {
+        expect(realSurface).toContain(method);
+      }
     });
 
     it('should integrate with streaming service for real-time events', async () => {

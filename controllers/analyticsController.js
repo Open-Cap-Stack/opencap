@@ -69,6 +69,75 @@ function sortAndLimit(rows, field, direction = -1, limit = null) {
 }
 
 /**
+ * Issue #1405: this file called `memoryService.storeAnalytics(...)` at five
+ * sites and `memoryService.getAnalytics(...)` at one — and NEITHER method
+ * exists on services/memoryService.js. Its real surface is session, workflow,
+ * form, preference and navigation state, plus a generic
+ * `cacheData(key, data, ttlMs)` / `getCachedData(key)` pair and a read-only
+ * `getMemoryAnalytics(type)`.
+ *
+ * So every one of the five exported handlers threw
+ * `TypeError: memoryService.storeAnalytics is not a function`, had it swallowed
+ * by its own catch, and returned 500. A second, independent reason this file
+ * never worked — #1164 fixed the Mongoose chains, which run BEFORE these
+ * calls, so that fix alone could not make any handler succeed.
+ *
+ * Mapped onto the generic cache pair rather than adding a bespoke
+ * store-analytics method to memoryService, because these are derived analytics
+ * snapshots — recomputable from the source rows and read back only for
+ * monitoring — which is what a cache is for. Inventing a new persistence API
+ * for an unmounted controller would be the larger and less reversible change.
+ *
+ * One helper rather than six inline rewrites, following the `sortAndLimit`
+ * precedent #1164 set directly above: six hand-copied key constructions is the
+ * drift #984 documents, and the next correction would reach only five of them.
+ *
+ * The key is COMPANY-SCOPED. `getCachedData` is a flat keyspace shared by every
+ * tenant, so omitting companyId would let one company's snapshot be served to
+ * another — the shape of #1117, the same mistake in the same neighbourhood.
+ * `analyticsCacheKey` is the single definition of that key, so the read and the
+ * write cannot drift apart.
+ */
+const ANALYTICS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+
+function analyticsCacheKey(companyId, type) {
+  return `analytics:${companyId}:${type}`;
+}
+
+/**
+ * Persist an analytics snapshot. Non-fatal by design: a snapshot is derived
+ * data kept for monitoring, so failing to cache it must not turn a successful
+ * analysis into a 500 — which is exactly how the missing method took the whole
+ * handler down.
+ */
+async function storeAnalyticsSnapshot(companyId, type, payload) {
+  if (!companyId) return false;
+  try {
+    await memoryService.cacheData(
+      analyticsCacheKey(companyId, type),
+      payload,
+      ANALYTICS_CACHE_TTL_MS
+    );
+    return true;
+  } catch (error) {
+    console.error(`[analytics] failed to cache ${type} for ${companyId}:`, error.message);
+    return false;
+  }
+}
+
+/** Read a previously stored snapshot back, or null when absent/unreadable. */
+async function readAnalyticsSnapshot(companyId, type) {
+  if (!companyId) return null;
+  try {
+    const cached = await memoryService.getCachedData(analyticsCacheKey(companyId, type));
+    return cached === undefined ? null : cached;
+  } catch (error) {
+    console.error(`[analytics] failed to read ${type} for ${companyId}:`, error.message);
+    return null;
+  }
+}
+
+/**
  * Predictive Financial Modeling
  * Uses historical data to predict future financial performance
  */
@@ -107,7 +176,7 @@ const predictiveFinancialModeling = async (req, res) => {
     const benchmarkData = await generateBenchmarkComparison(companyId, predictions);
     
     // Store prediction results for monitoring
-    await memoryService.storeAnalytics(companyId, 'financial_predictions', {
+    await storeAnalyticsSnapshot(companyId, 'financial_predictions', {
       predictions,
       riskMetrics,
       benchmarkData,
@@ -188,7 +257,7 @@ const riskAssessment = async (req, res) => {
     const anomalies = await detectRiskAnomalies(companyId, riskAssessment);
 
     // Store risk assessment results
-    await memoryService.storeAnalytics(companyId, 'risk_assessment', {
+    await storeAnalyticsSnapshot(companyId, 'risk_assessment', {
       ...riskAssessment,
       recommendations,
       anomalies,
@@ -262,7 +331,7 @@ const performanceBenchmarking = async (req, res) => {
     const insights = generatePerformanceInsights(companyMetrics, industryBenchmarks, peerComparison);
     
     // Store benchmarking results
-    await memoryService.storeAnalytics(companyId, 'performance_benchmark', {
+    await storeAnalyticsSnapshot(companyId, 'performance_benchmark', {
       companyMetrics,
       industryBenchmarks,
       peerComparison,
@@ -335,7 +404,7 @@ const automatedReportGeneration = async (req, res) => {
     const executiveSummary = generateExecutiveSummary(reports);
     
     // Store generated report
-    await memoryService.storeAnalytics(companyId, 'automated_report', {
+    await storeAnalyticsSnapshot(companyId, 'automated_report', {
       reports,
       executiveSummary,
       reportType,
@@ -393,7 +462,7 @@ const anomalyDetection = async (req, res) => {
       FinancialReport.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 50)),
       SecurityAudit.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 100)),
       Document.find({ companyId }).then(r => sortAndLimit(r, 'createdAt', -1, 200)),
-      memoryService.getAnalytics(companyId, 'user_activity')
+      readAnalyticsSnapshot(companyId, 'user_activity')
     ]);
 
     // Detect different types of anomalies
@@ -411,7 +480,7 @@ const anomalyDetection = async (req, res) => {
     const recommendations = generateAnomalyRecommendations(anomalyReport);
     
     // Store anomaly detection results
-    await memoryService.storeAnalytics(companyId, 'anomaly_detection', {
+    await storeAnalyticsSnapshot(companyId, 'anomaly_detection', {
       anomalies: anomalyReport,
       recommendations,
       sensitivity,
