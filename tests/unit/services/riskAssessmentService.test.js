@@ -447,6 +447,14 @@ describe('Risk Assessment Service', () => {
         notes: 'Liquidity issue addressed'
       };
 
+      // Issue #1060: resolveAlert now ALWAYS reads the alert back and checks
+      // its tenancy (it used to do so only `if (companyId)`), so the read has
+      // to be stubbed and a scope passed.
+      databaseAdapter.findById = jest.fn().mockResolvedValue({
+        alertId: 'ALERT001',
+        companyId: 'COMP-001',
+        status: 'active'
+      });
       databaseAdapter.findByIdAndUpdate = jest.fn().mockResolvedValue({
         alertId: 'ALERT001',
         status: 'resolved',
@@ -454,16 +462,17 @@ describe('Risk Assessment Service', () => {
         ...resolution
       });
 
-      const result = await riskAssessmentService.resolveAlert(alertId, resolution);
+      const result = await riskAssessmentService.resolveAlert(alertId, resolution, 'COMP-001');
 
       expect(result.status).toBe('resolved');
       expect(result.resolvedAt).toBeDefined();
     });
 
     it('should throw error for invalid alert ID', async () => {
+      databaseAdapter.findById = jest.fn().mockResolvedValue(null);
       databaseAdapter.findByIdAndUpdate = jest.fn().mockResolvedValue(null);
 
-      await expect(riskAssessmentService.resolveAlert('INVALID', {}))
+      await expect(riskAssessmentService.resolveAlert('INVALID', {}, 'COMP-001'))
         .rejects.toThrow('Alert not found');
     });
   });

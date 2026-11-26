@@ -6,6 +6,11 @@
  */
 
 const riskAssessmentService = require('../services/riskAssessmentService');
+// Issue #1060: imported from companyScope, NOT off the service. A service
+// re-export is invisible to any test that mocks the service module, which
+// yields `undefined` — and `undefined` is exactly what the new guard refuses.
+// companyScope is the single source of truth for the sentinel.
+const { PLATFORM_SCOPE } = require('../middleware/companyScope');
 
 
 const PLATFORM_ROLES = new Set(['superadmin', 'super_admin']);
@@ -287,7 +292,12 @@ const resolveAlert = async (req, res) => {
     const result = await riskAssessmentService.resolveAlert(
       alertId,
       resolution,
-      isPlatformCaller(req) ? null : req.user?.companyId
+      // Issue #1060: an EXPLICIT platform sentinel, not null. The service used
+      // to guard with `if (companyId)`, so passing null here skipped the
+      // ownership check — which read as "platform caller bypasses scope" but
+      // also meant any caller omitting the argument bypassed it. The sentinel
+      // keeps platform access working while making omission refusable.
+      isPlatformCaller(req) ? PLATFORM_SCOPE : req.user?.companyId
     );
 
     res.status(200).json(result);

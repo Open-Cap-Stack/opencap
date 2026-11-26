@@ -12,6 +12,10 @@
  */
 
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1060: service-layer ownership, shared rather than reimplemented. See
+// the note in middleware/companyScope.js for why platform access is an
+// explicit Symbol and an omitted scope throws.
+const { isServiceScopeSatisfied, PLATFORM_SCOPE } = require('../middleware/companyScope');
 const { v4: uuidv4 } = require('uuid');
 
 // Valid right types
@@ -98,10 +102,22 @@ class InvestorRightsService {
    * @param {string} userId - ID of the user performing the update
    * @returns {Promise<Object>} The updated right
    */
-  async updateRight(id, updateData, userId) {
+  async updateRight(id, updateData, userId, companyScope) {
     // Find the existing right
     const existingRight = await databaseAdapter.findById('InvestorRights', id);
     if (!existingRight) {
+      throw new Error('Investor right not found');
+    }
+
+    // Issue #1060: this took (id, updateData, userId) with no company anywhere
+    // in the signature and mutated whatever findById returned. The wired
+    // controller pre-scopes via resolveOwnedRight (#941), so the one route was
+    // safe — but the service is the enforcement point, and any other caller (a
+    // script, another service, an MCP tool, a future route) bypassed it
+    // entirely. That is #973's own stated lesson, applied here to the siblings
+    // in the file #973 already touched.
+    if (!isServiceScopeSatisfied(existingRight, companyScope, { what: 'investor right' })) {
+      // Same message as genuinely-missing, so rightIds cannot be enumerated.
       throw new Error('Investor right not found');
     }
 
@@ -146,10 +162,17 @@ class InvestorRightsService {
    * @param {string} userId - ID of the user exercising the right
    * @returns {Promise<Object>} The updated right
    */
-  async exerciseRight(id, exerciseData, userId) {
+  async exerciseRight(id, exerciseData, userId, companyScope) {
     // Find the right
     const right = await databaseAdapter.findById('InvestorRights', id);
     if (!right) {
+      throw new Error('Investor right not found');
+    }
+
+    // Issue #1060: ownership enforced here, not only in the controller — see
+    // updateRight above. Checked BEFORE the status/expiry guards below, so a
+    // foreign caller cannot learn a right's status from the error it gets.
+    if (!isServiceScopeSatisfied(right, companyScope, { what: 'investor right' })) {
       throw new Error('Investor right not found');
     }
 
@@ -207,10 +230,19 @@ class InvestorRightsService {
    * @param {string} userId - ID of the user waiving the right
    * @returns {Promise<Object>} The updated right
    */
-  async waiveRight(id, waiveData, userId) {
+  async waiveRight(id, waiveData, userId, companyScope) {
     // Find the right
     const right = await databaseAdapter.findById('InvestorRights', id);
     if (!right) {
+      throw new Error('Investor right not found');
+    }
+
+    // Issue #1060: #973 added the STATUS guard below to this function with the
+    // reasoning that the service is the enforcement point — and left the
+    // OWNERSHIP check to the controller alone. Same function, same argument,
+    // now applied to tenancy too. Ordered before the status guard so a foreign
+    // caller cannot learn a right's status from the error it gets.
+    if (!isServiceScopeSatisfied(right, companyScope, { what: 'investor right' })) {
       throw new Error('Investor right not found');
     }
 
@@ -525,4 +557,10 @@ class InvestorRightsService {
   }
 }
 
-module.exports = new InvestorRightsService();
+const instance = new InvestorRightsService();
+
+// Issue #1060: convenience re-export. Controllers should import PLATFORM_SCOPE
+// from middleware/companyScope — see the note in riskAssessmentService.
+instance.PLATFORM_SCOPE = PLATFORM_SCOPE;
+
+module.exports = instance;

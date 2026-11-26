@@ -45,6 +45,7 @@ describe('InvestorRightsService', () => {
 
       const mockCreatedRight = {
         _id: 'mongo_123',
+        companyId: 'COMP-001',   // #1060: service enforces tenancy
         ...rightData,
         status: 'ACTIVE',
         auditLog: [{
@@ -103,6 +104,7 @@ describe('InvestorRightsService', () => {
       databaseAdapter.create.mockImplementation((modelName, data) => {
         return Promise.resolve({
           _id: 'mongo_123',
+          companyId: 'COMP-001',   // #1060: service enforces tenancy
           ...data
         });
       });
@@ -129,6 +131,7 @@ describe('InvestorRightsService', () => {
       const existingRight = {
         _id: rightId,
         rightId: 'RIGHT-001',
+        companyId: 'COMP-001',   // #1060: the service enforces tenancy now
         status: 'ACTIVE',
         terms: { percentage: 10 },
         auditLog: []
@@ -147,7 +150,7 @@ describe('InvestorRightsService', () => {
         }]
       });
 
-      const result = await investorRightsService.updateRight(rightId, updateData, userId);
+      const result = await investorRightsService.updateRight(rightId, updateData, userId, 'COMP-001');
 
       expect(result).toBeDefined();
       expect(result.status).toBe('SUSPENDED');
@@ -158,7 +161,7 @@ describe('InvestorRightsService', () => {
 
       databaseAdapter.findById.mockResolvedValue(null);
 
-      await expect(investorRightsService.updateRight('nonexistent', {}, 'user_123'))
+      await expect(investorRightsService.updateRight('nonexistent', {}, 'user_123', 'COMP-001'))
         .rejects.toThrow(/not found/i);
     });
   });
@@ -177,6 +180,7 @@ describe('InvestorRightsService', () => {
 
       const existingRight = {
         _id: rightId,
+        companyId: 'COMP-001',   // #1060: service enforces tenancy
         rightId: 'RIGHT-001',
         status: 'ACTIVE',
         rightType: 'PRO_RATA',
@@ -194,7 +198,7 @@ describe('InvestorRightsService', () => {
         }]
       });
 
-      const result = await investorRightsService.exerciseRight(rightId, exerciseData, userId);
+      const result = await investorRightsService.exerciseRight(rightId, exerciseData, userId, 'COMP-001');
 
       expect(result).toBeDefined();
       expect(result.exerciseHistory.length).toBe(1);
@@ -208,13 +212,14 @@ describe('InvestorRightsService', () => {
 
       const expiredRight = {
         _id: rightId,
+        companyId: 'COMP-001',   // #1060: service enforces tenancy
         status: 'ACTIVE',
         expirationDate: new Date(Date.now() - 86400000) // Yesterday
       };
 
       databaseAdapter.findById.mockResolvedValue(expiredRight);
 
-      await expect(investorRightsService.exerciseRight(rightId, exerciseData, 'user_123'))
+      await expect(investorRightsService.exerciseRight(rightId, exerciseData, 'user_123', 'COMP-001'))
         .rejects.toThrow(/expired/i);
     });
 
@@ -225,13 +230,14 @@ describe('InvestorRightsService', () => {
 
       const nonExercisableRight = {
         _id: rightId,
+        companyId: 'COMP-001',   // #1060: service enforces tenancy
         status: 'WAIVED',
         expirationDate: new Date(Date.now() + 86400000)
       };
 
       databaseAdapter.findById.mockResolvedValue(nonExercisableRight);
 
-      await expect(investorRightsService.exerciseRight(rightId, {}, 'user_123'))
+      await expect(investorRightsService.exerciseRight(rightId, {}, 'user_123', 'COMP-001'))
         .rejects.toThrow(/cannot be exercised/i);
     });
 
@@ -243,6 +249,7 @@ describe('InvestorRightsService', () => {
 
       const boardSeatRight = {
         _id: rightId,
+        companyId: 'COMP-001',   // #1060: service enforces tenancy
         rightId: 'RIGHT-001',
         status: 'ACTIVE',
         rightType: 'BOARD_SEAT',
@@ -257,7 +264,7 @@ describe('InvestorRightsService', () => {
         exerciseHistory: [{ ...exerciseData }]
       });
 
-      const result = await investorRightsService.exerciseRight(rightId, exerciseData, 'user_123');
+      const result = await investorRightsService.exerciseRight(rightId, exerciseData, 'user_123', 'COMP-001');
 
       expect(result.status).toBe('EXERCISED');
     });
@@ -276,6 +283,7 @@ describe('InvestorRightsService', () => {
 
       const existingRight = {
         _id: rightId,
+        companyId: 'COMP-001',   // #1060: service enforces tenancy
         rightId: 'RIGHT-001',
         status: 'ACTIVE',
         auditLog: []
@@ -288,7 +296,7 @@ describe('InvestorRightsService', () => {
         waiveDetails: waiveData
       });
 
-      const result = await investorRightsService.waiveRight(rightId, waiveData, userId);
+      const result = await investorRightsService.waiveRight(rightId, waiveData, userId, 'COMP-001');
 
       expect(result).toBeDefined();
       expect(result.status).toBe('WAIVED');
@@ -306,12 +314,17 @@ describe('InvestorRightsService', () => {
         databaseAdapter.findById.mockResolvedValue({
           _id: 'r1',
           rightId: 'RIGHT-001',
+          // Issue #1060: the service now enforces ownership BEFORE the status
+          // guard, so the fixture needs a tenancy for the status assertion to
+          // be the thing under test. Ordered that way on purpose: a foreign
+          // caller must not learn a right's status from the error it gets.
+          companyId: 'COMP-001',
           status,
           auditLog: []
         });
 
         await expect(
-          investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1')
+          investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1', 'COMP-001')
         ).rejects.toThrow(/cannot be waived/);
         expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
       }
@@ -323,13 +336,14 @@ describe('InvestorRightsService', () => {
       databaseAdapter.findById.mockResolvedValue({
         _id: 'r1',
         rightId: 'RIGHT-001',
+        companyId: 'COMP-001',   // #1060: ownership is checked before expiry
         status: 'ACTIVE',
         expirationDate: '2020-01-01T00:00:00.000Z',
         auditLog: []
       });
 
       await expect(
-        investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1')
+        investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1', 'COMP-001')
       ).rejects.toThrow(/expired/);
       expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
     });
@@ -340,15 +354,16 @@ describe('InvestorRightsService', () => {
       databaseAdapter.findById.mockResolvedValue({
         _id: 'r1',
         rightId: 'RIGHT-001',
+        companyId: 'COMP-001',   // #1060: ownership is checked before status
         status: 'EXERCISED',
         auditLog: []
       });
 
       await expect(
-        investorRightsService.exerciseRight('r1', {}, 'u1')
+        investorRightsService.exerciseRight('r1', {}, 'u1', 'COMP-001')
       ).rejects.toThrow(/cannot be exercised/);
       await expect(
-        investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1')
+        investorRightsService.waiveRight('r1', { reason: 'r' }, 'u1', 'COMP-001')
       ).rejects.toThrow(/cannot be waived/);
     });
   });
@@ -363,11 +378,13 @@ describe('InvestorRightsService', () => {
       const expiringRights = [
         {
           _id: 'mongo_1',
+          companyId: 'COMP-001',   // #1060: service enforces tenancy
           rightId: 'RIGHT-001',
           expirationDate: new Date(Date.now() + 86400000 * 15) // 15 days
         },
         {
           _id: 'mongo_2',
+          companyId: 'COMP-001',   // #1060: service enforces tenancy
           rightId: 'RIGHT-002',
           expirationDate: new Date(Date.now() + 86400000 * 25) // 25 days
         }
@@ -581,6 +598,7 @@ describe('InvestorRightsService', () => {
 
       const mockRight = {
         _id: rightId,
+        companyId: 'COMP-001',   // #1060: service enforces tenancy
         rightId: 'RIGHT-001',
         auditLog: [
           { action: 'CREATED', timestamp: new Date('2025-01-01') },

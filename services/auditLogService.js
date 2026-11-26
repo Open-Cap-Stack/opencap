@@ -11,6 +11,10 @@
 
 const { v4: uuidv4 } = require('uuid');
 const zerodbService = require('./zerodbService');
+// Issue #1060: service-layer ownership, shared rather than reimplemented. See
+// middleware/companyScope.js for why platform access is an explicit Symbol and
+// an omitted scope throws rather than silently passing.
+const { isServiceScopeSatisfied, PLATFORM_SCOPE } = require('../middleware/companyScope');
 
 const TABLE_NAME = 'audit_logs';
 const DEFAULT_LIMIT = 50;
@@ -115,7 +119,7 @@ async function getAuditLogs({
  * @param {string} logId
  * @returns {Promise<Object|null>}
  */
-async function getAuditLogById(logId) {
+async function getAuditLogById(logId, companyScope) {
   const result = await zerodbService.queryTable(TABLE_NAME, {
     filter: { logId },
     limit: 1
@@ -125,11 +129,31 @@ async function getAuditLogById(logId) {
   if (!rows.length) return null;
 
   const row = rows[0];
-  return row.row_data || row;
+  const log = row.row_data || row;
+
+  // Issue #1060: this had NO company parameter at all — not even an optional
+  // one — so tenancy could not be checked at this layer under any
+  // circumstance. The controller does check (#1015), but an audit log records
+  // who did what inside a company (actor identity, action, affected
+  // resource), and the service is the enforcement point for any other caller.
+  //
+  // Returns NULL rather than throwing on a tenancy miss, deliberately
+  // mirroring the controller's #1015 decision — byte-identical to
+  // genuinely-missing, so logIds cannot be enumerated across tenants. An
+  // OMITTED scope still throws, because that is a caller bug rather than a
+  // permission outcome.
+  if (!isServiceScopeSatisfied(log, companyScope, { what: 'audit log' })) {
+    return null;
+  }
+
+  return log;
 }
 
 module.exports = {
   logAction,
   getAuditLogs,
-  getAuditLogById
+  getAuditLogById,
+  // Issue #1060: convenience re-export; controllers import it from
+  // middleware/companyScope instead (mock-safety — see riskAssessmentService).
+  PLATFORM_SCOPE
 };

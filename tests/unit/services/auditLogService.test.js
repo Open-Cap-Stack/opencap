@@ -274,10 +274,15 @@ describe('AuditLogService', () => {
 
   describe('getAuditLogById', () => {
     it('should query audit_logs by logId and return the record', async () => {
-      const fakeLog = { row_id: 'r1', row_data: { logId: 'log-abc', action: 'login' } };
+      // Issue #1060: getAuditLogById now takes a company scope and enforces
+      // it, so the fixture needs a tenancy and the scope has to be passed.
+      const fakeLog = {
+        row_id: 'r1',
+        row_data: { logId: 'log-abc', action: 'login', companyId: 'COMP-001' },
+      };
       zerodbService.queryTable.mockResolvedValue({ data: [fakeLog] });
 
-      const result = await auditLogService.getAuditLogById('log-abc');
+      const result = await auditLogService.getAuditLogById('log-abc', 'COMP-001');
 
       expect(zerodbService.queryTable).toHaveBeenCalledWith(
         'audit_logs',
@@ -289,7 +294,7 @@ describe('AuditLogService', () => {
     it('should return null when no log is found', async () => {
       zerodbService.queryTable.mockResolvedValue({ data: [] });
 
-      const result = await auditLogService.getAuditLogById('nonexistent-id');
+      const result = await auditLogService.getAuditLogById('nonexistent-id', 'COMP-001');
 
       expect(result).toBeNull();
     });

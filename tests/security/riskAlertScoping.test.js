@@ -32,6 +32,8 @@
 
 process.env.SKIP_DB_SETUP = 'true';
 
+const { PLATFORM_SCOPE } = require('../../middleware/companyScope');
+
 jest.mock('../../services/databaseAdapter', () => ({
   findById: jest.fn(),
   findByIdAndUpdate: jest.fn(),
@@ -82,14 +84,34 @@ describe('riskAssessmentService.resolveAlert is company-scoped (#1011)', () => {
     expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
   });
 
-  it('still allows a platform caller (no company passed) to resolve any alert', async () => {
-    // The controller passes null for super_admin; narrowing access is the goal,
-    // not breaking platform administration.
+  it('still allows a platform caller to resolve any alert, via the sentinel', async () => {
+    // Narrowing access is the goal, not breaking platform administration.
+    //
+    // Issue #1060 CHANGED THE CONVENTION here, deliberately. This used to pass
+    // `null`, and the service guarded with `if (companyId)` — so `null` meant
+    // "platform caller" AND "argument omitted" AND "caller has no company",
+    // three different things collapsed into one falsy value. Any new caller
+    // that simply did not know to pass a third argument therefore inherited
+    // platform-level access silently.
+    //
+    // Platform access is now an explicit Symbol, so it stays expressible while
+    // omission becomes refusable. A Symbol specifically because no companyId,
+    // JSON payload or env var can produce one by accident.
     databaseAdapter.findById.mockResolvedValue({ alertId: 'AL-VICTIM', companyId: VICTIM });
 
-    await service.resolveAlert('AL-VICTIM', {}, null);
+    await service.resolveAlert('AL-VICTIM', {}, PLATFORM_SCOPE);
 
     expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
+  });
+
+  it('REFUSES a caller that omits the scope argument entirely (#1060)', async () => {
+    // The gap the convention change closes: previously this resolved another
+    // company's alert with no error at all.
+    databaseAdapter.findById.mockResolvedValue({ alertId: 'AL-VICTIM', companyId: VICTIM });
+
+    await expect(service.resolveAlert('AL-VICTIM', {})).rejects.toThrow();
+
+    expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
   });
 
   it('still refuses a missing alertId outright', async () => {
@@ -153,7 +175,7 @@ describe('riskAssessmentController.resolveAlert refuses a scopeless caller (#101
     expect(svc.resolveAlert).toHaveBeenCalledWith('AL-1', expect.any(Object), OWN);
   });
 
-  it('passes null for a platform caller, preserving cross-company resolution', async () => {
+  it('passes the explicit sentinel for a platform caller, preserving cross-company resolution', async () => {
     await controller.resolveAlert(
       {
         params: { alertId: 'AL-1' },
@@ -164,7 +186,8 @@ describe('riskAssessmentController.resolveAlert refuses a scopeless caller (#101
       makeRes()
     );
 
-    expect(svc.resolveAlert).toHaveBeenCalledWith('AL-1', expect.any(Object), null);
+    // #1060: the sentinel, not null — see the service-level test above for why.
+    expect(svc.resolveAlert).toHaveBeenCalledWith('AL-1', expect.any(Object), PLATFORM_SCOPE);
   });
 
   it('still answers 400 for a missing alertId rather than 403', async () => {

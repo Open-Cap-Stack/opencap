@@ -9,6 +9,11 @@
  */
 
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1060: the service-layer ownership check and its explicit platform
+// sentinel. Imported rather than reimplemented so the alias list (#970) and
+// the deny-on-indeterminate decision apply here identically — a fourth local
+// copy of this comparison is exactly the drift #984 documented.
+const { isServiceScopeSatisfied, PLATFORM_SCOPE } = require('../middleware/companyScope');
 
 class RiskAssessmentService {
   constructor() {
@@ -266,7 +271,7 @@ class RiskAssessmentService {
    * @param {Object} resolution - Resolution details
    * @returns {Object} Updated alert
    */
-  async resolveAlert(alertId, resolution = {}, companyId = null) {
+  async resolveAlert(alertId, resolution = {}, companyId) {
     if (!alertId) {
       throw new Error('Alert ID is required');
     }
@@ -282,14 +287,27 @@ class RiskAssessmentService {
     // service is the enforcement point — any other caller of resolveAlert()
     // would bypass a controller-only guard. That is #973's lesson, where I
     // closed an issue having guarded the controller and left the service open.
-    if (companyId) {
-      const existing = await databaseAdapter.findById('RiskAlert', alertId);
-      if (!existing) {
-        throw new Error('Alert not found');
-      }
-      if (existing.companyId && existing.companyId !== companyId) {
-        throw new Error('Alert not found');
-      }
+    //
+    // Issue #1060: the guard below used to be `if (companyId) { ...check... }`
+    // — conditional on its own DEFAULTED parameter. So this comment described
+    // a guard that any caller omitting the third argument skipped entirely,
+    // which is #984's "a comment asserting a fix that is not there" exactly.
+    // It also compared with `existing.companyId && existing.companyId !==
+    // companyId`, #970's null-passthrough, admitting an untenanted alert to
+    // any caller.
+    //
+    // Both now route through the shared service-layer helper: an omitted scope
+    // THROWS (a caller bug, named at the first call rather than silently
+    // passing), a platform caller passes PLATFORM_SCOPE explicitly, and
+    // indeterminable tenancy denies per #970.
+    const existing = await databaseAdapter.findById('RiskAlert', alertId);
+    if (!existing) {
+      throw new Error('Alert not found');
+    }
+    if (!isServiceScopeSatisfied(existing, companyId, { what: 'risk alert' })) {
+      // 404, byte-identical to the genuinely-missing case above, so alertIds
+      // cannot be enumerated across tenants.
+      throw new Error('Alert not found');
     }
 
     const updatedAlert = await databaseAdapter.findByIdAndUpdate(
@@ -744,4 +762,13 @@ class RiskAssessmentService {
 }
 
 // Export singleton instance
-module.exports = new RiskAssessmentService();
+const instance = new RiskAssessmentService();
+
+// Issue #1060: re-exported for convenience, but CONTROLLERS SHOULD IMPORT IT
+// FROM middleware/companyScope INSTEAD. A service re-export is invisible to any
+// test that mocks the service module, which yields `undefined` — and
+// `undefined` is precisely what the guard refuses, so the mock turns a working
+// platform path into a thrown error. companyScope is the single source.
+instance.PLATFORM_SCOPE = PLATFORM_SCOPE;
+
+module.exports = instance;

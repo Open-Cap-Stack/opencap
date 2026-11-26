@@ -10,6 +10,9 @@
  */
 
 const auditLogService = require('../services/auditLogService');
+// Issue #1060: from companyScope, not off the service — see the note in
+// riskAssessmentController for why a service re-export is not mock-safe.
+const { PLATFORM_SCOPE } = require('../middleware/companyScope');
 
 /**
  * GET /api/v1/audit-logs
@@ -57,7 +60,15 @@ async function getAuditLogs(req, res, next) {
  */
 async function getAuditLogById(req, res, next) {
   try {
-    const log = await auditLogService.getAuditLogById(req.params.id);
+    // Issue #1060: the service enforces tenancy itself now (it had no company
+    // parameter at all before), so hand it the caller's scope. The
+    // super_admin rule below is unchanged and still governs; this mirrors it
+    // rather than introducing a second rule.
+    const isSuperAdminCaller = req.user?.role === 'super_admin';
+    const log = await auditLogService.getAuditLogById(
+      req.params.id,
+      isSuperAdminCaller ? PLATFORM_SCOPE : req.user?.companyId
+    );
 
     if (!log) {
       return res.status(404).json({ error: 'Audit log not found' });

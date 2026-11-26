@@ -12,6 +12,10 @@ const investorRightsService = require('../services/investorRightsService');
 
 const { resolveTargetCompanyId, assertCompanyOwnership,
   PLATFORM_ROLES,
+  // Issue #1060: the service-layer sentinel, taken from companyScope rather
+  // than off the service, so mocking the service cannot silently turn it into
+  // `undefined` — which the new guard refuses.
+  PLATFORM_SCOPE,
 } = require('../middleware/companyScope');
 
 // Issue #1007/#1008: this file used to define its own
@@ -67,6 +71,25 @@ const resolveOwnedRight = async (req, res) => {
   if (!assertCompanyOwnership(req, res, right)) return null;
   return right;
 };
+
+/**
+ * Issue #1060: the scope to hand the SERVICE layer, now that updateRight /
+ * exerciseRight / waiveRight enforce ownership themselves rather than trusting
+ * this controller to have pre-scoped them.
+ *
+ * Mirrors resolveOwnedRight's rule deliberately rather than inventing a second
+ * one — PLATFORM_ROLES is the same set assertCompanyOwnership consults, so the
+ * controller and service gates agree by construction. Two gates over the same
+ * records disagreeing about scope is its own bug class.
+ *
+ * Returns the explicit PLATFORM_SCOPE sentinel for a platform caller rather
+ * than null/undefined, because the service refuses an omitted scope — which is
+ * the whole point of #1060 — while still allowing deliberate platform access.
+ */
+const serviceScopeFor = (req) =>
+  PLATFORM_ROLES.has(String(req.user?.role || '').toLowerCase())
+    ? PLATFORM_SCOPE
+    : req.user?.companyId;
 /**
  * Create a new investor right
  * @param {Object} req - Express request object
@@ -207,7 +230,9 @@ exports.updateInvestorRight = async (req, res) => {
     const investorRight = await investorRightsService.updateRight(
       req.params.id,
       req.body,
-      userId
+      userId,
+      // Issue #1060: the service enforces ownership itself now.
+      serviceScopeFor(req)
     );
 
     if (!investorRight) {
@@ -273,7 +298,9 @@ exports.exerciseRight = async (req, res) => {
     const investorRight = await investorRightsService.exerciseRight(
       req.params.id,
       req.body,
-      userId
+      userId,
+      // Issue #1060: the service enforces ownership itself now.
+      serviceScopeFor(req)
     );
 
     res.status(200).json({
@@ -468,7 +495,9 @@ exports.waiveRight = async (req, res) => {
     const investorRight = await investorRightsService.waiveRight(
       req.params.id,
       { reason, documentReference },
-      userId
+      userId,
+      // Issue #1060: the service enforces ownership itself now.
+      serviceScopeFor(req)
     );
 
     res.status(200).json({

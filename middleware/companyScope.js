@@ -452,12 +452,113 @@ const enforceCompanyScope = (req, res, next) => {
   return next();
 };
 
+/**
+ * Issue #1060: the SERVICE-layer counterpart to assertCompanyOwnership.
+ *
+ * WHY A SERVICE-LAYER VARIANT EXISTS AT ALL
+ *
+ * #973's fix added a guard inside a service with this reasoning, which it
+ * stated and which is right:
+ *
+ *   "The check lives HERE rather than only in the controller because the
+ *    service is the enforcement point — any other caller would bypass a
+ *    controller-only guard."
+ *
+ * assertCompanyOwnership cannot be reused there: it takes (req, res) and
+ * writes an HTTP response. A service has neither.
+ *
+ * THE SENTINEL, AND WHY OMISSION MUST DIFFER FROM PLATFORM ACCESS
+ *
+ * The naive version of "require a scope" is "throw when it is falsy". That
+ * breaks legitimate callers: riskAssessmentController deliberately passes
+ * `null` for a platform caller —
+ *
+ *     isPlatformCaller(req) ? null : req.user?.companyId
+ *
+ * — so refusing falsy would lock super_admin out. Failing closed is not
+ * automatically safe; that assumption is exactly what broke SPV lifecycle
+ * transitions in #1007.
+ *
+ * So platform access gets an explicit sentinel value, and an omitted argument
+ * is refused. Deliberate platform access stays expressible; omission — the bug
+ * being fixed — does not.
+ *
+ * WHY A STRING AND NOT A Symbol
+ *
+ * A Symbol was the first choice, reasoning that no companyId, JSON payload or
+ * env var could produce one by accident. That is wrong here, and HOW it failed
+ * is worth recording:
+ *
+ *   a Symbol's identity is per-module-instance, so it is NOT stable across
+ *   jest.resetModules(), or across any duplicated module graph.
+ *
+ * riskAlertScoping.test.js calls resetModules() and re-requires the
+ * controller, which then held a DIFFERENT Symbol — same description — from the
+ * one the test held. The comparison failed while printing two
+ * identical-looking values, which is a genuinely confusing failure. The same
+ * shape appears in production anywhere a module is loaded twice. A sentinel
+ * whose entire job is to be recognised must not depend on module identity.
+ *
+ * So: a long, namespaced, unguessable string. The accidental-collision worry
+ * the Symbol was meant to address is handled by the value itself (no tenant id
+ * resembles it) and by the fact that any client-supplied companyId reaching
+ * this function has already passed resolveTargetCompanyId /
+ * verifyCompanyAccess, which compare against the caller's OWN company and
+ * never mint arbitrary scopes.
+ *
+ * Deciding WHO deserves the sentinel stays a controller concern, using
+ * PLATFORM_ROLES — the service only honours the decision.
+ *
+ * @param {Object|null} resource - the record read back from the database
+ * @param {string|undefined} scope - a companyId, or PLATFORM_SCOPE
+ * @param {Object} [opts]
+ * @param {string} [opts.what] - noun for the error message
+ * @returns {boolean} true when access is permitted
+ * @throws {Error} when `scope` was omitted — a programming error, not a
+ *   permission one, so it is loud rather than silently denying
+ */
+const PLATFORM_SCOPE = '__companyScope.PLATFORM_SCOPE.f3a9c1__';
+
+const isServiceScopeSatisfied = (resource, scope, opts = {}) => {
+  const what = opts.what || 'record';
+
+  // An omitted scope is a CALLER BUG — a new caller that did not know this
+  // function needs tenancy. Throwing names it at the first call rather than
+  // letting it inherit the old silent pass. Deliberately distinct from a
+  // permission denial, which returns false, because the two want different
+  // handling upstream (500 vs 404).
+  if (scope === undefined) {
+    throw new Error(
+      `[#1060] company scope is required to act on this ${what}. Pass the caller's ` +
+      `companyId, or companyScope.PLATFORM_SCOPE for a verified platform caller ` +
+      `(PLATFORM_ROLES). This argument used to default, which silently skipped the ` +
+      `ownership check for every caller that omitted it.`
+    );
+  }
+
+  if (scope === PLATFORM_SCOPE) return true;
+
+  // Everything below reuses resourceCompanyId, so the alias list (#970) and
+  // the deny-on-indeterminate decision (#970, measured against 710 production
+  // rows) apply identically here rather than being reimplemented — the drift
+  // #984 documented came from exactly that kind of local copy.
+  if (!resource) return false;
+  const owner = resourceCompanyId(resource);
+  if (!owner) return false;  // tenancy indeterminable -> deny (#970)
+  if (!scope) return false;  // a falsy-but-present scope establishes nothing
+  return String(owner) === String(scope);
+};
+
 module.exports = {
   requireCompanyScope,
   assertCompanyOwnership,
   assertUserOwnership,
   resolveTargetCompanyId,
   enforceCompanyScope,
+  // Issue #1060: the service-layer enforcement point. See the note above for
+  // why the platform case is a Symbol and an omitted argument throws.
+  PLATFORM_SCOPE,
+  isServiceScopeSatisfied,
   // Issue #984: exported so controllers that must keep their own response shape
   // (404 for anti-enumeration, success:false envelopes, res.send vs res.json)
   // can still share the tenancy-resolution LOGIC instead of reimplementing it.
