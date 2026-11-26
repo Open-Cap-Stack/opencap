@@ -422,10 +422,43 @@ describe('ZeroDB Service — Extended Coverage', () => {
 
       await zerodbService.queryTable('orders', { filter: { status: 'active' }, limit: 50 });
 
+      // Issue #979: the wire limit is deliberately LARGER than the caller's.
+      // ZeroDB substring-matches JSON fields and truncates server-side before
+      // queryTable can drop the rows the filter did not ask for, so a page of
+      // exactly `limit` rows can be all decoys with the real match just past
+      // the cut. The request therefore over-fetches; the result is truncated
+      // back to the caller's limit, asserted in the next test and in
+      // tests/unit/services/zerodbReadExactMatch.test.js.
       expect(mockAxiosInstance.post).toHaveBeenCalledWith(
         `/api/v1/projects/test-project-123/database/tables/orders/query`,
-        expect.objectContaining({ filter: { status: 'active' }, limit: 50 })
+        expect.objectContaining({ filter: { status: 'active' } })
       );
+      expect(mockAxiosInstance.post.mock.calls[0][1].limit).toBeGreaterThan(50);
+    });
+
+    it('returns at most the caller\'s limit despite over-fetching (#979)', async () => {
+      // The over-fetch must be invisible to the caller.
+      const rows = Array.from({ length: 12 }, (_, i) => ({
+        row_id: `r${i}`, row_data: { status: 'active' },
+      }));
+      mockAxiosInstance.post.mockResolvedValue({ data: rows });
+
+      const result = await zerodbService.queryTable('orders', {
+        filter: { status: 'active' }, limit: 5,
+      });
+
+      const returned = Array.isArray(result) ? result : result.data;
+      expect(returned).toHaveLength(5);
+    });
+
+    it('does not over-fetch for a deliberately unfiltered listing (#979)', async () => {
+      // An empty filter is legitimate (platform-wide admin listings). Nothing
+      // can be post-filtered, so widening the page would be pure waste.
+      mockAxiosInstance.post.mockResolvedValue({ data: [] });
+
+      await zerodbService.queryTable('orders', { filter: {}, limit: 50 });
+
+      expect(mockAxiosInstance.post.mock.calls[0][1].limit).toBe(50);
     });
 
     it('omits skip from body when skip is 0', async () => {

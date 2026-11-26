@@ -17,6 +17,28 @@ const { v4: uuidv4 } = require('uuid');
 const TABLE_NOT_FOUND = 'TABLE_NOT_FOUND';
 
 /**
+ * Issue #979: over-fetch parameters for the read post-filter.
+ *
+ * The remote truncates to `limit` before we can drop its substring matches, so
+ * a page that is exactly `limit` long may contain only decoys while the real
+ * match sits just past the cut. These widen the request so the real match is
+ * inside the fetched window; the caller still sees at most its own `limit`.
+ *
+ * The FLOOR is the important one. The multiplier does nothing useful for
+ * `limit: 1` (the shape `databaseAdapter.findOne` and `ZeroDBModel.findOne`
+ * both use, and the most common read in the codebase) — 1 * 4 is still a
+ * 4-row window. The floor gives those lookups a window wide enough that a
+ * handful of same-prefix siblings cannot crowd out the exact match.
+ *
+ * The CEILING keeps a large paginated listing from multiplying into a
+ * pathological request: a caller asking for 1000 rows should not cause a
+ * 4000-row fetch.
+ */
+const READ_OVER_FETCH_FACTOR = 4;
+const READ_OVER_FETCH_FLOOR = 50;
+const READ_OVER_FETCH_CEILING = 2000;
+
+/**
  * Issue #1082: tag an empty result as a FAILED query rather than no rows.
  *
  * The properties are NON-ENUMERABLE on purpose, and that choice is the whole
@@ -370,14 +392,24 @@ class ZeroDBService {
 
       // ZeroDB requires limit >= 1; skip must be omitted or >= 0 (send only when > 0)
       const safeLimit = Math.max(1, parseInt(limit) || 100);
-      const body = { filter: normalizedFilter, limit: safeLimit, sort, projection };
+
+      // Issue #979: the remote matches JSON string fields by SUBSTRING, so it
+      // can hand back rows this filter never asked for. They are removed below
+      // — but the removal happens after the remote has already truncated to
+      // `limit`, so ask for more rows than we intend to return whenever there
+      // is something to post-filter on. See _readOverFetchLimit.
+      const wireLimit = this._readOverFetchLimit(normalizedFilter, safeLimit);
+
+      const body = { filter: normalizedFilter, limit: wireLimit, sort, projection };
       if (skip > 0) body.skip = skip;
 
       const response = await this._withRetry(() => this.client.post(
         `/api/v1/projects/${this.projectId}/database/tables/${tableName}/query`,
         body
       ));
-      return response.data;
+      return this._applyReadExactMatch(
+        response.data, normalizedFilter, safeLimit, tableName
+      );
     } catch (error) {
       // Issue #1082: a missing table used to return a BARE `[]`, so a caller
       // could not distinguish "this table has no rows" from "this request
@@ -452,6 +484,189 @@ class ZeroDBService {
       );
     }
     return result;
+  }
+
+  /**
+   * Issue #979: does this row exactly satisfy every post-filterable key of the
+   * filter?
+   *
+   * THE DEFECT THIS EXISTS FOR
+   *
+   * ZeroDB compares JSON (row_data) fields by SUBSTRING, not by equality. So
+   * `{ companyId: 'ainative-studio' }` matches `'ainative-studio-team'` as
+   * well, and `{ shareClassId: 'SC-1' }` matches `'SC-10'` and `'SC-100'`.
+   * That is a cross-tenant disclosure on the first shape and a wrong-record
+   * read/update/delete on the second.
+   *
+   * WHY IT IS EXTRACTED RATHER THAN WRITTEN A THIRD TIME
+   *
+   * updateRows and deleteRows each already carried their own copy of this
+   * predicate. Two more copies had since been written by hand at call sites
+   * that rediscovered the bug independently — reportAggregationService (#916)
+   * and tenderOfferController — and one of those copies reintroduced #970's
+   * null-passthrough defect (`!row.companyId || row.companyId === companyId`
+   * admits a row to ANY caller when the row's own companyId is falsy). Four
+   * copies, one already wrong, is the #1007/#1008 drift shape. One predicate.
+   *
+   * SEMANTICS, AND WHY EACH SKIP IS DELIBERATE
+   *
+   * - `null`/`undefined` filter value: skipped. The filter did not constrain
+   *   this field. Note that for a DELETE this skip is only safe because
+   *   deleteRows separately refuses a filter with no non-null constraint at
+   *   all (#818, which deleted an entire ShareClass table).
+   * - object filter value: skipped. `{ $gte: ... }` cannot be decided by
+   *   string equality, and rejecting such rows would make every range query
+   *   return nothing.
+   * - comparison is `String(a) === String(b)` on both sides, because row_data
+   *   is JSON text and a numeric 7 may arrive as '7'.
+   * - the field is looked up in `row_data` first and then at the top level,
+   *   because `row_id` is a real ZeroDB column rather than a row_data key.
+   * - a field ABSENT from the row fails the check (String(undefined) never
+   *   equals a real value). That is intentional and matches what the write
+   *   paths have always done: the filter asked for a field this row does not
+   *   carry, so the remote matched it for some other reason.
+   *
+   * @param {Object} row - a raw ZeroDB row ({ row_id, row_data }) or flat object
+   * @param {Object} filter - the filter as sent
+   * @returns {boolean}
+   */
+  _rowMatchesFilterExactly(row, filter) {
+    if (!filter || typeof filter !== 'object') return true;
+    const data = (row && row.row_data) || row || {};
+    return Object.entries(filter).every(([key, val]) => {
+      if (val === null || val === undefined) return true;
+      if (val && typeof val === 'object') return true; // skip $operators
+      const rowVal = data[key] !== undefined ? data[key] : (row ? row[key] : undefined);
+      return String(rowVal) === String(val);
+    });
+  }
+
+  /**
+   * Issue #979: how many rows to ask the remote for, given how many the caller
+   * wants.
+   *
+   * THE HAZARD THIS AVOIDS — the reason a naive post-filter is NOT safe
+   *
+   * The remote truncates to `limit` BEFORE we can post-filter, so filtering a
+   * truncated page can turn a wrong-record bug into a not-found bug:
+   * `databaseAdapter.findOne` passes `limit: 1`, the remote returns the single
+   * substring match `SC-10`, the post-filter correctly drops it, and the
+   * genuine `SC-1` — never fetched — is never seen. The lookup goes from
+   * returning the wrong row to returning nothing, for every caller. Failing
+   * closed is not automatically safe; that assumption is exactly what broke
+   * SPV lifecycle transitions in #1007.
+   *
+   * So when there is a post-filterable constraint, over-fetch: a multiplier
+   * for the general case plus a floor that covers the small-limit case where
+   * the multiplier alone would not help (1 * 4 is still a tiny window, and
+   * findOne's limit:1 is the single most common read in the codebase).
+   *
+   * An empty or wholly non-post-filterable filter (a deliberate platform-wide
+   * `{}` listing, or one made only of `$operator`s) gets NO widening: nothing
+   * will be dropped, so a larger page would be pure waste.
+   *
+   * The widening is invisible to callers — _applyReadExactMatch truncates back
+   * to the requested limit after filtering.
+   *
+   * @param {Object} filter
+   * @param {number} requestedLimit
+   * @returns {number} the limit to put on the wire
+   */
+  _readOverFetchLimit(filter, requestedLimit) {
+    if (!this._filterHasExactMatchableKey(filter)) return requestedLimit;
+    const widened = Math.max(requestedLimit * READ_OVER_FETCH_FACTOR, READ_OVER_FETCH_FLOOR);
+    return Math.min(widened, READ_OVER_FETCH_CEILING);
+  }
+
+  /**
+   * Issue #979: is there at least one filter key the post-filter can actually
+   * decide? If not, the post-filter is a no-op and neither it nor the
+   * over-fetch should be applied.
+   */
+  _filterHasExactMatchableKey(filter) {
+    if (!filter || typeof filter !== 'object') return false;
+    return Object.values(filter).some(
+      (val) => val !== null && val !== undefined && !(val && typeof val === 'object')
+    );
+  }
+
+  /**
+   * Issue #979: drop the substring matches the remote added, then hand back a
+   * result the caller cannot tell apart from the one it used to get (minus the
+   * rows it should never have had).
+   *
+   * THREE SHAPE CONTRACTS THIS MUST NOT BREAK, each of which has its own
+   * already-shipped bug behind it:
+   *
+   * 1. The wrapper. ~158 call sites consume this return value, and they are
+   *    split between `result.data` and treating the result AS the array
+   *    (`queryResult.data || queryResult`). So the wrapper has to come back in
+   *    the same shape it arrived in — a bare array stays bare, `{ data, ... }`
+   *    keeps its other keys.
+   *
+   * 2. `total`. Where present it has to be recomputed, not passed through. A
+   *    total that still counts another tenant's rows is how #875's pagination
+   *    reported another tenant's figures. (No current caller reads it — I
+   *    grepped — but leaving an inflated count behind for the next one to
+   *    trust is how that bug happens again.)
+   *
+   * 3. The #1082 `queryFailed` marker. It is non-enumerable, so rebuilding the
+   *    wrapper silently DROPS it, which would reintroduce the exact
+   *    silent-zero defect #1082 fixed: a swallowed transport failure becoming
+   *    indistinguishable from an empty table, on the question a migration
+   *    decision rests on. Re-marked explicitly below.
+   *
+   * @param {*} payload - the remote's response body
+   * @param {Object} filter - the filter as sent
+   * @param {number} requestedLimit - the caller's limit, to truncate back to
+   * @param {string} tableName
+   * @returns {*} the same shape, exact-matched
+   */
+  _applyReadExactMatch(payload, filter, requestedLimit, tableName) {
+    if (!this._filterHasExactMatchableKey(filter)) return payload;
+
+    const wasBareArray = Array.isArray(payload);
+    const rows = wasBareArray ? payload : (payload && payload.data);
+    if (!Array.isArray(rows)) return payload;  // unrecognised shape: leave alone
+
+    const kept = rows.filter((row) => this._rowMatchesFilterExactly(row, filter));
+    if (kept.length !== rows.length) {
+      console.warn(
+        `[ZeroDB #979] queryTable post-filter on '${tableName}': ${rows.length} -> ` +
+        `${kept.length} rows. The remote substring-matched rows this filter did ` +
+        `not ask for; they have been dropped.`
+      );
+    }
+
+    // Truncate back to what the caller asked for, undoing the over-fetch.
+    const page = kept.length > requestedLimit ? kept.slice(0, requestedLimit) : kept;
+
+    if (wasBareArray) {
+      // Preserve a #1082 marker that rode on the array itself.
+      return payload.queryFailed
+        ? markQueryFailed(page, payload.error || TABLE_NOT_FOUND, payload.tableName || tableName)
+        : page;
+    }
+
+    const out = { ...payload, data: page };
+    if (Object.prototype.hasOwnProperty.call(payload, 'total')) out.total = kept.length;
+    // The marker is non-enumerable, so the object spread above did NOT carry
+    // it. Re-attach it the same way, on the new wrapper. (queryTable's own 404
+    // branch returns before reaching here, so this covers a marked payload
+    // arriving from anywhere else — notably _findInZeroDB, which reads
+    // `result?.queryFailed` off exactly this wrapper.)
+    if (payload.queryFailed) {
+      for (const [key, value] of [
+        ['queryFailed', true],
+        ['error', payload.error || TABLE_NOT_FOUND],
+        ['tableName', payload.tableName || tableName],
+      ]) {
+        Object.defineProperty(out, key, {
+          value, enumerable: false, writable: true, configurable: true,
+        });
+      }
+    }
+    return out;
   }
 
   /**
@@ -619,18 +834,16 @@ class ZeroDBService {
 
       // ZeroDB does substring matching on JSON fields. ALWAYS post-filter
       // for exact match to prevent updating unrelated rows.
+      //
+      // Issue #979: queryTable above now post-filters too, so for a plain
+      // scalar filter this pass is redundant (the predicate is idempotent).
+      // It is KEPT deliberately rather than deleted: this is the method that
+      // destroys data, and its correctness should not become contingent on a
+      // read-path helper staying in place. Both now call the same predicate,
+      // so they cannot drift apart the way the four hand-written copies did.
       if (filter && typeof filter === 'object') {
         const beforeCount = rows.length;
-        rows = rows.filter(row => {
-          const data = row.row_data || row;
-          return Object.entries(filter).every(([key, val]) => {
-            if (val === null || val === undefined) return true;
-            if (val && typeof val === 'object') return true; // skip $operators
-            // Check both row_data fields AND top-level row fields (row_id is top-level)
-            const rowVal = data[key] !== undefined ? data[key] : row[key];
-            return String(rowVal) === String(val);
-          });
-        });
+        rows = rows.filter(row => this._rowMatchesFilterExactly(row, filter));
         if (rows.length !== beforeCount) {
           console.warn(`[ZeroDB] updateRows post-filter: ${beforeCount} -> ${rows.length} rows for table ${tableName}`);
         }
@@ -719,18 +932,13 @@ class ZeroDBService {
 
       // ALWAYS post-filter for exact match to prevent deleting unrelated rows
       // ZeroDB does substring matching on JSON fields, so we must verify exact equality
+      //
+      // Issue #979: kept even though queryTable now applies the same predicate
+      // — see the matching note in updateRows. A method that deletes rows
+      // should carry its own guard, not inherit one.
       if (filter && typeof filter === 'object') {
         const beforeCount = rows.length;
-        rows = rows.filter(row => {
-          const data = row.row_data || row;
-          return Object.entries(filter).every(([key, val]) => {
-            if (val === null || val === undefined) return true;
-            if (val && typeof val === 'object') return true; // skip $operators
-            // Check both row_data fields AND top-level row fields (row_id, _id are top-level)
-            const rowVal = data[key] !== undefined ? data[key] : row[key];
-            return String(rowVal) === String(val);
-          });
-        });
+        rows = rows.filter(row => this._rowMatchesFilterExactly(row, filter));
         if (rows.length !== beforeCount) {
           console.warn(`[ZeroDB] deleteRows post-filter: ${beforeCount} -> ${rows.length} rows for table ${tableName}`);
         }
