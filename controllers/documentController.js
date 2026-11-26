@@ -17,7 +17,8 @@ const {
     assertCompanyOwnership,
     resolveTargetCompanyId,
     isPlatformRole,
-    resourceCompanyId
+    resourceCompanyId,
+    stripTenancyFields
 } = require('../middleware/companyScope');
 
 const crypto = require('crypto');
@@ -437,8 +438,14 @@ exports.updateDocumentById = async (req, res) => {
         }
         if (!assertCompanyOwnership(req, res, existing)) return;
 
+        // Issue #1174: the ownership check above answers "may this caller edit
+        // this document?" — it does not answer "may this caller change which
+        // company owns it?". Spreading req.body let a legitimate owner retenant
+        // the row, and a document's tenancy is what decides whose data-room and
+        // access-control rules apply to it, so the move both hijacks the
+        // document and detaches it from its real owner's governance.
         const updateData = {
-            ...req.body,
+            ...stripTenancyFields(req.body, req.user),
             updatedAt: new Date().toISOString()
         };
 
@@ -583,24 +590,20 @@ exports.searchDocuments = async (req, res) => {
             return documentIds.includes(docId);
         });
 
-        // Apply access level filtering in JavaScript
-        if (req.user?.role !== 'admin') {
-            documents = documents.filter(doc => {
-                // Public documents
-                if (doc.accessLevel === 'public') return true;
-                // Owner access
-                if (doc.uploadedBy === req.user?.userId) return true;
-                // Shared with user
-                if (doc.sharedWith && doc.sharedWith.includes(req.user?.userId)) return true;
-                return false;
-            });
-        }
-
-        // Add company filter
-        if (req.user?.companyId && req.user?.role !== 'admin') {
-            const userCompanyId = req.user.companyId;
-            documents = documents.filter(doc => doc.companyId === userCompanyId);
-        }
+        // Issue #1167: these two filters used to be hand-rolled here, and both
+        // were skipped whole when `role === 'admin'` — the same bypass #1087
+        // fixed in checkDocumentAccess, missed here because #1087's reasoning
+        // only covered that function's call sites. `admin` is company-scoped as
+        // of #1007/#1008, so any company's own admin could search every other
+        // company's documents. The company filter ALSO silently skipped itself
+        // when req.user.companyId was falsy (#1033), returning every tenant's
+        // rows to a scopeless caller.
+        //
+        // Both are now the shared checkDocumentAccess, which applies tenancy as
+        // a precondition and only lets platform roles cross companies. Reusing
+        // it instead of re-correcting the copies is the #984 lesson: a fourth
+        // inline copy of this rule is a fourth place for the next fix to miss.
+        documents = documents.filter(doc => checkDocumentAccess(doc, req.user));
 
         // Combine documents with relevance scores
         const results = documents.map(doc => {
@@ -649,15 +652,15 @@ exports.findSimilarDocuments = async (req, res) => {
             return errorResponse(res, 404, 'Reference document not found');
         }
 
-        // Check access permissions
-        if (req.user?.role !== 'admin') {
-            const hasAccess = referenceDoc.accessLevel === 'public' ||
-                             referenceDoc.uploadedBy === req.user?.userId ||
-                             (referenceDoc.sharedWith && referenceDoc.sharedWith.includes(req.user?.userId));
-
-            if (!hasAccess) {
-                return errorResponse(res, 403, 'Access denied to reference document');
-            }
+        // Issue #1167: this check had no company term at all — it accepted any
+        // tenant's document whose accessLevel was 'public' (which means "open
+        // within the company", not "open to the internet" — see #1087), and it
+        // was skipped entirely for `role === 'admin'`, which is company-scoped
+        // as of #1007/#1008. Either path let a caller use another company's
+        // document as the similarity seed and read its title/category back in
+        // the response. checkDocumentAccess establishes tenancy first.
+        if (!checkDocumentAccess(referenceDoc, req.user)) {
+            return errorResponse(res, 403, 'Access denied to reference document');
         }
 
         const similarDocs = await vectorService.findSimilarDocuments(id, {
@@ -687,20 +690,10 @@ exports.findSimilarDocuments = async (req, res) => {
             return documentIds.includes(docId);
         });
 
-        // Apply access filtering in JavaScript
-        if (req.user?.role !== 'admin') {
-            docsData = docsData.filter(doc => {
-                if (doc.accessLevel === 'public') return true;
-                if (doc.uploadedBy === req.user?.userId) return true;
-                if (doc.sharedWith && doc.sharedWith.includes(req.user?.userId)) return true;
-                return false;
-            });
-        }
-
-        if (req.user?.companyId && req.user?.role !== 'admin') {
-            const userCompanyId = req.user.companyId;
-            docsData = docsData.filter(doc => doc.companyId === userCompanyId);
-        }
+        // Issue #1167: same pair of hand-rolled filters as searchDocuments, with
+        // the same `role === 'admin'` bypass and the same falsy-companyId
+        // skip (#1033). Replaced with the shared gate.
+        docsData = docsData.filter(doc => checkDocumentAccess(doc, req.user));
 
         // Combine with similarity scores
         const results = docsData.map(doc => {
@@ -745,15 +738,10 @@ exports.getDocumentAnalytics = async (req, res) => {
             return errorResponse(res, 404, 'Document not found');
         }
 
-        // Check access permissions
-        if (req.user?.role !== 'admin') {
-            const hasAccess = document.accessLevel === 'public' ||
-                             document.uploadedBy === req.user?.userId ||
-                             (document.sharedWith && document.sharedWith.includes(req.user?.userId));
-
-            if (!hasAccess) {
-                return errorResponse(res, 403, 'Access denied');
-            }
+        // Issue #1167: third copy of the same permissive check — no company term,
+        // and bypassed for `role === 'admin'`. Replaced with the shared gate.
+        if (!checkDocumentAccess(document, req.user)) {
+            return errorResponse(res, 403, 'Access denied');
         }
 
         // Get analytics from vector service

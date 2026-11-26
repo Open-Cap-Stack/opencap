@@ -494,12 +494,19 @@ describe('Document Controller - ZeroDB Migration', () => {
     it('should find similar documents using vector service', async () => {
       mockReq.params = { id: 'doc-123' };
       mockReq.query = { limit: '5', threshold: '0.5' };
-      mockReq.user = { userId: 'user-123', role: 'admin' };
+      // Issue #1167: this fixture previously gave neither the caller nor the
+      // documents a companyId, a shape production never produces — every
+      // document row is written with resolveTargetCompanyId's value. The
+      // handler's check was `role !== 'admin'`, so the test passed on tenancy
+      // it never supplied. Tenancy is now a precondition (#1087/#970): a
+      // resource whose company cannot be established is denied, not assumed.
+      mockReq.user = { userId: 'user-123', role: 'admin', companyId: 'company-123' };
 
       const referenceDoc = {
         id: 'doc-123',
         title: 'Reference Document',
         content: 'Some content',
+        companyId: 'company-123',
         accessLevel: 'public'
       };
 
@@ -511,8 +518,8 @@ describe('Document Controller - ZeroDB Migration', () => {
       zerodbService.queryTable = jest.fn()
         .mockResolvedValueOnce({ rows: [referenceDoc] })
         .mockResolvedValueOnce({ rows: [
-          { id: 'doc-456', title: 'Similar Doc 1' },
-          { id: 'doc-789', title: 'Similar Doc 2' }
+          { id: 'doc-456', title: 'Similar Doc 1', companyId: 'company-123', accessLevel: 'company' },
+          { id: 'doc-789', title: 'Similar Doc 2', companyId: 'company-123', accessLevel: 'company' }
         ]});
 
       vectorService.findSimilarDocuments = jest.fn().mockResolvedValue(similarDocs);
@@ -573,12 +580,16 @@ describe('Document Controller - ZeroDB Migration', () => {
   describe('getDocumentAnalytics', () => {
     it('should get document analytics using vector service', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'user-123', role: 'admin' };
+      // Issue #1167: companyId added for the same reason as findSimilarDocuments
+      // above — the old fixture supplied no tenancy at all and relied on the
+      // `role !== 'admin'` bypass to reach a 200.
+      mockReq.user = { userId: 'user-123', role: 'admin', companyId: 'company-123' };
 
       const mockDocument = {
         id: 'doc-123',
         title: 'Test Document',
         category: 'Legal',
+        companyId: 'company-123',
         accessLevel: 'public'
       };
 
@@ -758,18 +769,76 @@ describe('Document Controller - ZeroDB Migration', () => {
   });
 
   describe('Access Control', () => {
-    it('should allow admin users to access any document', async () => {
-      mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'admin-123', role: 'admin' };
+    /**
+     * Issue #1167: this block used to assert the vulnerability itself.
+     *
+     * "should allow admin users to access any document" put an `admin` caller
+     * on a private document belonging to someone else and expected 200 — and
+     * it passed, because getDocumentAnalytics' gate was `role !== 'admin'`.
+     * `admin` is company-scoped as of #1007/#1008, so "any document" means any
+     * other company's document. That is the bug, written down as the expected
+     * behaviour.
+     *
+     * The owner and sharedWith cases were real rules but supplied no companyId
+     * on either side, so they exercised a shape production never produces (the
+     * same fixture correction #1087 made to documentDownloadPreview). Those
+     * rules are preserved here WITHIN a tenant, which is where they mean
+     * something: a per-document grant must not carry a document across
+     * companies (#1087's third cross-tenant path).
+     */
+    const CO = 'company-123';
+    const OTHER_CO = 'company-999';
 
-      const privateDoc = {
+    const armAnalytics = (doc) => {
+      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [doc] });
+      vectorService.getDocumentAnalytics = jest.fn().mockResolvedValue({});
+    };
+
+    it('should deny a company-scoped admin access to another company\'s document', async () => {
+      mockReq.params = { id: 'doc-123' };
+      mockReq.user = { userId: 'admin-123', role: 'admin', companyId: CO };
+
+      armAnalytics({
         id: 'doc-123',
+        companyId: OTHER_CO,
         accessLevel: 'private',
         uploadedBy: 'different-user'
-      };
+      });
 
-      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [privateDoc] });
-      vectorService.getDocumentAnalytics = jest.fn().mockResolvedValue({});
+      await documentController.getDocumentAnalytics(mockReq, mockRes);
+
+      expect(mockStatus).toHaveBeenCalledWith(403);
+      expect(vectorService.getDocumentAnalytics).not.toHaveBeenCalled();
+    });
+
+    it('should allow an admin access to a private document of its OWN company', async () => {
+      mockReq.params = { id: 'doc-123' };
+      mockReq.user = { userId: 'admin-123', role: 'admin', companyId: CO };
+
+      armAnalytics({
+        id: 'doc-123',
+        companyId: CO,
+        accessLevel: 'private',
+        uploadedBy: 'different-user'
+      });
+
+      await documentController.getDocumentAnalytics(mockReq, mockRes);
+
+      // #1007's lesson: narrowing a role out of the platform tier must not
+      // remove the company-tier access it legitimately had.
+      expect(mockStatus).toHaveBeenCalledWith(200);
+    });
+
+    it('should allow a platform role access across companies', async () => {
+      mockReq.params = { id: 'doc-123' };
+      mockReq.user = { userId: 'sa-1', role: 'super_admin', companyId: CO };
+
+      armAnalytics({
+        id: 'doc-123',
+        companyId: OTHER_CO,
+        accessLevel: 'private',
+        uploadedBy: 'different-user'
+      });
 
       await documentController.getDocumentAnalytics(mockReq, mockRes);
 
@@ -778,39 +847,68 @@ describe('Document Controller - ZeroDB Migration', () => {
 
     it('should allow document owners to access their documents', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'user-123', role: 'employee' };
+      mockReq.user = { userId: 'user-123', role: 'employee', companyId: CO };
 
-      const ownedDoc = {
+      armAnalytics({
         id: 'doc-123',
+        companyId: CO,
         accessLevel: 'private',
         uploadedBy: 'user-123'
-      };
-
-      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [ownedDoc] });
-      vectorService.getDocumentAnalytics = jest.fn().mockResolvedValue({});
+      });
 
       await documentController.getDocumentAnalytics(mockReq, mockRes);
 
       expect(mockStatus).toHaveBeenCalledWith(200);
     });
 
+    it('should NOT let document ownership carry a document across companies', async () => {
+      mockReq.params = { id: 'doc-123' };
+      mockReq.user = { userId: 'user-123', role: 'employee', companyId: CO };
+
+      armAnalytics({
+        id: 'doc-123',
+        companyId: OTHER_CO,
+        accessLevel: 'private',
+        uploadedBy: 'user-123'
+      });
+
+      await documentController.getDocumentAnalytics(mockReq, mockRes);
+
+      expect(mockStatus).toHaveBeenCalledWith(403);
+    });
+
     it('should allow shared users to access shared documents', async () => {
       mockReq.params = { id: 'doc-123' };
-      mockReq.user = { userId: 'shared-user', role: 'employee' };
+      mockReq.user = { userId: 'shared-user', role: 'employee', companyId: CO };
 
-      const sharedDoc = {
+      armAnalytics({
         id: 'doc-123',
+        companyId: CO,
         accessLevel: 'private',
         uploadedBy: 'owner-user',
         sharedWith: ['shared-user', 'another-user']
-      };
-
-      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [sharedDoc] });
-      vectorService.getDocumentAnalytics = jest.fn().mockResolvedValue({});
+      });
 
       await documentController.getDocumentAnalytics(mockReq, mockRes);
 
       expect(mockStatus).toHaveBeenCalledWith(200);
+    });
+
+    it('should NOT let a sharedWith grant carry a document across companies', async () => {
+      mockReq.params = { id: 'doc-123' };
+      mockReq.user = { userId: 'shared-user', role: 'employee', companyId: CO };
+
+      armAnalytics({
+        id: 'doc-123',
+        companyId: OTHER_CO,
+        accessLevel: 'private',
+        uploadedBy: 'owner-user',
+        sharedWith: ['shared-user']
+      });
+
+      await documentController.getDocumentAnalytics(mockReq, mockRes);
+
+      expect(mockStatus).toHaveBeenCalledWith(403);
     });
   });
 });

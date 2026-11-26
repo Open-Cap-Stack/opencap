@@ -6,7 +6,7 @@
 
 const databaseAdapter = require('../services/databaseAdapter');
 const { errorResponse } = require('../middleware/errorResponse');
-const { assertCompanyOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
+const { assertCompanyOwnership, resolveTargetCompanyId, stripTenancyFields } = require('../middleware/companyScope');
 
 const MODEL_NAME = 'ShareClass';
 
@@ -96,8 +96,14 @@ const getShareClassById = async (req, res) => {
 
 const updateShareClassById = async (req, res) => {
   try {
-    // Normalize type/classType alias
-    const updateBody = { ...req.body };
+    // Issue #1170: the ownership check below answers "may this caller edit this
+    // share class?" — not "may this caller change which company owns it?". A
+    // companyId in the PUT body used to flow straight through, letting a
+    // legitimate owner reassign a share class (and with it the voting rights,
+    // liquidation preference and conversion terms it defines) to another
+    // company. Strip before the alias normalisation so nothing downstream can
+    // reintroduce it.
+    const updateBody = stripTenancyFields(req.body, req.user);
     if (updateBody.type && !updateBody.classType) updateBody.classType = updateBody.type;
     if (updateBody.classType) updateBody.type = updateBody.classType;
 

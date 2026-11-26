@@ -114,6 +114,54 @@ const resourceCompanyId = (resource) => {
 };
 
 /**
+ * Issue #1161/#1162: strip tenancy fields from a client-supplied create or
+ * update payload, for callers who may not reassign ownership.
+ *
+ * The ownership checks this module provides answer "may this caller touch this
+ * record?" and never answer "may this caller change which company owns it?".
+ * Those are different questions, and an ownership check immediately above the
+ * write makes a handler read as complete — so the payload never gets a second
+ * look. That is why the same gap recurred in #1021/#1102/#1140/#894/#1145/
+ * #1161/#1162/#1168/#1170/#1174.
+ *
+ * Reassigning companyId MOVES the record into another tenant, which is worse
+ * than a read leak and self-legitimising: after the move every subsequent
+ * ownership comparison agrees the attacker owns it, so there is no later
+ * refusal to notice.
+ *
+ * Lives here rather than per-controller (#1148's drift lesson, and #984's:
+ * #1161/#1162's fix defined this twice, once in safeController and once in
+ * tenderOfferController, so a correction to either would not have reached the
+ * other). It strips the full COMPANY_ID_ALIASES list, not just `companyId`,
+ * because resourceCompanyId READS any of those spellings — so writing any one
+ * of them is enough to retenant a row.
+ *
+ * Platform roles keep the ability, because moving a record between tenants is a
+ * legitimate operator action.
+ *
+ * Always returns a fresh object for an object payload, including for platform
+ * roles. Callers treat the result as their own scratch copy and mutate it (e.g.
+ * shareClassController normalises a type/classType alias on it); returning
+ * req.body itself for platform roles would make those edits leak back into the
+ * request for one role tier only — exactly the kind of role-dependent aliasing
+ * that produces a bug nobody reproduces as a non-admin.
+ *
+ * @param {Object} payload - the client-supplied body
+ * @param {Object} user - req.user
+ * @returns {Object} a shallow copy, with tenancy fields removed unless the
+ *   caller is a platform role. Non-object payloads are returned unchanged.
+ */
+const stripTenancyFields = (payload, user) => {
+  if (!payload || typeof payload !== 'object') return payload;
+
+  const safe = { ...payload };
+  if (isPlatformRole(user?.role)) return safe;
+
+  for (const field of COMPANY_ID_ALIASES) delete safe[field];
+  return safe;
+};
+
+/**
  * Issue #984: the deny/allow DECISION, with no opinion about the response.
  *
  * assertCompanyOwnership below is this predicate plus a 403. Controllers that
@@ -288,6 +336,11 @@ module.exports = {
   // code had to copy the comparison — and then missed the #970 fix.
   resourceCompanyId,
   isCompanyScopeSatisfied,
+  // Issue #1161/#1162/#1168/#1170/#1174: the write-side counterpart to the
+  // ownership checks above. Exported from here so there is one definition,
+  // covering every alias resourceCompanyId reads.
+  stripTenancyFields,
+  COMPANY_ID_ALIASES,
   // Issue #1007/#1008: PLATFORM_ROLES is the name that states the property
   // being tested — "may act across companies" — and is super_admin only.
   // ADMIN_ROLES is the same object, kept so the files that defined their own

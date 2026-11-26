@@ -9,41 +9,15 @@ const {
   resolveTargetCompanyId,
   isCompanyScopeSatisfied,
   isPlatformRole,
+  stripTenancyFields,
   ADMIN_ROLES,
 } = require('../middleware/companyScope');
 
-/**
- * Issue #1161/#1162: strip tenancy fields from a client-supplied update or
- * create payload, for callers who may not reassign ownership.
- *
- * The #934/#898 fixes in this file correctly answered "may this caller touch
- * this record?" and never answered "may this caller change which company owns
- * it?". Those are different questions, and the ownership check immediately
- * above made the handler read as complete — so the payload never got a second
- * look.
- *
- * Reassigning companyId MOVES the record into another tenant, which is worse
- * than a read leak and self-legitimising: after the move every subsequent
- * ownership comparison agrees the attacker owns it, so there is no later
- * refusal to notice.
- *
- * Covers the #970 aliases, not just companyId, since a payload could carry
- * tenancy under any of them. Platform roles keep the ability, because moving a
- * record between tenants is a legitimate operator action.
- */
-const TENANCY_FIELDS = [
-  'companyId', 'company_id', 'ownerCompany', 'ownerCompanyId',
-  'ParentCompanyID', 'parentCompanyId',
-];
-
-const stripTenancyFields = (payload, user) => {
-  if (!payload || typeof payload !== 'object') return payload;
-  if (isPlatformRole(user?.role)) return payload;
-
-  const safe = { ...payload };
-  for (const field of TENANCY_FIELDS) delete safe[field];
-  return safe;
-};
+// Issue #1161/#1162: stripTenancyFields (the write-side counterpart to the
+// ownership checks — "may this caller change which company owns this record?")
+// is imported from middleware/companyScope rather than defined here. #1161's
+// own fix defined it twice, in this file and in the other, which is exactly the
+// #984/#1148 drift shape: a correction to one copy would not reach the other.
 
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());

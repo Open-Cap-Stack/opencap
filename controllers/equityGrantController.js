@@ -8,7 +8,7 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const equityGrantService = require('../services/equityGrantService');
 const documentTemplateService = require('../services/documentTemplateService');
-const { assertCompanyOwnership, assertUserOwnership, resolveTargetCompanyId } = require('../middleware/companyScope');
+const { assertCompanyOwnership, assertUserOwnership, resolveTargetCompanyId, stripTenancyFields } = require('../middleware/companyScope');
 
 // Valid status values
 const VALID_STATUSES = ['pending', 'approved', 'active', 'exercised', 'cancelled', 'expired'];
@@ -186,10 +186,16 @@ exports.updateEquityGrant = async (req, res) => {
     const existing = await databaseAdapter.findById('EquityGrant', resolvedId);
     if (existing && !assertCompanyOwnership(req, res, existing)) return;
 
+    // Issue #1168: the ownership check above answers "may this caller edit this
+    // grant?" — not "may this caller change which company owns it?". req.body
+    // went straight into the write, so a legitimate owner could reassign a real
+    // equity instrument (share count, vesting terms, employee attribution) to
+    // another company. The move is self-legitimising: afterwards every
+    // ownership comparison agrees the new company owns it.
     const grant = await databaseAdapter.findByIdAndUpdate(
       'EquityGrant',
       resolvedId,
-      req.body,
+      stripTenancyFields(req.body, req.user),
       { new: true }
     );
     if (!grant) {
