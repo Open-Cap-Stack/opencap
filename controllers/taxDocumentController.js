@@ -9,8 +9,18 @@
 const fileStorageService = require('../services/fileStorageService');
 const databaseAdapter = require('../services/databaseAdapter');
 const path = require('path');
+const { resolveTargetCompanyId, ADMIN_ROLES } = require('../middleware/companyScope');
 
 const MODEL_NAME = 'TaxDocument';
+
+// Roles that may read a colleague's tax document within their own company.
+// Issue #944: the previous list was ['accountant','finance','cfo','ceo'] — and
+// 'finance', 'cfo' and 'ceo' are NOT roles this system has. rolePermissions in
+// middleware/rbacMiddleware.js defines exactly: super_admin, admin, founder,
+// accountant, investor, manager, employee, service_provider, client. So the
+// helper was matching three nonexistent roles while missing the two real
+// privileged ones (super_admin, founder), which the routes do admit.
+const COMPANY_TAX_ROLES = new Set(['founder', 'accountant', 'manager']);
 
 /**
  * Sanitize filename to prevent path traversal attacks
@@ -37,23 +47,68 @@ const sanitizeFilename = (filename) => {
 const hasDocumentAccess = (user, document) => {
     if (!user || !document) return false;
 
-    // Admin users have access to all documents
-    if (user.role === 'admin') {
+    const role = String(user.role || '').toLowerCase();
+
+    // Issue #944: this was `user.role === 'admin'`, which excluded super_admin
+    // — the same bug class as #881, where a bare equality check against
+    // 'admin' silently denied the higher-privileged role across six guards.
+    // ADMIN_ROLES is {admin, superadmin, super_admin}.
+    if (ADMIN_ROLES.has(role)) {
         return true;
     }
 
-    // User owns the document
-    if (document.stakeholderId === user.userId) {
+    // The stakeholder reads their own K-1/1099 without needing a privileged
+    // role. This branch is load-bearing — removing it would lock employees out
+    // of their own tax forms — so it is asserted explicitly in the tests.
+    if (document.stakeholderId && document.stakeholderId === user.userId) {
         return true;
     }
 
-    // User is in the same company and has appropriate role (accountant, finance, etc.)
-    if (document.companyId === user.companyId &&
-        ['accountant', 'finance', 'cfo', 'ceo'].includes(user.role)) {
+    // Same-company privileged access. Requires BOTH a determinable company on
+    // the document and an exact match: per #970, a document with no companyId
+    // is not "owned by nobody" and must not become readable by every caller.
+    if (document.companyId
+        && user.companyId
+        && String(document.companyId) === String(user.companyId)
+        && COMPANY_TAX_ROLES.has(role)) {
         return true;
     }
 
     return false;
+};
+
+/**
+ * Resolve a tax document and authorize it, before any mutation.
+ *
+ * Issue #944: hasDocumentAccess existed and was correct in shape, but only two
+ * of eight handlers called it — createTaxDocument, updateTaxDocument,
+ * deleteTaxDocument and listTaxDocuments never did. A guard that exists and is
+ * not called is worse than no guard, because the file reads as protected.
+ *
+ * Returns the document, or null after sending the response.
+ *
+ * Answers 403 'Access denied' on a cross-company document, matching the two
+ * handlers that already called hasDocumentAccess. 404 would be the stronger
+ * anti-enumeration choice here — tax documents carry SSNs/TINs, so confirming
+ * one exists for a given id is itself a disclosure — but an existing test
+ * (tests/unit/controllers/taxDocumentController.test.js:450) pins the 403, and
+ * silently changing an established API contract is not this issue's remit.
+ * Raised separately rather than bundled in.
+ */
+const resolveOwnedDocument = async (req, res, id) => {
+    const document = await databaseAdapter.findById(MODEL_NAME, id);
+
+    if (!document) {
+        res.status(404).json({ message: 'Tax document not found' });
+        return null;
+    }
+
+    if (!hasDocumentAccess(req.user, document)) {
+        res.status(403).json({ message: 'Access denied' });
+        return null;
+    }
+
+    return document;
 };
 
 /**
@@ -172,13 +227,33 @@ exports.listTaxDocuments = async (req, res) => {
     try {
         const { taxYear, type, status } = req.query;
         const userId = req.user.userId;
+        const role = String(req.user.role || '').toLowerCase();
 
         // Build query based on user role
         const query = {};
 
-        // Non-admin users can only see their own documents
-        if (req.user.role !== 'admin') {
-            query.stakeholderId = userId;
+        // Issue #944: this was `if (req.user.role !== 'admin')`, which did NOT
+        // match 'super_admin' — so a super_admin fell through to an entirely
+        // unfiltered query and received every company's tax documents. Same
+        // bug class as #881, but here the bare equality check fails OPEN on a
+        // bulk read rather than closed on a single record.
+        //
+        // Now: admin tiers may read platform-wide (deliberate, and the only
+        // way to leave the query unscoped). A privileged company role is
+        // confined to its own company. Everyone else sees only their own
+        // documents.
+        if (!ADMIN_ROLES.has(role)) {
+            if (COMPANY_TAX_ROLES.has(role)) {
+                const companyId = resolveTargetCompanyId(req);
+                if (!companyId) {
+                    // No resolvable company: return nothing rather than
+                    // everything (#1030/#1033 absent-filter shape).
+                    return res.status(200).json({ taxDocuments: [], count: 0 });
+                }
+                query.companyId = companyId;
+            } else {
+                query.stakeholderId = userId;
+            }
         }
 
         // Apply filters
@@ -222,7 +297,6 @@ exports.createTaxDocument = async (req, res) => {
             type,
             taxYear,
             stakeholderId,
-            companyId,
             fileId,
             contentType,
             size,
@@ -230,10 +304,20 @@ exports.createTaxDocument = async (req, res) => {
             metadata
         } = req.body;
 
-        // Validate required fields
-        if (!name || !fileName || !type || !taxYear || !stakeholderId || !companyId) {
+        // Issue #944: companyId was destructured from the body and written
+        // verbatim, so a caller could create a tax document inside another
+        // company — the plant vector from #942, on a record type that carries
+        // SSNs/TINs and distribution amounts. Pin it server-side instead.
+        const companyId = resolveTargetCompanyId(req);
+        if (!companyId) {
+            return res.status(403).json({ message: 'Access denied: no company scope' });
+        }
+
+        // Validate required fields. companyId is no longer client-supplied, so
+        // it is resolved above rather than validated here.
+        if (!name || !fileName || !type || !taxYear || !stakeholderId) {
             return res.status(400).json({
-                message: 'Missing required fields: name, fileName, type, taxYear, stakeholderId, companyId'
+                message: 'Missing required fields: name, fileName, type, taxYear, stakeholderId'
             });
         }
 
@@ -291,16 +375,24 @@ exports.updateTaxDocument = async (req, res) => {
             return res.status(400).json({ message: 'Invalid document ID' });
         }
 
-        // Check if document exists
-        const existingDocument = await databaseAdapter.findById(MODEL_NAME, id);
-        if (!existingDocument) {
-            return res.status(404).json({ message: 'Tax document not found' });
-        }
+        // Issue #944: resolve AND authorize before mutating. This handler
+        // fetched the document and never called hasDocumentAccess.
+        const existingDocument = await resolveOwnedDocument(req, res, id);
+        if (!existingDocument) return undefined;
 
         // Remove fields that shouldn't be updated directly
         delete updateData._id;
         delete updateData.id;
         delete updateData.createdAt;
+
+        // Issue #944: updateData is the raw body, so a caller could reassign
+        // companyId or stakeholderId and move the document into another tenant
+        // — or onto another person — which would defeat the ownership check
+        // above. Only admin tiers may change tenancy.
+        if (!ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase())) {
+            delete updateData.companyId;
+            delete updateData.stakeholderId;
+        }
 
         // Add updated timestamp
         updateData.updatedAt = new Date().toISOString();
@@ -347,11 +439,12 @@ exports.deleteTaxDocument = async (req, res) => {
             return res.status(400).json({ message: 'Invalid document ID' });
         }
 
-        // Check if document exists
-        const document = await databaseAdapter.findById(MODEL_NAME, id);
-        if (!document) {
-            return res.status(404).json({ message: 'Tax document not found' });
-        }
+        // Issue #944: resolve AND authorize before deleting. This handler
+        // fetched the document and never called hasDocumentAccess, so any
+        // caller who knew an id could destroy another company's tax record —
+        // and the file in storage with it, below.
+        const document = await resolveOwnedDocument(req, res, id);
+        if (!document) return undefined;
 
         // Delete associated file from storage if exists
         if (document.fileId) {
