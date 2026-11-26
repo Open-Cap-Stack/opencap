@@ -11,6 +11,84 @@
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #969: resolve the key a TenderSubmission row can actually be written by.
+ *
+ * This service talks to `databaseAdapter`, not to a ZeroDBModel, so it gets
+ * none of the `_id` machinery the models have — and it was written as though it
+ * did. `databaseAdapter.find` flattens a row as `{ ...row_data, row_id }` and
+ * never synthesises an `_id`, and these rows are created through
+ * `databaseAdapter.create` rather than `ZeroDBModel.create` (the only thing in
+ * the codebase that generates an `_id`). So `submission._id` was `undefined`
+ * for every real submission that has ever existed.
+ *
+ * That did not fail softly. `databaseAdapter.findByIdAndUpdate` carries an
+ * explicit falsy-id guard added for #818 —
+ *
+ *     if (!id) throw new Error(`findByIdAndUpdate called with no id ...`)
+ *
+ * — because an undefined id used to match (and overwrite) every row in a table.
+ * The guard is correct; it meant `closeTenderOffer`, `settleOffer` and
+ * `cancelTenderOffer` threw synchronously on their FIRST submission, inside a
+ * `for` loop with no per-iteration try/catch. A tender offer with any
+ * submission at all could not be closed, settled or cancelled.
+ *
+ * Preference order mirrors `databaseAdapter._resolveById`: `row_id` is the real
+ * storage key and resolves in one hop; `submissionId` is the business key,
+ * already mapped in `_businessIdField` (`TenderSubmission -> submissionId`), so
+ * a row reachable only by that still resolves. `_id` is tried last rather than
+ * dropped, so a row that genuinely carries one is not regressed.
+ *
+ * @param {Object} submission - a submission row as returned by databaseAdapter
+ * @returns {string|null} a key the adapter can resolve, or null
+ */
+const submissionWriteKey = (submission) =>
+  submission?.row_id || submission?.submissionId || submission?._id || null;
+
+/**
+ * Issue #974: recompute `totalSharesTendered` from the live submission rows.
+ *
+ * `submitTender` and `withdrawSubmission` each wrote an ABSOLUTE value derived
+ * from an offer snapshot read at the top of the function:
+ *
+ *     totalSharesTendered: (offer.totalSharesTendered || 0) + sharesOffered
+ *
+ * Two concurrent submissions both read the same base, both computed
+ * `base + their own shares`, and whichever write landed second overwrote the
+ * first — the other submission's shares silently vanished from the running
+ * total even though both TenderSubmission rows were created successfully. A
+ * withdrawal racing a submission drifts the same way in the other direction.
+ *
+ * ZeroDB offers no atomic increment and no compare-and-swap: `updateRows` is a
+ * read-then-PUT of the whole row (services/zerodbService.js), so `$inc` is not
+ * available to us and an optimistic-lock retry would still be
+ * read-modify-write at the storage layer. The durable fix is therefore to stop
+ * maintaining a denormalised counter by delta at all and DERIVE it, which is
+ * what the authoritative paths already do: `closeTenderOffer` recomputes
+ * `totalOffered` from a fresh `find('TenderSubmission', ...)` rather than
+ * trusting this field, which is why the financial outcome of an offer was never
+ * affected by the race — only the interim figure admins read to judge
+ * oversubscription before closing.
+ *
+ * Deriving is idempotent, so a late or duplicated write cannot corrupt it, and
+ * it self-heals data already drifted by the bug. `Math.max(0, ...)` guards the
+ * case where the stored counter and the rows already disagree.
+ *
+ * Counts the same statuses `submitTender`'s duplicate check treats as live, so
+ * a withdrawn or rejected submission stops contributing.
+ *
+ * @param {string} offerId
+ * @returns {Promise<number>} shares tendered across all live submissions
+ */
+const recountSharesTendered = async (offerId) => {
+  const live = await databaseAdapter.find('TenderSubmission', { offerId });
+  const DEAD_STATUSES = new Set(['withdrawn', 'rejected']);
+  const total = (live || [])
+    .filter((s) => s && s.offerId === offerId && !DEAD_STATUSES.has(s.status))
+    .reduce((sum, s) => sum + (Number(s.sharesOffered) || 0), 0);
+  return Math.max(0, total);
+};
+
 class TenderOfferService {
   /**
    * Create a new tender offer
@@ -82,15 +160,16 @@ class TenderOfferService {
       throw new Error('Can only publish offers in draft status');
     }
 
-    return await databaseAdapter.findByIdAndUpdate(
-      'TenderOffer',
-      id,
-      {
-        status: 'open',
-        publishedAt: new Date()
-      },
-      { new: true }
-    );
+    // Issue #969: `databaseAdapter.findByIdAndUpdate` ignores `options` and
+    // returns `{ modified_count, matched_count }`, so returning it directly
+    // handed the caller a count object instead of the published offer — the
+    // same defect as the close/settle/cancel paths, just without the crash.
+    const publishedFields = {
+      status: 'open',
+      publishedAt: new Date()
+    };
+    await databaseAdapter.findByIdAndUpdate('TenderOffer', id, publishedFields);
+    return { ...offer, ...publishedFields };
   }
 
   /**
@@ -156,14 +235,21 @@ class TenderOfferService {
 
     const createdSubmission = await databaseAdapter.create('TenderSubmission', submission);
 
-    // Update total shares tendered on the offer
+    // Update total shares tendered on the offer.
+    //
+    // Issue #974: was `(offer.totalSharesTendered || 0) + sharesOffered`, where
+    // `offer` is the snapshot read at the TOP of this function — before the
+    // duplicate check, the limit validation and the create above. Two
+    // concurrent submissions both read the same base and both wrote
+    // `base + their own shares`, so the second write erased the first
+    // submission's contribution while both submission rows persisted.
+    // Derived from the live rows instead; see recountSharesTendered.
     await databaseAdapter.findByIdAndUpdate(
       'TenderOffer',
       offerId,
       {
-        totalSharesTendered: (offer.totalSharesTendered || 0) + sharesOffered
-      },
-      { new: true }
+        totalSharesTendered: await recountSharesTendered(offerId)
+      }
     );
 
     return createdSubmission;
@@ -194,28 +280,41 @@ class TenderOfferService {
       throw new Error('Cannot withdraw from closed offer');
     }
 
-    // Update submission status
-    const withdrawnSubmission = await databaseAdapter.findByIdAndUpdate(
+    // Update submission status.
+    // Issue #969: key off the resolved row rather than the caller's raw
+    // parameter, so a caller who passed a business id still writes the right
+    // row — consistent with the close/settle/cancel paths.
+    const withdrawnFields = {
+      status: 'withdrawn',
+      withdrawnAt: new Date()
+    };
+    await databaseAdapter.findByIdAndUpdate(
       'TenderSubmission',
-      submissionId,
-      {
-        status: 'withdrawn',
-        withdrawnAt: new Date()
-      },
-      { new: true }
+      submissionWriteKey(submission) || submissionId,
+      withdrawnFields
     );
 
-    // Update total shares tendered on the offer
+    // Update total shares tendered on the offer.
+    //
+    // Issue #974: was `Math.max(0, (offer.totalSharesTendered || 0) -
+    // submission.sharesOffered)` against a stale snapshot — the same lost
+    // update as submitTender, in the subtracting direction, and able to race a
+    // concurrent submission as well as another withdrawal. Recomputed from the
+    // live rows, which the write above has already marked withdrawn, so this
+    // submission is excluded. Idempotent: a double-withdraw cannot
+    // double-decrement.
     await databaseAdapter.findByIdAndUpdate(
       'TenderOffer',
       submission.offerId,
       {
-        totalSharesTendered: Math.max(0, (offer.totalSharesTendered || 0) - submission.sharesOffered)
-      },
-      { new: true }
+        totalSharesTendered: await recountSharesTendered(submission.offerId)
+      }
     );
 
-    return withdrawnSubmission;
+    // Issue #969: `findByIdAndUpdate` returns a count object, never the
+    // document, so the withdrawn submission the caller received had no fields
+    // on it at all. Compose from the row we resolved plus what we wrote.
+    return { ...submission, ...withdrawnFields };
   }
 
   /**
@@ -258,37 +357,56 @@ class TenderOfferService {
     let totalSharesAccepted = 0;
     for (const allocation of allocations) {
       const status = allocation.sharesAccepted > 0 ? 'accepted' : 'rejected';
+      // Issue #969: was `allocation._id`, always undefined.
+      // `calculateProrataAllocation` spreads `...s` over each row from
+      // `find()`, so an allocation carries exactly the keys the row carried —
+      // `row_id`, never `_id`.
+      const writeKey = submissionWriteKey(allocation);
+      if (!writeKey) {
+        // A row with no resolvable key cannot be written. Skipping it is
+        // strictly better than the old behaviour of throwing and abandoning
+        // the whole close part-way through, which left the offer open with
+        // some submissions already mutated.
+        console.error(
+          `[TenderOffer] skipping submission with no resolvable id while closing offer ${id}`
+        );
+        continue;
+      }
       await databaseAdapter.findByIdAndUpdate(
         'TenderSubmission',
-        allocation._id,
+        writeKey,
         {
           sharesAccepted: allocation.sharesAccepted,
           prorataPercentage: allocation.prorataPercentage,
           status,
           processedAt: new Date(),
           rejectionReason: allocation.sharesAccepted === 0 ? 'No shares accepted' : null
-        },
-        { new: true }
+        }
       );
       totalSharesAccepted += allocation.sharesAccepted;
     }
 
     // Update the offer
-    const closedOffer = await databaseAdapter.findByIdAndUpdate(
-      'TenderOffer',
-      id,
-      {
-        status: 'closed',
-        closedAt: new Date(),
-        totalSharesAccepted,
-        isOversubscribed,
-        prorataPercentage
-      },
-      { new: true }
-    );
+    const closedFields = {
+      status: 'closed',
+      closedAt: new Date(),
+      totalSharesAccepted,
+      isOversubscribed,
+      prorataPercentage
+    };
+    await databaseAdapter.findByIdAndUpdate('TenderOffer', id, closedFields);
 
+    // Issue #969: this used to spread the RETURN of findByIdAndUpdate.
+    // `databaseAdapter.findByIdAndUpdate` accepts `options` and ignores them
+    // entirely — including `{ new: true }` — and returns
+    // `{ modified_count, matched_count }` from `zerodbService.updateRows`. So
+    // `{ ...closedOffer, prorata }` handed the client a count object dressed up
+    // as a tender offer: no offerId, no status, no totals. Compose the response
+    // from the snapshot we already hold plus the fields we just wrote, which is
+    // also one fewer round trip than a re-read.
     return {
-      ...closedOffer,
+      ...offer,
+      ...closedFields,
       prorata: isOversubscribed ? {
         percentage: prorataPercentage,
         totalOffered,
@@ -323,42 +441,56 @@ class TenderOfferService {
 
     // Process each accepted submission
     for (const submission of acceptedSubmissions) {
+      // Issue #969: was `submission._id`, always undefined — and this is the
+      // money-movement path, so the crash meant a closed offer could never be
+      // settled and no stakeholder could be paid out at all.
+      const writeKey = submissionWriteKey(submission);
+      if (!writeKey) {
+        console.error(
+          `[TenderOffer] skipping submission with no resolvable id while settling offer ${id}`
+        );
+        continue;
+      }
+
       const payoutAmount = submission.sharesAccepted * submission.pricePerShare;
       totalPayoutAmount += payoutAmount;
 
-      const settledSubmission = await databaseAdapter.findByIdAndUpdate(
+      await databaseAdapter.findByIdAndUpdate(
         'TenderSubmission',
-        submission._id,
+        writeKey,
         {
           payoutAmount,
           status: 'settled',
           settledAt: new Date()
-        },
-        { new: true }
+        }
       );
 
+      // Issue #969: these four fields used to be read off the RETURN of
+      // findByIdAndUpdate, which is a `{ modified_count, matched_count }`
+      // object — so every settlement in the report carried `undefined` for
+      // submissionId, stakeholderId and sharesAccepted. The submission row we
+      // already hold is the correct source.
       settlements.push({
-        submissionId: settledSubmission.submissionId,
-        stakeholderId: settledSubmission.stakeholderId,
-        sharesAccepted: settledSubmission.sharesAccepted,
+        submissionId: submission.submissionId,
+        stakeholderId: submission.stakeholderId,
+        sharesAccepted: submission.sharesAccepted,
         payoutAmount
       });
     }
 
     // Update the offer
-    const settledOffer = await databaseAdapter.findByIdAndUpdate(
-      'TenderOffer',
-      id,
-      {
-        status: 'settled',
-        settledAt: new Date(),
-        totalPayoutAmount
-      },
-      { new: true }
-    );
+    const settledFields = {
+      status: 'settled',
+      settledAt: new Date(),
+      totalPayoutAmount
+    };
+    await databaseAdapter.findByIdAndUpdate('TenderOffer', id, settledFields);
 
+    // Issue #969: composed from the snapshot plus what we wrote, rather than
+    // spreading the adapter's count object — see closeTenderOffer.
     return {
-      ...settledOffer,
+      ...offer,
+      ...settledFields,
       settlements
     };
   }
@@ -385,28 +517,36 @@ class TenderOfferService {
     });
 
     for (const submission of pendingSubmissions) {
+      // Issue #969: was `submission._id`, always undefined.
+      const writeKey = submissionWriteKey(submission);
+      if (!writeKey) {
+        console.error(
+          `[TenderOffer] skipping submission with no resolvable id while canceling offer ${id}`
+        );
+        continue;
+      }
       await databaseAdapter.findByIdAndUpdate(
         'TenderSubmission',
-        submission._id,
+        writeKey,
         {
           status: 'rejected',
           rejectionReason: 'Offer canceled',
           processedAt: new Date()
-        },
-        { new: true }
+        }
       );
     }
 
     // Update the offer
-    return await databaseAdapter.findByIdAndUpdate(
-      'TenderOffer',
-      id,
-      {
-        status: 'canceled',
-        canceledAt: new Date()
-      },
-      { new: true }
-    );
+    const canceledFields = {
+      status: 'canceled',
+      canceledAt: new Date()
+    };
+    await databaseAdapter.findByIdAndUpdate('TenderOffer', id, canceledFields);
+
+    // Issue #969: was `return await findByIdAndUpdate(...)`, i.e. the caller
+    // received `{ modified_count, matched_count }` instead of the canceled
+    // offer. Compose from the snapshot plus the written fields.
+    return { ...offer, ...canceledFields };
   }
 
   /**
@@ -488,12 +628,10 @@ class TenderOfferService {
       throw new Error('Can only update offers in draft status');
     }
 
-    return await databaseAdapter.findByIdAndUpdate(
-      'TenderOffer',
-      id,
-      updateData,
-      { new: true }
-    );
+    // Issue #969: same as publishTenderOffer — the adapter returns a count
+    // object, not the updated document.
+    await databaseAdapter.findByIdAndUpdate('TenderOffer', id, updateData);
+    return { ...offer, ...updateData };
   }
 
   /**

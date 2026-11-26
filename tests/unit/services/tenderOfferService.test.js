@@ -106,17 +106,21 @@ describe('TenderOfferService', () => {
       };
 
       databaseAdapter.findById.mockResolvedValue(existingOffer);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ ...existingOffer, status: 'open' });
+      // Issue #969: the adapter returns a count object, never a document. The
+      // old mock returned a document, which is why this test passed while the
+      // service handed real callers `{ modified_count, matched_count }`.
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1, matched_count: 1 });
 
       const result = await tenderOfferService.publishTenderOffer(offerId);
 
+      // Issue #969: no fourth `{ new: true }` — the adapter ignores options.
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'TenderOffer',
         offerId,
-        expect.objectContaining({ status: 'open' }),
-        { new: true }
+        expect.objectContaining({ status: 'open' })
       );
       expect(result.status).toBe('open');
+      expect(result.modified_count).toBeUndefined();
     });
 
     it('should throw error if offer is not in draft status', async () => {
@@ -298,24 +302,37 @@ describe('TenderOfferService', () => {
         totalSharesTendered: 5000
       };
 
+      // Issue #969: these fixtures used to identify each submission by `_id`.
+      // Real rows reaching this service through `databaseAdapter.find` carry
+      // `row_id` and never `_id`, so an `_id`-bearing fixture hid the very bug
+      // #969 reports: the service read `submission._id`, got `undefined` in
+      // production, and `findByIdAndUpdate`'s #818 falsy-id guard threw.
       const submissions = [
-        { _id: 'sub-1', stakeholderId: 'STK-001', sharesOffered: 2000, status: 'pending' },
-        { _id: 'sub-2', stakeholderId: 'STK-002', sharesOffered: 3000, status: 'pending' }
+        { row_id: 'sub-1', submissionId: 'TS-0001', offerId: 'offer-123', stakeholderId: 'STK-001', sharesOffered: 2000, status: 'pending' },
+        { row_id: 'sub-2', submissionId: 'TS-0002', offerId: 'offer-123', stakeholderId: 'STK-002', sharesOffered: 3000, status: 'pending' }
       ];
 
       databaseAdapter.findById.mockResolvedValue(offer);
       databaseAdapter.find.mockResolvedValue(submissions);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ ...offer, status: 'closed' });
+      // The adapter returns a count object, never a document.
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1, matched_count: 1 });
 
       const result = await tenderOfferService.closeTenderOffer('offer-123');
 
+      // Issue #969: the fourth `{ new: true }` argument is gone.
+      // `databaseAdapter.findByIdAndUpdate` accepts `options` and ignores them
+      // entirely, so passing `{ new: true }` never did anything — asserting it
+      // here documented a contract the adapter does not honour.
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'TenderOffer',
         'offer-123',
-        expect.objectContaining({ status: 'closed' }),
-        { new: true }
+        expect.objectContaining({ status: 'closed' })
       );
       expect(result.status).toBe('closed');
+      // The response must carry the offer's own fields rather than the
+      // adapter's count object.
+      expect(result.offerId).toBe('TO-12345678');
+      expect(result.modified_count).toBeUndefined();
     });
 
     it('should throw error if offer is not open', async () => {
@@ -551,22 +568,24 @@ describe('TenderOfferService', () => {
         status: 'open'
       };
 
+      // Issue #969: real row shape — `row_id`, not `_id`.
       const submissions = [
-        { _id: 'sub-1', status: 'pending' }
+        { row_id: 'sub-1', submissionId: 'TS-0001', offerId: 'offer-123', status: 'pending' }
       ];
 
       databaseAdapter.findById.mockResolvedValue(offer);
       databaseAdapter.find.mockResolvedValue(submissions);
-      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ ...offer, status: 'canceled' });
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1, matched_count: 1 });
 
       await tenderOfferService.cancelTenderOffer('offer-123');
 
-      // Should update submissions to rejected
+      // Should update submissions to rejected.
+      // Issue #969: the trailing `expect.any(Object)` matched the ignored
+      // `{ new: true }`; there is no fourth argument now.
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'TenderSubmission',
         'sub-1',
-        expect.objectContaining({ status: 'rejected' }),
-        expect.any(Object)
+        expect.objectContaining({ status: 'rejected' })
       );
     });
 
