@@ -163,7 +163,12 @@ describe('Financial Report Controller (ZeroDB)', () => {
       expect(mockRes.json).toHaveBeenCalledWith(mockReports);
     });
 
-    it('should filter reports by companyId', async () => {
+    // Issue #1303: this asserted the PRE-FIX behaviour that #1124/#1207 exists
+    // to remove — a query-param companyId reaching the filter. #1271 pinned the
+    // company to req.user.companyId, so the old expectation was asserting the
+    // vulnerability. Inverted rather than deleted: naming another company must
+    // be IGNORED, not honoured, and the caller's own must still be applied.
+    it('ignores a query-supplied companyId and pins the caller\'s own', async () => {
       mockReq.query = { companyId: 'company-456' };
       zerodbService.queryTable.mockResolvedValue([]);
 
@@ -172,9 +177,14 @@ describe('Financial Report Controller (ZeroDB)', () => {
       expect(zerodbService.queryTable).toHaveBeenCalledWith(
         'financial_reports',
         expect.objectContaining({
-          filter: expect.objectContaining({ companyId: 'company-456' })
+          filter: expect.objectContaining({ companyId: 'company-123' })
         })
       );
+      // Non-vacuous: absence of the victim's id is not enough on its own —
+      // a fix that dropped the filter entirely would satisfy that and leak
+      // every tenant (the #1030 absent-filter shape).
+      const filter = zerodbService.queryTable.mock.calls[0][1].filter;
+      expect(filter.companyId).not.toBe('company-456');
     });
 
     it('should filter reports by reportType', async () => {
@@ -294,27 +304,68 @@ describe('Financial Report Controller (ZeroDB)', () => {
       mockReq.params.id = '507f1f77bcf86cd799439011';
       mockReq.body = updateData;
 
-      const existingReport = {
-        id: '507f1f77bcf86cd799439011',
-        companyId: 'company-123',
-        reportingPeriod: 'Q1 2024'
-      };
-
-      zerodbService.queryTable.mockResolvedValue([existingReport]);
+      // Issue #1303: the fixture used `{ id: ... }`, a row shape ZeroDB never
+      // produces — its rows carry `row_id` (and the query envelope wraps them
+      // as `{ row_id, row_data }`). #835 fixed the handler to write by
+      // whichever key actually resolved the record, so with neither `row_id`
+      // nor `_id` present it correctly 404s before reaching updateRows. The
+      // handler was right; the fixture described an impossible row.
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{
+          row_id: 'row-abc',
+          row_data: { companyId: 'company-123', reportingPeriod: 'Q1 2024' }
+        }]
+      });
       zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
 
       await financialReportController.updateFinancialReport(mockReq, mockRes);
 
+      // Writes by row_id, not by the caller-supplied id (#835).
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'financial_reports',
         {
-          filter: { _id: '507f1f77bcf86cd799439011' },
+          filter: { row_id: 'row-abc' },
           update: expect.objectContaining({
             lastModifiedBy: 'user-123'
           })
         }
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
+    });
+
+    // Issue #1303: pins the #1207 half of the fix that the stale cases above
+    // were masking — ownership passing must not also let the body retenant the
+    // row. Without this, a regression that dropped stripTenancyFields would
+    // leave the whole updateFinancialReport block green.
+    it('does not let the body reassign the company (#1207)', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      mockReq.body = { ...updateData, companyId: 'company-456' };
+
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: { companyId: 'company-123' } }]
+      });
+      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+
+      await financialReportController.updateFinancialReport(mockReq, mockRes);
+
+      const update = zerodbService.updateRows.mock.calls[0][1].update;
+      expect(update.companyId).toBeUndefined();
+      // Non-vacuous: the legitimate part of the update still went through.
+      expect(update.revenue).toBeDefined();
+    });
+
+    it('refuses to update another company\'s report', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      mockReq.body = updateData;
+
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-x', row_data: { companyId: 'company-999' } }]
+      });
+
+      await financialReportController.updateFinancialReport(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(zerodbService.updateRows).not.toHaveBeenCalled();
     });
 
     it('should return 400 for invalid report ID format', async () => {
@@ -340,7 +391,12 @@ describe('Financial Report Controller (ZeroDB)', () => {
       mockReq.params.id = '507f1f77bcf86cd799439011';
       mockReq.body = updateData;
 
-      zerodbService.queryTable.mockResolvedValue([{ id: '507f1f77bcf86cd799439011' }]);
+      // Issue #1303: see the note on the success case — `{ id: ... }` is a row
+      // shape ZeroDB never produces, and a row with NO companyId is denied
+      // outright under #970 rather than matching everyone.
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: { companyId: 'company-123' } }]
+      });
       zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
 
       await financialReportController.updateFinancialReport(mockReq, mockRes);
@@ -361,7 +417,12 @@ describe('Financial Report Controller (ZeroDB)', () => {
     it('should handle ZeroDB errors gracefully', async () => {
       mockReq.params.id = '507f1f77bcf86cd799439011';
       mockReq.body = updateData;
-      zerodbService.queryTable.mockResolvedValue([{ id: '507f1f77bcf86cd799439011' }]);
+      // Issue #1303: see the note on the success case — `{ id: ... }` is a row
+      // shape ZeroDB never produces, and a row with NO companyId is denied
+      // outright under #970 rather than matching everyone.
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: { companyId: 'company-123' } }]
+      });
       zerodbService.updateRows.mockRejectedValue(new Error('ZeroDB update failed'));
 
       await financialReportController.updateFinancialReport(mockReq, mockRes);
@@ -374,14 +435,24 @@ describe('Financial Report Controller (ZeroDB)', () => {
     it('should delete a financial report successfully', async () => {
       mockReq.params.id = '507f1f77bcf86cd799439011';
 
-      zerodbService.queryTable.mockResolvedValue([{ id: '507f1f77bcf86cd799439011' }]);
+      // Issue #1303: see the note on the success case — `{ id: ... }` is a row
+      // shape ZeroDB never produces, and a row with NO companyId is denied
+      // outright under #970 rather than matching everyone.
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: { companyId: 'company-123' } }]
+      });
       zerodbService.deleteRows.mockResolvedValue({ deletedCount: 1 });
 
       await financialReportController.deleteFinancialReport(mockReq, mockRes);
 
+      // Issue #1303: this also asserted the signature #835 FIXED. deleteRows
+      // takes (table, { filter }) — passing the filter directly made it the
+      // options object, so no filter was sent at all. And it deleted by `_id`
+      // even when the row had been located by `row_id`, matching nothing. Both
+      // halves of #835 were still being asserted in their broken form here.
       expect(zerodbService.deleteRows).toHaveBeenCalledWith(
         'financial_reports',
-        { _id: '507f1f77bcf86cd799439011' }
+        { filter: { row_id: 'row-abc' } }
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(
@@ -389,6 +460,33 @@ describe('Financial Report Controller (ZeroDB)', () => {
           message: 'Financial report deleted successfully'
         })
       );
+    });
+
+    // Issue #1303: the delete block had NO ownership coverage at all — its
+    // fixtures carried no companyId, so the stale cases were passing through
+    // the #970 deny rather than exercising the check. Without this, a
+    // regression that dropped the scope check would leave the block green.
+    it('refuses to delete another company\'s report', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-x', row_data: { companyId: 'company-999' } }]
+      });
+
+      await financialReportController.deleteFinancialReport(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(zerodbService.deleteRows).not.toHaveBeenCalled();
+    });
+
+    it('refuses to delete an untenanted report (#970)', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-orphan', row_data: { reportingPeriod: 'Q1 2024' } }]
+      });
+
+      await financialReportController.deleteFinancialReport(mockReq, mockRes);
+
+      expect(zerodbService.deleteRows).not.toHaveBeenCalled();
     });
 
     it('should return 400 for invalid report ID format', async () => {
@@ -410,7 +508,12 @@ describe('Financial Report Controller (ZeroDB)', () => {
 
     it('should handle ZeroDB errors gracefully', async () => {
       mockReq.params.id = '507f1f77bcf86cd799439011';
-      zerodbService.queryTable.mockResolvedValue([{ id: '507f1f77bcf86cd799439011' }]);
+      // Issue #1303: see the note on the success case — `{ id: ... }` is a row
+      // shape ZeroDB never produces, and a row with NO companyId is denied
+      // outright under #970 rather than matching everyone.
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: { companyId: 'company-123' } }]
+      });
       zerodbService.deleteRows.mockRejectedValue(new Error('ZeroDB delete failed'));
 
       await financialReportController.deleteFinancialReport(mockReq, mockRes);
