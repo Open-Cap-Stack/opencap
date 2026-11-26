@@ -19,24 +19,28 @@ jest.mock('../../../middleware/securityAuditLogger', () => ({
 jest.mock('../../../models/Company', () => ({
   find: jest.fn()
 }));
-jest.mock('../../../models/financialReport', () => {
-  const MockReport = jest.fn().mockImplementation(function (data) {
-    Object.assign(this, data);
-    this.save = jest.fn().mockResolvedValue(this);
-  });
-  return MockReport;
-});
+// Issue #1487: these mocks used to be CONSTRUCTORS with a `.save()` method —
+// a shape the real models do not have. models/financialReport.js and
+// models/Transaction.js are built by `createModel(...)` and export plain
+// objects with `.create()`. So these doubles validated a fiction, and that is
+// why `new FinancialReport({...}).save()` survived in the service: the test
+// asserted the Mongoose shape the code had been written against, not the
+// ZeroDB shape the code actually runs against.
+//
+// Now mirrors the real model. A double that is more capable than the thing it
+// stands in for cannot catch this class of bug — same lesson as #1185's mocks,
+// which resolve to plain arrays because the real find() does.
+jest.mock('../../../models/financialReport', () => ({
+  create: jest.fn(),
+  find: jest.fn(),
+}));
 jest.mock('../../../models/SPV', () => ({
   find: jest.fn()
 }));
-jest.mock('../../../models/Transaction', () => {
-  const MockTransaction = jest.fn().mockImplementation(function (data) {
-    Object.assign(this, data);
-    this.save = jest.fn().mockResolvedValue(this);
-  });
-  MockTransaction.find = jest.fn();
-  return MockTransaction;
-});
+jest.mock('../../../models/Transaction', () => ({
+  create: jest.fn(),
+  find: jest.fn(),
+}));
 
 const fs = require('fs');
 const { stringify } = require('csv-stringify');
@@ -52,6 +56,13 @@ const financialDataService = require('../../../services/financialDataService');
 describe('FinancialDataService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    // Issue #1487: `create()` resolves to the row it was handed, which is what
+    // the real createModel()-backed models do. jest.clearAllMocks() wipes
+    // implementations, so this is re-established per test — otherwise every
+    // import records `undefined` rows and the assertions pass for the wrong
+    // reason.
+    Transaction.create.mockImplementation(async (data) => ({ ...data, row_id: 'tx_test' }));
+    FinancialReport.create.mockImplementation(async (data) => ({ ...data, row_id: 'fr_test' }));
   });
 
   // ---------------------------------------------------------------------------
@@ -286,10 +297,10 @@ describe('FinancialDataService', () => {
     });
 
     it('increments recordsFailed when Transaction.save throws', async () => {
-      Transaction.mockImplementationOnce(function (data) {
-        Object.assign(this, data);
-        this.save = jest.fn().mockRejectedValue(new Error('DB error'));
-      });
+      // Issue #1487: was `Transaction.mockImplementationOnce(function(data){...})`
+      // re-mocking the constructor. The failure path is now a rejected
+      // `create()`, which is what the real model can actually do.
+      Transaction.create.mockRejectedValueOnce(new Error('DB error'));
 
       const validatedData = {
         validData: [{ date: new Date(), amount: 100, type: 'income' }],

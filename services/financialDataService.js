@@ -371,20 +371,54 @@ class FinancialDataService {
       errors: errors
     };
 
+    // Issue #970/#1321 applied to a WRITE path: tenancy that cannot be
+    // established must not produce rows. An import with no company would
+    // create financial records that #970's deny-indeterminable rule makes
+    // unreadable by everyone — the silent-orphan shape, on a whole file at a
+    // time.
+    if (!companyId) {
+      results.errors.push('Import refused: no company scope resolved for this import');
+      results.recordsFailed += (validData || []).length;
+      return results;
+    }
+
     for (const transactionData of validData) {
       try {
-        const transaction = new Transaction({
+        // Issue #1487: this was `new Transaction({...})` then
+        // `transaction.save()`. models/Transaction.js is built by
+        // `createModel('transactions', ...)` and exports a PLAIN OBJECT with
+        // `.create()`, not a class — `new Transaction({})` throws
+        // "Transaction is not a constructor".
+        //
+        // And because that throw sat inside this per-record try/catch, the
+        // endpoint did NOT 500: it answered 200 with recordsSuccessful: 0 and
+        // one "not a constructor" error per row. A caller importing 500
+        // transactions got a success status, a plausible per-row error list,
+        // and nothing written — which reads as a validation problem on their
+        // own side. That is probably why it survived, and it is worse than a
+        // crash would have been.
+        //
+        // Same Mongoose-pattern-leftover family as #1185 in this file (the
+        // read side) and #931/#971/#1164.
+        //
+        // The caller's fields are spread FIRST so `companyId` cannot be
+        // overridden by a column in the uploaded file: the import payload is
+        // caller-supplied file content, and a `companyId` column must not land
+        // a transaction on another company's books (#1126/#1161).
+        const transaction = await Transaction.create({
           ...transactionData,
           companyId,
           importedAt: new Date(),
           source: 'import'
         });
 
-        await transaction.save();
         results.importedRecords.push(transaction);
         results.recordsSuccessful++;
 
       } catch (error) {
+        // Per-record, deliberately: one malformed row must not abort the
+        // import, and the caller gets a reason for that row. The difference
+        // between "3 of 500 rows were bad" and "nothing imported".
         results.recordsFailed++;
         results.errors.push(`Failed to save transaction: ${error.message}`);
       }
@@ -406,16 +440,29 @@ class FinancialDataService {
       errors: errors
     };
 
+    // Issue #970/#1321 applied to a WRITE path: tenancy that cannot be
+    // established must not produce rows. An import with no company would
+    // create financial records that #970's deny-indeterminable rule makes
+    // unreadable by everyone — the silent-orphan shape, on a whole file at a
+    // time.
+    if (!companyId) {
+      results.errors.push('Import refused: no company scope resolved for this import');
+      results.recordsFailed += (validData || []).length;
+      return results;
+    }
+
     for (const reportData of validData) {
       try {
-        const report = new FinancialReport({
+        // Issue #1487: same defect as importTransactions above — see the long
+        // note there. models/financialReport.js is also a createModel() plain
+        // object, so `new FinancialReport({})` threw on every record.
+        const report = await FinancialReport.create({
           ...reportData,
           companyId,
           importedAt: new Date(),
           source: 'import'
         });
 
-        await report.save();
         results.importedRecords.push(report);
         results.recordsSuccessful++;
 
