@@ -20,6 +20,58 @@ const {
 
 const TABLE_NAME = 'security_issuances';
 
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+/**
+ * Issue #876: single-record reads and writes had no company-ownership check.
+ *
+ * The route gate (hasRole(['super_admin','admin','founder','manager'])) only
+ * established that the caller holds a role — nothing then checked that the
+ * fetched issuance belongs to the caller's company. Any authenticated caller
+ * who knew or guessed a valid id received the full record: security type,
+ * share count, price per share, stakeholder linkage, total consideration.
+ * Reproduced live with a scopeless founder against a real 'ainative-studio'
+ * issuance before fixing.
+ *
+ * Same shape as #847 (board records) and the SEC-01..SEC-04 pattern, and fixed
+ * the same way: compare the resolved record's companyId to the caller's.
+ *
+ * Returns true when access is allowed. Otherwise it has already sent the
+ * response (403), using this controller's { success, error } envelope rather
+ * than middleware/companyScope.js's { error } shape.
+ *
+ * A record with no companyId is allowed through: it belongs to no tenant, so
+ * it is not a cross-tenant read. That matches assertCompanyOwnership, which
+ * likewise only rejects on a positive mismatch.
+ */
+const assertIssuanceOwnership = (req, res, record) => {
+  if (ADMIN_ROLES.has((req.user?.role || '').toLowerCase())) {
+    return true;
+  }
+
+  const callerCompanyId = req.user?.companyId;
+
+  // No company scope at all means no basis for reaching another tenant's
+  // record. A scopeless token was the precondition in the live repro.
+  if (!callerCompanyId) {
+    res.status(403).json({
+      success: false,
+      error: 'Access denied: no company scope'
+    });
+    return false;
+  }
+
+  if (record?.companyId && record.companyId !== callerCompanyId) {
+    res.status(403).json({
+      success: false,
+      error: 'Access denied: resource belongs to another company'
+    });
+    return false;
+  }
+
+  return true;
+};
+
 // Maps the short security-type labels the real frontend form sends
 // (app/(dashboard)/securities/page.jsx's TYPE_STYLES keys: common, preferred,
 // option, warrant, convertible, safe) to the backend's canonical enum values.
@@ -260,8 +312,15 @@ const getAllSecurityIssuances = async (req, res) => {
     // A falsy companyId must mean "return nothing" — applying it only when the
     // caller supplied it left an unconstrained filter returning every
     // company's security issuances (#858).
+    //
+    // Issue #876: the caller-supplied companyId took precedence for everyone,
+    // so a non-admin could read another tenant's list simply by passing its id.
+    // The query param is now honoured only for admins, who are platform-wide.
     const filter = {};
-    const scopedCompanyId = companyId || req.user?.companyId;
+    const isAdmin = ADMIN_ROLES.has((req.user?.role || '').toLowerCase());
+    const scopedCompanyId = isAdmin
+      ? (companyId || req.user?.companyId)
+      : req.user?.companyId;
     if (!scopedCompanyId) {
       return res.status(200).json({ success: true, data: [] });
     }
@@ -272,7 +331,16 @@ const getAllSecurityIssuances = async (req, res) => {
 
     const queryOptions = Object.keys(filter).length > 0 ? { filter } : {};
     const rawResult = await zerodbService.queryTable(TABLE_NAME, queryOptions);
-    const issuances = unwrapRows(rawResult);
+    const rawIssuances = unwrapRows(rawResult);
+
+    // Issue #876/#875: ZeroDB substring-matches string fields, and the read
+    // path does not post-filter for exact equality, so a companyId that is a
+    // prefix of another tenant's id would match that tenant's rows too
+    // ("ainative-studio" vs "ainative-studio-team"). Enforce equality. Rows
+    // with no companyId belong to no tenant and are kept.
+    const issuances = (rawIssuances || []).filter(
+      (row) => !row?.companyId || row.companyId === scopedCompanyId
+    );
 
     return res.status(200).json({
       success: true,
@@ -314,6 +382,12 @@ const getSecurityIssuanceById = async (req, res) => {
       });
     }
 
+    // Issue #876: the record was returned unconditionally — no check that it
+    // belongs to the caller's company.
+    if (!assertIssuanceOwnership(req, res, results[0])) {
+      return undefined;
+    }
+
     return res.status(200).json({
       success: true,
       data: results[0]
@@ -343,6 +417,19 @@ const updateSecurityIssuanceById = async (req, res) => {
       });
     }
 
+    // Issue #876: companyId is the tenant boundary itself. Letting a caller set
+    // it would allow moving a record into — or out of — their own company,
+    // which would defeat the ownership check below. It is derived server-side
+    // on create (see createSecurityIssuance) and is not client-updatable.
+    // Non-admins cannot change it at all; admins are platform-wide anyway.
+    if (updateData.companyId !== undefined
+        && !ADMIN_ROLES.has((req.user?.role || '').toLowerCase())) {
+      return res.status(400).json({
+        success: false,
+        error: 'Cannot update companyId'
+      });
+    }
+
     // Validate security type if provided
     if (updateData.securityType) {
       const securityTypeError = validateSecurityType(updateData.securityType);
@@ -362,6 +449,14 @@ const updateSecurityIssuanceById = async (req, res) => {
         success: false,
         error: 'Security issuance not found'
       });
+    }
+
+    // Issue #876: #829 added the row_id resolution above but no ownership
+    // check, so any caller who knew an id could overwrite another company's
+    // issuance. resolveIssuanceRowId already returns the record, so the
+    // companyId is in hand — check it before writing.
+    if (!assertIssuanceOwnership(req, res, resolved.record)) {
+      return undefined;
     }
 
     // updateRows takes (tableName, { filter, update }) — this was previously
@@ -413,6 +508,13 @@ const deleteSecurityIssuanceById = async (req, res) => {
         success: false,
         error: 'Security issuance not found'
       });
+    }
+
+    // Issue #876: as with the update path, #829 resolved the row but never
+    // checked ownership — any caller who knew an id could delete another
+    // company's issuance record.
+    if (!assertIssuanceOwnership(req, res, resolved.record)) {
+      return undefined;
     }
 
     // deleteRows takes (tableName, { filter }) — passing the filter directly

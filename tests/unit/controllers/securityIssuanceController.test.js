@@ -919,7 +919,16 @@ describe('SecurityIssuance id resolution and result counts (#829)', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    req = { params: {}, body: {}, query: {} };
+    // Issue #876: these routes sit behind authenticateToken, so req.user is
+    // always present in production. Omitting it stopped reflecting reality once
+    // the write paths gained a company-ownership check — a request with no
+    // caller company is now correctly refused rather than allowed to mutate
+    // another tenant's record. An admin is used here because these cases are
+    // about id resolution and result-count parsing, not about authorization.
+    req = {
+      params: {}, body: {}, query: {},
+      user: { userId: 'test-user', role: 'admin', companyId: 'COMP-001' }
+    };
     res = {
       status: jest.fn().mockReturnThis(),
       json: jest.fn().mockReturnThis(),
