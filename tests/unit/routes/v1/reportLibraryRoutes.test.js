@@ -1,6 +1,31 @@
 /**
  * Report Library Routes Unit Tests
  * Issue #199: Add Report Library Categorization
+ *
+ * ISSUE #918 — WHY THE AUTH MOCK AND SERVICE STUBS CHANGED
+ *
+ * This suite exists to verify route WIRING, which is why it stubs out
+ * rbacMiddleware entirely. That is still its job — but the controller now
+ * makes its own tenancy and platform-role decisions, which a mocked-out
+ * `hasRole` cannot bypass, so the identity the auth mock injects started to
+ * matter.
+ *
+ * The mock set `req.user = { userId: 'test-user-123' }` — no companyId, no
+ * role. Under #918 that caller owns nothing and is not a platform role, so
+ * category writes answered 403 and the template/share by-id routes answered
+ * 404. Both are the fix working correctly; the fixture was describing a caller
+ * who cannot exist behind a real authenticateToken.
+ *
+ * It now injects a `super_admin`, deliberately: this suite asserts that each
+ * route reaches its handler and returns that handler's status, so it wants the
+ * identity LEAST likely to be refused on authorisation grounds. The
+ * authorisation rules themselves — founder refused on categories, cross-tenant
+ * 404s, the shared-system-template read/write asymmetry — are covered in
+ * tests/security/reportLibraryOwnership.test.js, where they belong.
+ *
+ * The by-id routes additionally need the controller's new pre-check lookups
+ * (`getTemplateById`, `findReportForScope`, `getShareById`) stubbed, since
+ * those are what each handler consults before acting.
  */
 process.env.SKIP_DB_SETUP = 'true';
 process.env.NODE_ENV = 'test';
@@ -11,7 +36,13 @@ const express = require('express');
 // Mock the auth middleware
 jest.mock('../../../../middleware/authMiddleware', () => ({
   authenticateToken: (req, res, next) => {
-    req.user = { userId: 'test-user-123' };
+    // Issue #918: a platform caller, so route-wiring assertions are not
+    // refused by the controller's own authorisation checks. See the header.
+    req.user = {
+      userId: 'test-user-123',
+      companyId: 'ainative-studio',
+      role: 'super_admin'
+    };
     next();
   }
 }));
@@ -38,7 +69,11 @@ jest.mock('../../../../services/reportLibraryService', () => ({
   shareReport: jest.fn(),
   getShares: jest.fn(),
   revokeShare: jest.fn(),
-  validateShareAccess: jest.fn()
+  validateShareAccess: jest.fn(),
+  // Issue #918: the two lookups the controller uses to decide tenancy before
+  // acting on a share or a report.
+  findReportForScope: jest.fn(),
+  getShareById: jest.fn()
 }));
 
 const reportLibraryRoutes = require('../../../../routes/v1/reportLibraryRoutes');
@@ -49,6 +84,24 @@ describe('Report Library Routes', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+
+    // Issue #918: default the controller's pre-check lookups to "found and
+    // resolvable", so each case exercises the route wiring it is about rather
+    // than the tenancy gate. The gate has its own suite; a route-wiring test
+    // that silently 404s in the pre-check asserts nothing about wiring.
+    ReportLibraryService.findReportForScope.mockResolvedValue({
+      reportId: 'RPT-001',
+      companyId: 'ainative-studio'
+    });
+    ReportLibraryService.getShareById.mockResolvedValue({
+      shareId: 'SHR-001',
+      reportId: 'RPT-001'
+    });
+    ReportLibraryService.getTemplateById.mockResolvedValue({
+      templateId: 'TPL-001',
+      ownerCompany: 'ainative-studio'
+    });
+
     app = express();
     app.use(express.json());
     app.use('/api/v1/reports', reportLibraryRoutes);
