@@ -515,10 +515,15 @@ describe('ShareClass Model', () => {
     // -------------------------------------------------------------------------
     describe('calculateFullyDiluted()', () => {
         it('sums outstandingShares + reservedShares across all classes', async () => {
+            // Issue #1398: `shareClassId` added to these fixtures. Four models
+            // share the `securities` table, so ShareClass reads now keep only
+            // rows carrying a shareClassId — and the schema declares it
+            // `required`, so a production share class always has one. These
+            // fixtures omitted it, a shape production does not produce.
             zerodbService.queryTable.mockResolvedValue({
                 data: [
-                    { row_id: 'r1', row_data: { companyId: 'c1', outstandingShares: 500000, reservedShares: 100000 } },
-                    { row_id: 'r2', row_data: { companyId: 'c1', outstandingShares: 200000, reservedShares: 50000 } }
+                    { row_id: 'r1', row_data: { shareClassId: 'sc1', companyId: 'c1', outstandingShares: 500000, reservedShares: 100000 } },
+                    { row_id: 'r2', row_data: { shareClassId: 'sc2', companyId: 'c1', outstandingShares: 200000, reservedShares: 50000 } }
                 ]
             });
             const total = await ShareClass.calculateFullyDiluted('c1');
@@ -541,11 +546,14 @@ describe('ShareClass Model', () => {
                 data: [
                     {
                         row_id: 'r1',
-                        row_data: { companyId: 'c1', classType: 'common', outstandingShares: 800000, reservedShares: 0 }
+                        // Issue #1398: shareClassId is required by the schema and
+                        // is what distinguishes a share class from the SAFE and
+                        // equity-plan rows sharing this table.
+                        row_data: { shareClassId: 'sc1', companyId: 'c1', classType: 'common', outstandingShares: 800000, reservedShares: 0 }
                     },
                     {
                         row_id: 'r2',
-                        row_data: { companyId: 'c1', classType: 'preferred', outstandingShares: 200000, reservedShares: 0 }
+                        row_data: { shareClassId: 'sc2', companyId: 'c1', classType: 'preferred', outstandingShares: 200000, reservedShares: 0 }
                     }
                 ]
             });

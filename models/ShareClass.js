@@ -66,6 +66,45 @@ const shareClassSchema = {
 // Create the base model
 const baseModel = createModel('securities', shareClassSchema);
 
+/**
+ * Issue #1398: FOUR models share the one physical `securities` table.
+ *
+ *   models/ShareClass.js       shareClassId   carries companyId
+ *   models/SAFE.js             safeId         carries companyId
+ *   models/SAFEConversion.js   conversionId   carries companyId
+ *   models/EquityPlanModel.js  planId         filters _type on read
+ *
+ * `EquityPlanModel` stamps and filters a `_type` discriminator; the other three
+ * do not use `_type` at all. So a `{ companyId }` filter here matched every row
+ * ANY of them wrote, and `findByCompany` returned SAFEs, SAFE conversions and
+ * equity-plan rows as if they were share classes — into the 409A valuation
+ * export (valuation409AExportController:236/:590/:777) and the OCF export
+ * (ocfExportService:301). A 409A is relied on for strike-price defensibility
+ * and OCF is a cap-table interchange format other systems consume, so foreign
+ * row types there are not cosmetic.
+ *
+ * Within-tenant: the companyId filter still worked, so this was never a
+ * cross-company leak. It is a row-TYPE correctness bug.
+ *
+ * This is the READ-SIDE guard, which the issue asked to keep separate from a
+ * `_type` backfill, and deliberately so: inferring an existing row's type means
+ * reading its key field, and row counts out of zerodbService cannot be trusted
+ * until #1082's swallowed-404 marker is checked. A backfill can land later
+ * without this needing to change.
+ *
+ * Keyed on the PRESENCE of `shareClassId` rather than on a `_type` value, for
+ * three reasons: it needs no migration, so existing rows are fixed immediately;
+ * `shareClassId` is `required` in this schema and is not a field the other
+ * three models write; and `findByType` already survived this bug by
+ * accidentally post-filtering on `classType`, so making the boundary explicit
+ * is what stops the next caller inheriting the accident. If a `_type` backfill
+ * lands later, this predicate is the single place to tighten.
+ */
+const isShareClassRow = (row) => Boolean(row && row.shareClassId);
+
+/** Keep only genuine share-class rows from a read of the shared table. */
+const onlyShareClasses = (rows) => (Array.isArray(rows) ? rows.filter(isShareClassRow) : []);
+
 // Extended ShareClass model with business logic
 const ShareClass = {
     ...baseModel,
@@ -156,7 +195,9 @@ const ShareClass = {
      * @returns {Array} Share classes for the company
      */
     async findByCompany(companyId) {
-        return baseModel.find.call(baseModel, { companyId });
+        // Issue #1398: companyId alone matches SAFE, SAFEConversion and
+        // equity-plan rows in this shared table. See isShareClassRow above.
+        return onlyShareClasses(await baseModel.find.call(baseModel, { companyId }));
     },
 
     /**
@@ -166,7 +207,13 @@ const ShareClass = {
      * @returns {Array} Share classes of the given type
      */
     async findByType(companyId, classType) {
-        const allClasses = await baseModel.find.call(baseModel, { companyId });
+        // Issue #1398: this previously survived the shared-table bug only
+        // because SAFE and conversion rows carry no `classType`. Luck, not a
+        // boundary — now explicit, so a foreign row that ever gains a
+        // classType cannot slip through.
+        const allClasses = onlyShareClasses(
+            await baseModel.find.call(baseModel, { companyId })
+        );
         return allClasses.filter(sc => sc.classType === classType);
     },
 
@@ -176,7 +223,8 @@ const ShareClass = {
      * @returns {Array} Share classes with given name
      */
     async findByName(name) {
-        return baseModel.find.call(baseModel, { name });
+        // Issue #1398: a SAFE or conversion row sharing a name would match.
+        return onlyShareClasses(await baseModel.find.call(baseModel, { name }));
     },
 
     /**
@@ -185,7 +233,10 @@ const ShareClass = {
      * @returns {Array} Preferred share classes sorted by seniority rank
      */
     async findPreferredByCompany(companyId) {
-        const allClasses = await baseModel.find.call(baseModel, { companyId });
+        // Issue #1398: same shared-table guard as findByCompany.
+        const allClasses = onlyShareClasses(
+            await baseModel.find.call(baseModel, { companyId })
+        );
         return allClasses
             .filter(sc => sc.classType === 'preferred')
             .sort((a, b) => (a.seniorityRank || 1) - (b.seniorityRank || 1));
@@ -315,7 +366,8 @@ const ShareClass = {
      * @returns {Array} Matching share classes
      */
     async search(searchText) {
-        const results = await baseModel.find.call(baseModel, {});
+        // Issue #1398: an EMPTY filter read every row of every type here.
+        const results = onlyShareClasses(await baseModel.find.call(baseModel, {}));
         const lowerSearch = searchText.toLowerCase();
         return results.filter(sc =>
             sc.name?.toLowerCase().includes(lowerSearch) ||
