@@ -51,6 +51,14 @@ jest.mock('../../services/databaseAdapter', () => ({
   create: jest.fn(), findByIdAndUpdate: jest.fn(), findByIdAndDelete: jest.fn(),
   count: jest.fn(),
 }));
+// Issues #1006/#1230: securityIssuanceController reads through zerodbService.
+jest.mock('../../services/zerodbService', () => ({
+  queryTable: jest.fn(), insertRow: jest.fn(),
+  updateRows: jest.fn(), deleteRows: jest.fn(),
+}));
+jest.mock('../../services/complianceTrackingService', () => ({
+  checkCompliance: jest.fn(), trackDeadlines: jest.fn(),
+}));
 
 const DataRoom = require('../../models/DataRoom');
 const SAFE = require('../../models/SAFE');
@@ -61,6 +69,11 @@ const dataRoomController = require('../../controllers/dataRoomController');
 const safeController = require('../../controllers/safeController');
 const accountantController = require('../../controllers/accountantController');
 const vestingController = require('../../controllers/vestingScheduleController');
+// Issues #1006/#1230: the "stay gated" block below now exercises this handler
+// rather than regex-matching its source. It reads through zerodbService, not
+// databaseAdapter, so it needs its own mock.
+const securityIssuanceController = require('../../controllers/securityIssuanceController');
+const zerodbService = require('../../services/zerodbService');
 
 const VICTIM_CO = 'spacetime-industries';
 const ATTACKER_CO = 'ainative-studio';
@@ -88,6 +101,9 @@ beforeEach(() => {
   SAFE.create.mockResolvedValue({ safeId: 'safe-new' });
   AccountantQueue.create.mockResolvedValue({ queueId: 'q-new' });
   databaseAdapter.find.mockResolvedValue([]);
+  // resetAllMocks above clears resolved values, so this must be re-armed here
+  // or queryTable returns undefined and unwrapRows sees no rows.
+  zerodbService.queryTable.mockResolvedValue([]);
 });
 
 describe('Issue #1126 — Form C overrides', () => {
@@ -179,16 +195,51 @@ describe('Issue #1126 — Form C overrides', () => {
   });
 
   describe('the gated site must stay gated, not be "fixed"', () => {
-    it('securityIssuanceController still has its isAdmin ternary', () => {
-      // Structural, because this is the 1-of-6 that is CORRECT. #876 wrapped
-      // the Form C expression in an isAdmin ternary, so a non-admin never
-      // reaches the client value. Rewriting it to resolveTargetCompanyId would
-      // be tidier and not a security fix — this assertion exists so nobody
-      // "completes" #1126 by changing it.
-      const src = require('fs').readFileSync('controllers/securityIssuanceController.js', 'utf8');
+    // This is the 1-of-6 Form C match that was already CORRECT: #876 wrapped
+    // the expression in an isAdmin ternary, so a non-admin never reaches the
+    // client value. This block exists so nobody "completes" #1126 by rewriting
+    // a working gate — the #1007 taxDocumentController/SPV.js regression shape.
+    //
+    // Issues #1006/#1230: these assertions were originally STRUCTURAL —
+    // `expect(src).toMatch(/isAdmin\s*\n?\s*\?\s*\(companyId\s*\|\|/)` against
+    // the file's own source text. #1006/#1230 then fixed FOUR sibling handlers
+    // in that same file by extracting this exact logic into a shared
+    // `resolveReadCompanyId`, because five inline copies of one tenancy rule in
+    // one file is the #1148/#984 drift that let those four siblings go unfixed
+    // to begin with. The behaviour is unchanged — same
+    // `ADMIN_ROLES.has(lowercased role)` gate, same
+    // `isAdmin ? (companyId || user.companyId) : user.companyId` — but the
+    // regex stopped matching, because the helper reads `req.query?.companyId`
+    // instead of a destructured bare `companyId`.
+    //
+    // So these now assert the BEHAVIOUR the structural test was standing in
+    // for, which is strictly stronger. A source regex passes for any file that
+    // merely contains the right characters, and fails for any refactor that
+    // preserves the semantics — exactly backwards from what this block is
+    // protecting. The two cases below fail if the gate is removed, and keep
+    // passing however the gate is spelled.
+    it('still refuses a non-platform caller the client-supplied companyId', async () => {
+      const res = mkRes();
+      await securityIssuanceController.getAllSecurityIssuances(
+        { body: {}, params: {}, query: { companyId: VICTIM_CO }, user: ATTACKER },
+        res
+      );
 
-      expect(src).toContain('isAdmin');
-      expect(src).toMatch(/isAdmin\s*\n?\s*\?\s*\(companyId\s*\|\|/);
+      expect(zerodbService.queryTable).toHaveBeenCalled();
+      const [, opts] = zerodbService.queryTable.mock.calls[0];
+      expect(opts.filter.companyId).toBe(ATTACKER_CO);
+      expect(opts.filter.companyId).not.toBe(VICTIM_CO);
+    });
+
+    it('still lets a platform operator target another company', async () => {
+      const res = mkRes();
+      await securityIssuanceController.getAllSecurityIssuances(
+        { body: {}, params: {}, query: { companyId: VICTIM_CO }, user: PLATFORM },
+        res
+      );
+
+      const [, opts] = zerodbService.queryTable.mock.calls[0];
+      expect(opts.filter.companyId).toBe(VICTIM_CO);
     });
   });
 });

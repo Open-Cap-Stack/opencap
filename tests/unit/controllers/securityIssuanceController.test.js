@@ -563,14 +563,32 @@ describe('SecurityIssuance Controller', () => {
       });
     });
 
-    it('should return 400 when companyId is not provided', async () => {
+    it('falls back to the caller own company when no companyId is supplied', async () => {
+      // Issue #1006: this previously asserted 400. That was pinning the
+      // handler's dependence on a CLIENT-supplied companyId — the defect, not
+      // a requirement. The company now comes from the JWT, so a request with
+      // no param is an ordinary "my own compliance status" call and must
+      // succeed. mockReq.user.companyId is 'COMP-001'.
+      zerodbService.queryTable.mockResolvedValue([]);
+
+      await securityIssuanceController.getComplianceStatus(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      expect(zerodbService.queryTable).toHaveBeenCalledWith('security_issuances', {
+        filter: { companyId: 'COMP-001' }
+      });
+    });
+
+    it('still 400s a caller with no resolvable company at all', async () => {
+      // The 400 branch is retained for the genuinely scopeless caller, which
+      // is the only case where "companyId is required" was ever a true
+      // statement about this handler.
+      mockReq.user = { userId: 'test-user', role: 'founder' };
+
       await securityIssuanceController.getComplianceStatus(mockReq, mockRes);
 
       expect(mockRes.status).toHaveBeenCalledWith(400);
-      expect(mockRes.json).toHaveBeenCalledWith({
-        success: false,
-        error: 'companyId is required'
-      });
+      expect(zerodbService.queryTable).not.toHaveBeenCalled();
     });
   });
 
@@ -830,8 +848,13 @@ describe('SecurityIssuance Controller', () => {
 
       await securityIssuanceController.getByExemptionType(mockReq, mockRes);
 
+      // Issue #1230: this previously asserted `filter: { exemptionType }` with
+      // NO companyId — it was pinning the cross-tenant leak as the correct
+      // behaviour. An exemption type is a low-cardinality enum, so that filter
+      // returned most of the table across every tenant. The company is now
+      // always present, sourced from the JWT.
       expect(zerodbService.queryTable).toHaveBeenCalledWith('security_issuances', {
-        filter: { exemptionType: 'rule_701' }
+        filter: { exemptionType: 'rule_701', companyId: 'COMP-001' }
       });
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({

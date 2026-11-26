@@ -110,6 +110,65 @@ const unwrapRows = (rawResult) => {
 };
 
 /**
+ * Issues #1006 / #1230: resolve which company a LIST/AGGREGATE read may cover.
+ *
+ * Four handlers in this file took `companyId` from the query string and used it
+ * unconditionally — `getComplianceStatus` and `getUpcomingDeadlines` demanded
+ * it but never compared it to the caller's own company (a pure override), while
+ * `getOverdueFilings` and `getByExemptionType` had the `if (companyId)
+ * filter.companyId = companyId` shape, so an OMITTED param produced a filter
+ * constrained by nothing but a status or an exemption type — every tenant's
+ * issuances in one response (#834/#1033's falsy-fallback). The route gate
+ * admits `founder` and `manager`, ordinary per-company roles, so all four were
+ * reachable by an ordinary tenant user.
+ *
+ * WHY A HELPER RATHER THAN THE SAME SIX LINES FOUR MORE TIMES
+ *
+ * `getAllSecurityIssuances` in this same file already carries the correct
+ * logic from #876/#858, inline. Copying it to four more handlers would make
+ * five copies of a tenancy rule in one file — exactly the drift #1148 is open
+ * about and #984 documents the cost of: when #970 corrected the ownership rule
+ * centrally, eight inline copies did not inherit it, and several had the
+ * corrected COMMENT pasted above stale logic. One definition here, consumed by
+ * all five call sites, so a future correction reaches every one of them.
+ *
+ * Returns null when the caller has no basis for any read. Callers must treat
+ * null as "return nothing", never as "no filter".
+ *
+ * @param {Object} req - Express request
+ * @returns {string|null} the companyId this read may cover
+ */
+const resolveReadCompanyId = (req) => {
+  // Platform roles only — #1007/#1008 narrowed ADMIN_ROLES to super_admin, so
+  // a plain `admin` is pinned to their own company like everyone else.
+  const isAdmin = ADMIN_ROLES.has((req.user?.role || '').toLowerCase());
+  return (isAdmin ? (req.query?.companyId || req.user?.companyId) : req.user?.companyId) || null;
+};
+
+/**
+ * Issues #1006 / #1230: enforce exact companyId equality on rows read back.
+ *
+ * Pinning the filter is necessary but NOT sufficient. ZeroDB substring-matches
+ * string fields and the read path applies no exact-match post-filter (#876/
+ * #875/#979), so a filter of `companyId: 'ainative-studio'` also matches
+ * 'ainative-studio-team' — a different, real tenant in this deployment. Two
+ * genuine customers whose ids are in a prefix relationship is not a
+ * hypothetical here; it is the live data.
+ *
+ * Mirrors the post-filter `getAllSecurityIssuances` already applies, including
+ * its decision to KEEP rows carrying no companyId at all. That is deliberately
+ * looser than #970's "indeterminable tenancy denies", and the looseness is
+ * confined to aggregate reads on purpose: #970's rule governs reaching ONE
+ * named record, where an attacker chooses the id, whereas dropping untenanted
+ * rows from a compliance aggregate would silently understate a filing
+ * obligation. Diverging from the sibling handler in this file would be the
+ * worse outcome — two endpoints over the same table disagreeing about what
+ * they cover is its own bug class.
+ */
+const filterRowsToCompany = (rows, companyId) =>
+  (rows || []).filter((row) => !row?.companyId || row.companyId === companyId);
+
+/**
  * Resolve a URL id to the real ZeroDB row_id of a security issuance.
  *
  * ZeroDB rows carry only `row_id` — these records have no top-level `id`
@@ -310,7 +369,10 @@ const createSecurityIssuance = async (req, res) => {
  */
 const getAllSecurityIssuances = async (req, res) => {
   try {
-    const { companyId, securityType, exemptionType, status } = req.query;
+    // companyId is deliberately NOT destructured here: resolveReadCompanyId
+    // reads it from req.query itself, and leaving a local `companyId` in scope
+    // is how a later edit reaches for the client's value by accident.
+    const { securityType, exemptionType, status } = req.query;
 
     // A falsy companyId must mean "return nothing" — applying it only when the
     // caller supplied it left an unconstrained filter returning every
@@ -319,11 +381,13 @@ const getAllSecurityIssuances = async (req, res) => {
     // Issue #876: the caller-supplied companyId took precedence for everyone,
     // so a non-admin could read another tenant's list simply by passing its id.
     // The query param is now honoured only for admins, who are platform-wide.
+    //
+    // Issue #1006/#1230: this handler's logic was correct but inline, and four
+    // siblings in this same file then went unfixed. Now sourced from the shared
+    // resolveReadCompanyId/filterRowsToCompany pair above so there is one
+    // definition for all five — see the note on the helper for why.
     const filter = {};
-    const isAdmin = ADMIN_ROLES.has((req.user?.role || '').toLowerCase());
-    const scopedCompanyId = isAdmin
-      ? (companyId || req.user?.companyId)
-      : req.user?.companyId;
+    const scopedCompanyId = resolveReadCompanyId(req);
     if (!scopedCompanyId) {
       return res.status(200).json({ success: true, data: [] });
     }
@@ -341,9 +405,7 @@ const getAllSecurityIssuances = async (req, res) => {
     // prefix of another tenant's id would match that tenant's rows too
     // ("ainative-studio" vs "ainative-studio-team"). Enforce equality. Rows
     // with no companyId belong to no tenant and are kept.
-    const issuances = (rawIssuances || []).filter(
-      (row) => !row?.companyId || row.companyId === scopedCompanyId
-    );
+    const issuances = filterRowsToCompany(rawIssuances, scopedCompanyId);
 
     return res.status(200).json({
       success: true,
@@ -556,7 +618,12 @@ const deleteSecurityIssuanceById = async (req, res) => {
  */
 const getComplianceStatus = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #1006: the query companyId was required but never compared to the
+    // caller's own — so the 400-when-absent read like a check while providing
+    // no authorization at all. A `founder` at one company got another's full
+    // compliance posture, issuance records included (`stats.issuances` returns
+    // the raw rows, so this is not an aggregate-only disclosure).
+    const companyId = resolveReadCompanyId(req);
 
     if (!companyId) {
       return res.status(400).json({
@@ -568,7 +635,7 @@ const getComplianceStatus = async (req, res) => {
     const rawIssuances = await zerodbService.queryTable(TABLE_NAME, {
       filter: { companyId }
     });
-    const issuances = unwrapRows(rawIssuances);
+    const issuances = filterRowsToCompany(unwrapRows(rawIssuances), companyId);
 
     // Aggregate compliance statistics
     const stats = {
@@ -629,7 +696,16 @@ const getComplianceStatus = async (req, res) => {
  */
 const getOverdueFilings = async (req, res) => {
   try {
-    const { companyId } = req.query;
+    // Issue #1006: `if (companyId) filter.companyId = companyId` meant an
+    // ordinary request — no companyId param — queried on the $or alone and
+    // returned EVERY tenant's overdue filings. The override and the
+    // falsy-fallback leak in one expression, and the leak is the worse half:
+    // it needs no attacker input, just the endpoint called as documented.
+    const companyId = resolveReadCompanyId(req);
+
+    if (!companyId) {
+      return res.status(200).json({ success: true, data: [], count: 0 });
+    }
 
     const filter = {
       $or: [
@@ -638,12 +714,13 @@ const getOverdueFilings = async (req, res) => {
       ]
     };
 
-    if (companyId) {
-      filter.companyId = companyId;
-    }
+    // Unconditional now: the company is resolved server-side and a caller with
+    // no resolvable company was already refused above, so there is no path left
+    // on which this key is absent.
+    filter.companyId = companyId;
 
     const rawIssuances = await zerodbService.queryTable(TABLE_NAME, { filter });
-    const issuances = unwrapRows(rawIssuances);
+    const issuances = filterRowsToCompany(unwrapRows(rawIssuances), companyId);
 
     return res.status(200).json({
       success: true,
@@ -829,7 +906,13 @@ const getStateFilingRequirements = async (req, res) => {
  */
 const getUpcomingDeadlines = async (req, res) => {
   try {
-    const { companyId, daysAhead = '30' } = req.query;
+    const { daysAhead = '30' } = req.query;
+
+    // Issue #1230: same pure-override shape as getComplianceStatus — companyId
+    // was required, so the handler looked guarded, and never compared. Missed
+    // by #1006, which named only the two handlers above despite this file
+    // carrying four instances of the same expression.
+    const companyId = resolveReadCompanyId(req);
 
     if (!companyId) {
       return res.status(400).json({
@@ -845,7 +928,7 @@ const getUpcomingDeadlines = async (req, res) => {
     const rawIssuances = await zerodbService.queryTable(TABLE_NAME, {
       filter: { companyId }
     });
-    const issuances = unwrapRows(rawIssuances);
+    const issuances = filterRowsToCompany(unwrapRows(rawIssuances), companyId);
 
     const deadlines = [];
 
@@ -907,7 +990,7 @@ const getUpcomingDeadlines = async (req, res) => {
  */
 const getByExemptionType = async (req, res) => {
   try {
-    const { exemptionType, companyId } = req.query;
+    const { exemptionType } = req.query;
 
     if (!exemptionType) {
       return res.status(400).json({
@@ -922,13 +1005,22 @@ const getByExemptionType = async (req, res) => {
       return res.status(400).json({ success: false, error: exemptionError });
     }
 
-    const filter = { exemptionType };
-    if (companyId) {
-      filter.companyId = companyId;
+    // Issue #1230: the worst of the four — BOTH defects at once. A supplied
+    // companyId was never compared, and an omitted one left the filter
+    // constrained by `exemptionType` alone, returning every tenant's Reg D /
+    // Rule 506(b) / 506(c) issuances in a single response. Exemption type is a
+    // low-cardinality enum, so the omitted-param case is not a narrow slice —
+    // it is most of the table.
+    const companyId = resolveReadCompanyId(req);
+
+    if (!companyId) {
+      return res.status(200).json({ success: true, data: [], count: 0 });
     }
 
+    const filter = { exemptionType, companyId };
+
     const rawIssuances = await zerodbService.queryTable(TABLE_NAME, { filter });
-    const issuances = unwrapRows(rawIssuances);
+    const issuances = filterRowsToCompany(unwrapRows(rawIssuances), companyId);
 
     return res.status(200).json({
       success: true,
