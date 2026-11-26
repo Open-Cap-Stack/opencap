@@ -13,6 +13,12 @@ const {
   resolveTargetCompanyId,
   isPlatformRole,
   PLATFORM_ROLES,
+  // Issue #984: the shared alias list, so "did this caller name a company?"
+  // recognises every spelling resolveTargetCompanyId itself honours
+  // (#999/#1001). Checking only the literal `companyId` would mean a platform
+  // caller naming `ownerCompanyId` got the unfiltered cross-company list
+  // instead of the single company they asked for.
+  COMPANY_ID_ALIASES,
 } = require('../middleware/companyScope');
 
 // Issue #1007/#1008: this was a local
@@ -51,15 +57,52 @@ function exactMatch(rows, filter) {
   });
   if (keys.length === 0) return rows;
   return rows.filter((row) => keys.every((k) => {
-    // Issue #970 correction: an earlier version of this comment claimed such a
-    // row "belongs to no tenant" and was therefore safe to keep. Production
-    // disproved it — rows without a companyId carry tenancy under a DIFFERENT
-    // field name (data_rooms use ownerCompany, spvs use ParentCompanyID), which
-    // left 19 real spacetime-industries data rooms universally readable.
-    // assertCompanyOwnership now reads those aliases and denies when tenancy is
-    // indeterminable. The keep-on-absent behaviour here applies only to rows with
-    // no tenancy field at all, which in production are test artifacts.
-    if (row?.[k] === undefined || row?.[k] === null) return true;
+    // Issue #984: this returned TRUE for an absent value, so a row whose
+    // companyId was null satisfied EVERY company's filter — returned to
+    // everyone rather than withheld from everyone. That is #970's "null matches
+    // everything" bug surviving inside the very helper written to fix the
+    // SUBSTRING half of the same problem (#875). The helper was right about
+    // substrings and wrong about absence.
+    //
+    // PR #1029 closed this for the five sibling controllers #984 named by
+    // delegating to isCompanyScopeSatisfied. This file was not in that PR's
+    // changed-file list and kept the original conditional — under a comment
+    // that had been updated to read as though it were fixed. A comment
+    // claiming a fix that is not there is worse than no comment: it suppresses
+    // the next reader's suspicion, which is how this survived a sweep aimed
+    // directly at it.
+    //
+    // The previous comment defended keep-on-absent as safe because such rows
+    // "in production are test artifacts". That was asserted, not established:
+    // #970's equivalent claim was backed by a real production audit (710 rows
+    // sampled; 44 of 48 null-companyId rows resolved via field-name aliases,
+    // which is precisely what proved keep-on-absent unsafe there), and no such
+    // audit exists for the KYC tables. Denying removes the need to answer the
+    // question at all, which beats answering it.
+    //
+    // Deliberately NOT delegated to isCompanyScopeSatisfied: that decides
+    // single-record ownership against a caller, whereas this is a generic list
+    // post-filter over arbitrary filter keys — investorId as well as
+    // companyId — so there is no single resource to hand it, and no company to
+    // compare against for the non-tenancy keys. The rule needed here is
+    // narrower and holds for every key: an absent value satisfies no requested
+    // value.
+    //
+    // ONE CONSEQUENCE WORTH NAMING. listPendingVerifications applies a
+    // companyId filter unconditionally — including for a platform role, since
+    // it uses resolveTargetCompanyId (which returns the operator's OWN company)
+    // rather than resolveKycReadScope's { mode: 'admin' } branch. So denying
+    // here makes an untenanted KYC row invisible to everyone through THIS
+    // endpoint, losing the recovery path #970 deliberately kept.
+    //
+    // That is the right trade for a table holding identity-document review
+    // state: a row readable by every tenant is a live disclosure, while a row
+    // readable by none is a data-quality problem, and those are not equally
+    // bad. The recovery path is restored at the call site instead — see
+    // listPendingVerifications, where a platform caller omits the company
+    // filter entirely — rather than by weakening this rule, so the fix cannot
+    // be undone by someone later deciding the orphan rows look harmless.
+    if (row?.[k] === undefined || row?.[k] === null) return false;
     return String(row[k]) === String(filter[k]);
   }));
 }
@@ -366,10 +409,27 @@ exports.listPendingVerifications = async (req, res) => {
     // caller supplied it returned every company's KYC verifications, which
     // carry identity-document review data (#850).
     const companyId = resolveTargetCompanyId(req);
-    if (!companyId) {
+    const isPlatform = ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase());
+
+    // Issue #984: a platform caller who named no company reviews across
+    // companies, with NO company filter — which is also what restores #970's
+    // recovery path for a row whose tenancy is indeterminable. exactMatch now
+    // denies such a row to any company-scoped caller, so without this branch an
+    // untenanted KYC row would be invisible to everyone through this endpoint
+    // and could never be diagnosed.
+    //
+    // A platform caller who DOES name a company still gets that company only,
+    // using the shared alias list so every spelling resolveTargetCompanyId
+    // honours is recognised here too (#999/#1001).
+    const namedACompany = COMPANY_ID_ALIASES.some(
+      (alias) => req.query?.[alias] || req.body?.[alias]
+    );
+
+    if (!isPlatform && !companyId) {
       return res.status(200).json({ success: true, data: [] });
     }
-    const filter = { companyId };
+
+    const filter = (isPlatform && !namedACompany) ? {} : { companyId };
 
     // exactMatch guards the same ZeroDB substring behaviour described in #875:
     // a caller-supplied companyId that is a prefix of another tenant's id would
