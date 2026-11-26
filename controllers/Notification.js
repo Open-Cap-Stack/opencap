@@ -133,6 +133,24 @@ exports.createNotification = async (req, res) => {
       return res.status(400).json({ message: 'Missing required fields' });
     }
 
+    // Issue #1379: every reader of this table filters on `companyId`
+    // (buildNotificationFilter above, and the markAll write below), but NO
+    // writer set it — not this handler, not triggerEngineService — so those
+    // filters matched nothing and both the notification list and
+    // mark-all-as-read silently returned or affected zero rows.
+    //
+    // Tenancy is pinned from the token via resolveTargetCompanyId and never
+    // read off req.body: accepting a client-supplied companyId here would let
+    // a caller plant a notification in another tenant's feed, the
+    // cross-tenant-injection shape fixed repeatedly elsewhere
+    // (#1021/#1102/#1140/#1145/#1161/#1305). A caller who cannot be placed in
+    // a company is refused rather than writing an untenanted row that no
+    // company-scoped reader could ever return.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(403).json({ message: 'Access denied: no company scope' });
+    }
+
     const notificationData = {
       notificationId,
       notificationType,
@@ -142,6 +160,7 @@ exports.createNotification = async (req, res) => {
       Timestamp,
       RelatedObjects,
       UserInvolved,
+      companyId,
       isRead: false, // New notifications start as unread
     };
 

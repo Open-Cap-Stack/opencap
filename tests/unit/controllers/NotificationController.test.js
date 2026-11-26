@@ -31,6 +31,15 @@ describe('Notification Controller', () => {
   beforeEach(() => {
     req = httpMocks.createRequest();
     res = httpMocks.createResponse();
+    // Issue #1379: createNotification now pins `companyId` from the token and
+    // refuses a caller with no company scope, because a notification written
+    // without tenancy is invisible to every company-scoped reader of this
+    // table — which is the bug #1379 turned out to be. These tests set no
+    // req.user at all, so they were exercising exactly that untenanted write.
+    // A default authenticated caller is supplied here; the refusal and the
+    // body-supplied-companyId rejection are asserted explicitly in
+    // tests/security/notificationTenancyOnWrite.test.js.
+    req.user = { userId: 'u1', role: 'founder', companyId: 'COMP-001' };
     jest.clearAllMocks();
   });
 

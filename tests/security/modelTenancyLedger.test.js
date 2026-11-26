@@ -157,7 +157,16 @@ const NESTED = {
 const NEEDS_COLUMN = {
   Activity: 'audit_logs: auditLogService writes companyId on activity rows; see #1188',
   SecurityAudit: 'audit_logs: security rows carry NO queryable key — write-only via the API (#1188)',
-  Notification: 'declares compliance_events; controller/model field mismatch filed as #1379',
+  // Notification's entry is REMOVED: #1379 paid that debt down. The model now
+  // declares `companyId` and, more importantly, both writers actually set it —
+  // controllers/Notification.js::createNotification pins it from the token,
+  // and services/triggerEngineService.js::dispatchInAppNotification takes it
+  // from trigger.companyId. So notification rows are genuinely tenanted, not
+  // merely filtered on by readers that matched nothing.
+  //
+  // The "GAINED a tenancy field" assertion below is what caught this entry
+  // going stale the moment the schema changed — the ratchet working as
+  // designed, rather than silently continuing to excuse a fixed model.
   documentModel: 'documents: second schema over the table Document owns',
   integrationModel: 'declares companies; a second schema over the companies table',
   investmentTrackerModel: 'declares companies; a second schema over the companies table',

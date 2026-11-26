@@ -609,6 +609,19 @@ class TriggerEngineService {
    * @param {Object} trigger - Source trigger
    */
   async dispatchInAppNotification(message, recipients, trigger) {
+    // Issue #1379: these rows were written with NO `companyId`, while every
+    // reader of the notifications table filters on it
+    // (controllers/Notification.js buildNotificationFilter, and the markAll
+    // write) — so a trigger-generated notification was invisible to the very
+    // tenant it was raised for, and mark-all-as-read could never clear it.
+    // Same shape as #1121: a row published without attribution is unreadable
+    // once reads are company-scoped.
+    //
+    // `trigger.companyId` is the trigger's own tenancy — already the scope for
+    // recipient resolution (line ~325) and recorded on the history rows
+    // (~367/394) — so recipients and notifications now agree on company.
+    const companyId = trigger?.companyId || null;
+
     for (const recipient of recipients) {
       await databaseAdapter.create('Notification', {
         notificationId: `notif_${uuidv4()}`,
@@ -619,6 +632,7 @@ class TriggerEngineService {
         Timestamp: new Date(),
         RelatedObjects: JSON.stringify({ triggerId: trigger.triggerId }),
         UserInvolved: recipient._id,
+        companyId,
         isRead: false
       });
     }

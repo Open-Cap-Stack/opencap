@@ -19,6 +19,22 @@ const notificationSchema = {
     Timestamp: { type: 'date', required: true },
     RelatedObjects: { type: 'string' },
     UserInvolved: { type: 'string', required: true },
+    // Issue #1379: `isRead` and `companyId` were written by both notification
+    // writers (controllers/Notification.js, services/triggerEngineService.js)
+    // and filtered on by every reader, but declared nowhere — so they were
+    // invisible to schema validation and to the #1242 undeclared-filter-key
+    // guard's model inventory.
+    //
+    // Declared here so the fields the rows actually carry are the fields the
+    // schema describes. `read` below is RETAINED rather than replaced: it is
+    // the spelling the model's own findUnread/markAsRead/markAllAsRead helpers
+    // use, and those operate on a DIFFERENT table (`compliance_events`, see
+    // createModel below — the #1023 mismatch), so removing it would break
+    // them. The two spellings are not interchangeable; they describe two
+    // different populations of rows.
+    isRead: { type: 'boolean', default: false },
+    readAt: { type: 'date' },
+    companyId: { type: 'string' },
     read: { type: 'boolean', default: false },
     createdAt: { type: 'date' },
     updatedAt: { type: 'date' }

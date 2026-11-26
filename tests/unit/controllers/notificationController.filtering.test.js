@@ -308,10 +308,36 @@ describe('Notification Controller - Filtering (Issue #124)', () => {
   });
 
   describe('markNotificationsRead (POST /notifications/mark-read)', () => {
+    /**
+     * These five tests asserted the PRE-#1123 contract and have been failing
+     * on main since that fix landed (verified: identical 5 failures on a clean
+     * checkout, independent of #1379's changes).
+     *
+     * #1123 closed two real bugs here, and each one broke a test that had been
+     * encoding the vulnerable behaviour:
+     *
+     *   gap 1 — markAll's filter was `{ isRead: false }` with no company term,
+     *     so one call marked every unread notification at EVERY tenant. The
+     *     filter now carries the caller's own resolved companyId.
+     *   gap 2 — the by-id path mapped straight to findByIdAndUpdate with no
+     *     ownership check, so it now resolves each id with findById and
+     *     authorizes it BEFORE writing (skipping unauthorized ids rather than
+     *     failing the batch, so a foreign id is not confirmed to exist).
+     *
+     * So the by-id tests must mock findById for the write to be reached at
+     * all, and the markAll test must expect the scoped filter. Updated rather
+     * than deleted: the behaviour they check is still worth checking, just
+     * against the post-#1123 contract.
+     */
     it('should mark single notification as read', async () => {
       req.body = { notificationIds: ['notif1'] };
       const mockUpdatedNotification = { _id: 'notif1', isRead: true };
 
+      // #1123 gap 2: resolve-then-authorize means findById must answer with a
+      // row this caller owns, or nothing is written.
+      databaseAdapter.findById.mockResolvedValue({
+        _id: 'notif1', notificationId: 'notif1', companyId: 'COMP-001'
+      });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedNotification);
 
       await notificationController.markNotificationsRead(req, res);
@@ -328,12 +354,63 @@ describe('Notification Controller - Filtering (Issue #124)', () => {
     it('should mark multiple notifications as read', async () => {
       req.body = { notificationIds: ['notif1', 'notif2', 'notif3'] };
 
+      databaseAdapter.findById.mockImplementation(async (_m, id) => ({
+        _id: id, notificationId: id, companyId: 'COMP-001'
+      }));
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({ isRead: true });
 
       await notificationController.markNotificationsRead(req, res);
 
       expect(res.statusCode).toBe(200);
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledTimes(3);
+    });
+
+    it('skips an id belonging to another company (#1123 gap 2)', async () => {
+      // The ownership check is the point of gap 2, so assert it directly
+      // rather than leaving it implied by the mocks above.
+      //
+      // Note the role: this describe's default req.user is `super_admin`, and
+      // isCompanyScopeSatisfied returns true for any PLATFORM role — crossing
+      // companies is a legitimate operator action. My first version of this
+      // test inherited that default and saw both ids written, which is correct
+      // behaviour rather than a bug. So it uses an ordinary company-scoped
+      // role, which is the caller the check actually constrains.
+      req.user = { userId: 'u1', role: 'founder', companyId: 'COMP-001' };
+      req.body = { notificationIds: ['mine', 'theirs'] };
+
+      databaseAdapter.findById.mockImplementation(async (_m, id) => ({
+        _id: id,
+        notificationId: id,
+        companyId: id === 'mine' ? 'COMP-001' : 'COMP-OTHER'
+      }));
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ isRead: true });
+
+      await notificationController.markNotificationsRead(req, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledTimes(1);
+      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
+        'Notification', 'mine', expect.any(Object), expect.any(Object)
+      );
+    });
+
+    it('a platform role may cross companies on the by-id path, by design', async () => {
+      // The inverse of the test above, pinned so the distinction is explicit
+      // and a future "tighten the check" change has to decide deliberately.
+      req.user = { userId: 'admin-1', role: 'super_admin', companyId: 'COMP-001' };
+      req.body = { notificationIds: ['mine', 'theirs'] };
+
+      databaseAdapter.findById.mockImplementation(async (_m, id) => ({
+        _id: id,
+        notificationId: id,
+        companyId: id === 'mine' ? 'COMP-001' : 'COMP-OTHER'
+      }));
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ isRead: true });
+
+      await notificationController.markNotificationsRead(req, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledTimes(2);
     });
 
     it('should mark all notifications as read when markAll=true', async () => {
@@ -344,12 +421,30 @@ describe('Notification Controller - Filtering (Issue #124)', () => {
       await notificationController.markNotificationsRead(req, res);
 
       expect(res.statusCode).toBe(200);
+      // #1123 gap 1: the filter MUST carry the caller's own company. The
+      // previous expectation of a bare `{ isRead: false }` was asserting the
+      // cross-tenant mass write — one call marking every tenant's unread
+      // notifications — that #1123 fixed. req.user here is super_admin at
+      // COMP-001, and resolveTargetCompanyId returns that for a platform role
+      // when no other company is named.
       expect(databaseAdapter.update).toHaveBeenCalledWith(
         'Notification',
-        { isRead: false },
+        { isRead: false, companyId: 'COMP-001' },
         { isRead: true, readAt: expect.any(Date) },
         expect.any(Object)
       );
+    });
+
+    it('refuses markAll for a caller with no company scope (#1123 gap 1)', async () => {
+      // The unscoped mass write was the whole bug, so a token that cannot be
+      // placed in a company must be refused rather than falling through to it.
+      req.user = { userId: 'u-nocompany', role: 'founder', companyId: null };
+      req.body = { markAll: true };
+
+      await notificationController.markNotificationsRead(req, res);
+
+      expect(res.statusCode).toBe(403);
+      expect(databaseAdapter.update).not.toHaveBeenCalled();
     });
 
     it('should mark all notifications as read for specific companyId', async () => {

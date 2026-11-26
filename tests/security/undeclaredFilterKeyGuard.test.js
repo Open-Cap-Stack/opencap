@@ -199,16 +199,22 @@ const KNOWN_UNDECLARED = {
   // is the whole point of this guard, and a future reader finding a third
   // Document|companyId site should know which of the two lists it goes in.
 
-  // Notification's model declares `read`; models/Notification.js uses `read`
-  // consistently (lines 22, 91, 102, 113). controllers/Notification.js uses
-  // `isRead`, so the unread count and mark-as-read both target a field no row
-  // carries. `companyId` is likewise undeclared on this model.
-  'controllers/Notification.js|Notification.count|isRead':
-    'unread badge count always 0',
-  'controllers/Notification.js|Notification.update|isRead':
-    'mark-all-as-read matches no rows',
-  'controllers/Notification.js|Notification.update|companyId':
-    'Notification declares no companyId',
+  // Issue #1379 (FIXED): the three Notification entries that were here are
+  // gone, but NOT by renaming `isRead` to `read` as the issue proposed.
+  //
+  // Investigating which spelling real rows carry inverted the diagnosis:
+  // BOTH notification writers (controllers/Notification.js createNotification
+  // and services/triggerEngineService.js dispatchInAppNotification) write
+  // `isRead`, and ZeroDBModel.create spreads caller data without stripping
+  // undeclared fields (Notification sets no `enforceSchema`), so `isRead` is
+  // what is persisted. The `read` spelling belongs to the model's own
+  // findUnread/markAsRead helpers, which have NO callers and write to a
+  // different table (`compliance_events`, the #1023 mismatch).
+  //
+  // So `isRead` was never the bug. `companyId` was: no writer set it while
+  // every reader filtered on it, which is what actually broke the list and
+  // mark-all-as-read. Fixed by setting tenancy on write and declaring both
+  // fields on the model.
 
   // Issue #1380 (FIXED): the four entries that were here are gone.
   //
