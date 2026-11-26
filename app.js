@@ -251,7 +251,15 @@ const zerodbReady = (async () => {
     console.log('✅ DatabaseAdapter initialized');
 
     // Seed any new tables that don't auto-create on first insert
-    const newTables = ['reconstruction_jobs', 'mercury_snapshots', 'mercury_events'];
+    // #1540: clerky_processed_events holds the durable webhook idempotency
+    // marks that replaced a process-local Set. Listed here because the
+    // controller's insert is best-effort — it logs and continues on failure so
+    // a dedup problem cannot drop a real document-signed event — which means a
+    // missing table would degrade silently back to in-memory-only behaviour.
+    const newTables = [
+      'reconstruction_jobs', 'mercury_snapshots', 'mercury_events',
+      'clerky_processed_events',
+    ];
     for (const tbl of newTables) {
       try {
         await zerodbService.createTable(tbl, { fields: {} });

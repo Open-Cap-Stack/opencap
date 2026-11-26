@@ -16,11 +16,104 @@ const zerodbService = require('../services/zerodbService');
 const emailService = require('../services/emailService');
 
 const { unwrapRows } = require('../services/zerodbRowUnwrap');
-// In-memory idempotency set to prevent duplicate event processing
+
+/**
+ * Issue #1540: webhook idempotency, recorded DURABLY rather than in a
+ * process-local Set.
+ *
+ * This was `const processedEvents = new Set()`, which did not survive a
+ * restart and was per-instance under scale-out. Clerky retries on any non-2xx
+ * or timeout, so a redeploy between the original delivery and the retry meant
+ * the event was reprocessed as new — and `handleDocumentSigned` is not
+ * idempotent: it creates a data room and queues records for review.
+ *
+ * The in-memory Set is KEPT as a first-level check in front of the table. It
+ * is not redundant: it absorbs the common same-process burst without a network
+ * round-trip, and it is the only guard that still works if the dedup table is
+ * unreachable. The durable check is what makes it correct across restarts and
+ * replicas; the Set is what keeps it cheap.
+ *
+ * WHAT THIS DOES NOT CLAIM TO BE
+ *
+ * ZeroDB exposes no unique index and no atomic upsert — the constraint #1304
+ * ran into for the same shape. So this is still check-then-act, and two
+ * genuinely simultaneous deliveries of one eventId on two instances can both
+ * pass the check. Narrowing that window from "every restart and every replica"
+ * to "a sub-second overlap on the same id" is the available improvement, not a
+ * guarantee; claiming otherwise would be the kind of fix that reads as
+ * complete and is not.
+ *
+ * The mark is written BEFORE the handler runs, preserving the existing
+ * ordering. That is deliberate and it is a trade: a crash mid-handler loses the
+ * event rather than reprocessing it. For a handler whose side effects are
+ * creating a data room and queueing documents, a silently dropped event is the
+ * better failure than a duplicated one — but it is a real trade-off and worth
+ * naming rather than leaving implicit.
+ */
+const PROCESSED_EVENTS_TABLE = 'clerky_processed_events';
+
+// First-level, same-process cache in front of the durable table.
 const processedEvents = new Set();
 
-// Max size for idempotency set to prevent memory leaks
+// Max size for the in-memory cache, to prevent a memory leak. The durable
+// table is the system of record, so evicting here loses only speed.
 const MAX_PROCESSED_EVENTS = 10000;
+
+/**
+ * Has this eventId already been processed, according to durable state?
+ *
+ * Fails OPEN on a lookup error — deliberately, and the opposite of the
+ * tenancy-check convention elsewhere in this codebase. A webhook that cannot
+ * verify its own idempotency should still be processed: dropping a real
+ * document-signed event because a dedup table was briefly unreachable loses
+ * customer data, whereas processing a possible duplicate creates a reviewable
+ * extra record. Different blast radius, different default.
+ */
+async function alreadyProcessed(eventId) {
+  if (!eventId) return false;
+  if (processedEvents.has(eventId)) return true;
+
+  try {
+    const result = await zerodbService.queryTable(PROCESSED_EVENTS_TABLE, {
+      filter: { eventId },
+      limit: 1,
+    });
+    const rows = unwrapRows(result);
+    return Array.isArray(rows) && rows.some((r) => String(r?.eventId) === String(eventId));
+  } catch (err) {
+    console.warn(
+      `[#1540] Clerky idempotency lookup failed for ${eventId}; processing anyway: ${err.message}`
+    );
+    return false;
+  }
+}
+
+/**
+ * Record an eventId as processed, in memory and durably.
+ *
+ * The durable write is awaited rather than fire-and-forget: the whole point is
+ * that it outlives this process, so a response sent before it lands would
+ * reintroduce the bug on a crash between the two.
+ */
+async function markProcessed(eventId) {
+  if (!eventId) return;
+
+  if (processedEvents.size >= MAX_PROCESSED_EVENTS) {
+    const first = processedEvents.values().next().value;
+    processedEvents.delete(first);
+  }
+  processedEvents.add(eventId);
+
+  try {
+    await zerodbService.insertRow(PROCESSED_EVENTS_TABLE, {
+      eventId,
+      processedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    // The in-memory mark still stands, so same-process dedup is unaffected.
+    console.warn(`[#1540] Could not persist Clerky idempotency mark for ${eventId}: ${err.message}`);
+  }
+}
 
 /**
  * Unwrap ZeroDB query results into a flat array of records.
@@ -207,17 +300,12 @@ exports.handleWebhook = async (req, res) => {
 
   const { eventId, eventType } = payload;
 
-  // 2. Idempotency check
-  if (processedEvents.has(eventId)) {
+  // 2. Idempotency check — durable, not process-local (#1540)
+  if (await alreadyProcessed(eventId)) {
     return res.status(200).json({ received: true, duplicate: true, eventId });
   }
 
-  // Evict oldest entries if set grows too large
-  if (processedEvents.size >= MAX_PROCESSED_EVENTS) {
-    const first = processedEvents.values().next().value;
-    processedEvents.delete(first);
-  }
-  processedEvents.add(eventId);
+  await markProcessed(eventId);
 
   console.log(`Clerky webhook received: ${eventType} (${eventId})`);
 
