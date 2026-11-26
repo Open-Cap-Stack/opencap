@@ -361,7 +361,19 @@ class DocumentAuditService {
       queryOptions.skip = options.skip;
     }
 
-    return await databaseAdapter.find('DocumentAuditTrail', query, queryOptions);
+    const entries = await databaseAdapter.find('DocumentAuditTrail', query, queryOptions);
+
+    // Issue #1260: the dotted `metadata.companyId` key above is kept as a
+    // server-side NARROWING, but it is no longer what enforces the tenant
+    // boundary. Whether remote ZeroDB resolves a dotted path into the stored
+    // JSON blob is undocumented and unverified; a non-resolving key returns
+    // `[]`, which reads as "correctly scoped, no entries" and hides a total
+    // outage of the compliance trail, while #979's substring matching could
+    // instead make it over-match a tenant whose id is a prefix of another's.
+    // scopeEntriesToCompany decides tenancy over rows already read back, so it
+    // is correct in both of those directions. It is a no-op when the query key
+    // did resolve, and the authoritative boundary when it did not.
+    return DocumentAuditService.scopeEntriesToCompany(entries, options.companyId);
   }
 
   /**
@@ -397,12 +409,22 @@ class DocumentAuditService {
       }
     };
 
-    // Get all audit entries for the period
-    const auditEntries = await databaseAdapter.find(
+    // Get all audit entries for the period.
+    //
+    // Issue #1260: scoped in JavaScript rather than trusting the dotted
+    // `metadata.companyId` key in `query` to be honoured server-side. This is
+    // the compliance REPORT path, so both failure directions are material: a
+    // non-resolving dotted key yields an empty report that reads as "no
+    // activity this period" (a clean bill of health manufactured out of a
+    // transport-level miss), and #979's substring matching could fold another
+    // tenant's activity into this company's attested report. companyId is
+    // required and validated above, so this never widens.
+    const rawEntries = await databaseAdapter.find(
       'DocumentAuditTrail',
       query,
       { sort: { timestamp: -1 } }
     );
+    const auditEntries = DocumentAuditService.scopeEntriesToCompany(rawEntries, companyId);
 
     // Calculate statistics
     const actionCounts = {};
@@ -560,18 +582,31 @@ class DocumentAuditService {
     queryOptions.limit = limit;
     queryOptions.skip = skip;
 
-    const [results, total] = await Promise.all([
+    const [rawResults, total] = await Promise.all([
       databaseAdapter.find('DocumentAuditTrail', query, queryOptions),
       databaseAdapter.count('DocumentAuditTrail', query)
     ]);
 
+    // Issue #1260: tenancy decided here, not by the dotted `metadata.companyId`
+    // query key, for the reasons on scopeEntriesToCompany. A dropped row must
+    // reduce `total` too — reporting the pre-filter count would disclose HOW
+    // MANY entries another tenant has for this search, which is a smaller leak
+    // of the same kind, and would make `hasMore` promise a next page that can
+    // never materialise.
+    const results = DocumentAuditService.scopeEntriesToCompany(
+      rawResults,
+      searchParams.companyId
+    );
+    const droppedByScope = rawResults.length - results.length;
+    const scopedTotal = Math.max(0, total - droppedByScope);
+
     return {
       results,
       pagination: {
-        total,
+        total: scopedTotal,
         limit,
         skip,
-        hasMore: skip + results.length < total
+        hasMore: skip + results.length < scopedTotal
       }
     };
   }

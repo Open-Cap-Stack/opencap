@@ -283,9 +283,19 @@ const DocumentAuditTrail = {
     const cutoffDate = new Date();
     cutoffDate.setDate(cutoffDate.getDate() - days);
 
+    // Issue #1260: this site was missed by the issue's inventory of dotted-key
+    // queries. The dotted key is kept as a server-side narrowing, but tenancy
+    // is re-checked below over the rows actually returned, so the summary is
+    // correct whether or not remote ZeroDB resolves a dotted path — and is not
+    // widened by #979's substring matching into a sibling tenant whose id
+    // shares this one's prefix (e.g. 'ainative-studio' vs
+    // 'ainative-studio-team', both real companies).
     const entries = await baseModel.find.call(baseModel, { 'metadata.companyId': companyId });
 
-    const filtered = entries.filter(e => new Date(e.timestamp) >= cutoffDate);
+    const filtered = entries.filter(
+      e => new Date(e.timestamp) >= cutoffDate &&
+        (!companyId || e?.metadata?.companyId === companyId)
+    );
 
     const summary = {};
     filtered.forEach(e => {

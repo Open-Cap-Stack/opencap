@@ -378,6 +378,18 @@ describe('DocumentAuditService', () => {
         endDate: '2024-01-31'
       };
 
+      // Issue #1260: these fixtures carried `metadata: {}` — no tenancy at
+      // all — which no longer matches what the write paths produce.
+      // documentAuditMiddleware.buildMetadata sets
+      // `companyId: resolveTargetCompanyId(req)` and
+      // documentAuditController.logAuditEntry falls back to
+      // `req.user.companyId`, so every real row records its company. The
+      // report now scopes in JavaScript rather than trusting a dotted ZeroDB
+      // filter key to be honoured server-side, so a row with no resolvable
+      // company is undeterminable tenancy and is dropped (#970) — the same way
+      // #1214's already-merged getAuditTrail treats it in this file. Given
+      // tenancy its real shape here so the fixture exercises the REPORTING
+      // logic; the undeterminable-tenancy branch has its own test below.
       const mockEntries = [
         {
           auditId: 'audit-1',
@@ -385,7 +397,7 @@ describe('DocumentAuditService', () => {
           actionType: 'viewed',
           actor: { userId: 'user-1', name: 'User 1', email: 'user1@example.com' },
           timestamp: new Date('2024-01-15'),
-          metadata: {}
+          metadata: { companyId: 'company-789' }
         },
         {
           auditId: 'audit-2',
@@ -393,7 +405,7 @@ describe('DocumentAuditService', () => {
           actionType: 'edited',
           actor: { userId: 'user-1', name: 'User 1', email: 'user1@example.com' },
           timestamp: new Date('2024-01-16'),
-          metadata: {}
+          metadata: { companyId: 'company-789' }
         },
         {
           auditId: 'audit-3',
@@ -401,7 +413,7 @@ describe('DocumentAuditService', () => {
           actionType: 'deleted',
           actor: { userId: 'user-2', name: 'User 2', email: 'user2@example.com' },
           timestamp: new Date('2024-01-20'),
-          metadata: { reason: 'Outdated' }
+          metadata: { companyId: 'company-789', reason: 'Outdated' }
         }
       ];
 
@@ -441,12 +453,14 @@ describe('DocumentAuditService', () => {
         endDate: '2024-01-31'
       };
 
+      // Issue #1260: tenancy added for the same reason as the fixture above.
+      const co = { companyId: 'company-789' };
       const mockEntries = [
-        { auditId: 'a1', actionType: 'deleted', actor: { userId: 'u1' }, timestamp: new Date(), metadata: {} },
-        { auditId: 'a2', actionType: 'access_granted', actor: { userId: 'u1' }, timestamp: new Date(), metadata: {} },
-        { auditId: 'a3', actionType: 'access_revoked', actor: { userId: 'u1' }, timestamp: new Date(), metadata: {} },
-        { auditId: 'a4', actionType: 'shared', actor: { userId: 'u1' }, timestamp: new Date(), metadata: {} },
-        { auditId: 'a5', actionType: 'viewed', actor: { userId: 'u1' }, timestamp: new Date(), metadata: {} }
+        { auditId: 'a1', actionType: 'deleted', actor: { userId: 'u1' }, timestamp: new Date(), metadata: co },
+        { auditId: 'a2', actionType: 'access_granted', actor: { userId: 'u1' }, timestamp: new Date(), metadata: co },
+        { auditId: 'a3', actionType: 'access_revoked', actor: { userId: 'u1' }, timestamp: new Date(), metadata: co },
+        { auditId: 'a4', actionType: 'shared', actor: { userId: 'u1' }, timestamp: new Date(), metadata: co },
+        { auditId: 'a5', actionType: 'viewed', actor: { userId: 'u1' }, timestamp: new Date(), metadata: co }
       ];
 
       databaseAdapter.find.mockResolvedValue(mockEntries);
@@ -455,6 +469,34 @@ describe('DocumentAuditService', () => {
 
       expect(result.summary.highRiskActionsCount).toBe(4);
       expect(result.highRiskActivities.length).toBe(4);
+    });
+
+    /**
+     * Issue #1260: pin the consequence of scoping the report in JavaScript, so
+     * it is a visible decision rather than something a reader discovers from a
+     * confusing empty report.
+     *
+     * An audit row with no resolvable company is DROPPED for a company-scoped
+     * caller, per #970 (undeterminable tenancy denies) and consistent with
+     * #1214's already-merged getAuditTrail in this same service. The tradeoff
+     * is deliberate: any row written before documentAuditMiddleware recorded a
+     * companyId becomes invisible to the report, which is the safe direction —
+     * the alternative is attributing an unattributable action to whichever
+     * company happens to be asking, in a document the company attests to.
+     */
+    it('drops rows with no resolvable company rather than attributing them to the caller', async () => {
+      databaseAdapter.find.mockResolvedValue([
+        { auditId: 'legacy-1', actionType: 'viewed', actor: { userId: 'u1' }, timestamp: new Date(), metadata: {} },
+        { auditId: 'own-1', actionType: 'viewed', actor: { userId: 'u1' }, timestamp: new Date(), metadata: { companyId: 'company-789' } }
+      ]);
+
+      const result = await DocumentAuditService.generateAuditReport({
+        companyId: 'company-789',
+        startDate: '2024-01-01',
+        endDate: '2024-01-31'
+      });
+
+      expect(result.summary.totalActions).toBe(1);
     });
   });
 
@@ -468,7 +510,13 @@ describe('DocumentAuditService', () => {
         limit: 50
       };
 
-      const mockResults = [{ auditId: 'audit-1', actionType: 'viewed' }];
+      // Issue #1260: tenancy added — searchAuditTrail now decides scope in
+      // JavaScript over the rows read back, so a fixture row with no
+      // metadata.companyId is dropped as undeterminable (#970) and this
+      // assertion would see an empty list. Real rows always carry it.
+      const mockResults = [
+        { auditId: 'audit-1', actionType: 'viewed', metadata: { companyId: 'company-789' } }
+      ];
       databaseAdapter.find.mockResolvedValue(mockResults);
       databaseAdapter.count.mockResolvedValue(1);
 

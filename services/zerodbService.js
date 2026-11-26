@@ -109,6 +109,87 @@ const normalizeBaseURL = (raw) => {
   return withScheme.replace(/\/api\/v1\/?$/, '');
 };
 
+/**
+ * Issue #1260: resolve a filter key that is a DOTTED PATH into nested row data.
+ *
+ * THE MECHANISM
+ *
+ * Several live query sites build a filter whose key is a path into the stored
+ * JSON blob rather than a top-level field — the tenancy on
+ * `document_audit_trails` lives at `metadata.companyId`, the acting user at
+ * `actor.userId`, signature state at `signers.status`. Nothing resolved such a
+ * key, and every place that compared a filter value against a row did a FLAT
+ * lookup, so `data['metadata.companyId']` was `undefined` on every real row:
+ *
+ *   - EQUALITY matched nothing. Endpoints #989/#1134 consider scoped and fixed
+ *     returned `[]` for every legitimate caller, which reads as "correctly
+ *     scoped, no entries for this tenant" and is indistinguishable from a
+ *     working fix from outside — a silent outage of the compliance trail, the
+ *     same shape as #1007's taxDocumentController trap.
+ *
+ *   - `$ne` matched EVERYTHING, because `undefined !== <value>` holds for every
+ *     row. A filter meant to EXCLUDE a tenant returned that tenant's rows
+ *     alongside everyone else's — the #1033 leak direction, strictly worse.
+ *
+ *   - The write-side post-filter reduced to zero rows, so a dotted-key
+ *     updateRows/deleteRows was a silent 0-modified no-op (#1142 class).
+ *
+ * WHY THIS MATTERS MORE SINCE #979
+ *
+ * #1260 framed the read-side risk as contingent on undocumented REMOTE
+ * behaviour. #979 then extended _rowMatchesFilterExactly to the READ path, so
+ * a dotted key now fails locally regardless of what the remote does — the
+ * uncertainty became a certainty. Resolving here is what keeps #979's
+ * exact-match pass from silently emptying every dotted-key read.
+ *
+ * WHY RESOLVE HERE RATHER THAN REWRITE THE CALL SITES
+ *
+ * The dotted-key sites are not six, as #1260 estimated from the audit service
+ * alone — they also include SecurityAudit's `userContext.userId` /
+ * `requestContext.ip`, digitalSignatureController's `signers.*`,
+ * DocumentAuditTrail.getRecentActivitySummary, the `$regex` keyword search, and
+ * dotted-key WRITES in bulkMessageService and dataRoomReconstructController.
+ * One resolution covers reads and writes together; N point-fixes would leave
+ * the next dotted key to fail the same silent way.
+ *
+ * THE LITERAL-KEY PRECEDENCE RULE
+ *
+ * A literal key that happens to contain a dot wins over path traversal. Some
+ * write paths legitimately store flattened dotted keys (bulkMessageService
+ * writes `'deliveryStats.sent'` as a literal field), so preferring the literal
+ * and only FALLING BACK to traversal keeps those rows matchable. The other
+ * order would break them.
+ *
+ * Returns `undefined` for a path that does not resolve — the same value a
+ * genuinely absent flat field yields — so a non-existent path still FAILS an
+ * equality test rather than being skipped. Skipping an unresolvable key is the
+ * one thing this must never do: it would turn the equality outage green while
+ * widening the `$ne` leak to every filter.
+ *
+ * @param {Object} row - the row data to read from
+ * @param {string} key - a flat field name, or a dotted path
+ * @returns {*} the resolved value, or undefined
+ */
+const resolveFilterPath = (row, key) => {
+  if (!row || typeof row !== 'object') return undefined;
+
+  // Literal key first — see the precedence note above.
+  if (Object.prototype.hasOwnProperty.call(row, key)) return row[key];
+  if (typeof key !== 'string' || !key.includes('.')) return undefined;
+
+  let current = row;
+  for (const segment of key.split('.')) {
+    // An intermediate segment that is null or a primitive must yield undefined
+    // rather than throwing — rows are untrusted JSON and a malformed one must
+    // not take down a tenancy-scoped read.
+    if (current === null || current === undefined || typeof current !== 'object') {
+      return undefined;
+    }
+    current = current[segment];
+  }
+  return current;
+};
+
 class ZeroDBService {
   constructor() {
     this.baseURL = normalizeBaseURL(process.env.ZERODB_BASE_URL);
@@ -525,6 +606,11 @@ class ZeroDBService {
    *   equals a real value). That is intentional and matches what the write
    *   paths have always done: the filter asked for a field this row does not
    *   carry, so the remote matched it for some other reason.
+   * - a DOTTED filter key is resolved as a PATH into row_data (#1260). See
+   *   below: without this, every dotted-key filter fails for every row, and
+   *   because #979 extended this predicate to the READ path, that would turn a
+   *   previously-remote-only uncertainty into a guaranteed empty result on
+   *   reads as well as writes.
    *
    * @param {Object} row - a raw ZeroDB row ({ row_id, row_data }) or flat object
    * @param {Object} filter - the filter as sent
@@ -536,7 +622,11 @@ class ZeroDBService {
     return Object.entries(filter).every(([key, val]) => {
       if (val === null || val === undefined) return true;
       if (val && typeof val === 'object') return true; // skip $operators
-      const rowVal = data[key] !== undefined ? data[key] : (row ? row[key] : undefined);
+      // Issue #1260: resolved as a path, so a DOTTED key reaches the nested
+      // value. A flat `data[key]` made `data['metadata.companyId']` undefined
+      // on every real row, so every dotted-key filter matched nothing.
+      const fromData = resolveFilterPath(data, key);
+      const rowVal = fromData !== undefined ? fromData : resolveFilterPath(row, key);
       return String(rowVal) === String(val);
     });
   }
@@ -1397,7 +1487,11 @@ class ZeroDBService {
   _localMatchesFilter(item, filter) {
     if (!filter || Object.keys(filter).length === 0) return true;
     return Object.entries(filter).every(([key, value]) => {
-      const actual = item[key];
+      // Issue #1260: resolved as a path so a DOTTED key ('metadata.companyId')
+      // reaches the nested value. `item[key]` was undefined for every real row,
+      // which made dotted equality match nothing and dotted $ne match EVERY
+      // tenant — the local-fallback engine serves every dev and test run.
+      const actual = resolveFilterPath(item, key);
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         if (value.$in) return value.$in.includes(actual);
         if (value.$ne) return actual !== value.$ne;
@@ -1477,5 +1571,10 @@ const instance = new ZeroDBService();
 instance.markQueryFailed = markQueryFailed;
 instance.TABLE_NOT_FOUND = TABLE_NOT_FOUND;
 instance.normalizeBaseURL = normalizeBaseURL;
+// Issue #1260: exported so any future caller resolves a dotted filter key the
+// same single way, rather than re-deriving a flat lookup that silently matches
+// nothing. #979's four hand-written copies of the exact-match predicate — one
+// of which had already drifted into reintroducing #970 — are the argument.
+instance.resolveFilterPath = resolveFilterPath;
 
 module.exports = instance;
