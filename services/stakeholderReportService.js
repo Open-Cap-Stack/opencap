@@ -16,6 +16,7 @@ const EquityGrant = require('../models/EquityGrant');
 const Activity = require('../models/Activity');
 const Valuation409A = require('../models/Valuation409A');
 const zerodbService = require('./zerodbService');
+const { isValidEmailFormat } = require('../utils/emailFormat');
 
 let tablesEnsured = false;
 
@@ -95,9 +96,10 @@ const validateCronExpression = (expression) => {
  * @returns {boolean} True if valid
  */
 const validateEmail = (email) => {
-  if (!email || typeof email !== 'string') return false;
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  return emailRegex.test(email);
+  // Issue #1440: delegates to the one shared validator, which does its own
+  // type guard. The copy that used to live here accepted `user..name@` and a
+  // 1-character TLD.
+  return isValidEmailFormat(email);
 };
 
 /**

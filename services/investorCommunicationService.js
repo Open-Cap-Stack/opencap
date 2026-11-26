@@ -16,6 +16,7 @@ const databaseAdapter = require('./databaseAdapter');
 // #970 found 48 rows across 16 tables with no literal `companyId` — a
 // hand-rolled comparison here is how the next spelling gets missed.
 const { resourceCompanyId } = require('../middleware/companyScope');
+const { isValidEmailFormat } = require('../utils/emailFormat');
 
 class InvestorCommunicationService {
   /**
@@ -349,8 +350,9 @@ class InvestorCommunicationService {
    * @returns {boolean} Is valid
    */
   isValidEmail(email) {
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    return emailRegex.test(email);
+    // Issue #1440: delegates to the one shared validator. The copy that used
+    // to live here accepted `user..name@example.com` and a 1-character TLD.
+    return isValidEmailFormat(email);
   }
 
   /**

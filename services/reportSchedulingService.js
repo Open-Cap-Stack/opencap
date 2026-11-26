@@ -11,6 +11,7 @@
 
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
+const { isValidEmailFormat } = require('../utils/emailFormat');
 
 class ReportSchedulingService {
   /**
@@ -183,8 +184,9 @@ class ReportSchedulingService {
    * @private
    */
   static _validateEmail(email) {
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    return emailRegex.test(email);
+    // Issue #1440: delegates to the one shared validator. The copy that used
+    // to live here accepted `user..name@example.com` and a 1-character TLD.
+    return isValidEmailFormat(email);
   }
 
   /**

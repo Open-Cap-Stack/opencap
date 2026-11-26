@@ -19,6 +19,7 @@ const { OAuth2Client } = require('google-auth-library');
 const { blacklistToken, isTokenBlacklisted, provisionAINativeUser } = require('../middleware/authMiddleware');
 const { sanitizeUser } = require('../utils/sanitizeUser');
 const analyticsService = require('../services/analyticsService');
+const { isValidEmailFormat, EMAIL_FORMAT_ERROR } = require('../utils/emailFormat');
 
 // AINative API URL for token validation
 const AINATIVE_API_URL = process.env.AINATIVE_API_URL || process.env.ZERODB_BASE_URL || 'https://api.ainative.studio';
@@ -206,10 +207,13 @@ const registerUser = async (req, res) => {
       });
     }
 
-    // Validate email format (supports + tags, international TLDs)
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-    if (!emailRegex.test(email)) {
-      return res.status(400).json({ message: 'Invalid email format' });
+    // Issue #1440: the hand-rolled regex here accepted `user..name@example.com`
+    // — its local part was "anything but whitespace and @", so consecutive dots
+    // passed. One shared validator now, because the same regex was hand-rolled
+    // in eight other places and the copies already disagreed (this one required
+    // a 2+ char TLD; the service copies accepted one character).
+    if (!isValidEmailFormat(email)) {
+      return res.status(400).json({ message: EMAIL_FORMAT_ERROR });
     }
 
     // Check if passwords match when confirmPassword is provided
