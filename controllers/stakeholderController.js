@@ -10,6 +10,7 @@ const Stakeholder = require('../models/Stakeholder');
 const { parsePagination } = require('../middleware/pagination');
 const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
 const logger = require('../utils/logger');
+const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
 
 // Roles permitted on GET /api/v1/stakeholders (see routes/v1/stakeholderRoutes.js)
 // whose permission set is scoped to their OWN data only, per rbacMiddleware's
@@ -131,6 +132,12 @@ exports.getAllStakeholders = async (req, res) => {
     const companyId = resolveTargetCompanyId(req);
     if (!companyId) return res.status(200).json([]);
     filter.companyId = companyId;
+
+    // Issue #1442: Express parses `?status[$ne]=x` into an OBJECT, and these
+    // filters forward req.query straight into the query. Refuse non-scalars
+    // rather than stripping the operator — stripping leaves an empty object
+    // behind, which constrains nothing and WIDENS the result set (#1033).
+    if (refuseNonScalarQueryParams(req, res, ['projectId', 'role', 'status'])) return;
 
     if (req.query.projectId) {
       filter.projectId = req.query.projectId;

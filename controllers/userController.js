@@ -16,7 +16,19 @@ const bcrypt = require('bcrypt');
 const fileStorageService = require('../services/fileStorageService');
 const sharp = require('sharp');
 const { sanitizeUser, sanitizeUsers } = require('../utils/sanitizeUser');
+const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
+
 const { getPlanById } = require('../config/stripe');
+
+/**
+ * Issue #1442: the query parameters `getAllUsers` forwards into its ZeroDB
+ * filter. Each is a scalar string by API contract, so anything else is a
+ * filter shape the API never offered and is refused.
+ *
+ * Named here rather than inlined so a future filter param is added to one list
+ * instead of needing its own type check — the #984 drift in miniature.
+ */
+const QUERY_STRING_FILTERS = ['role', 'status'];
 
 const SALT_ROUNDS = 10;
 
@@ -137,6 +149,23 @@ const getAllUsers = async (req, res) => {
     if (!companyId) {
       return res.status(200).json({ users: [] });
     }
+    // Issue #1442: query parameters are STRINGS by contract, but Express
+    // parses `?role[$ne]=user` into an OBJECT, and this put it straight into
+    // the filter — exposing an operator query surface the API never offered,
+    // including `$regex`, which is a ReDoS primitive.
+    //
+    // REJECTED RATHER THAN STRIPPED, which is the load-bearing choice. The
+    // existing `sanitizeMongoQuery` helper strips the operator key and leaves
+    // `role: {}` behind — an empty object that constrains nothing, so the
+    // query silently WIDENS to every role in the tenant. That is the #1033
+    // evaporating-filter shape reached from a different direction: the caller
+    // asked for a narrower set and would have been handed a broader one.
+    //
+    // Rejected rather than allowlisted, too: an allowlist must enumerate what
+    // is dangerous, whereas "a query parameter is a string" enumerates what is
+    // legitimate — the smaller and more durable set.
+    if (refuseNonScalarQueryParams(req, res, QUERY_STRING_FILTERS)) return;
+
     const filter = { companyId };
     if (req.query.role) {
       filter.role = req.query.role;

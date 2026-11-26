@@ -8,6 +8,7 @@
  */
 
 const Task = require('../models/Task');
+const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
 
 const {
   resolveTargetCompanyId,
@@ -107,6 +108,12 @@ exports.getTasks = async (req, res) => {
   try {
     // Build filter object from query parameters
     const filter = {};
+    // Issue #1442: Express parses `?status[$ne]=x` into an OBJECT, and these
+    // filters forward req.query straight into the query. Refuse non-scalars
+    // rather than stripping the operator — stripping leaves an empty object
+    // behind, which constrains nothing and WIDENS the result set (#1033).
+    if (refuseNonScalarQueryParams(req, res, ['status', 'priority', 'assigneeId'])) return;
+
     if (req.query.status) {
       filter.status = req.query.status;
     }

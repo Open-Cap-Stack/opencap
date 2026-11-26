@@ -404,11 +404,17 @@ describe('OWASP Top 10 Security Vulnerability Tests', () => {
       // pointer instead, so the suite is honestly green while the finding
       // stays visible and the test is ready to re-enable with the fix.
       //
-      // Measured for #1442: ?role[$ne]=user and ?role[$regex]=.* reach ZeroDB
-      // as {companyId:'co-A', role:{$ne:'user'}} / {$regex:'.*'}. Tenancy is
-      // NOT bypassable — every companyId tamper (direct, operator object, or
-      // combined with another field) is refused 403 before any query runs.
-      it.skip('should prevent NoSQL injection in query parameters (#1442)', async () => {
+      // #1442 FIXED, so this is un-skipped. It was a true positive: a
+      // measured 200 with {companyId:'co-A', role:{$ne:'user'}} reaching
+      // ZeroDB. getAllUsers now refuses a non-scalar query parameter with 400
+      // rather than forwarding the operator object — and refuses rather than
+      // stripping it, because stripping leaves `role: {}`, an empty term that
+      // constrains nothing and widens the result set (#1033).
+      //
+      // Tenancy was never the gap here: every companyId tamper (direct,
+      // operator object, or combined with another field) was already refused
+      // 403 before any query ran, and still is — see the sibling test below.
+      it('should prevent NoSQL injection in query parameters (#1442)', async () => {
         const response = await request(app)
           .get('/api/v1/users?role[$ne]=user')
           .set('Authorization', `Bearer ${adminToken}`);

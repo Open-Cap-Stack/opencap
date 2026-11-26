@@ -12,6 +12,7 @@ const EquityGrant = require('../models/EquityGrant');
 const equityGrantService = require('../services/equityGrantService');
 const documentTemplateService = require('../services/documentTemplateService');
 const { assertCompanyOwnership, assertUserOwnership, resolveTargetCompanyId, stripTenancyFields } = require('../middleware/companyScope');
+const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
 
 // Valid status values
 const VALID_STATUSES = ['pending', 'approved', 'active', 'exercised', 'cancelled', 'expired'];
@@ -284,6 +285,12 @@ exports.getEquityGrants = async (req, res) => {
     query.companyId = companyId;
 
     // Apply filters from query params
+    // Issue #1442: Express parses `?status[$ne]=x` into an OBJECT, and these
+    // filters forward req.query straight into the query. Refuse non-scalars
+    // rather than stripping the operator — stripping leaves an empty object
+    // behind, which constrains nothing and WIDENS the result set (#1033).
+    if (refuseNonScalarQueryParams(req, res, ['employeeId', 'status', 'grantType'])) return;
+
     if (req.query.employeeId) {
       query.employeeId = req.query.employeeId;
     }

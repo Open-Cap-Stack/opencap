@@ -19,6 +19,7 @@ const { resolveTargetCompanyId,
   isCompanyScopeSatisfied,
   stripTenancyFields,
 } = require('../middleware/companyScope');
+const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
 
 /**
  * Issue #1067: access to a custom report was decided by USER IDENTITY alone,
@@ -237,6 +238,12 @@ class CustomReportController {
       }
 
       // Add status filter if provided
+      //
+      // Issue #1442: Express parses `?status[$ne]=x` into an OBJECT, and this
+      // forwarded req.query straight into the query. Refused rather than
+      // stripped — stripping leaves an empty object that constrains nothing
+      // and WIDENS the result set (#1033).
+      if (refuseNonScalarQueryParams(req, res, ['status'])) return;
       if (req.query.status) {
         query.status = req.query.status;
       }

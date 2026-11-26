@@ -70,6 +70,7 @@ async function resolveSPV(spvId) {
 // which is the #984 shape: one definition now, so the next correction reaches
 // all three.
 const { verifySPVOwnership, resolveSPVForLPOrStaff } = require('../middleware/spvAccessMiddleware');
+const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
 
 /**
  * Issue #892: what a FELLOW LP may see about the other LPs in their SPV.
@@ -117,6 +118,12 @@ exports.listInvestors = async (req, res) => {
     if (error) return;
 
     const filter = {};
+    // Issue #1442: Express parses `?status[$ne]=x` into an OBJECT, and these
+    // filters forward req.query straight into the query. Refuse non-scalars
+    // rather than stripping the operator — stripping leaves an empty object
+    // behind, which constrains nothing and WIDENS the result set (#1033).
+    if (refuseNonScalarQueryParams(req, res, ['status'])) return;
+
     if (req.query.status) {
       if (!SPVInvestor.validators.isValidStatus(req.query.status)) {
         return res.status(400).json({
