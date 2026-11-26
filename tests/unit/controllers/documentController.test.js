@@ -873,3 +873,69 @@ describe('downloadDocument embedded content resolution (#806)', () => {
     expect(resolveBase64Content({ content: 'A'.repeat(101) })).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #806 (delete half) — create returned an id no read path resolves
+// ---------------------------------------------------------------------------
+
+/**
+ * createDocument returned `id`/`_id` as the pre-generated documentData.id,
+ * but unwrapZeroDBResponse — and therefore every list and get response —
+ * resolves `id` to ZeroDB's row_id. Those are different values, so a client
+ * deleting by the id it had just been handed got a 404 and the document was
+ * never removed.
+ *
+ * Reproduced live: create returned 6a06aca1-…, the stored record's real id was
+ * dee89989-…, DELETE on the former 404'd, DELETE on the latter succeeded.
+ */
+describe('createDocument returns a resolvable id (#806 delete half)', () => {
+  const realRowId = 'dee89989-9948-465d-90ef-d7f185f1dd18';
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  const runCreate = async (insertResult) => {
+    zerodbService.insertRow.mockResolvedValue(insertResult);
+    zerodbService.queryTable.mockResolvedValue({ data: [] });
+    const req = {
+      body: { name: 'Doc', title: 'Doc', category: 'other' },
+      params: {},
+      query: {},
+      user: { userId: 'u1', companyId: 'comp-1', role: 'admin' },
+    };
+    const res = {
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn().mockReturnThis(),
+    };
+    await documentController.createDocument(req, res);
+    return res;
+  };
+
+  it('reports the ZeroDB row_id as the id, matching what reads resolve', async () => {
+    const res = await runCreate({ data: [{ row_id: realRowId, row_data: {} }] });
+
+    const payload = res.json.mock.calls[0][0];
+    const doc = payload.data || payload.document || payload;
+    expect(doc.id).toBe(realRowId);
+    expect(doc._id).toBe(realRowId);
+  });
+
+  it('keeps the generated id available as documentId rather than dropping it', async () => {
+    const res = await runCreate({ data: [{ row_id: realRowId, row_data: {} }] });
+
+    const payload = res.json.mock.calls[0][0];
+    const doc = payload.data || payload.document || payload;
+    expect(doc.documentId).toBeTruthy();
+    expect(doc.documentId).not.toBe(realRowId);
+  });
+
+  it('falls back to the generated id when the backend supplies no row_id', async () => {
+    const res = await runCreate({ data: [{ row_data: {} }] });
+
+    const payload = res.json.mock.calls[0][0];
+    const doc = payload.data || payload.document || payload;
+    expect(doc.id).toBeTruthy();
+    expect(doc.id).toBe(doc.documentId);
+  });
+});

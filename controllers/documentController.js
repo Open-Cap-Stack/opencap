@@ -159,11 +159,23 @@ exports.createDocument = async (req, res) => {
         // Extract the saved document from ZeroDB response
         // ZeroDB returns { data: [{ row_id, row_data, ... }] }
         const insertedRow = result.data?.[0] || result.rows?.[0] || result;
+        // Report the same id the read paths expose. unwrapZeroDBResponse — and
+        // therefore every list and get response — resolves `id` to ZeroDB's
+        // row_id, but this returned the pre-generated documentData.id instead.
+        // A client that deleted or fetched by the id it was just handed got a
+        // 404, because no record carries that value as its resolvable id
+        // (#806's delete half).
+        //
+        // Falls back to the generated id only when row_id is absent, so a
+        // storage path that doesn't supply one still returns something usable.
+        // The generated id is preserved as documentId rather than dropped.
+        const resolvedId = insertedRow.row_id || documentData.id;
         const savedDocument = {
             ...documentData,
             ...insertedRow.row_data,
-            id: documentData.id,
-            _id: documentData.id,
+            id: resolvedId,
+            _id: resolvedId,
+            documentId: documentData.id,
             row_id: insertedRow.row_id
         };
 
