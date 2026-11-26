@@ -69,6 +69,11 @@ class InvestmentSimilarityService {
       terms: investmentData.terms || '',
       valuationCap: investmentData.valuationCap || null,
       discountRate: investmentData.discountRate || null,
+      // Issue #959: carry the owning company into the metadata. Without this,
+      // the batch path would store unscoped vectors even though the
+      // single-investment path stamps one — the metadata built here is what
+      // batchEmbedInvestments hands straight to storeInvestmentVector.
+      companyId: investmentData.companyId || null,
       embeddedAt: new Date().toISOString()
     };
 
@@ -166,6 +171,33 @@ class InvestmentSimilarityService {
    * @param {Object} metadata - Investment metadata
    * @returns {Object} Storage result
    */
+  /**
+   * Keep only the vectors belonging to a company (issue #959).
+   *
+   * Investment vectors all live in one shared ZeroDB namespace
+   * ('investments'), and nothing in this service or its controller referenced
+   * companyId anywhere — 1090 lines, zero occurrences. So similarity search,
+   * recommendations, analytics and clustering all ran across every company's
+   * investments at once.
+   *
+   * Tenancy therefore has to live in the vector metadata and be enforced on
+   * read. Vectors written before this change carry no companyId; they are
+   * EXCLUDED for a scoped caller rather than shared, because an unattributed
+   * investment cannot be proven to belong to the caller and the safe direction
+   * for an unprovable record is to withhold it. An admin tier still sees
+   * everything, including those legacy rows.
+   *
+   * @param {Array} vectors - Raw vectors from ZeroDB
+   * @param {string|null} companyId - The caller's company, or null for admin
+   * @returns {Array} Vectors the caller may see
+   */
+  filterVectorsByCompany(vectors, companyId) {
+    if (!companyId) return vectors || [];
+    return (vectors || []).filter(
+      (v) => v?.vector_metadata?.companyId === companyId
+    );
+  }
+
   async storeInvestmentVector(investmentId, embedding, metadata) {
     // Validate embedding dimension
     if (!embedding || embedding.length !== this.embeddingDimension) {
@@ -174,6 +206,10 @@ class InvestmentSimilarityService {
 
     try {
       const textRepresentation = this.createInvestmentTextRepresentation(metadata);
+      // Issue #959: companyId must be part of the stored metadata, because
+      // these vectors share one namespace and tenancy can only be enforced on
+      // read if it was recorded on write. The controller sets metadata.companyId
+      // from the JWT.
       const result = await zerodbService.upsertVector(
         embedding,
         this.namespace,
@@ -201,14 +237,23 @@ class InvestmentSimilarityService {
    * @param {string} investmentId - Investment ID
    * @returns {Object|null} Vector data or null
    */
-  async getInvestmentVector(investmentId) {
-    // Check cache first
+  async getInvestmentVector(investmentId, companyId = null) {
+    // Check cache first. The cache is keyed only by investmentId, so a scoped
+    // caller must still have the cached entry's company checked — otherwise one
+    // company's lookup would warm a vector that another company then reads
+    // straight out of cache (issue #959).
     const cached = this.getFromCache(investmentId);
-    if (cached) return cached;
+    if (cached) {
+      if (!companyId || cached.vector_metadata?.companyId === companyId) {
+        return cached;
+      }
+      return null;
+    }
 
     try {
       const vectors = await zerodbService.listVectors(this.namespace, 0, 1000);
-      const vector = vectors.find(v => v.vector_metadata?.investmentId === investmentId);
+      const scoped = this.filterVectorsByCompany(vectors, companyId);
+      const vector = scoped.find(v => v.vector_metadata?.investmentId === investmentId);
 
       if (vector) {
         this.updateCache(investmentId, vector);
@@ -229,14 +274,19 @@ class InvestmentSimilarityService {
    * @returns {Object} Similar investments
    */
   async findSimilarInvestments(sourceInvestmentId, limit = 10, options = {}) {
+    // Issue #959: `options.companyId` is set by the controller from the JWT,
+    // never from the request body.
+    const companyId = options.companyId || null;
     // Validate investment ID
     if (!sourceInvestmentId || sourceInvestmentId.trim() === '') {
       throw new Error('Invalid investment ID');
     }
 
     // Get source investment vector
-    const sourceVector = await this.getInvestmentVector(sourceInvestmentId);
+    const sourceVector = await this.getInvestmentVector(sourceInvestmentId, companyId);
     if (!sourceVector) {
+      // Also the cross-company answer: a caller must not be able to tell
+      // another company's investment id apart from a nonexistent one.
       throw new Error('Investment not found');
     }
 
@@ -248,8 +298,13 @@ class InvestmentSimilarityService {
         this.namespace
       );
 
-      let similarInvestments = (searchResults.vectors || [])
-        .filter(v => v.vector_metadata?.investmentId !== sourceInvestmentId);
+      // Issue #959: the vector search runs across the whole shared namespace,
+      // so the results must be filtered to the caller's company before any
+      // other option filter is applied.
+      let similarInvestments = this.filterVectorsByCompany(
+        searchResults.vectors || [],
+        companyId
+      ).filter(v => v.vector_metadata?.investmentId !== sourceInvestmentId);
 
       // Apply filters
       if (options.minSimilarity) {
@@ -337,7 +392,7 @@ class InvestmentSimilarityService {
    * @param {number} limit - Maximum recommendations
    * @returns {Object} Recommendations
    */
-  async getInvestmentRecommendations(userId, preferences = {}, limit = 10) {
+  async getInvestmentRecommendations(userId, preferences = {}, limit = 10, companyId = null) {
     try {
       // Generate preference embedding
       const preferenceEmbedding = await this.generateRecommendationEmbedding(preferences);
@@ -349,7 +404,13 @@ class InvestmentSimilarityService {
         this.namespace
       );
 
-      let recommendations = (searchResults.vectors || []);
+      // Issue #959: the vector search spans the whole shared namespace, so
+      // recommendations were drawn from every company's investments. Scope
+      // first, before any preference filter.
+      let recommendations = this.filterVectorsByCompany(
+        searchResults.vectors || [],
+        companyId
+      );
 
       // Filter by preferences
       if (preferences.sectors && preferences.sectors.length > 0) {
@@ -557,9 +618,15 @@ class InvestmentSimilarityService {
    * Get investment analytics
    * @returns {Object} Analytics data
    */
-  async getInvestmentAnalytics() {
+  async getInvestmentAnalytics(companyId = null) {
     try {
-      const vectors = await zerodbService.listVectors(this.namespace, 0, 10000);
+      // Issue #959: this aggregated across every company's investments.
+      // Scope at the point of read and reassign, so every downstream use below
+      // is scoped by construction rather than by remembering to swap each one.
+      const vectors = this.filterVectorsByCompany(
+        await zerodbService.listVectors(this.namespace, 0, 10000),
+        companyId
+      );
 
       const analytics = {
         totalInvestments: vectors.length,
@@ -609,9 +676,15 @@ class InvestmentSimilarityService {
    * @param {number} numClusters - Number of clusters
    * @returns {Object} Cluster data
    */
-  async findInvestmentClusters(numClusters = 5) {
+  async findInvestmentClusters(numClusters = 5, companyId = null) {
     try {
-      const vectors = await zerodbService.listVectors(this.namespace, 0, 10000);
+      // Issue #959: this aggregated across every company's investments.
+      // Scope at the point of read and reassign, so every downstream use below
+      // is scoped by construction rather than by remembering to swap each one.
+      const vectors = this.filterVectorsByCompany(
+        await zerodbService.listVectors(this.namespace, 0, 10000),
+        companyId
+      );
 
       if (vectors.length === 0) {
         return { clusters: [], totalInvestments: 0 };
@@ -702,7 +775,14 @@ class InvestmentSimilarityService {
    * @param {string} investmentId - Investment ID
    * @returns {Object} Deletion result
    */
-  async deleteInvestmentVector(investmentId) {
+  async deleteInvestmentVector(investmentId, companyId = null) {
+    // Issue #959: confirm the vector is the caller's before deleting it.
+    // getInvestmentVector returns null for another company's investment, so a
+    // cross-tenant delete becomes a not-found rather than a silent removal.
+    const owned = await this.getInvestmentVector(investmentId, companyId);
+    if (companyId && !owned) {
+      throw new Error('Investment not found');
+    }
     // Remove from cache
     this.vectorCache.delete(investmentId);
 

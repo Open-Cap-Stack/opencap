@@ -19,6 +19,12 @@ describe('Investment Similarity Controller', () => {
 
   beforeEach(() => {
     req = httpMocks.createRequest();
+    // Issue #959: every handler now scopes to the caller's company — vectors
+    // share one ZeroDB namespace, so tenancy lives in the metadata and is
+    // enforced on read. createRequest() has no `user`, a shape that cannot
+    // occur behind authenticateToken, and whose absence is exactly why a
+    // controller with ZERO companyId references went unnoticed.
+    req.user = { _id: 'u1', userId: 'u1', role: 'founder', companyId: 'company-own' };
     res = httpMocks.createResponse();
     next = jest.fn();
     jest.clearAllMocks();
@@ -208,7 +214,10 @@ describe('Investment Similarity Controller', () => {
 
   describe('GET /investments/recommendations - getRecommendations', () => {
     it('should return investment recommendations', async () => {
-      req.user = { userId: 'user_001' };
+      // Issue #959: an authenticated caller always has a company; without one
+      // the handler correctly returns an empty result rather than every
+      // company's recommendations.
+      req.user = { userId: 'user_001', role: 'founder', companyId: 'company-own' };
       req.query = {
         sectors: 'fintech,healthtech',
         investmentTypes: 'Series A,Series B',
@@ -242,7 +251,10 @@ describe('Investment Similarity Controller', () => {
     });
 
     it('should parse preferences from query parameters', async () => {
-      req.user = { userId: 'user_002' };
+      // Issue #959: an authenticated caller always has a company; without one
+      // the handler correctly returns an empty result rather than every
+      // company's recommendations.
+      req.user = { userId: 'user_002', role: 'founder', companyId: 'company-own' };
       req.query = {
         sectors: 'fintech,saas',
         investmentTypes: 'Seed',
@@ -256,6 +268,8 @@ describe('Investment Similarity Controller', () => {
 
       await investmentSimilarityController.getRecommendations(req, res, next);
 
+      // Issue #959: the caller's company is now passed as a fourth argument,
+      // taken from the JWT rather than from the query preferences.
       expect(investmentSimilarityService.getInvestmentRecommendations).toHaveBeenCalledWith(
         'user_002',
         expect.objectContaining({
@@ -263,7 +277,8 @@ describe('Investment Similarity Controller', () => {
           investmentTypes: ['Seed'],
           excludeIds: ['inv_001', 'inv_002']
         }),
-        expect.any(Number)
+        expect.any(Number),
+        'company-own'
       );
     });
 
@@ -277,7 +292,10 @@ describe('Investment Similarity Controller', () => {
     });
 
     it('should handle empty preferences', async () => {
-      req.user = { userId: 'user_003' };
+      // Issue #959: an authenticated caller always has a company; without one
+      // the handler correctly returns an empty result rather than every
+      // company's recommendations.
+      req.user = { userId: 'user_003', role: 'founder', companyId: 'company-own' };
       req.query = {};
 
       investmentSimilarityService.getInvestmentRecommendations.mockResolvedValue({
@@ -288,10 +306,12 @@ describe('Investment Similarity Controller', () => {
       await investmentSimilarityController.getRecommendations(req, res, next);
 
       expect(res.statusCode).toBe(200);
+      // Issue #959: plus the caller's company as the fourth argument.
       expect(investmentSimilarityService.getInvestmentRecommendations).toHaveBeenCalledWith(
         'user_003',
         expect.any(Object),
-        expect.any(Number)
+        expect.any(Number),
+        'company-own'
       );
     });
   });
@@ -442,7 +462,8 @@ describe('Investment Similarity Controller', () => {
 
       await investmentSimilarityController.getClusters(req, res, next);
 
-      expect(investmentSimilarityService.findInvestmentClusters).toHaveBeenCalledWith(5); // Default
+      // Issue #959: scoped to the caller's company alongside the default count.
+      expect(investmentSimilarityService.findInvestmentClusters).toHaveBeenCalledWith(5, 'company-own');
     });
   });
 

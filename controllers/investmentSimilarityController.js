@@ -8,6 +8,37 @@
 
 const investmentSimilarityService = require('../services/investmentSimilarityService');
 
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+/**
+ * The company whose investments this caller may see (issue #959).
+ *
+ * Neither this controller nor its service referenced companyId anywhere —
+ * 1090 lines, zero occurrences — so similarity search, recommendations,
+ * analytics and clustering all ran across every company's investments at once.
+ * Investment vectors share a single ZeroDB namespace, so tenancy is carried in
+ * the vector metadata and enforced on read.
+ *
+ * Returns null for admin tiers, which the service reads as "no filter" so
+ * platform-wide analysis keeps working for them. Taken from the JWT only,
+ * never from the request.
+ *
+ * @param {Object} req - Express request
+ * @returns {string|null} The caller's companyId, or null for admin tiers
+ */
+const scopeCompanyId = (req) => {
+  if (ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase())) return null;
+  return req.user?.companyId || null;
+};
+
+/**
+ * True when a non-admin caller has no company at all. Such a caller must get
+ * nothing rather than everything — a falsy company must never widen a query
+ * (the #834 falsy-fallback shape).
+ */
+const hasNoScope = (req) =>
+  !ADMIN_ROLES.has(String(req.user?.role || '').toLowerCase()) && !req.user?.companyId;
+
 /**
  * Create embedding for an investment
  * POST /api/v1/investments/:id/embed
@@ -32,10 +63,16 @@ const createInvestmentEmbedding = async (req, res, next) => {
     const embeddingResult = await investmentSimilarityService.generateInvestmentEmbedding(investmentData);
 
     // Store in ZeroDB
+    // Issue #959: record the owning company in the vector metadata, since
+    // that is the only thing every read path can scope on afterwards.
+    if (hasNoScope(req)) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
     const storageResult = await investmentSimilarityService.storeInvestmentVector(
       id,
       embeddingResult.embedding,
-      embeddingResult.metadata
+      { ...embeddingResult.metadata, companyId: req.user?.companyId || null }
     );
 
     return res.status(201).json({
@@ -115,6 +152,13 @@ const findSimilarInvestments = async (req, res, next) => {
         max: maxAmount ? parseInt(maxAmount, 10) : Number.MAX_SAFE_INTEGER
       };
     }
+
+    // Issue #959: companyId comes from the JWT, never from `options`, which
+    // is built from query params above.
+    if (hasNoScope(req)) {
+      return res.status(200).json({ sourceInvestmentId: id, similarInvestments: [], totalCount: 0 });
+    }
+    options.companyId = scopeCompanyId(req);
 
     const result = await investmentSimilarityService.findSimilarInvestments(id, parsedLimit, options);
 
@@ -196,10 +240,15 @@ const getRecommendations = async (req, res, next) => {
       preferences.excludeIds = excludeIds.split(',').map(id => id.trim());
     }
 
+    if (hasNoScope(req)) {
+      return res.status(200).json({ recommendations: [], totalCount: 0 });
+    }
+
     const result = await investmentSimilarityService.getInvestmentRecommendations(
       userId,
       preferences,
-      parsedLimit
+      parsedLimit,
+      scopeCompanyId(req)
     );
 
     return res.status(200).json(result);
@@ -229,7 +278,18 @@ const batchEmbedInvestments = async (req, res, next) => {
       });
     }
 
-    const result = await investmentSimilarityService.batchEmbedInvestments(investments);
+    // Issue #959: stamp the caller's company onto every investment in the
+    // batch, so bulk-embedded vectors are scoped the same as single ones.
+    // Any companyId in the request body is overwritten, not merged.
+    if (hasNoScope(req)) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+    const scopedInvestments = investments.map((inv) => ({
+      ...inv,
+      companyId: req.user?.companyId || null
+    }));
+
+    const result = await investmentSimilarityService.batchEmbedInvestments(scopedInvestments);
 
     return res.status(200).json(result);
   } catch (error) {
@@ -248,7 +308,11 @@ const batchEmbedInvestments = async (req, res, next) => {
  */
 const getAnalytics = async (req, res, next) => {
   try {
-    const result = await investmentSimilarityService.getInvestmentAnalytics();
+    if (hasNoScope(req)) {
+      return res.status(200).json({ totalInvestments: 0, byType: {}, bySector: {}, averageAmount: 0 });
+    }
+
+    const result = await investmentSimilarityService.getInvestmentAnalytics(scopeCompanyId(req));
 
     return res.status(200).json(result);
   } catch (error) {
@@ -275,7 +339,14 @@ const getClusters = async (req, res, next) => {
     }
     parsedNumClusters = Math.min(parsedNumClusters, 20); // Cap at 20 clusters
 
-    const result = await investmentSimilarityService.findInvestmentClusters(parsedNumClusters);
+    if (hasNoScope(req)) {
+      return res.status(200).json({ clusters: [], totalClusters: 0 });
+    }
+
+    const result = await investmentSimilarityService.findInvestmentClusters(
+      parsedNumClusters,
+      scopeCompanyId(req)
+    );
 
     return res.status(200).json(result);
   } catch (error) {
@@ -296,7 +367,11 @@ const deleteEmbedding = async (req, res, next) => {
   try {
     const { id } = req.params;
 
-    const result = await investmentSimilarityService.deleteInvestmentVector(id);
+    if (hasNoScope(req)) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
+    const result = await investmentSimilarityService.deleteInvestmentVector(id, scopeCompanyId(req));
 
     return res.status(200).json({
       deleted: result.success,
