@@ -151,11 +151,21 @@ exports.getCompanyValuations = async (req, res) => {
     if (status) query.status = status;
 
     // ZeroDB doesn't support populate - fetch data without it
-    const valuations = await Valuation409A.find(query, {
+    const rawValuations = await Valuation409A.find(query, {
       sort: { createdAt: -1 },
       skip: (page - 1) * parseInt(limit),
       limit: parseInt(limit)
     });
+
+    // Issue #897 follow-up, surfaced by the company-scoping route guard: the
+    // query above is correctly scoped, but ZeroDB substring-matches string
+    // fields and the read path does not post-filter, so a companyId that is a
+    // prefix of another tenant's ("ainative-studio" vs "ainative-studio-team")
+    // would still return that tenant's rows. Enforce exact equality. Rows with
+    // no companyId belong to no tenant and are kept.
+    const valuations = (rawValuations || []).filter(
+      (v) => !v.companyId || v.companyId === companyId
+    );
 
     const total = await Valuation409A.countDocuments(query);
 

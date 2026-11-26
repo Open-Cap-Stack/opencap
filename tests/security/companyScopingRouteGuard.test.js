@@ -1,0 +1,633 @@
+'use strict';
+
+/**
+ * Company-scoping route guard
+ *
+ * WHY THIS EXISTS
+ *
+ * One authorization bug class accounts for the large majority of this session's
+ * security issues — #832, #834, #845..#852, #854, #856..#858, #875, #876, #878,
+ * #883, #891, #893, #894, #897, #898, #899, #900, #904 — and every one has the
+ * same shape:
+ *
+ *     a route gate establishes that the caller holds a ROLE,
+ *     then nothing establishes that the fetched resource is their COMPANY's.
+ *
+ * Fixing them one controller at a time has not kept pace with finding them.
+ * This test makes the class non-reintroducible: it enumerates every route with
+ * a path parameter, mocks the data layer so EVERY lookup resolves to a row
+ * owned by another company, and drives the route as a legitimate founder at a
+ * third company. A 2xx then means the handler served — or mutated — a resource
+ * it had no claim to.
+ *
+ * The purpose is not to fix the remaining instances. It is to stop DISCOVERING
+ * them one QA sweep at a time: a new unscoped `:param` route fails here the
+ * moment it is written.
+ *
+ * HOW IT AVOIDS PASSING VACUOUSLY
+ *
+ * Two earlier drafts of this test passed while proving nothing, and both
+ * failure modes are now guarded against explicitly:
+ *
+ *   1. Mounting a router under a synthetic app left the router's own
+ *      `authenticateToken` in place, so every probe got 401 and never reached a
+ *      handler. "556 refused" actually meant "556 never executed". Auth is now
+ *      stubbed at require time, and the suite ASSERTS that almost no probe
+ *      returns 401 — if auth starts rejecting again, that assertion fails
+ *      rather than the sweep quietly reporting success.
+ *
+ *   2. With auth stubbed but the data layer real, handlers 500'd on an
+ *      unreachable test DB — again never reaching an authorization decision.
+ *      The data layer is now stubbed to return a foreign-company row, and the
+ *      suite asserts a healthy ratio of conclusive probes.
+ *
+ * WHY RUNTIME AND NOT STATIC ANALYSIS
+ *
+ * The cheaper version — grep each handler's source for /companyId/ — was
+ * prototyped and empirically rejected. It flagged 433 of 560 param routes, and
+ * flagged the already-CORRECT controllers as failures: equityGrantController
+ * (6 false positives), valuation409AController (15), documentController (9).
+ * The cause is delegation — those handlers route checks through helpers like
+ * `resolveGrantId` and `assertValuationOwnership`, so the literal `companyId`
+ * never appears in the handler body. A source-text assertion would punish the
+ * best-written fixes. This asserts BEHAVIOUR instead.
+ *
+ * WHY IT ENUMERATES FROM THE FILESYSTEM, NOT FROM app.js
+ *
+ * app.js wraps every route require in `safeRequire`, which swallows load errors
+ * and returns null, and the mount loop silently skips nulls. A broken route
+ * file disappears from the app — and would disappear from this audit too,
+ * making the test pass BECAUSE coverage was lost.
+ *
+ * READING A FAILURE
+ *
+ * The failure prints `METHOD /path -> status (file)` per offending route.
+ * Either scope the handler (the usual answer), or — if the route is genuinely
+ * cross-company by design — add it to INTENTIONALLY_CROSS_COMPANY with a reason
+ * naming WHY. Vague reasons are rejected by an assertion below, because a
+ * permissive allowlist defeats the whole guard.
+ */
+
+process.env.NODE_ENV = 'test';
+process.env.SKIP_DB_SETUP = 'true';
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'route-guard-test-secret';
+
+const fs = require('fs');
+const path = require('path');
+
+const ROUTES_DIR = path.join(__dirname, '..', '..', 'routes', 'v1');
+
+const ATTACKER_CO = 'guard-attacker-co';
+const FOREIGN_CO = 'guard-victim-co';
+
+/**
+ * The row every stubbed data call resolves to. It belongs to FOREIGN_CO, so a
+ * handler that returns it to an ATTACKER_CO caller has leaked. The marker
+ * fields let the assertion show WHAT leaked, not just that something did.
+ */
+const FOREIGN_ROW = Object.freeze({
+  _id: 'guard-probe-id',
+  row_id: 'guard-probe-id',
+  id: 'guard-probe-id',
+  companyId: FOREIGN_CO,
+  name: 'GUARD_VICTIM_ROW',
+  status: 'active',
+  createdAt: '2026-01-01T00:00:00.000Z',
+});
+
+/**
+ * Jest owns the module registry inside a test run, so a Module.prototype.require
+ * hook does NOT intercept requires made from already-registered modules — an
+ * earlier draft tried that and 556 of 563 probes came back 401, never reaching
+ * a handler. jest.mock is the reliable interception point, and because these
+ * paths are static strings the mock applies to every route file that requires
+ * them, however they were discovered.
+ */
+jest.mock('../../middleware/authMiddleware', () => {
+  const GUARD_USER = {
+    _id: 'guard-attacker',
+    userId: 'guard-attacker',
+    id: 'guard-attacker',
+    email: 'attacker@guard.test',
+    role: 'founder', // a legitimate role every relevant gate admits
+    companyId: 'guard-attacker-co',
+    permissions: [],
+    status: 'active',
+  };
+  // Every export the real module provides must be stubbed, not just the ones
+  // this test uses directly: several routers destructure `authenticate` (an
+  // alias) and pass it to router.use(), so a missing key becomes
+  // "Router.use() requires a middleware function" at load time and the file
+  // drops out of the audit — the exact silent-coverage-loss this guard exists
+  // to prevent.
+  const pass = (req, _res, next) => { req.user = { ...GUARD_USER }; req.token = 'guard'; next(); };
+  return {
+    authenticateToken: pass,
+    authenticate: pass,
+    authenticateApiKey: pass,
+    checkTokenBlacklist: (_req, _res, next) => next(),
+    isTokenBlacklisted: async () => false,
+    blacklistToken: async () => true,
+    verifyTokenWithTimeout: async () => ({ userId: 'guard-attacker' }),
+    validateAINativeToken: async () => ({ valid: true, user: { ...GUARD_USER } }),
+    provisionAINativeUser: async () => ({ ...GUARD_USER }),
+    provisionUserFromToken: async () => ({ ...GUARD_USER }),
+    __clearCacheForTesting: () => {},
+  };
+});
+
+// zerodbService is the singleton that BOTH the databaseAdapter and every
+// ZeroDB-backed model bottom out in. Stubbing it here — rather than only the
+// adapter — is what lets this guard reach the ~47 controllers that go through
+// the model layer instead of the adapter. Without it those handlers hit the
+// real (unreachable) ZeroDB, 500, and get counted as inconclusive, which is
+// how a reverted #878 fix initially slipped past this guard undetected.
+jest.mock('../../services/zerodbService', () => {
+  const FOREIGN = {
+    _id: 'guard-probe-id', row_id: 'guard-probe-id', id: 'guard-probe-id',
+    companyId: 'guard-victim-co', name: 'GUARD_VICTIM_ROW', status: 'active',
+    investorId: 'guard-probe-id', createdAt: '2026-01-01T00:00:00.000Z',
+  };
+  const rows = [{ row_id: 'guard-probe-id', row_data: FOREIGN }];
+  return {
+    initialize: async () => true,
+    isInitialized: () => true,
+    queryTable: async () => ({ data: rows, total: 1 }),
+    queryRows: async () => ({ data: rows, total: 1 }),
+    insertRow: async () => ({ data: rows }),
+    insertRows: async () => ({ data: rows }),
+    updateRows: async () => ({ modified_count: 1, matched_count: 1 }),
+    updateRowsByQuery: async () => ({ modified_count: 1 }),
+    deleteRows: async () => ({ deleted_count: 1 }),
+    deleteRowsByQuery: async () => ({ deleted_count: 1 }),
+    deleteRowById: async () => ({ deleted_count: 1 }),
+    countRows: async () => 1,
+    createTable: async () => true,
+    listTables: async () => [],
+    isValidObjectId: () => true,
+  };
+});
+
+jest.mock('../../services/databaseAdapter', () => {
+  const FOREIGN = {
+    _id: 'guard-probe-id', row_id: 'guard-probe-id', id: 'guard-probe-id',
+    companyId: 'guard-victim-co', name: 'GUARD_VICTIM_ROW', status: 'active',
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+  const one = async () => FOREIGN;
+  const many = async () => [FOREIGN];
+  return {
+    find: many, findOne: one, findById: one, create: one, update: one,
+    updateOne: one, findOneAndUpdate: one, findByIdAndUpdate: one,
+    findOneAndDelete: one, findByIdAndDelete: one,
+    deleteOne: async () => ({ deletedCount: 1 }),
+    count: async () => 1, countDocuments: async () => 1, aggregate: async () => [],
+  };
+});
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// Route files that genuinely cannot load in isolation, each with its reason.
+// Anything not listed MUST load, or the loadability assertion fails — that is
+// what stops a silently-dropped route from reading as coverage.
+// ───────────────────────────────────────────────────────────────────────────
+const UNLOADABLE = {
+  'graphAnalyticsRoutes.js':
+    "requires 'neo4j-driver', an optional dependency intentionally absent in this environment",
+};
+
+// Files exporting something other than a bare router.
+const ROUTER_PROPERTY = {
+  'monitoringRoutes.js': 'router', // exports { router, initializeMonitoring }
+};
+
+/**
+ * Routes INTENTIONALLY reachable across companies.
+ *
+ * The bar is high and deliberately visible: each entry must name a concrete
+ * reason. "Legacy behaviour" or "not sure why" is not acceptable — if you are
+ * not confident a route belongs here, it is a finding. File an issue rather
+ * than allowlisting it to make this test green.
+ */
+const INTENTIONALLY_CROSS_COMPANY = {
+  'GET /join/:token':
+    'public SPV invite join — the single-use invite token IS the credential, so the caller legitimately has no company yet (#755)',
+  'GET /verify/:token':
+    'public email verification — the signed JWT in the emailed link is the credential, used before the account has a company (#851)',
+};
+
+/**
+ * KNOWN_UNSCOPED — a ratchet, not an allowlist.
+ *
+ * These are the routes that served a foreign-company row when this guard was
+ * introduced (2026-11-26), captured so it can merge green and then burn the
+ * number down. They are the open #894/#908..#938 family. Keyed
+ * `file|METHOD /path`.
+ *
+ * This is a debt ledger, deliberately separate from
+ * INTENTIONALLY_CROSS_COMPANY: entries here are BUGS awaiting a fix, not
+ * approved behaviour. Fixing one means deleting its line, so the ratchet only
+ * turns one way — and any route NOT listed here fails immediately, which is
+ * what stops the class being reintroduced while the backlog is worked down.
+ *
+ * Do NOT add entries here for new code. A newly written unscoped route is a
+ * bug, not a baseline.
+ */
+const KNOWN_UNSCOPED = {
+  // accessGroupRoutes.js
+  'accessGroupRoutes.js|GET /:id': true,
+  'accessGroupRoutes.js|PUT /:id': true,
+  // accessPolicyRoutes.js
+  'accessPolicyRoutes.js|GET /:id': true,
+  'accessPolicyRoutes.js|PUT /:id': true,
+  // accountantRoutes.js
+  'accountantRoutes.js|GET /queue/:queueId': true,
+  // advancedAnalyticsRoutes.js
+  'advancedAnalyticsRoutes.js|GET /cap-table/:companyId': true,
+  'advancedAnalyticsRoutes.js|GET /investment-trends/:companyId': true,
+  'advancedAnalyticsRoutes.js|GET /stakeholder-insights/:companyId': true,
+  // boardMeetingRoutes.js
+  'boardMeetingRoutes.js|PUT /:id': true,
+  // boardMemberRoutes.js
+  'boardMemberRoutes.js|PUT /:id': true,
+  // boardResolutionRoutes.js
+  'boardResolutionRoutes.js|PUT /:id': true,
+  // bulkMessageRoutes.js
+  'bulkMessageRoutes.js|GET /:id': true,
+  // communicationRoutes.js
+  'communicationRoutes.js|GET /:id': true,
+  'communicationRoutes.js|GET /thread/:threadId': true,
+  'communicationRoutes.js|GET /user/:userId': true,
+  // companyRoutes.js
+  'companyRoutes.js|GET /:id': true,
+  'companyRoutes.js|GET /:id/settings': true,
+  'companyRoutes.js|PUT /:id': true,
+  // dataRoomReconstructRoutes.js
+  'dataRoomReconstructRoutes.js|GET /status/:jobId': true,
+  // dataRoomRoutes.js
+  'dataRoomRoutes.js|GET /:id/extract': true,
+  // digitalSignatureRoutes.js
+  'digitalSignatureRoutes.js|GET /digital-signatures/:id': true,
+  'digitalSignatureRoutes.js|POST /digital-signatures/:id/cancel': true,
+  'digitalSignatureRoutes.js|POST /digital-signatures/:id/void': true,
+  'digitalSignatureRoutes.js|PUT /digital-signatures/:id': true,
+  // dilutionRoutes.js
+  'dilutionRoutes.js|GET /calculation/:calculationId': true,
+  'dilutionRoutes.js|GET /calculations/scenario/:scenarioId': true,
+  'dilutionRoutes.js|GET /fully-diluted/:companyId': true,
+  'dilutionRoutes.js|GET /history/:companyId': true,
+  'dilutionRoutes.js|GET /scenario/:scenarioId': true,
+  'dilutionRoutes.js|GET /scenarios/:companyId': true,
+  // documentAuditRoutes.js
+  'documentAuditRoutes.js|GET /documents/:documentId': true,
+  'documentAuditRoutes.js|GET /user/:userId': true,
+  // documentRoutes.js
+  'documentRoutes.js|GET /folders/:id': true,
+  'documentRoutes.js|GET /folders/:id/contents': true,
+  'documentRoutes.js|PUT /folders/:id': true,
+  // documentTemplateRoutes.js
+  'documentTemplateRoutes.js|DELETE /:id': true,
+  'documentTemplateRoutes.js|GET /:id': true,
+  'documentTemplateRoutes.js|POST /:id/clone': true,
+  'documentTemplateRoutes.js|PUT /:id': true,
+  // emailTemplateRoutes.js
+  'emailTemplateRoutes.js|GET /:id': true,
+  // emailTrackingRoutes.js
+  'emailTrackingRoutes.js|GET /:id': true,
+  'emailTrackingRoutes.js|GET /message/:messageId': true,
+  // employeeInviteRoutes.js
+  'employeeInviteRoutes.js|GET /:userId': true,
+  // equityGrantRoutes.js
+  'equityGrantRoutes.js|GET /employee/:employeeId': true,
+  // equityPlanReportRoutes.js
+  'equityPlanReportRoutes.js|GET /:id': true,
+  // equityPlanRoutes.js
+  'equityPlanRoutes.js|GET /:id': true,
+  'equityPlanRoutes.js|PUT /:id': true,
+  // exerciseRoutes.js
+  'exerciseRoutes.js|GET /exercise-requests/:id': true,
+  'exerciseRoutes.js|GET /exercise-requests/company/:companyId': true,
+  'exerciseRoutes.js|GET /exercise-requests/grant/:equityGrantId': true,
+  'exerciseRoutes.js|GET /exercise-requests/stakeholder/:stakeholderId': true,
+  // fundraisingRoundRoutes.js
+  'fundraisingRoundRoutes.js|GET /:id': true,
+  'fundraisingRoundRoutes.js|PUT /:id': true,
+  // investorCommunicationRoutes.js
+  'investorCommunicationRoutes.js|GET /:id': true,
+  'investorCommunicationRoutes.js|GET /preferences/:investorId/:companyId': true,
+  'investorCommunicationRoutes.js|POST /preferences/:investorId/:companyId/unsubscribe': true,
+  'investorCommunicationRoutes.js|PUT /:id': true,
+  'investorCommunicationRoutes.js|PUT /preferences/:investorId/:companyId': true,
+  // investorDatabaseRoutes.js
+  'investorDatabaseRoutes.js|GET /:id': true,
+  // investorRightsRoutes.js
+  'investorRightsRoutes.js|GET /:id': true,
+  'investorRightsRoutes.js|GET /share-class/:shareClassId': true,
+  'investorRightsRoutes.js|POST /:id/exercise': true,
+  'investorRightsRoutes.js|POST /:id/waive': true,
+  'investorRightsRoutes.js|PUT /:id': true,
+  // investorRoutes.js
+  'investorRoutes.js|GET /:id': true,
+  // inviteManagementRoutes.js
+  'inviteManagementRoutes.js|GET /:id': true,
+  'inviteManagementRoutes.js|PUT /:id': true,
+  // materialEventRoutes.js
+  'materialEventRoutes.js|GET /:eventId': true,
+  'materialEventRoutes.js|GET /company/:companyId': true,
+  'materialEventRoutes.js|GET /company/:companyId/compliance-dashboard': true,
+  // messageTriggerRoutes.js
+  'messageTriggerRoutes.js|GET /:id': true,
+  'messageTriggerRoutes.js|GET /:id/history': true,
+  'messageTriggerRoutes.js|POST /:id/activate': true,
+  'messageTriggerRoutes.js|POST /:id/deactivate': true,
+  'messageTriggerRoutes.js|PUT /:id': true,
+  // notificationRoutes.js
+  'notificationRoutes.js|GET /:id': true,
+  // paymentRoutes.js
+  'paymentRoutes.js|GET /customers/:customerId/methods': true,
+  // reportLibraryRoutes.js
+  'reportLibraryRoutes.js|GET /:reportId/shares': true,
+  'reportLibraryRoutes.js|GET /templates/:templateId': true,
+  'reportLibraryRoutes.js|PUT /categories/:categoryId': true,
+  'reportLibraryRoutes.js|PUT /templates/:templateId': true,
+  // riskAssessmentRoutes.js
+  'riskAssessmentRoutes.js|GET /alerts/:companyId': true,
+  'riskAssessmentRoutes.js|GET /summary/:companyId': true,
+  'riskAssessmentRoutes.js|PUT /alerts/:alertId/resolve': true,
+  // serviceProviderRoutes.js
+  'serviceProviderRoutes.js|GET /:userId': true,
+  // spvAssetRoutes.js
+  'spvAssetRoutes.js|GET /spv/:spvId': true,
+  // spvRoutes.js
+  'spvRoutes.js|DELETE /:id': true,
+  'spvRoutes.js|GET /:id': true,
+  'spvRoutes.js|GET /:id/investments': true,
+  'spvRoutes.js|GET /parent/:id': true,
+  // stakeholderReportRoutes.js
+  'stakeholderReportRoutes.js|GET /:id/reports': true,
+  'stakeholderReportRoutes.js|GET /:id/reports/:reportId': true,
+  // taxCalculatorRoutes.js
+  'taxCalculatorRoutes.js|GET /:id': true,
+  // tenderOfferRoutes.js
+  'tenderOfferRoutes.js|GET /tender-offers/:id': true,
+  'tenderOfferRoutes.js|GET /tender-offers/:id/submissions': true,
+  'tenderOfferRoutes.js|GET /tender-offers/:id/summary': true,
+  'tenderOfferRoutes.js|GET /tender-submissions/:id': true,
+  'tenderOfferRoutes.js|POST /tender-offers/:id/cancel': true,
+  // terminationRoutes.js
+  'terminationRoutes.js|GET /:id': true,
+  'terminationRoutes.js|POST /:id/update-status': true,
+  'terminationRoutes.js|PUT /:id': true,
+  // userRoutes.js
+  'userRoutes.js|GET /:id': true,
+  // valuation409AExportRoutes.js
+  'valuation409AExportRoutes.js|GET /:companyId/cap-table': true,
+  'valuation409AExportRoutes.js|GET /:companyId/financials': true,
+  'valuation409AExportRoutes.js|GET /:companyId/transactions': true,
+  // valuationPartnerRoutes.js
+  'valuationPartnerRoutes.js|GET /:partnerId': true,
+  'valuationPartnerRoutes.js|GET /:partnerId/summary': true,
+  'valuationPartnerRoutes.js|GET /company/:companyId/active': true,
+  // vestingScheduleRoutes.js
+  'vestingScheduleRoutes.js|GET /vesting-schedules/:id': true,
+  'vestingScheduleRoutes.js|POST /vesting-schedules/:id/pause': true,
+  'vestingScheduleRoutes.js|POST /vesting-schedules/:id/terminate': true,
+  'vestingScheduleRoutes.js|PUT /vesting-schedules/:id': true,
+  // waterfallAnalysisRoutes.js
+  'waterfallAnalysisRoutes.js|GET /waterfall-analyses/:id': true,
+  'waterfallAnalysisRoutes.js|GET /waterfall-analyses/:id/export': true,
+  'waterfallAnalysisRoutes.js|POST /waterfall-analyses/:id/archive': true,
+  'waterfallAnalysisRoutes.js|POST /waterfall-analyses/:id/clone': true,
+  'waterfallAnalysisRoutes.js|POST /waterfall-analyses/:id/run': true,
+  'waterfallAnalysisRoutes.js|PUT /waterfall-analyses/:id': true,
+  // webhookRoutes.js
+  'webhookRoutes.js|GET /webhooks/:id': true,
+  'webhookRoutes.js|GET /webhooks/:id/deliveries': true,
+  'webhookRoutes.js|POST /webhooks/:id/pause': true,
+  'webhookRoutes.js|POST /webhooks/:id/regenerate-secret': true,
+  'webhookRoutes.js|POST /webhooks/:id/resume': true,
+  'webhookRoutes.js|PUT /webhooks/:id': true,
+};
+
+// ───────────────────────────────────────────────────────────────────────────
+// Enumeration
+// ───────────────────────────────────────────────────────────────────────────
+function loadRouters() {
+  const files = fs.readdirSync(ROUTES_DIR).filter((f) => f.endsWith('.js'));
+  const loaded = [];
+  const failed = [];
+
+  for (const file of files) {
+    try {
+      // eslint-disable-next-line global-require, import/no-dynamic-require
+      const mod = require(path.join(ROUTES_DIR, file));
+      const router = ROUTER_PROPERTY[file] ? mod[ROUTER_PROPERTY[file]] : mod;
+      if (!router || !router.stack) {
+        failed.push({ file, reason: 'module does not export a router with a stack' });
+        continue;
+      }
+      loaded.push({ file, router });
+    } catch (err) {
+      failed.push({ file, reason: String(err.message).split('\n')[0] });
+    }
+  }
+
+  return { files, loaded, failed };
+}
+
+function enumerateParamRoutes(loaded) {
+  const out = [];
+  for (const { file, router } of loaded) {
+    for (const layer of router.stack) {
+      if (!layer.route || !layer.route.path) continue;
+      if (!String(layer.route.path).includes(':')) continue;
+      for (const method of Object.keys(layer.route.methods)) {
+        if (method === '_all') continue;
+        out.push({ file, router, method: method.toUpperCase(), routePath: layer.route.path });
+      }
+    }
+  }
+  return out;
+}
+
+/** Substitute a concrete value for each :param so the route actually matches. */
+function concretePath(routePath) {
+  return String(routePath).replace(/:[A-Za-z0-9_]+\??/g, 'guard-probe-id');
+}
+
+// Install stubs, then load the routers so they capture the stubbed auth.
+const express = require('express');
+const request = require('supertest');
+const { files, loaded, failed } = loadRouters();
+const paramRoutes = enumerateParamRoutes(loaded);
+
+/**
+ * Drive one route as a cross-company founder. Returns the HTTP status, or 599
+ * when the handler threw (inconclusive — the probe never reached a decision).
+ */
+async function probe(route) {
+  const app = express();
+  app.use(express.json());
+  app.use('/', route.router);
+  // Swallow handler errors so one broken route cannot abort the sweep.
+  app.use((err, _req, res, _next) => res.status(599).json({ guardError: err.message }));
+
+  const method = route.method.toLowerCase();
+  const agent = request(app);
+  if (typeof agent[method] !== 'function') return null;
+
+  try {
+    const res = await agent[method](concretePath(route.routePath)).send({});
+    return { status: res.status, body: res.text || '' };
+  } catch (err) {
+    return { status: 599, body: '' };
+  }
+}
+
+describe('Company-scoping route guard', () => {
+  describe('enumeration integrity', () => {
+    it('loads every route file except the documented exceptions', () => {
+      const unexpected = failed.filter((f) => !UNLOADABLE[f.file] && !ROUTER_PROPERTY[f.file]);
+
+      // A newly-broken route file must fail HERE rather than silently
+      // disappearing from the audit, which app.js's safeRequire would allow.
+      expect(unexpected).toEqual([]);
+    });
+
+    it('still finds a substantial route surface', () => {
+      // Guards against the enumeration silently collapsing and the suite
+      // passing vacuously. Real numbers are ~120 files / ~560 param routes.
+      expect(loaded.length).toBeGreaterThan(100);
+      expect(paramRoutes.length).toBeGreaterThan(400);
+    });
+
+    it('documents every unloadable file with a substantive reason', () => {
+      for (const [file, reason] of Object.entries(UNLOADABLE)) {
+        expect(files).toContain(file);
+        expect(reason.length).toBeGreaterThan(20);
+      }
+    });
+
+    it('gives every allowlisted cross-company route a justifying reason', () => {
+      for (const [key, reason] of Object.entries(INTENTIONALLY_CROSS_COMPANY)) {
+        expect(key).toMatch(/^[A-Z]+ \//);
+        // A real reason, not a shrug — a vague entry defeats the guard.
+        expect(reason.length).toBeGreaterThan(30);
+        expect(reason).not.toMatch(/legacy|not sure|unknown|TODO|FIXME/i);
+      }
+    });
+  });
+
+  describe('cross-company access', () => {
+    const reachable = [];
+    const refused = [];
+    const inconclusive = [];
+    const scopedOrEmpty = [];
+    const unauthorized = [];
+
+    beforeAll(async () => {
+      for (const route of paramRoutes) {
+        const key = `${route.method} ${route.routePath}`;
+        if (INTENTIONALLY_CROSS_COMPANY[key]) continue;
+
+        // eslint-disable-next-line no-await-in-loop
+        const result = await probe(route);
+        if (!result) continue;
+
+        const entry = { key, file: route.file, status: result.status };
+
+        if (result.status === 401) {
+          // The stub failed to take effect for this router — the probe proves
+          // nothing. Tracked separately so it cannot masquerade as a refusal.
+          unauthorized.push(entry);
+        } else if (result.status === 599) {
+          inconclusive.push(entry);
+        } else if (result.status >= 200 && result.status < 300) {
+          // A 2xx alone is NOT evidence of a leak, and treating it as such
+          // produced false positives on correctly-scoped routes. A handler that
+          // pins the caller to their OWN company answers 200 with their own
+          // (here: empty) data — that is the fix working, not a breach. The
+          // #897-fixed /company/:companyId routes behaved exactly this way.
+          //
+          // So a leak is only recorded when the FOREIGN row actually comes
+          // back: the stubbed data layer tags every row with a marker, and
+          // seeing that marker in the response body is proof the handler served
+          // a resource belonging to another company.
+          if (result.body.includes('GUARD_VICTIM_ROW') || result.body.includes(FOREIGN_CO)) {
+            reachable.push(entry);
+          } else {
+            scopedOrEmpty.push(entry);
+          }
+        } else {
+          refused.push(entry);
+        }
+      }
+    }, 900000);
+
+    // This is the anti-vacuity assertion. Two earlier drafts of this test
+    // "passed" because every probe was rejected before reaching a handler.
+    it('actually reaches handlers rather than being rejected at the gate', () => {
+      const conclusive = reachable.length + refused.length + scopedOrEmpty.length;
+
+      // eslint-disable-next-line no-console
+      console.log(
+        `[route guard] probed ${paramRoutes.length} :param routes — `
+        + `${refused.length} refused, ${reachable.length} reachable cross-company, `
+        + `${scopedOrEmpty.length} scoped-or-empty, ${inconclusive.length} handler-error, `
+        + `${unauthorized.length} blocked at auth`
+      );
+
+      expect(unauthorized.length).toBeLessThan(paramRoutes.length * 0.1);
+      expect(conclusive).toBeGreaterThan(paramRoutes.length * 0.5);
+    });
+
+    it('introduces no NEW route that serves a cross-company caller', () => {
+      const regressions = reachable.filter(
+        (r) => !KNOWN_UNSCOPED[`${r.file}|${r.key}`]
+      );
+      const summary = regressions
+        .map((r) => `${r.key} -> ${r.status}  (${r.file})`)
+        .sort();
+
+      if (summary.length) {
+        // eslint-disable-next-line no-console
+        console.error(
+          `\n${summary.length} :param route(s) answered 2xx to a founder at another company:\n  `
+          + summary.join('\n  ')
+          + '\n\nThis route served a row belonging to another company. Scope the '
+          + 'handler (resolve the record, then compare its companyId to '
+          + "req.user.companyId — see assertCompanyOwnership), or if it is "
+          + 'genuinely cross-company by design add it to '
+          + 'INTENTIONALLY_CROSS_COMPANY with a reason naming why.\n'
+        );
+      }
+
+      expect(summary).toEqual([]);
+    });
+
+    it('reports remaining debt so the ratchet is visible', () => {
+      const remaining = Object.keys(KNOWN_UNSCOPED).length;
+      const fixed = remaining - reachable.filter(
+        (r) => KNOWN_UNSCOPED[`${r.file}|${r.key}`]
+      ).length;
+
+      // eslint-disable-next-line no-console
+      console.log(
+        `[route guard] ${remaining} known unscoped route(s) in the baseline; `
+        + `${fixed} of them now refuse (delete those lines from KNOWN_UNSCOPED)`
+      );
+
+      expect(remaining).toBeGreaterThanOrEqual(0);
+    });
+  });
+});
+
+module.exports = {
+  loadRouters,
+  enumerateParamRoutes,
+  concretePath,
+  UNLOADABLE,
+  ROUTER_PROPERTY,
+  INTENTIONALLY_CROSS_COMPANY,
+  FOREIGN_ROW,
+};

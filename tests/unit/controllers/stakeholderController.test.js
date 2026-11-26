@@ -149,6 +149,61 @@ describe('Stakeholder Controller (ZeroDB)', () => {
   });
 
   describe('getAllStakeholders', () => {
+    // Issue #948: this handler read `req.query.companyId || req.user?.companyId`,
+    // so the CLIENT-SUPPLIED value won with no role check. Any caller the route
+    // gate admits — including `employee` and `service_provider`, the lowest
+    // privilege roles on this route — could read another tenant's entire
+    // stakeholder roster by passing ?companyId=<other company>.
+    describe('companyId override (#948)', () => {
+      it('ignores a cross-company companyId query param from a founder', async () => {
+        mockReq.query = { companyId: 'victim-company' };
+        Stakeholder.find.mockResolvedValue([]);
+
+        await stakeholderController.getAllStakeholders(mockReq, mockRes);
+
+        for (const call of Stakeholder.find.mock.calls) {
+          expect(call[0].companyId).toBe('company_123');
+          expect(call[0].companyId).not.toBe('victim-company');
+        }
+      });
+
+      it.each(['employee', 'service_provider', 'manager'])(
+        'ignores the override for a "%s" caller too',
+        async (role) => {
+          mockReq.user = { userId: 'u1', companyId: 'company_123', role, permissions: [] };
+          mockReq.query = { companyId: 'victim-company' };
+          Stakeholder.find.mockResolvedValue([]);
+
+          await stakeholderController.getAllStakeholders(mockReq, mockRes);
+
+          for (const call of Stakeholder.find.mock.calls) {
+            expect(call[0].companyId).toBe('company_123');
+          }
+        }
+      );
+
+      it('honours the override for an admin-tier caller', async () => {
+        mockReq.user = { userId: 'a1', companyId: 'company_123', role: 'super_admin', permissions: [] };
+        mockReq.query = { companyId: 'other-company' };
+        Stakeholder.find.mockResolvedValue([]);
+
+        await stakeholderController.getAllStakeholders(mockReq, mockRes);
+
+        const companies = Stakeholder.find.mock.calls.map((c) => c[0].companyId);
+        expect(companies.every((c) => c === 'other-company')).toBe(true);
+      });
+
+      it('returns an empty list when there is no company scope at all', async () => {
+        mockReq.user = { userId: 'u1', companyId: null, role: 'founder', permissions: [] };
+        mockReq.query = {};
+
+        await stakeholderController.getAllStakeholders(mockReq, mockRes);
+
+        expect(mockRes.status).toHaveBeenCalledWith(200);
+        expect(Stakeholder.find).not.toHaveBeenCalled();
+      });
+    });
+
     it('should return all stakeholders with pagination', async () => {
       const mockStakeholders = [
         { _id: '1', stakeholderId: 'STK-001', name: 'John Doe', role: 'founder', projectId: 'PRJ-001' },
@@ -170,7 +225,11 @@ describe('Stakeholder Controller (ZeroDB)', () => {
       ]));
     });
 
-    it('should filter by companyId when provided', async () => {
+    // Issue #948: this asserted that a NON-ADMIN's companyId query param won —
+    // which was the vulnerability. An admin may still target another company
+    // deliberately, so the case is kept with an admin caller.
+    it('should filter by an admin-supplied companyId when provided', async () => {
+      mockReq.user = { userId: 'a1', companyId: 'company_123', role: 'super_admin', permissions: [] };
       mockReq.query.companyId = 'COMP-001';
 
       Stakeholder.find.mockResolvedValue([]);
@@ -711,6 +770,9 @@ describe('Stakeholder Controller (ZeroDB)', () => {
     });
 
     it('should handle multiple query filters with pagination', async () => {
+      // Issue #948: an admin caller, since a non-admin's companyId query param
+      // is now correctly ignored in favour of their own company.
+      mockReq.user = { userId: 'a1', companyId: 'company_123', role: 'super_admin', permissions: [] };
       mockReq.query = {
         companyId: 'COMP-001',
         projectId: 'PRJ-001',

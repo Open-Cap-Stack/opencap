@@ -113,10 +113,22 @@ exports.getAllStakeholders = async (req, res) => {
     // Build filter from query params
     const filter = {};
 
-    // Scope by companyId: prefer explicit query param, fall back to the
-    // authenticated user's companyId so users only see their own data.
-    // If no companyId is resolvable, return empty — never leak cross-company data.
-    const companyId = req.query.companyId || req.user?.companyId;
+    // Issue #948: this previously read
+    //     req.query.companyId || req.user?.companyId
+    // and the comment claimed it stopped cross-company leaks. It did the
+    // opposite: the CLIENT-SUPPLIED value took precedence with no role check,
+    // so any caller the route gate admits — including `employee` and
+    // `service_provider`, the lowest-privilege roles on this route — could read
+    // another tenant's entire stakeholder roster (names, roles, status,
+    // founders, employees, advisors, board members) by passing
+    // ?companyId=<other company>. One of the most sensitive datasets here,
+    // reachable by the least privileged accounts.
+    //
+    // resolveTargetCompanyId honours a caller-supplied companyId for admin
+    // tiers only and pins everyone else to their JWT companyId. Same fix #795
+    // applied to documentController and dataRoomController, and already used
+    // elsewhere in this very file (see createStakeholder).
+    const companyId = resolveTargetCompanyId(req);
     if (!companyId) return res.status(200).json([]);
     filter.companyId = companyId;
 
