@@ -16,7 +16,34 @@
 process.env.SKIP_DB_SETUP = 'true';
 
 jest.mock('axios');
-jest.mock('../../../models/AccountingConnection');
+
+// Issue #1294: a FACTORY mock, not a bare auto-mock.
+//
+// `jest.mock('../../../models/AccountingConnection')` with no factory still
+// LOADS the real module to derive the auto-mock's shape. That pulls in
+// models/base/ZeroDBModel -> services/zerodbService, which is a singleton built
+// at require time (`module.exports = new ZeroDBService()`): its constructor
+// calls `axios.create(...)` and then `this.client.interceptors.request.use(...)`.
+// Under the auto-mocked `axios` above, `axios.create` returns undefined, so
+// `.interceptors` threw before a single test ran — the suite reported
+// `Tests: 0 total`, which at a glance is indistinguishable from a clean pass.
+//
+// A factory never evaluates the real module, so the transitive ZeroDB import
+// never happens. Chosen over making zerodbService's client lazy: that touches
+// 33 `this.client` call sites in a service every model depends on, which is a
+// large blast radius for what is currently a single affected test file (checked
+// every other `jest.mock('axios')` suite — none of them crash).
+//
+// Only the five members quickbooksService and these tests actually use. Listing
+// them explicitly rather than spreading the real module is the point: adding a
+// sixth should fail loudly here, not silently resolve to an auto-mock.
+jest.mock('../../../models/AccountingConnection', () => ({
+  findByCompany: jest.fn(),
+  decryptTokens: jest.fn(),
+  encryptToken: jest.fn(),
+  updateOne: jest.fn(),
+  sanitize: jest.fn()
+}));
 
 const axios = require('axios');
 const AccountingConnection = require('../../../models/AccountingConnection');
@@ -404,9 +431,27 @@ describe('quickbooksService', () => {
     });
 
     it('translates an exhausted 429 into a rate-limit message', async () => {
-      axios.get.mockRejectedValue(httpError(429, { headers: { 'retry-after': '0' } }));
+      // Issue #1294: this case had never run — the suite crashed at require
+      // time — and it times out as written. `retry-after: '0'` reads like "no
+      // delay", but _withRetry only honours the header when it is > 0
+      // (`retryAfter > 0 ? retryAfter * 1000 : status === 429 ? 2000 * attempt`),
+      // so 0 falls through to the 429 backoff: 2s then 4s across three
+      // attempts, 6s total, past Jest's 5s default. The sibling case above
+      // survives only because it uses mockRejectedValueOnce and so retries just
+      // once.
+      //
+      // Fixed by exercising the header-honouring branch with a real small
+      // value instead of raising the timeout: a 6-second unit test that passes
+      // is still a 6-second unit test, and bumping the limit would hide the
+      // same trap from the next person who adds a retry case.
+      jest.useFakeTimers({ doNotFake: ['nextTick'] });
+      axios.get.mockRejectedValue(httpError(429, { headers: { 'retry-after': '0.001' } }));
 
-      await expect(quickbooksService.getDeposits(COMPANY)).rejects.toThrow(/rate limit/i);
+      const pending = expect(quickbooksService.getDeposits(COMPANY))
+        .rejects.toThrow(/rate limit/i);
+      await jest.runAllTimersAsync();
+      await pending;
+      jest.useRealTimers();
     });
 
     it('surfaces an Intuit Fault code and message', async () => {
