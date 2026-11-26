@@ -58,6 +58,9 @@ jest.mock('../../services/databaseAdapter', () => ({
 
 const databaseAdapter = require('../../services/databaseAdapter');
 const DigitalSignatureService = require('../../services/digitalSignatureService');
+// Issue #1544: a comment stripper that does not swallow real code. See the
+// note at the '#976 the digital signature router is actually mounted' block.
+const { stripCommentsCompact } = require('../utils/stripComments');
 
 const COMPANY = 'comp_sponsor';
 const SIGNER_EMAIL = 'employee@example.com';
@@ -654,11 +657,32 @@ describe('#976 the digital signature router is actually mounted', () => {
   const path = require('path');
   const appSrc = fs.readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
 
-  const codeOnly = appSrc
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n')
-    .filter((l) => !l.trim().startsWith('//'))
-    .join('\n');
+  // Issue #1544: this was a two-step regex strip, and it SWALLOWED REAL CODE.
+  //
+  // `app.js` carries 8 `/*` tokens against 6 `*/`, and the surplus is NOT an
+  // unbalanced comment. It comes from `express.raw({ type: '*/*' })` string
+  // literals, and from `//` comments containing `/*` (e.g. `// ... /api/v1/*`).
+  // Because the block pass ran BEFORE line comments were dropped, those `/*`
+  // opened a block comment that the non-greedy regex closed thousands of
+  // characters later, deleting everything in between.
+  //
+  // On clean main that mispairing landed harmlessly. Inserting ONE ordinary doc
+  // comment after app.js:375 shifted it and deleted the registry line below, so
+  // this suite failed with
+  //
+  //     Expected pattern: /digitalSignatureRoutes:\s*safeRequire/
+  //
+  // which reads as "the router is no longer registered" while the line sits
+  // right there in the file. That is what #1544 was filed for.
+  //
+  // The reproduction and the fix are both pinned in
+  // tests/security/stripCommentsGuard.test.js, including the finding that the
+  // line #1544 blames (app.js:117) is actually balanced.
+  // stripCommentsCompact, not stripComments: the '/api/v1' assertion below
+  // slices a fixed 200-char window after an anchor, and the line-preserving
+  // variant fills that window with the blanked comment's whitespace — which
+  // would fail on correct code, i.e. the very false-negative #1544 is about.
+  const codeOnly = stripCommentsCompact(appSrc);
 
   it('registers the router in the safeRequire registry', () => {
     expect(codeOnly).toMatch(/digitalSignatureRoutes:\s*safeRequire/);
