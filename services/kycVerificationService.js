@@ -14,6 +14,102 @@ const Investor = require('../models/Investor');
 const ACCREDITATION_VALIDITY_DAYS = 365;
 
 /**
+ * Issue #1018: confirm the investor a KYC submission names actually belongs to
+ * the submitting company.
+ *
+ * The controller took `investorId` straight from the request body with no check,
+ * and the global verifyCompanyAccess gate cannot help: it only knows the key
+ * name `companyId`, so a foreign `investorId` is invisible to it. I reproduced
+ * that against the real middleware rather than reading it — a founder at
+ * COMP-ATTACKER posting `{ investorId: 'INV-VICTIM' }` with no companyId reached
+ * the handler with a 200. (The companyId half of #1018 *is* caught by the gate;
+ * the investorId half is the live bug.)
+ *
+ * This matters more than a read leak because submitSelfCertification
+ * auto-approves for 506(b) and writes `accreditedInvestor: true` onto the
+ * Investor record, so an unchecked investorId manufactures a false SEC Reg D
+ * accreditation attestation against another company's investor.
+ *
+ * An investor with no companyId on their record is REFUSED rather than allowed:
+ * tenancy that cannot be established must not be assumed. That is #970's
+ * correction, where rows without a companyId were treated as belonging to no
+ * tenant and 19 real data rooms turned out to carry tenancy under a different
+ * field name while being universally readable.
+ *
+ * A missing investor and a foreign investor give the same message so investorIds
+ * cannot be enumerated across tenants.
+ */
+async function assertInvestorInCompany(investorId, companyId) {
+  if (!investorId) {
+    throw new Error('investorId is required');
+  }
+  if (!companyId) {
+    throw new Error('companyId is required');
+  }
+
+  const investor = await Investor.findOne({ investorId });
+
+  // An investor record that does not exist yet is allowed through: KYC is
+  // legitimately submitted for prospective investors before an Investor row
+  // exists, and the companyId then comes from the caller's own JWT (the
+  // controller no longer honours a client-supplied one). Blocking this would
+  // break first-time self-certification.
+  if (!investor) {
+    return;
+  }
+
+  // ZeroDB substring-matches string fields, so equality is asserted rather than
+  // trusted from a filter (#875).
+  if (!investor.companyId || String(investor.companyId) !== String(companyId)) {
+    throw new Error('Investor not found');
+  }
+}
+
+/**
+ * Issue #1047: load a verification for review and confirm the reviewer's company
+ * is entitled to act on it.
+ *
+ * This guard lives in the SERVICE rather than only in the controller because
+ * the service is the enforcement point: approveVerification and
+ * rejectVerification both write to the Investor record and the KYC audit log,
+ * and any other caller — a job, a script, a future controller — would bypass a
+ * controller-only check. That is #973's lesson, where I closed an issue having
+ * guarded the controller alone and it was correctly reopened.
+ *
+ * `reviewerCompanyId` of null means a platform reviewer (super_admin), who may
+ * review across companies. A concrete value confines the review to that company.
+ * Callers must pass null deliberately; see the controller, which refuses a
+ * non-platform caller that has no company of its own rather than passing
+ * undefined down (#1030 — pinning the company and refusing a falsy company are
+ * two separate requirements, and `undefined` here would silently mean "platform
+ * reviewer").
+ *
+ * Answers 'Verification not found' for a verification belonging to another
+ * company — identical to the genuinely-missing case — so verificationIds cannot
+ * be enumerated across tenants. A distinguishable 'forbidden' would confirm the
+ * record exists elsewhere.
+ */
+async function loadReviewableVerification(verificationId, reviewerCompanyId) {
+  const verification = await KYCVerification.findOne({ verificationId });
+  if (!verification) {
+    throw new Error('Verification not found');
+  }
+
+  if (reviewerCompanyId === null || reviewerCompanyId === undefined) {
+    return verification;
+  }
+
+  // ZeroDB substring-matches string fields, so equality is asserted here rather
+  // than trusted from a filter (#875): 'ainative-studio' is a substring of
+  // 'ainative-studio-team'.
+  if (String(verification.companyId) !== String(reviewerCompanyId)) {
+    throw new Error('Verification not found');
+  }
+
+  return verification;
+}
+
+/**
  * Check whether an investor currently holds valid accreditation.
  * If the accreditation has expired, the Investor record is updated
  * to reflect the new status and an audit entry is written.
@@ -94,6 +190,8 @@ async function checkAccreditationStatus(investorId) {
  * @returns {Object} Created KYCVerification record
  */
 async function submitSelfCertification(investorId, companyId, certData) {
+  await assertInvestorInCompany(investorId, companyId);
+
   if (!certData || !certData.investorType) {
     throw new Error('Self-certification requires investorType');
   }
@@ -159,6 +257,8 @@ async function submitSelfCertification(investorId, companyId, certData) {
  * @returns {Object} Created KYCVerification record
  */
 async function submitDocumentVerification(investorId, companyId, documents, offeringType = '506c') {
+  await assertInvestorInCompany(investorId, companyId);
+
   if (!documents || documents.length === 0) {
     throw new Error('At least one document is required for document verification');
   }
@@ -198,11 +298,8 @@ async function submitDocumentVerification(investorId, companyId, documents, offe
  * @param {string} note - Optional reviewer note
  * @returns {Object} Updated KYCVerification record
  */
-async function approveVerification(verificationId, reviewerId, note) {
-  const verification = await KYCVerification.findOne({ verificationId });
-  if (!verification) {
-    throw new Error('Verification not found');
-  }
+async function approveVerification(verificationId, reviewerId, note, reviewerCompanyId = null) {
+  const verification = await loadReviewableVerification(verificationId, reviewerCompanyId);
 
   if (verification.status === 'approved') {
     throw new Error('Verification is already approved');
@@ -258,11 +355,8 @@ async function approveVerification(verificationId, reviewerId, note) {
  * @param {string} reason - Reason for rejection
  * @returns {Object} Updated KYCVerification record
  */
-async function rejectVerification(verificationId, reviewerId, reason) {
-  const verification = await KYCVerification.findOne({ verificationId });
-  if (!verification) {
-    throw new Error('Verification not found');
-  }
+async function rejectVerification(verificationId, reviewerId, reason, reviewerCompanyId = null) {
+  const verification = await loadReviewableVerification(verificationId, reviewerCompanyId);
 
   const now = new Date();
 
@@ -297,6 +391,10 @@ async function rejectVerification(verificationId, reviewerId, reason) {
 }
 
 module.exports = {
+  // Exported so the guards can be tested directly and reused by any future
+  // caller, rather than each one re-implementing the comparison (#984's drift).
+  assertInvestorInCompany,
+  loadReviewableVerification,
   checkAccreditationStatus,
   submitSelfCertification,
   submitDocumentVerification,
