@@ -420,6 +420,28 @@ exports.verifyFunding = async (req, res) => {
   const canTransition = SAFE.canTransitionTo(safe.status, 'funded');
   let statusUpdated = false;
 
+  // Issue #1350: the status flip and the evidence for it used to be TWO writes
+  // — `transitionTo` to 'funded', then a separate `updateOne` carrying
+  // `fundingVerification`. Anything landing in between (a crash, a restart, a
+  // transient ZeroDB error on the second call, a concurrent SAFE mutation) left
+  // the SAFE marked `funded` with no record of WHY: no mercuryTransactionId, no
+  // verifiedAmount, no wireDate.
+  //
+  // That matters more here than a torn write usually would, because `funded` is
+  // the precondition for conversion — `validTransitions` permits `converted`
+  // only from `funded`, and `recordConversion` enforces it. So a SAFE could
+  // become eligible to convert into equity while carrying no auditable evidence
+  // of the wire that funded it, on the one endpoint where that evidence is the
+  // entire point: auto-verification against a real Mercury transaction rather
+  // than a human attesting.
+  //
+  // `transitionTo`'s 6th `extraFields` argument exists for exactly this (added
+  // with guardedTransition for #1264): the payload is written in the SAME row
+  // write as the status, which removes the window rather than narrowing it, and
+  // inherits the version assertion so a concurrent transition out of the same
+  // state is refused rather than silently overwritten.
+  let persistError = null;
+
   if (canTransition) {
     try {
       const userId = req.user?._id || req.user?.userId;
@@ -427,18 +449,41 @@ exports.verifyFunding = async (req, res) => {
         safe.safeId,
         'funded',
         userId,
-        'Auto-verified via Mercury wire match'
-      );
-      // Store the fundingVerification object on the SAFE
-      await SAFE.updateOne(
-        { safeId: safe.safeId },
-        { $set: { fundingVerification } }
+        'Auto-verified via Mercury wire match',
+        {},
+        { fundingVerification }
       );
       statusUpdated = true;
     } catch (err) {
       console.error('Failed to update SAFE status after verification:', err.message);
-      // Verification still succeeded even if status update failed
+      persistError = err;
     }
+  }
+
+  // Issue #1350, second half: the catch block used to swallow the failure and
+  // this handler still answered 200 with `verified: true` AND the
+  // `fundingVerification` payload — evidence that was never persisted. The
+  // caller was told the funding was verified and shown the proof, while the
+  // stored row agreed with neither. An unrecorded verification reported as a
+  // success is how a cap table and reality diverge without anyone noticing.
+  //
+  // A failure to record is now reported as a failure. 500 rather than 200: the
+  // Mercury match genuinely happened, but this endpoint's job is to record it,
+  // and a caller must not treat an unrecorded verification as done. The matched
+  // transaction id is still returned so the operation can be retried or
+  // reconciled by hand, but `verified` is not asserted and the evidence is not
+  // presented as though it were stored.
+  if (persistError) {
+    return res.status(500).json({
+      success: false,
+      error: 'A matching wire was found but the verification could not be recorded on the SAFE. '
+        + 'The SAFE has NOT been marked funded. Please retry.',
+      data: {
+        safeId: safe.safeId,
+        statusUpdated: false,
+        matchedTransactionId: bestMatch.id,
+      },
+    });
   }
 
   return res.status(200).json({

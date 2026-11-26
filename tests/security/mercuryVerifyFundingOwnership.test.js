@@ -56,6 +56,13 @@ jest.mock('../../models/SAFE', () => ({
   updateOne: jest.fn(),
   findByIdAndUpdate: jest.fn(),
   canTransitionTo: jest.fn(),
+  // Issue #1350: `transitionTo` was missing from this mock, so calling it threw
+  // `TypeError: not a function`. That used to be invisible — verifyFunding's
+  // catch block swallowed every failure and still answered 200 — so the two
+  // legitimate-path cases below passed while the handler was actually failing
+  // its write. #1350 makes an unrecorded verification report 500 instead, which
+  // surfaced the gap. Mocked properly rather than loosening the assertions.
+  transitionTo: jest.fn(),
 }));
 
 const mercuryService = require('../../services/mercuryService');
@@ -98,6 +105,8 @@ beforeEach(() => {
   SAFE.findOne.mockResolvedValue(VICTIM_SAFE);
   SAFE.canTransitionTo.mockReturnValue(true);
   SAFE.updateOne.mockResolvedValue({ modifiedCount: 1 });
+  // #1350: the status flip and its evidence are now one write through here.
+  SAFE.transitionTo.mockResolvedValue({ ...VICTIM_SAFE, status: 'funded' });
   SAFE.findByIdAndUpdate.mockResolvedValue({ ...VICTIM_SAFE, status: 'funded' });
   // A matching wire exists, so without the ownership check the handler would
   // succeed and mark the victim's SAFE funded.
