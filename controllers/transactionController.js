@@ -6,6 +6,7 @@
  */
 
 const zerodbService = require('../services/zerodbService');
+const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
 
 // Valid ISO currency codes
 const validCurrencyCodes = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CNY', 'INR', 'CHF', 'BRL'];
@@ -149,10 +150,13 @@ const getTransaction = async (req, res, next) => {
  */
 const listTransactions = async (req, res, next) => {
   try {
+    // companyId is intentionally not destructured here: resolveTargetCompanyId
+    // reads it off req.query itself and decides whether the caller is allowed
+    // to use it, so binding it locally would only invite reintroducing the
+    // spoofable `companyId || req.user.companyId` precedence (#843).
     const {
       page = 1,
       limit = 10,
-      companyId,
       userId,
       status,
       type,
@@ -166,11 +170,18 @@ const listTransactions = async (req, res, next) => {
 
     // Build filter.
     //
-    // companyId came only from the query string — this file has no req.user
+    // companyId came only from the query string — this file had no req.user
     // references at all — so a falsy value left an unconstrained filter
-    // returning every company's transactions (#843). Scope to the caller's
-    // company and return nothing when there is none.
-    const scopedCompanyId = companyId || req.user?.companyId;
+    // returning every company's transactions (#843).
+    //
+    // Resolving it as `req.query.companyId || req.user.companyId` closed the
+    // unconstrained-read half but left the query param taking precedence over
+    // the session, so a non-admin passing ?companyId=other-co still read that
+    // company. resolveTargetCompanyId is the repo's shared helper for this:
+    // it honours an explicit companyId only for admin roles and otherwise
+    // pins the caller to their own JWT company, which is what the rest of the
+    // #832/#834/#849-858 fixes rely on.
+    const scopedCompanyId = resolveTargetCompanyId(req);
     if (!scopedCompanyId) {
       return res.status(200).json({
         transactions: [], totalCount: 0, currentPage: pageNum, totalPages: 0, limit: limitNum
@@ -338,6 +349,14 @@ const getTransactionsByCompany = async (req, res, next) => {
       return res.status(400).json({ error: 'Company ID is required' });
     }
 
+    // companyId is a path parameter. Rejecting only a falsy value stops the
+    // unconstrained read but not a targeted one — any role-permitted caller
+    // could read another tenant by editing the URL (#843). Non-admins are
+    // confined to their own company; admin roles keep cross-company access.
+    if (!assertCompanyOwnership(req, res, { companyId })) {
+      return undefined;
+    }
+
     const transactions = await zerodbService.queryTable('transactions', {
       filter: { companyId },
       sort: { createdAt: -1 }
@@ -360,6 +379,11 @@ const getTransactionSummary = async (req, res, next) => {
 
     if (!companyId) {
       return res.status(400).json({ error: 'Company ID is required' });
+    }
+
+    // Same path-parameter exposure as getTransactionsByCompany (#843).
+    if (!assertCompanyOwnership(req, res, { companyId })) {
+      return undefined;
     }
 
     const filter = { companyId };

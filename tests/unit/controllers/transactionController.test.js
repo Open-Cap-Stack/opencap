@@ -257,7 +257,39 @@ describe('Transaction Controller (ZeroDB)', () => {
       }));
     });
 
-    it('should filter transactions by companyId', async () => {
+    it('ignores a query companyId naming another company and uses the session', async () => {
+      // Resolving as `req.query.companyId || req.user.companyId` let the query
+      // param win, so a non-admin could still read another tenant (#843).
+      mockReq.query = { companyId: 'company-456' };
+      zerodbService.queryTable.mockResolvedValue(mockTransactions);
+
+      await transactionController.listTransactions(mockReq, mockRes, mockNext);
+
+      expect(zerodbService.queryTable).toHaveBeenCalledWith(
+        'transactions',
+        expect.objectContaining({
+          filter: expect.objectContaining({ companyId: 'test-company' })
+        })
+      );
+    });
+
+    it('scopes to the session company when no companyId is supplied', async () => {
+      zerodbService.queryTable.mockResolvedValue(mockTransactions);
+
+      await transactionController.listTransactions(mockReq, mockRes, mockNext);
+
+      expect(zerodbService.queryTable).toHaveBeenCalledWith(
+        'transactions',
+        expect.objectContaining({
+          filter: expect.objectContaining({ companyId: 'test-company' })
+        })
+      );
+    });
+
+    it('lets an admin target another company explicitly', async () => {
+      // The cross-company override is deliberate for admin roles, which is why
+      // the param is honoured rather than stripped outright.
+      mockReq.user = { id: 'u1', userId: 'u1', role: 'admin', companyId: 'test-company' };
       mockReq.query = { companyId: 'company-456' };
       zerodbService.queryTable.mockResolvedValue(mockTransactions);
 
@@ -268,6 +300,18 @@ describe('Transaction Controller (ZeroDB)', () => {
         expect.objectContaining({
           filter: expect.objectContaining({ companyId: 'company-456' })
         })
+      );
+    });
+
+    it('returns an empty page and issues no query when no company resolves', async () => {
+      mockReq.user = { id: 'u1', userId: 'u1', role: 'founder' }; // no companyId
+
+      await transactionController.listTransactions(mockReq, mockRes, mockNext);
+
+      expect(zerodbService.queryTable).not.toHaveBeenCalled();
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      expect(mockRes.json).toHaveBeenCalledWith(
+        expect.objectContaining({ transactions: [], totalCount: 0 })
       );
     });
 
@@ -506,11 +550,11 @@ describe('Transaction Controller (ZeroDB)', () => {
   });
 
   describe('getTransactionsByCompany', () => {
-    it('should retrieve all transactions for a company', async () => {
-      mockReq.params.companyId = 'company-456';
+    it('should retrieve all transactions for the caller\'s own company', async () => {
+      mockReq.params.companyId = 'test-company';
       const companyTransactions = [
-        { transactionId: 'txn-001', companyId: 'company-456' },
-        { transactionId: 'txn-002', companyId: 'company-456' }
+        { transactionId: 'txn-001', companyId: 'test-company' },
+        { transactionId: 'txn-002', companyId: 'test-company' }
       ];
 
       zerodbService.queryTable.mockResolvedValue(companyTransactions);
@@ -520,11 +564,36 @@ describe('Transaction Controller (ZeroDB)', () => {
       expect(zerodbService.queryTable).toHaveBeenCalledWith(
         'transactions',
         expect.objectContaining({
-          filter: { companyId: 'company-456' }
+          filter: { companyId: 'test-company' }
         })
       );
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(companyTransactions);
+    });
+
+    it('refuses another company\'s id in the URL path', async () => {
+      // Only a falsy companyId was rejected, so a targeted read of another
+      // tenant by editing the URL still went through (#843).
+      mockReq.params.companyId = 'company-456';
+
+      await transactionController.getTransactionsByCompany(mockReq, mockRes, mockNext);
+
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(zerodbService.queryTable).not.toHaveBeenCalled();
+    });
+
+    it('lets an admin read another company by path', async () => {
+      mockReq.user = { id: 'u1', userId: 'u1', role: 'admin', companyId: 'test-company' };
+      mockReq.params.companyId = 'company-456';
+      zerodbService.queryTable.mockResolvedValue([]);
+
+      await transactionController.getTransactionsByCompany(mockReq, mockRes, mockNext);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      expect(zerodbService.queryTable).toHaveBeenCalledWith(
+        'transactions',
+        expect.objectContaining({ filter: { companyId: 'company-456' } })
+      );
     });
 
     it('should return 400 for missing company ID', async () => {
@@ -538,7 +607,7 @@ describe('Transaction Controller (ZeroDB)', () => {
 
   describe('getTransactionSummary', () => {
     it('should calculate transaction summary for a company', async () => {
-      mockReq.params.companyId = 'company-456';
+      mockReq.params.companyId = 'test-company';
       mockReq.query = { startDate: '2024-01-01', endDate: '2024-12-31' };
 
       const transactions = [
@@ -560,6 +629,15 @@ describe('Transaction Controller (ZeroDB)', () => {
         byType: expect.any(Object),
         byStatus: expect.any(Object)
       }));
+    });
+
+    it('refuses a summary for another company\'s id in the URL path', async () => {
+      mockReq.params.companyId = 'company-456';
+
+      await transactionController.getTransactionSummary(mockReq, mockRes, mockNext);
+
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(zerodbService.queryTable).not.toHaveBeenCalled();
     });
 
     it('should return 400 for missing company ID', async () => {
