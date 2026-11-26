@@ -196,14 +196,61 @@ async function upsertClerkUser(clerkUser, companyId) {
     updatedAt: now,
   };
 
-  // Try match on clerkId first, then email
+  // Try match on clerkId first, then email.
+  //
+  // The clerkId probe is deliberately NOT company-scoped: a Clerk instance's
+  // user ids are its own, so this is a strong identity signal, and scoping it
+  // would make a re-import duplicate every already-synced user.
   let existing = unwrap(
     await zerodbService.queryTable(USERS_TABLE, { filter: { clerkId: clerkUser.id } })
   );
 
-  if (existing.length === 0 && primaryEmail) {
-    existing = unwrap(
-      await zerodbService.queryTable(USERS_TABLE, { filter: { email: primaryEmail } })
+  // Issue #1561: the email fallback was filtered on `email` ALONE — a
+  // platform-wide search. Email is not a tenant-unique identifier (a contractor
+  // working for two OpenCap customers, a reused personal address, or simple
+  // coincidence as the platform grows), so when company B's user shared an
+  // address with someone in company A's Clerk instance, company A's admin
+  // importing their own legitimate users wrote to company B's row — replacing
+  // firstName/lastName/imageUrl/clerkMetadata with a stranger's data and
+  // stamping clerkSynced: true on an account that was never synced. Silent,
+  // with no signal to either party, from an entirely routine action.
+  //
+  // Not a takeover: the guard below already refused to overwrite an existing
+  // companyId or a non-employee role, so tenancy and privileges were never at
+  // risk. It was an unauthorized cross-tenant write to PII.
+  //
+  // Two things this fix must NOT do, both of which the obvious one-liner gets
+  // wrong:
+  //
+  //   1. It must not simply add `companyId` to the filter. `importUsers`
+  //      supports a pre-company caller (getScope's userId fallback, and
+  //      `req.user?.companyId || null`), and a null filter value is SKIPPED
+  //      rather than required-absent — #1033, and #1177 in this same function's
+  //      caller. `{ companyId: null, email }` would therefore still search
+  //      every tenant while LOOKING scoped, which is worse than the original
+  //      bug. So the null case is handled by not email-matching at all: with no
+  //      company on either side, "same email" is too weak a signal to justify
+  //      writing to an existing row, and creating a new user is the safe and
+  //      correct outcome.
+  //
+  //   2. It must not trust the filter for identity. ZeroDB substring-matches
+  //      string fields on reads (#979), so the probe can return a row whose
+  //      email merely CONTAINS the value — `a@b.co` matching `a@b.com`. For a
+  //      check whose whole purpose is "this is the same person", matching the
+  //      wrong row IS the failure being fixed, so candidates are re-compared
+  //      exactly in memory. Company is re-asserted there too rather than
+  //      relying on the filter alone, for the same reason.
+  if (existing.length === 0 && primaryEmail && companyId) {
+    const candidates = unwrap(
+      await zerodbService.queryTable(USERS_TABLE, {
+        filter: { companyId, email: primaryEmail },
+      })
+    );
+
+    const wanted = String(primaryEmail).trim().toLowerCase();
+    existing = candidates.filter(
+      (u) => String(u?.email || '').trim().toLowerCase() === wanted
+        && u?.companyId === companyId
     );
   }
 
