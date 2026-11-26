@@ -8,6 +8,12 @@
 const paymentService = require('../services/paymentService');
 const { assertCompanyOwnership, resolveTargetCompanyId,
   PLATFORM_ROLES,
+  // Issue #1175: assertCustomerOwnership below used a raw
+  // `ADMIN_ROLES.has(req.user?.role)` with no case normalisation, while
+  // isAdminTier in this same file did it correctly. Importing the shared
+  // predicate so there is one normalisation rather than a local toLowerCase()
+  // that the next handler can forget again.
+  isPlatformRole,
 } = require('../middleware/companyScope');
 
 // Issue #1007/#1008: this file used to define its own
@@ -36,7 +42,20 @@ const ADMIN_ROLES = PLATFORM_ROLES;
  * @returns {Promise<boolean>} true if allowed; false once a 403/404 was sent
  */
 const assertCustomerOwnership = async (req, res, customerId) => {
-  if (ADMIN_ROLES.has(req.user?.role)) {
+  // Issue #1175: this was `ADMIN_ROLES.has(req.user?.role)` — a raw .has() with
+  // no case normalisation, against a Set whose members are lowercase only. A
+  // stored 'Super_Admin' or 'SUPER_ADMIN' was therefore DENIED
+  // addPaymentMethod/removePaymentMethod/getPaymentMethods/
+  // setDefaultPaymentMethod. Fails closed, so a functional regression rather
+  // than a leak — but it locks a real operator out of billing, which is how
+  // #1252 presented at scale.
+  //
+  // middleware/companyScope.js documents this exact trap in its own header
+  // ("a stored 'Super_Admin' or 'SUPER_ADMIN' would have been denied platform
+  // access"), and isAdminTier further down THIS file already normalises
+  // correctly. So the drift was local and one-sided, in a file that had the
+  // right pattern twenty lines away.
+  if (isPlatformRole(req.user?.role)) {
     return true;
   }
 

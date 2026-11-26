@@ -160,7 +160,18 @@ exports.getCompanySAFEs = async (req, res) => {
     const { companyId: requestedCompanyId } = req.params;
     const { status, page = 1, limit = 20 } = req.query;
 
-    const isAdmin = ADMIN_ROLES.has(req.user?.role);
+    // Issue #1175: this was `ADMIN_ROLES.has(req.user?.role)` — a raw .has()
+    // with no case normalisation. Roles arrive from a DB user record rather
+    // than a normalised enum, and PLATFORM_ROLES holds lowercase members only,
+    // so a stored 'Super_Admin' or 'SUPER_ADMIN' resolved to isAdmin=false and
+    // a legitimate platform operator was DENIED. It fails closed, so this is a
+    // functional regression rather than a leak — but it locks real operators
+    // out, which is exactly how #1252 presented.
+    //
+    // isPlatformRole normalises centrally, and was ALREADY imported in this
+    // file and called nowhere. That is the lesson: the shared helper existing
+    // is not the same as it being used.
+    const isAdmin = isPlatformRole(req.user?.role);
 
     // 'default' / missing means "use the caller's own company" — never "all companies".
     // Only an admin-tier caller may request another company's SAFEs explicitly.
@@ -733,7 +744,10 @@ exports.executeConversion = async (req, res) => {
 exports.getCompanySummary = async (req, res) => {
   try {
     const { companyId: requestedCompanyId } = req.params;
-    const isAdmin = ADMIN_ROLES.has(req.user?.role);
+    // Issue #1175: same un-normalised .has() as getCompanySAFEs above — see
+    // the note there. Two sites in one file, which is why the fix is the shared
+    // helper rather than a local toLowerCase() at each.
+    const isAdmin = isPlatformRole(req.user?.role);
 
     if (requestedCompanyId !== req.user?.companyId && !isAdmin) {
       return res.status(403).json({
