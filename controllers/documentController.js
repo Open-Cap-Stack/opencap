@@ -24,6 +24,10 @@ const {
     // "belongs to this company" — the split #984 added this export for.
     isCompanyScopeSatisfied
 } = require('../middleware/companyScope');
+// Issue #1352: `fileName` below is whatever the uploader called their file, and
+// it is interpolated into a Content-Disposition header. A `"` would close the
+// quoted-string early and forge a second filename= directive.
+const { safeHeaderFilename } = require('../utils/safeHeaderFilename');
 
 const crypto = require('crypto');
 
@@ -1277,7 +1281,15 @@ exports.downloadDocument = async (req, res) => {
         }
 
         const contentType = document.contentType || document.mimeType || 'application/octet-stream';
-        const fileName = document.fileName || document.originalFilename || document.name || 'document';
+        // Issue #1352: sanitised HERE, at the single point of derivation, rather
+        // than at the three `setHeader` call sites below. All three serve the
+        // same `fileName`, and fixing them individually is what let this class
+        // of bug reach five sites in the first place — a fourth download path
+        // added later would otherwise have to remember to sanitise again.
+        const fileName = safeHeaderFilename(
+            document.fileName || document.originalFilename || document.name,
+            'document'
+        );
 
         // Helper: log the download event in the audit trail (non-blocking)
         const logDownloadAudit = async () => {

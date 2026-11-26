@@ -38,6 +38,22 @@ const COMPANY_TAX_ROLES = new Set(['admin', 'founder', 'accountant', 'manager'])
  * Removes any directory separators and keeps only the base filename
  * @param {string} filename - Original filename
  * @returns {string} Sanitized filename
+ *
+ * Issue #1352 deliberately leaves this one as it is, rather than collapsing it
+ * into utils/safeHeaderFilename for the sake of uniformity.
+ *
+ * This implementation is STRICTER than the shared helper for header purposes:
+ * it allowlists `[a-zA-Z0-9._-]` and replaces everything else, so a quote can
+ * never survive — it is already immune to the quote-breakout #1352 is about.
+ * Swapping it for the shared helper would be a net LOOSENING (the shared
+ * version preserves spaces, parentheses and apostrophes so that ordinary
+ * document names survive a download intact), and it would silently change the
+ * filenames tax-document downloads have been serving in production.
+ *
+ * The shared helper exists to fix sites that had NO sanitisation. It is not a
+ * reason to rewrite a site whose own protection is tighter. Verified sole
+ * consumer: this file (line ~162); the `exports.sanitizeFilename` below has no
+ * importers elsewhere in the repo.
  */
 const sanitizeFilename = (filename) => {
     if (!filename) return 'document.pdf';

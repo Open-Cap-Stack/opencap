@@ -11,6 +11,9 @@
 const documentVersionService = require('../services/documentVersionService');
 const Document = require('../models/Document');
 const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../middleware/companyScope');
+// Issue #1352: the version's fileName is uploader-supplied and is interpolated
+// into a Content-Disposition header.
+const { safeHeaderFilename } = require('../utils/safeHeaderFilename');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
@@ -409,7 +412,7 @@ exports.downloadVersion = async (req, res) => {
     res.setHeader('Content-Type', downloadResult.contentType);
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${downloadResult.fileName}"`
+      `attachment; filename="${safeHeaderFilename(downloadResult.fileName)}"`
     );
     res.setHeader('Content-Length', downloadResult.fileSize);
 

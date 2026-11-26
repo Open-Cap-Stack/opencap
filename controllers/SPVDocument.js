@@ -30,13 +30,16 @@ const LP_READABLE_CATEGORIES = ['Deal documents', 'Data room', 'LP documents'];
  * let an uploader inject headers of their own); a double quote would
  * prematurely close the quoted-string and let them forge a disposition. Both
  * are stripped rather than escaped, since neither is meaningful in a filename.
+ *
+ * Issue #1352: this helper was CORRECT but private, and so was
+ * taxDocumentController's near-equivalent `sanitizeFilename` — which is exactly
+ * why neither reached the five other download handlers that had the same bug.
+ * Now re-exported from the shared util, which additionally runs path.basename()
+ * first (the protection taxDocumentController had and this one did not), so
+ * this call site is strictly better protected than before and there is one
+ * implementation left to keep correct instead of three.
  */
-function safeHeaderFilename(name) {
-  return String(name || 'document')
-    .replace(/[\r\n"\\]/g, '')
-    .replace(/[^\x20-\x7E]/g, '_')
-    .slice(0, 200) || 'document';
-}
+const { safeHeaderFilename } = require('../utils/safeHeaderFilename');
 
 /**
  * Authenticate a download request that could not set an Authorization header.

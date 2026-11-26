@@ -9,6 +9,9 @@
 
 const fileStorageService = require('../services/fileStorageService');
 const { isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/companyScope');
+// Issue #1352: metadata.fileName is uploader-supplied and is interpolated into
+// a Content-Disposition header.
+const { safeHeaderFilename } = require('../utils/safeHeaderFilename');
 
 /**
  * Issue #1074: every by-ID handler in this file resolved a file by `:id` alone
@@ -164,7 +167,10 @@ exports.downloadFile = async (req, res) => {
 
     // Set response headers
     res.setHeader('Content-Type', metadata.contentType || file.contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${metadata.fileName}"`);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeHeaderFilename(metadata.fileName)}"`
+    );
     res.setHeader('Content-Length', file.size || file.data.length);
 
     res.status(200).send(file.data);

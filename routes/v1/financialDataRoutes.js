@@ -17,6 +17,9 @@ const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const { securityLogger } = require('../../middleware/securityAuditLogger');
 const { isPlatformRole, resolveTargetCompanyId } = require('../../middleware/companyScope');
+// Issue #1352: the import-template download builds its Content-Disposition
+// filename from a query parameter.
+const { safeHeaderFilename } = require('../../utils/safeHeaderFilename');
 
 // Configure multer for file uploads (use /tmp for Railway compatibility)
 const storage = multer.diskStorage({
@@ -307,7 +310,15 @@ router.get('/export', hasRole(['super_admin', 'admin', 'founder', 'accountant', 
 
     // Set appropriate headers based on format
     const timestamp = new Date().toISOString().split('T')[0];
-    const filename = `${exportType}-export-${timestamp}.${format}`;
+    // Issue #1352: `exportType` is a raw query parameter. It is currently
+    // UNREACHABLE as an injection — the awaited exportFinancialData() above
+    // throws on an unknown export type before any header is set, which is why
+    // the issue correctly excluded this site. Sanitised anyway, because that
+    // safety is an accident of call ordering: moving the header block above
+    // the service call, or the service gaining a permissive default branch,
+    // would silently make it exploitable. One function call removes the
+    // dependency on ordering entirely.
+    const filename = safeHeaderFilename(`${exportType}-export-${timestamp}.${format}`);
 
     switch (format.toLowerCase()) {
       case 'csv':
@@ -371,9 +382,27 @@ router.get('/templates/:importType', async (req, res) => {
     const { importType } = req.params;
     const { format = 'csv' } = req.query;
 
+    // Issue #1352: this site is NOT in that issue's list of five, and it is
+    // reached through a different parameter than the uploader-filename vector
+    // the issue describes. `format` is a raw query parameter that nothing
+    // validated: the branch below is `if (format === 'csv') … else …`, so ANY
+    // other value fell through to the else and was interpolated verbatim into
+    // the Content-Disposition header — `?format=json"; filename="pwned.exe`
+    // produced two filename directives. (`importType` is safe: the service
+    // looks it up in a fixed map and throws on a miss.)
+    //
+    // Validated against the enum the swagger block above already documents,
+    // rather than only sanitised, so the header value is server-chosen. The
+    // sanitiser stays as defence in depth for the filename as a whole.
+    if (format !== 'csv' && format !== 'json') {
+      return res.status(400).json({
+        error: `Unsupported format: expected 'csv' or 'json'`
+      });
+    }
+
     const template = await financialDataService.generateImportTemplate(importType, format);
 
-    const filename = `${importType}-template.${format}`;
+    const filename = safeHeaderFilename(`${importType}-template.${format}`);
 
     if (format === 'csv') {
       res.setHeader('Content-Type', 'text/csv');
