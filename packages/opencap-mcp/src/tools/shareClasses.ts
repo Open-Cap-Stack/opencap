@@ -1,6 +1,14 @@
 import { z } from 'zod';
 import { coerceInt, coerceFloat } from '../schema.js';
+import { confirmField, confirmationRequired, RISK } from '../confirm.js';
 import { type ToolDefinition } from '../types.js';
+
+/**
+ * Issue #1532: create_share_class is gated. A share class IS the definition of
+ * a security — the PRD rule #767 quotes applies as directly here as anywhere:
+ * "any tool that creates/modifies a security MUST require explicit user
+ * confirmation ... No silent agent-driven capitalization changes."
+ */
 
 export const shareClassTools: ToolDefinition[] = [
   {
@@ -34,8 +42,12 @@ export const shareClassTools: ToolDefinition[] = [
   },
   {
     name: 'create_share_class',
-    description: 'Create a new share class (e.g. Series B Preferred).',
+    description:
+      'Create a new share class (e.g. Series B Preferred). '
+      + 'This DEFINES A SECURITY on the cap table and requires explicit user confirmation: '
+      + 'call with confirm: true only after the user has approved these exact terms.',
     inputSchema: z.object({
+      confirm: confirmField,
       name: z.string().describe('Share class name, e.g. "Series A Preferred"'),
       classType: z
         .enum(['common', 'preferred', 'restricted_common', 'founders'])
@@ -54,7 +66,26 @@ export const shareClassTools: ToolDefinition[] = [
         .describe('Participation rights type'),
     }),
     handler: async (input, client) => {
-      const { data: created } = await client.post('/api/v1/share-classes', input);
+      // Issue #1532: gate BEFORE the POST. authorizedShares is named in the
+      // prompt because it is the number that dilutes everyone, and it is the
+      // easiest field for a model to infer rather than be told.
+      if (input.confirm !== true) {
+        const extras = [
+          input.liquidationPreference != null
+            ? `${input.liquidationPreference}x liquidation preference`
+            : null,
+          input.participationRights ? `${input.participationRights} participation` : null,
+        ].filter(Boolean).join(', ');
+        return confirmationRequired(
+          `create share class "${input.name}" (${input.classType}) at company ${input.companyId} `
+            + `with ${input.authorizedShares.toLocaleString('en-US')} authorized shares`
+            + (extras ? `, ${extras}` : ''),
+          RISK.SECURITY
+        );
+      }
+      // `confirm` is a control flag for this layer, not a field of the class.
+      const { confirm: _confirm, ...payload } = input;
+      const { data: created } = await client.post('/api/v1/share-classes', payload);
       const id = created?.data?.row_id ?? created?.row_id ?? created?._id;
       try {
         const { data: confirmed } = await client.get(`/api/v1/share-classes/${id}`);

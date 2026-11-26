@@ -83,16 +83,30 @@ describe('create_share_class', () => {
     companyId: 'co-1',
   };
 
+  // Issue #1532: create_share_class now requires `confirm: true` — it defines
+  // a security, which is the PRD rule's own stated bar for confirmation. The
+  // two cases below assert the POST-CONFIRMATION behaviour, so they pass the
+  // flag; the refusal path is covered in detail in tests/confirm.test.ts.
   it('posts to /api/v1/share-classes with the correct body', async () => {
     const client = makeClient({
       post: jest.fn().mockResolvedValue({ data: { id: 'sc-new', ...validInput } }),
     });
 
-    const result = await createTool.handler(validInput, client);
+    const result = await createTool.handler({ ...validInput, confirm: true }, client);
 
+    // `confirm` must NOT reach the body — it is a control flag for the MCP
+    // layer, not a field of the share class. Comparing against validInput,
+    // which has no `confirm`, is exactly what pins that.
     expect(client.post).toHaveBeenCalledWith('/api/v1/share-classes', validInput);
     expect(firstText(result)).toContain('Share class created');
     expect(firstText(result)).toContain('Series C Preferred');
+  });
+
+  it('refuses without confirm and posts nothing (#1532)', async () => {
+    const client = makeClient({ post: jest.fn() });
+    const result = await createTool.handler(validInput, client);
+    expect(client.post).not.toHaveBeenCalled();
+    expect(firstText(result)).toContain('CONFIRMATION REQUIRED');
   });
 
   it('validates that authorizedShares must be a positive integer', () => {
@@ -123,7 +137,7 @@ describe('create_share_class', () => {
       participationRights: 'none' as const,
     };
 
-    await createTool.handler(inputWithOptionals, client);
+    await createTool.handler({ ...inputWithOptionals, confirm: true }, client);
 
     expect(client.post).toHaveBeenCalledWith(
       '/api/v1/share-classes',

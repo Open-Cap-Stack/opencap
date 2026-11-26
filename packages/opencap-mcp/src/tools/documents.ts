@@ -1,6 +1,18 @@
 import { z } from 'zod';
 import { coerceInt } from '../schema.js';
+import { confirmField, confirmationRequired, RISK } from '../confirm.js';
 import { type ToolDefinition } from '../types.js';
+
+/**
+ * Issue #1532: delete_document is gated.
+ *
+ * It is the only hard DELETE in the package and the API offers no undo. The
+ * other writes in this file (create_data_room, add_document_to_data_room,
+ * generate_document, upload_document) are additive and individually
+ * reversible by a subsequent delete, so they are deliberately left ungated —
+ * the reasoning is recorded on #1532 rather than decided silently here.
+ * Irreversibility is the line.
+ */
 
 /** Strip raw file content from document objects — only metadata should be returned in list/search */
 function stripFileContent(doc: Record<string, unknown>): Record<string, unknown> {
@@ -269,11 +281,19 @@ export const documentTools: ToolDefinition[] = [
   {
     name: 'delete_document',
     description:
-      'Delete a document from the data room. Use list_documents to find the document ID first.',
+      'Delete a document from the data room. Use list_documents to find the document ID first. '
+      + 'This PERMANENTLY DELETES the document and cannot be undone, so it requires explicit '
+      + 'user confirmation: call with confirm: true only after the user has approved deleting '
+      + 'this specific document.',
     inputSchema: z.object({
+      confirm: confirmField,
       id: z.string().describe('Document ID to delete — use the `row_id` field from list_documents'),
     }),
     handler: async (input, client) => {
+      // Issue #1532: gate BEFORE the DELETE.
+      if (input.confirm !== true) {
+        return confirmationRequired(`permanently delete document ${input.id}`, RISK.DESTRUCTIVE);
+      }
       const { data } = await client.delete(`/api/v1/documents/${input.id}`);
       return {
         content: [
