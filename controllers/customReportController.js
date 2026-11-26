@@ -17,6 +17,7 @@ const { resolveTargetCompanyId,
   PLATFORM_ROLES,
   isPlatformRole,
   isCompanyScopeSatisfied,
+  stripTenancyFields,
 } = require('../middleware/companyScope');
 
 /**
@@ -312,8 +313,21 @@ class CustomReportController {
         });
       }
 
+      // Issue #1201: req.body went straight into the write, so a caller who
+      // legitimately owns a report could reassign it to another company.
+      //
+      // canModifyReport above is correct and was never the gap — #1067 made it
+      // require company scope AND creator-or-platform, and it still does. It
+      // answers "may you write this record", not "may you change which company
+      // owns it". A reviewer scanning for a missing ownership check finds one
+      // present, which is exactly why this shape keeps surviving sweeps.
+      //
+      // stripTenancyFields covers every spelling in COMPANY_ID_ALIASES rather
+      // than just `companyId`, and exempts platform roles deliberately.
+      const safeUpdate = stripTenancyFields(req.body, user);
+
       // Update report and re-fetch for fresh data
-      await CustomReport.updateOne({ reportId: report.reportId }, req.body);
+      await CustomReport.updateOne({ reportId: report.reportId }, safeUpdate);
       const updatedReport = await CustomReport.findOne({ reportId: report.reportId });
       if (updatedReport) Object.assign(report, updatedReport);
 

@@ -8,7 +8,12 @@
  */
 const databaseAdapter = require('../services/databaseAdapter');
 const { parsePagination } = require('../middleware/pagination');
-const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../middleware/companyScope');
+const {
+  isCompanyScopeSatisfied,
+  isPlatformRole,
+  resolveTargetCompanyId,
+  ADMIN_ROLES
+} = require('../middleware/companyScope');
 
 /**
  * Build query filter from request query parameters
@@ -244,20 +249,34 @@ exports.deleteNotification = async (req, res) => {
  */
 exports.markNotificationsRead = async (req, res) => {
   try {
-    const { notificationIds, markAll, companyId } = req.body;
+    const { notificationIds, markAll } = req.body;
     const now = new Date();
     let updatedCount = 0;
 
     // Mark all unread notifications as read
     if (markAll) {
-      const updateFilter = { isRead: false };
-      if (companyId) {
-        updateFilter.companyId = companyId;
+      // Issue #1123, gap 1: the filter was `{ isRead: false }` with the
+      // company added ONLY if the caller supplied one. Omit it and a single
+      // call marked every unread notification at every tenant read; supply
+      // another company's id and it marked theirs, with nothing comparing it
+      // to the token. #1033's lesson in a different disguise — a filter key
+      // that is absent does not mean "mine", it means "everyone's".
+      //
+      // resolveTargetCompanyId returns the caller's own company for an
+      // ordinary role and honours a named company only for platform roles, so
+      // the legitimate platform-maintenance case keeps working.
+      const scopedCompanyId = resolveTargetCompanyId(req);
+
+      // #970: tenancy that cannot be established is DENIED, not assumed. A
+      // scopeless token must not fall through to the unscoped mass write that
+      // was the whole bug.
+      if (!scopedCompanyId) {
+        return res.status(403).json({ message: 'Access denied: no company scope' });
       }
 
       const result = await databaseAdapter.update(
         'Notification',
-        updateFilter,
+        { isRead: false, companyId: scopedCompanyId },
         { isRead: true, readAt: now },
         { multi: true }
       );
@@ -265,16 +284,38 @@ exports.markNotificationsRead = async (req, res) => {
     }
     // Mark specific notifications as read
     else if (notificationIds && Array.isArray(notificationIds) && notificationIds.length > 0) {
-      const updatePromises = notificationIds.map(id =>
-        databaseAdapter.findByIdAndUpdate(
-          'Notification',
-          id,
-          { isRead: true, readAt: now },
-          { new: true }
-        )
+      // Issue #1123, gap 2: this mapped straight to findByIdAndUpdate with no
+      // ownership check at all, 20 lines below getNotificationById and
+      // deleteNotification — which #985 fixed for exactly this shape, in this
+      // file, using the resolve-then-authorize pattern below. The sibling fix
+      // was never extended here.
+      //
+      // Resolve and authorize each id BEFORE writing, and skip rather than
+      // refuse: a mixed batch with one foreign id buried among legitimate
+      // ones is the realistic shape, and failing the whole call would tell
+      // the caller that the foreign id exists.
+      const results = await Promise.all(
+        notificationIds.map(async (id) => {
+          const existing = await databaseAdapter.findById('Notification', id);
+          if (!existing) return false;
+          if (!isCompanyScopeSatisfied(existing, req.user)) return false;
+
+          await databaseAdapter.findByIdAndUpdate(
+            'Notification',
+            id,
+            { isRead: true, readAt: now },
+            { new: true }
+          );
+          return true;
+        })
       );
-      const results = await Promise.all(updatePromises);
-      updatedCount = results.filter(r => r !== null).length;
+
+      // Count what we actually authorized, not what the adapter returned.
+      // databaseAdapter.findByIdAndUpdate answers a COUNT OBJECT, which is
+      // always truthy, so the previous `results.filter(r => r !== null)`
+      // reported every id as updated whether or not anything matched — and
+      // would have reported foreign ids as updated too.
+      updatedCount = results.filter(Boolean).length;
     } else {
       return res.status(400).json({
         message: 'Either notificationIds array or markAll=true is required'

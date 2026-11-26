@@ -853,20 +853,61 @@ exports.getGeneralAnalytics = async (req, res) => {
  */
 exports.bulkIndexDocuments = async (req, res) => {
     try {
-        // Check admin permissions
-        if (req.user?.role !== 'admin') {
-            return errorResponse(res, 403, 'Admin access required');
+        // Issue #1206: two independent defects in four lines.
+        //
+        // 1. `req.user?.role !== 'admin'` is a bare string comparison, and
+        //    post-#1007/#1008 `admin` is COMPANY-scoped — only super_admin is
+        //    platform-wide. The route gate is
+        //    ['super_admin','admin','founder','manager','service_provider']
+        //    (routes/v1/documentRoutes.js:78), so this line was the only thing
+        //    narrowing it, and it narrowed to the wrong set: it ADMITTED every
+        //    tenant's own admin and REFUSED super_admin, the one role that
+        //    legitimately crosses tenants.
+        //
+        // 2. `{ filter: {} }` fetched up to 1000 documents platform-wide and
+        //    handed each one's CONTENT to the embedding service. Not a read
+        //    leak into a response body — a company-scoped admin's job
+        //    processed, and a backing vector service received, text belonging
+        //    to tenants they have no relationship with.
+        //
+        // The fix was already present in this file four lines from the top:
+        // isPlatformRole and resolveTargetCompanyId are imported at line 18
+        // and used correctly in three other handlers. Having the right helper
+        // available is not the same as adopting it.
+        //
+        // resolveTargetCompanyId returns null for a platform caller, which is
+        // the deliberate platform-wide reindex; an ordinary role gets its own
+        // company and nothing else.
+        const scopedCompanyId = resolveTargetCompanyId(req);
+        if (!isPlatformRole(req.user?.role) && !scopedCompanyId) {
+            // #970: tenancy that cannot be established is denied, not assumed.
+            return errorResponse(res, 403, 'Access denied: no company scope');
         }
 
         const { force = 'false' } = req.query;
         const forceIndex = force === 'true';
 
-        // Get all documents (ZeroDB only supports basic equality filters)
-        const result = await zerodbService.queryTable(TABLE_NAME, { filter: {}, limit: 1000 });
+        // Constrain the QUERY, not the result set. Filtering after the fetch
+        // would still pull other tenants' document content into this process,
+        // which is most of the harm.
+        const indexFilter = scopedCompanyId ? { companyId: scopedCompanyId } : {};
+        const result = await zerodbService.queryTable(TABLE_NAME, {
+            filter: indexFilter,
+            limit: 1000
+        });
         let documents = unwrapZeroDBResponse(result);
 
         // Filter out deleted documents in JavaScript
         documents = documents.filter(doc => doc.status !== 'deleted');
+
+        // ZeroDB substring-matches string fields (#875), so `ainative-studio`
+        // also matches `ainative-studio-team`. Exact equality is re-checked
+        // here or a scoped reindex would still reach a neighbouring tenant.
+        if (scopedCompanyId) {
+            documents = documents.filter(
+                doc => String(resourceCompanyId(doc) ?? '') === String(scopedCompanyId)
+            );
+        }
 
         // If not forcing, only index documents that haven't been indexed yet
         if (!forceIndex) {

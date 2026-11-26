@@ -14,7 +14,11 @@
 const FundraisingModel = require('../models/FundraisingModel');
 const ModelScenario = require('../models/ModelScenario');
 const DilutionCalculationService = require('../services/dilutionCalculationService');
-const { isCompanyScopeSatisfied, resolveTargetCompanyId } = require('../middleware/companyScope');
+const {
+    isCompanyScopeSatisfied,
+    resolveTargetCompanyId,
+    stripTenancyFields
+} = require('../middleware/companyScope');
 
 /**
  * Verify that the model belongs to the requesting user's company.
@@ -215,8 +219,25 @@ exports.updateModel = async (req, res) => {
             });
         }
 
+        // Issue #1199: the spread below put the caller's raw body into the
+        // write, so a caller with legitimate access to their OWN model could
+        // reassign it to another company — exfiltration by donation rather
+        // than by reading.
+        //
+        // isDeniedAccess above was never the gap and is not broken. It answers
+        // "may you write this record" — yes — and never "may you change which
+        // company owns it", which is the question the write actually poses.
+        //
+        // The strip list below is what made that hard to see: someone
+        // enumerated three fields a caller must not rewrite and omitted the
+        // tenancy field, so the code reads as considered rather than
+        // incomplete. stripTenancyFields covers all six spellings in
+        // COMPANY_ID_ALIASES; an inline `delete updateData.companyId` would
+        // leave the other five writable, and ZeroDB accepts whichever one the
+        // model reads. Platform roles are exempt by design — super_admin may
+        // genuinely move a record between tenants.
         const updateData = {
-            ...req.body,
+            ...stripTenancyFields(req.body, req.user),
             status: 'draft', // Reset to draft when configuration changes
             updatedBy: req.user.userId
         };

@@ -774,6 +774,19 @@ const addStateFiling = async (req, res) => {
       });
     }
 
+    // Issue #1204: #876 added this check to updateSecurityIssuanceById and
+    // deleteSecurityIssuanceById, the other two callers of
+    // resolveIssuanceRowId in this file, and never reached the two
+    // state-filing handlers — so any caller who knew an issuance id could
+    // append a state filing to another company's SEC/state compliance record.
+    //
+    // Narrower than the usual missed-file version of this shape: same file,
+    // same resolver, same local helper, two of four call sites. The resolver
+    // already returns the record, so the companyId is in hand.
+    if (!assertIssuanceOwnership(req, res, resolved.record)) {
+      return undefined;
+    }
+
     const currentFilings = resolved.record.stateFilings || [];
     const updatedFilings = [...currentFilings, stateFilingData];
 
@@ -820,6 +833,15 @@ const updateStateFiling = async (req, res) => {
     }
 
     const issuance = resolved.record;
+
+    // Issue #1204: authorize BEFORE looking for the named filing. Checking
+    // ownership first is not only correctness — the filing-not-found 404
+    // below would otherwise tell a cross-tenant caller which states another
+    // company has filed in, which is exactly the enumeration channel #985
+    // closed elsewhere by answering 404 uniformly.
+    if (!assertIssuanceOwnership(req, res, issuance)) {
+      return undefined;
+    }
 
     // Find and update the state filing
     const stateFilings = issuance.stateFilings || [];
