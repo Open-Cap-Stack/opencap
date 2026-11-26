@@ -25,11 +25,40 @@ describe('WaterfallAnalysisController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
 
+    // Issues #910/#1053: these cases predate company scoping on this
+    // controller and carried NO `req.user` at all, so every request was
+    // correctly denied once the ownership checks landed — tenancy that cannot
+    // be established is denied, not assumed (#970). Every fixture below uses
+    // `comp-123`, so the caller is scoped to that company: these are unit tests
+    // of handler behaviour for a LEGITIMATE OWNER, and the cross-tenant
+    // refusals they do not cover live in
+    // tests/security/waterfallAnalysisOwnership.test.js.
+    //
+    // Same correction the #913 sweep had to make to the equity-grant fixtures:
+    // a request with no company is a shape production never produces, since
+    // every create path now pins one.
     mockReq = {
       params: {},
       query: {},
-      body: {}
+      body: {},
+      user: { _id: 'user-1', userId: 'user-1', role: 'founder', companyId: 'comp-123' }
     };
+
+    // Issues #910/#1053: every by-id handler now READS the analysis and
+    // authorizes it before operating, so handlers that previously wrote blind
+    // (updateAnalysis, deleteAnalysis, archiveAnalysis) need a row to resolve.
+    // Defaulted here rather than added to each case: the default is "an
+    // analysis the caller legitimately owns", which is the precondition all of
+    // these cases were already implicitly assuming. Individual cases still
+    // override it — notably the 404 cases, which set it to null.
+    databaseAdapter.findById.mockResolvedValue({
+      _id: 'analysis-123',
+      companyId: 'comp-123',
+      analysisId: 'WF-TEST1',
+      exitValuation: 10000000,
+      exitType: 'acquisition',
+      status: 'calculated'
+    });
 
     mockRes = {
       status: jest.fn().mockReturnThis(),
@@ -272,9 +301,14 @@ describe('WaterfallAnalysisController', () => {
 
   describe('compareScenarios', () => {
     it('should compare multiple scenarios', async () => {
+      // Issues #910/#1053: companyId added. These fixtures carried none, a
+      // shape production never produces, and #970 denies a row whose tenancy
+      // cannot be established rather than assuming it — so without a company
+      // the comparison is now (correctly) refused.
       const mockAnalyses = [
         {
           _id: 'analysis-1',
+          companyId: 'comp-123',
           scenarioName: 'Base Case',
           exitValuation: 10000000,
           shareClasses: [
@@ -283,6 +317,7 @@ describe('WaterfallAnalysisController', () => {
         },
         {
           _id: 'analysis-2',
+          companyId: 'comp-123',
           scenarioName: 'Upside Case',
           exitValuation: 50000000,
           shareClasses: [
@@ -315,6 +350,9 @@ describe('WaterfallAnalysisController', () => {
     it('should return chart-ready visualization data', async () => {
       const mockAnalysis = {
         _id: 'analysis-123',
+        // Issues #910/#1053: companyId added — see the note on the
+        // compareScenarios fixture above.
+        companyId: 'comp-123',
         exitValuation: 10000000,
         shareClasses: [
           { shareClassId: 'common', name: 'Common', preferenceType: 'common', totalShares: 8000000, pricePerShare: 0.001 },
@@ -337,6 +375,9 @@ describe('WaterfallAnalysisController', () => {
     it('should include sensitivity analysis if requested', async () => {
       const mockAnalysis = {
         _id: 'analysis-123',
+        // Issues #910/#1053: companyId added — see the note on the
+        // compareScenarios fixture above.
+        companyId: 'comp-123',
         exitValuation: 10000000,
         shareClasses: [
           { shareClassId: 'common', name: 'Common', preferenceType: 'common', totalShares: 10000000, pricePerShare: 0.001 }
