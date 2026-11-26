@@ -5,6 +5,7 @@
  * Handles API endpoints for 409A valuation requests.
  */
 const Valuation409A = require('../models/Valuation409A');
+const { resolveTargetCompanyId } = require('../middleware/companyScope');
 
 // Create a new valuation request
 exports.createValuationRequest = async (req, res) => {
@@ -900,9 +901,22 @@ exports.getAllValuations = async (req, res) => {
   try {
     const { page = 1, limit = 20, status } = req.query;
     const query = {};
-    // Only filter by companyId when explicitly provided; do NOT auto-filter by
-    // req.user.companyId because many rows were stored without a companyId.
-    if (req.query.companyId) query.companyId = req.query.companyId;
+    // Scope to the caller's company. This previously only filtered when the
+    // CALLER supplied companyId, deliberately, because legacy rows were stored
+    // without one — but that exposed every tenant's 409A valuations (including
+    // confidential business descriptions, risks and competitive advantages) to
+    // anyone who simply omitted the parameter (#846). Legacy rows missing a
+    // companyId are a backfill problem; they do not justify an unscoped read.
+    // A cross-company override stays available to admin tiers only.
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.json({
+        success: true,
+        data: [],
+        pagination: { page: parseInt(page), limit: parseInt(limit), total: 0, pages: 0 }
+      });
+    }
+    query.companyId = companyId;
     if (status) query.status = status;
 
     const pageNum = parseInt(page);

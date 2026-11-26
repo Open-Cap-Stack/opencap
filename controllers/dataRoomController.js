@@ -61,6 +61,11 @@ exports.getDataRooms = async (req, res) => {
     // callers are pinned to their JWT companyId so the param can't be used to
     // list another tenant's data rooms.
     const targetCompanyId = resolveTargetCompanyId(req);
+    // A caller with no company scope must match nothing. Passing null through
+    // became `find({ ownerCompany: null })`, which matched every data room
+    // whose own ownerCompany was also unset — real customer rooms, returned to
+    // any self-registered account with no company (#848).
+    if (!targetCompanyId) return res.status(200).json([]);
     let dataRooms = await DataRoom.findByCompany(targetCompanyId, { skip, limit: parseInt(limit), sort: { createdAt: -1 } });
     // Filter by status if provided, otherwise exclude soft-deleted data rooms
     if (status) dataRooms = dataRooms.filter(dr => dr.status === status);
@@ -132,6 +137,14 @@ exports.getDataRoomStats = async (req, res) => {
     // callers are pinned to their JWT companyId so the param can't be used to
     // read another tenant's data room stats.
     const targetCompanyId = resolveTargetCompanyId(req);
+    // No company scope means no stats — a null here matched every data room
+    // with an unset ownerCompany (#848).
+    if (!targetCompanyId) {
+      return res.status(200).json({
+        totalRooms: 0, activeRooms: 0, archivedRooms: 0,
+        totalDocuments: 0, totalMembers: 0, recentActivity: []
+      });
+    }
 
     // Get all data rooms for this company
     const allRooms = await DataRoom.findByCompany(targetCompanyId, { limit: 1000 });

@@ -11,6 +11,7 @@ const router = express.Router();
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const databaseAdapter = require('../../services/databaseAdapter');
+const { assertCompanyOwnership } = require('../../middleware/companyScope');
 
 router.use(authenticateToken);
 
@@ -65,6 +66,11 @@ router.get('/:id', hasRole(BOARD_ROLES), async (req, res) => {
     if (!member) {
       return res.status(404).json({ message: 'Board member not found' });
     }
+    // Scope the read to the caller's company. This handler returned any
+    // record by id regardless of owner — an IDOR letting any authenticated
+    // user read another tenant's board records (#847). The list and write
+    // paths were already scoped; only these single-record reads were not.
+    if (!assertCompanyOwnership(req, res, member)) return;
     res.status(200).json(member);
   } catch (error) {
     res.status(500).json({ error: error.message });

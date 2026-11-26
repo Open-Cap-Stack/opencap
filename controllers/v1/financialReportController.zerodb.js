@@ -6,6 +6,7 @@
  */
 
 const zerodbService = require('../../services/zerodbService');
+const { resolveTargetCompanyId } = require('../../middleware/companyScope');
 
 /**
  * Validate MongoDB ObjectId format
@@ -104,7 +105,6 @@ const createFinancialReport = async (req, res) => {
 const getAllFinancialReports = async (req, res) => {
   try {
     const {
-      companyId,
       reportType,
       startDate,
       endDate,
@@ -112,9 +112,20 @@ const getAllFinancialReports = async (req, res) => {
       page = 1
     } = req.query;
 
+    // Scope to the caller's company. This previously built the filter purely
+    // from the optional `companyId` QUERY param, so omitting it returned every
+    // company's financial reports — revenue, expenses, net income — to any
+    // authenticated caller (#845). A cross-company override stays available to
+    // admin tiers only, via resolveTargetCompanyId.
+    // Empty array matches this handler's success shape (it returns a bare
+    // array, not a wrapper object).
+    const companyId = resolveTargetCompanyId(req);
+    if (!companyId) {
+      return res.status(200).json([]);
+    }
+
     // Build filter
-    const filter = {};
-    if (companyId) filter.companyId = companyId;
+    const filter = { companyId };
     if (reportType) filter.reportType = reportType;
     if (startDate || endDate) {
       filter.reportDate = {};
