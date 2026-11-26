@@ -320,12 +320,27 @@ class QueryBuilderService {
         throw new Error(`Invalid data source: ${dataSource}`);
       }
 
+      // Issue #971: this is THE site that produced the live 500 — the reported
+      // error text "Failed to get available fields: CustomReportField.find(...)
+      // .sort is not a function" is this function's own catch wrapper, NOT the
+      // controller line the issue pointed at. Reached from previewReport via
+      // validateReportConfig below, which calls this for every requested
+      // dataSource, so POST /reports/custom/preview failed for every caller
+      // regardless of company. Fixing only the named line would have left the
+      // outage in place.
+      //
+      // ZeroDB's find() resolves to a plain ARRAY, so the Mongoose `.sort()`
+      // query-builder method does not exist on it. Same class as #931
+      // (SAFE.find(...).populate). Sorted in memory, with a nullish guard
+      // because displayName can be absent on older rows.
       const fields = await CustomReportField.find({
         dataSource,
         isActive: true
-      }).sort({ displayName: 1 });
+      });
 
-      return fields;
+      return (fields || []).slice().sort((a, b) =>
+        String(a?.displayName ?? '').localeCompare(String(b?.displayName ?? ''))
+      );
     } catch (error) {
       throw new Error(`Failed to get available fields: ${error.message}`);
     }

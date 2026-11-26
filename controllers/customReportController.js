@@ -507,7 +507,16 @@ class CustomReportController {
       }
 
       // Get all fields grouped by data source
-      const allFields = await CustomReportField.find().sort({ dataSource: 1, displayName: 1 });
+      // Issue #971: same Mongoose-chaining-on-ZeroDB defect as the service site
+      // in queryBuilderService.getAvailableFields. This is the line the issue
+      // named; it is a second instance, not the one that produced the reported
+      // 500. Sorted in memory, multi-key (dataSource then displayName), with
+      // nullish guards for older rows missing either field.
+      const allFields = (await CustomReportField.find() || []).slice().sort((a, b) => {
+        const bySource = String(a?.dataSource ?? '').localeCompare(String(b?.dataSource ?? ''));
+        if (bySource !== 0) return bySource;
+        return String(a?.displayName ?? '').localeCompare(String(b?.displayName ?? ''));
+      });
 
       const groupedFields = allFields.reduce((acc, field) => {
         if (!acc[field.dataSource]) {
