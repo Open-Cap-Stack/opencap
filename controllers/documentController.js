@@ -39,21 +39,40 @@ const TABLE_NAME = 'documents';
  * THE BUG THIS GUARDS. The `/portfolio` page's "LP Documents" section — copy:
  * "Subscription agreements, K-1s, and quarterly reports shared with you" —
  * called `GET /api/v1/documents?type=investor`. `getDocuments` never read
- * `req.query.type`, and there is no `type` field on the Document model to
- * filter by (models/Document.js carries `category`), so the parameter was not a
- * filter that broke — it was a filter that never existed. The handler returned
- * the company's ENTIRE document library and the caller rendered it under that
- * narrower, more sensitive-sounding header: #896's live capture shows founder
+ * `req.query.type`, so the parameter did nothing: the handler returned the
+ * company's ENTIRE document library and the caller rendered it under that
+ * narrower, more sensitive-sounding header. #896's live capture shows founder
  * vesting agreements, bylaws, board consents and a full cap-table summary
  * presented as "documents shared with you".
  *
  * A SILENTLY-IGNORED FILTER IS THE DANGEROUS SHAPE, which is why this is an
- * allowlist and not a special case for the string `type`. The caller believes
- * it narrowed the result set, so it labels and displays the response as if it
- * had. Dropping an unrecognised narrowing param converts "I asked for a
- * subset" into "here is everything" with no error anywhere — and hard-coding a
- * rejection of `type` alone would leave the next invented or misspelled filter
- * (`documentType`, `kind`, `docType`) failing in precisely the same way.
+ * allowlist and not a special case for one param name. The caller believes it
+ * narrowed the result set, so it labels and displays the response as if it had.
+ * Dropping an unrecognised narrowing param converts "I asked for a subset" into
+ * "here is everything" with no error anywhere — and hard-coding a rejection of
+ * one name would leave the next invented or misspelled filter (`kind`,
+ * `docType`) failing in precisely the same way.
+ *
+ * CORRECTION TO #896's OWN REASONING, found while scoping #1393. The #896 fix
+ * shipped with the claim that "there is no `type` field on the Document model",
+ * which was read from models/Document.js alone (that file does carry `category`
+ * and not `type`). It is true of the SCHEMA and false of the ROWS:
+ * `createDocument` in this file writes BOTH
+ *
+ *     type:         req.body.type || req.body.documentType || req.body.category
+ *     documentType: req.body.documentType || req.body.category || req.body.type
+ *
+ * and real values are in use across the codebase — 'safe', 'option_grant',
+ * 'agreement', 'bank_statement'. So `type` and `documentType` are legitimate
+ * things to filter on, and rejecting them outright turned a query that should
+ * work into a 400. Both are supported now, and filtered in memory because a
+ * row may carry the value under either key.
+ *
+ * `?type=investor` specifically was still always meaningless — 'investor' is
+ * not a value any write path produces — so #896's 400 was right in effect for
+ * that one call and wrong in its stated reason. An unknown VALUE now yields an
+ * empty list, which is the correct answer to a well-formed filter that matches
+ * nothing; an unknown PARAM still 400s.
  *
  * Deliberately NOT a fix for #896's other half. That issue also suggests adding
  * `investor` to the `/documents` routes; that would not work and is not done
@@ -62,11 +81,16 @@ const TABLE_NAME = 'documents';
  * #851, at no company at all — so an investor reaching it would get an empty
  * list rather than their documents. The LP document path already exists and is
  * the correct one: `GET /spv/:id/documents`, authorised by LP membership and
- * narrowed to `LP_READABLE_CATEGORIES` (controllers/SPVDocument.js).
+ * narrowed to `LP_READABLE_CATEGORIES` (controllers/SPVDocument.js). #1393
+ * tracks the distinct direct-stakeholder case.
  */
 const SUPPORTED_DOCUMENT_QUERY_PARAMS = new Set([
     'search',
     'category',
+    // #1393: real stored fields, written by createDocument in this file. See
+    // the correction note above for why #896 wrongly rejected these.
+    'type',
+    'documentType',
     'tags',
     'accessLevel',
     'companyId',
@@ -299,7 +323,10 @@ exports.getDocuments = async (req, res) => {
             page = 1,
             limit = 10,
             sortBy = 'uploadedAt',
-            sortOrder = 'desc'
+            sortOrder = 'desc',
+            // #1393: real stored fields — see SUPPORTED_DOCUMENT_QUERY_PARAMS.
+            type,
+            documentType
         } = req.query;
 
         // Issue #896: refuse an unrecognised filter param BEFORE the read,
@@ -312,12 +339,10 @@ exports.getDocuments = async (req, res) => {
         if (unsupported.length > 0) {
             return res.status(400).json({
                 success: false,
-                // Names the offending params AND the field that actually
-                // classifies a document — a 400 that does not say what to use
-                // instead just relocates the confusion. `?type=investor` was a
-                // reach for `category`.
+                // Names the offending params and the ones that do work — a 400
+                // that does not say what to use instead just relocates the
+                // confusion.
                 message: `Unsupported query parameter(s): ${unsupported.join(', ')}. `
-                    + 'Documents are classified by `category`, not `type`. '
                     + `Supported: ${[...SUPPORTED_DOCUMENT_QUERY_PARAMS].join(', ')}.`,
                 unsupportedParams: unsupported,
                 supportedParams: [...SUPPORTED_DOCUMENT_QUERY_PARAMS],
@@ -422,6 +447,31 @@ exports.getDocuments = async (req, res) => {
             documents = documents.filter(doc =>
                 doc.tags && doc.tags.some(tag => tagArray.includes(tag))
             );
+        }
+
+        // Issue #1393: `type` / `documentType` filtering, which #896 wrongly
+        // rejected as non-existent fields. Both ARE written by createDocument,
+        // from the same three-way fallback, so a row may carry the caller's
+        // value under either key — matching both is what makes the filter
+        // behave the same for a row written before and after that fallback was
+        // introduced.
+        //
+        // Filtered in memory rather than in the ZeroDB filter because the
+        // either-key match cannot be expressed as a single equality predicate,
+        // and because ZeroDB substring-matches string fields on reads (#979):
+        // a server-side `type=safe` would also return 'safe_note'.
+        const typeFilter = type ?? documentType;
+        if (typeFilter) {
+            const wanted = String(typeFilter).toLowerCase();
+            documents = documents.filter((doc) => {
+                const a = String(doc?.type ?? '').toLowerCase();
+                const b = String(doc?.documentType ?? '').toLowerCase();
+                const c = String(doc?.category ?? '').toLowerCase();
+                // `category` is included because createDocument's fallback
+                // derives type FROM category, so a row written with only a
+                // category is legitimately of that type.
+                return a === wanted || b === wanted || c === wanted;
+            });
         }
 
         // Sort documents

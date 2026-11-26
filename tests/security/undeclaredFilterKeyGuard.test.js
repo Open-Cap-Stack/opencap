@@ -162,6 +162,14 @@ const CORRECT_BUT_UNDECLARED = new Set([
   // #1377: paired with the `{ ownerCompany: companyId }` query beside it.
   'controllers/exportController.js|Document.find|companyId',
   'services/billingService.js|Document.find|companyId',
+  // #1393: same paired-query shape, arrived at independently. This guard is
+  // what found the split — the endpoint originally queried `companyId` alone
+  // and would have silently omitted every upload-path document, which on a
+  // "documents shared with you" screen reads as the document not existing.
+  // The pair is written as two LITERAL filter objects rather than a loop over
+  // a key list, because a computed key (`{ [key]: companyId }`) is invisible
+  // to this scan and would have evaded the guard instead of satisfying it.
+  'controllers/investorDocumentsController.js|Document.find|companyId',
 ]);
 
 /**
@@ -182,6 +190,14 @@ const KNOWN_UNDECLARED = {
   // now read unfiltered and scope in JS on `resourceCompanyId(doc)`, which
   // reads either spelling. Removing the lines is how the fix lands; the
   // "no stale entry" assertion below fails if one is left behind.
+
+  // Issue #1393's investorDocumentsController|Document.find|companyId site is
+  // NOT ratchet debt and is deliberately not listed here — it does the same
+  // paired-spelling query #1377 established, so it belongs in
+  // CORRECT_BUT_UNDECLARED above. Recorded in both places only because the
+  // distinction (a filter that matches real rows vs one that matches nothing)
+  // is the whole point of this guard, and a future reader finding a third
+  // Document|companyId site should know which of the two lists it goes in.
 
   // Notification's model declares `read`; models/Notification.js uses `read`
   // consistently (lines 22, 91, 102, 113). controllers/Notification.js uses

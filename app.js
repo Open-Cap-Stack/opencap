@@ -419,6 +419,7 @@ const routes = {
   scenarioRoutes: safeRequire(path.join(__dirname, 'routes/v1/scenarioRoutes')), // Issue #661: Scenario modeling unified endpoint
   employeeInviteRoutes: safeRequire(path.join(__dirname, 'routes/v1/employeeInviteRoutes')), // Phase 3: Employee invite flow
   employeeSelfServiceRoutes: safeRequire(path.join(__dirname, 'routes/v1/employeeSelfServiceRoutes')), // Phase 3: Employee self-service equity API
+  investorDocumentsRoutes: safeRequire(path.join(__dirname, 'routes/v1/investorDocumentsRoutes')), // Issue #1393: investor-stakeholder document self-service
   serviceProviderRoutes: safeRequire(path.join(__dirname, 'routes/v1/serviceProviderRoutes')), // Phase 4: Service provider invite flow
   auditLogRoutes: safeRequire(path.join(__dirname, 'routes/v1/auditLogRoutes')), // Phase 5: Audit logging
   readinessRoutes: safeRequire(path.join(__dirname, 'routes/v1/readinessRoutes')), // Issue #651: Investor readiness score
@@ -976,6 +977,13 @@ Object.entries(routes).forEach(([key, route]) => {
       path = '/api/v1/employees'; // Phase 3: Employee invite flow
     } else if (key === 'employeeSelfServiceRoutes') {
       path = '/api/v1/me'; // Phase 3: Employee self-service equity API
+    } else if (key === 'investorDocumentsRoutes') {
+      // Issue #1393: investor-STAKEHOLDER documents, distinct from SPV LP
+      // documents (/spv/:id/documents). Mounted under /investors/me rather
+      // than /me because /me's SELF_SERVICE_ROLES deliberately excludes
+      // `investor`, and widening that allowlist would hand investors the
+      // employee equity and valuation endpoints alongside it.
+      path = '/api/v1/investors/me';
     } else if (key === 'serviceProviderRoutes') {
       path = '/api/v1/service-providers'; // Phase 4: Service provider invite flow
     } else if (key === 'auditLogRoutes') {
