@@ -15,7 +15,76 @@ const zeroDbService = require('../services/zerodbService');
 const { v4: uuidv4 } = require('uuid');
 const { resolveTargetCompanyId,
   PLATFORM_ROLES,
+  isPlatformRole,
+  isCompanyScopeSatisfied,
 } = require('../middleware/companyScope');
+
+/**
+ * Issue #1067: access to a custom report was decided by USER IDENTITY alone,
+ * with no company boundary anywhere:
+ *
+ *     const hasAccess =
+ *       report.createdBy === user.userId ||
+ *       report.isPublic ||                          // crossed companies
+ *       report.sharedWith.includes(user.userId) ||  // crossed companies
+ *       user.role === 'admin';                      // bare string (#1081)
+ *
+ * So an `isPublic` report was readable by EVERY authenticated user on the
+ * platform rather than everyone in its company — and executeCustomReport then
+ * runs it, returning the aggregated cap-table and financial data the report
+ * selects, not merely its metadata.
+ *
+ * `sharedWith` had the same flaw, and the bare `role === 'admin'` is the form
+ * #1007's role-set sweep could not see (#1081). Post-#1007 `admin` is
+ * company-scoped, so that clause granted cross-tenant access to a role that
+ * should not have it.
+ *
+ * THE FIX IS ORDERING, NOT REMOVAL
+ *
+ * Company is now a PRECONDITION rather than one alternative among several:
+ * tenancy is established first, and only then do createdBy / isPublic /
+ * sharedWith decide access WITHIN that company.
+ *
+ * isPublic and sharedWith are deliberately PRESERVED as intra-company
+ * mechanisms. They are real features — deleting them to close the leak would
+ * be a worse outcome than the leak, the same judgement as #1042's
+ * `companyId: null` global partners. A test asserts an isPublic report is
+ * still visible to a colleague in the owning company and not to an outsider,
+ * because a fix that scoped by company while silently breaking sharing would
+ * pass a refusal-only suite.
+ *
+ * CustomReport declares `companyId: { required: true }`
+ * (models/CustomReport.js:23), verified before relying on it — the #1073 trap,
+ * where tax calculations turned out to have no tenancy field at all and an
+ * ownership check would have denied every row.
+ *
+ * @returns {boolean} true when the caller may access this report
+ */
+function canAccessReport(report, user) {
+  // Tenancy first. A platform operator crosses companies; everyone else must
+  // be in the report's own company before any sharing rule is consulted.
+  if (!isCompanyScopeSatisfied(report, user)) return false;
+
+  // Within the company: creator, explicitly shared, published to the company,
+  // or a platform role.
+  return report.createdBy === user?.userId
+    || report.isPublic === true
+    || (Array.isArray(report.sharedWith) && report.sharedWith.includes(user?.userId))
+    || isPlatformRole(user?.role);
+}
+
+/**
+ * Issue #1067: mutation requires the creator or a PLATFORM role — not a plain
+ * `admin`, which is company-scoped post-#1007. Tenancy is still checked first,
+ * so a platform operator is the only caller who may edit another company's
+ * report.
+ *
+ * @returns {boolean} true when the caller may modify this report
+ */
+function canModifyReport(report, user) {
+  if (!isCompanyScopeSatisfied(report, user)) return false;
+  return report.createdBy === user?.userId || isPlatformRole(user?.role);
+}
 
 // Issue #1007/#1008: this file used to define its own
 // `ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
@@ -117,11 +186,8 @@ class CustomReportController {
       }
 
       // Check access permissions
-      const hasAccess =
-        report.createdBy === user.userId ||
-        report.isPublic ||
-        report.sharedWith.includes(user.userId) ||
-        user.role === 'admin';
+      // Issue #1067: company is now a precondition — see canAccessReport.
+      const hasAccess = canAccessReport(report, user);
 
       if (!hasAccess) {
         return res.status(403).json({ message: 'Access denied to this report' });
@@ -157,8 +223,16 @@ class CustomReportController {
         ]
       };
 
-      if (user.role === 'admin') {
-        delete query.$or; // Admin can see all reports
+      // Issue #1067: was `user.role === 'admin'` — the bare-string form from
+      // #1081. Post-#1007 `admin` is company-scoped, so only a PLATFORM role
+      // may drop the per-user visibility filter.
+      //
+      // Note the company filter applied below still constrains the whole query
+      // either way (#916), so dropping $or widens visibility WITHIN a company
+      // rather than across companies. That is the intended meaning of "see all
+      // reports" here, and why this is a narrowing rather than a leak fix.
+      if (isPlatformRole(user?.role)) {
+        delete query.$or; // Platform operators see all reports in scope
       }
 
       // Add status filter if provided
@@ -223,7 +297,9 @@ class CustomReportController {
       }
 
       // Check permissions - only creator or admin can update
-      if (report.createdBy !== user.userId && user.role !== 'admin') {
+      // Issue #1067: was `user.role !== 'admin'` — the bare-string form from
+      // #1081, which granted a company-scoped admin cross-tenant writes.
+      if (!canModifyReport(report, user)) {
         return res.status(403).json({ message: 'Not authorized to update this report' });
       }
 
@@ -285,7 +361,9 @@ class CustomReportController {
       }
 
       // Check permissions
-      if (report.createdBy !== user.userId && user.role !== 'admin') {
+      // Issue #1067: was `user.role !== 'admin'` — the bare-string form from
+      // #1081, which granted a company-scoped admin cross-tenant writes.
+      if (!canModifyReport(report, user)) {
         return res.status(403).json({ message: 'Not authorized to delete this report' });
       }
 
@@ -322,11 +400,8 @@ class CustomReportController {
       }
 
       // Check access permissions
-      const hasAccess =
-        report.createdBy === user.userId ||
-        report.isPublic ||
-        report.sharedWith.includes(user.userId) ||
-        user.role === 'admin';
+      // Issue #1067: company is now a precondition — see canAccessReport.
+      const hasAccess = canAccessReport(report, user);
 
       if (!hasAccess) {
         return res.status(403).json({ message: 'Access denied to this report' });

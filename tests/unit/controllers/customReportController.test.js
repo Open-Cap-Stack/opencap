@@ -54,7 +54,7 @@ describe('CustomReportController Tests', () => {
       const reportData = { name: 'Test Report', dataSources: ['stakeholders'], fields: ['name', 'email'], companyId: 'company-001' };
       req.body = reportData;
       queryBuilderService.validateReportConfig = jest.fn().mockResolvedValue({ isValid: true, errors: [] });
-      const createdReport = { reportId: 'report-001', ...reportData, createdBy: 'user-001' };
+      const createdReport = { reportId: 'report-001', companyId: 'company-001', ...reportData, createdBy: 'user-001' };
       CustomReport.create.mockResolvedValue(createdReport);
       zeroDbService.insertRow = jest.fn().mockResolvedValue({});
 
@@ -69,7 +69,7 @@ describe('CustomReportController Tests', () => {
     it('should handle ZeroDB insertion failure gracefully', async () => {
       req.body = { name: 'Test Report', dataSources: ['stakeholders'], fields: ['name'], companyId: 'company-001' };
       queryBuilderService.validateReportConfig = jest.fn().mockResolvedValue({ isValid: true, errors: [] });
-      CustomReport.create.mockResolvedValue({ reportId: 'report-002' });
+      CustomReport.create.mockResolvedValue({ reportId: 'report-002', companyId: 'company-001' });
       zeroDbService.insertRow = jest.fn().mockRejectedValue(new Error('ZeroDB error'));
 
       await customReportController.createCustomReport(req, res, next);
@@ -95,10 +95,14 @@ describe('CustomReportController Tests', () => {
     });
   });
 
+    // Issue #1067: report access now requires company tenancy FIRST, so these
+    // fixtures need a companyId — an untenanted row is refused under #970.
+    // The caller is at 'company-001' (beforeEach), so the reports belong to it.
+    // Cross-company cases live in tests/security/customReportTenancy.test.js.
   describe('getCustomReport', () => {
     it('should return report when user is creator', async () => {
       req.params.id = 'report-001';
-      const mockReport = { reportId: 'report-001', name: 'Test Report', createdBy: 'user-001', isPublic: false, sharedWith: [] };
+      const mockReport = { reportId: 'report-001', companyId: 'company-001', name: 'Test Report', createdBy: 'user-001', isPublic: false, sharedWith: [] };
       CustomReport.findOne.mockResolvedValue(mockReport);
 
       await customReportController.getCustomReport(req, res, next);
@@ -110,7 +114,7 @@ describe('CustomReportController Tests', () => {
     it('should return report when report is public', async () => {
       req.params.id = 'report-002';
       req.user.userId = 'user-002';
-      CustomReport.findOne.mockResolvedValue({ reportId: 'report-002', createdBy: 'user-001', isPublic: true, sharedWith: [] });
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-002', companyId: 'company-001', createdBy: 'user-001', isPublic: true, sharedWith: [] });
 
       await customReportController.getCustomReport(req, res, next);
       expect(res.status).toHaveBeenCalledWith(200);
@@ -119,20 +123,39 @@ describe('CustomReportController Tests', () => {
     it('should return report when user is in sharedWith list', async () => {
       req.params.id = 'report-003';
       req.user.userId = 'user-002';
-      CustomReport.findOne.mockResolvedValue({ reportId: 'report-003', createdBy: 'user-001', isPublic: false, sharedWith: ['user-002'] });
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-003', companyId: 'company-001', createdBy: 'user-001', isPublic: false, sharedWith: ['user-002'] });
 
       await customReportController.getCustomReport(req, res, next);
       expect(res.status).toHaveBeenCalledWith(200);
     });
 
-    it('should return report when user is admin', async () => {
+    // Issue #1067: this asserted that a plain `admin` gets access to a report
+    // they neither created nor were shared. Post-#1007 `admin` is a
+    // COMPANY-SCOPED role, so admin alone is not an access grant — the
+    // sharing rules still apply within the company. Re-pointed to
+    // super_admin, which IS the platform tier, rather than deleted, so the
+    // legitimate platform-override path stays covered.
+    //
+    // A plain admin from ANOTHER company is asserted to be refused in
+    // tests/security/customReportTenancy.test.js.
+    it('should return report when user is a platform operator', async () => {
       req.params.id = 'report-004';
-      req.user.userId = 'admin-001';
-      req.user.role = 'admin';
-      CustomReport.findOne.mockResolvedValue({ reportId: 'report-004', createdBy: 'user-001', isPublic: false, sharedWith: [] });
+      req.user.userId = 'sa-001';
+      req.user.role = 'super_admin';
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-004', companyId: 'company-001', createdBy: 'user-001', isPublic: false, sharedWith: [] });
 
       await customReportController.getCustomReport(req, res, next);
       expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('does NOT grant access to a plain admin who is not creator or shared', async () => {
+      req.params.id = 'report-004';
+      req.user.userId = 'admin-001';
+      req.user.role = 'admin';
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-004', companyId: 'company-001', createdBy: 'user-001', isPublic: false, sharedWith: [] });
+
+      await customReportController.getCustomReport(req, res, next);
+      expect(res.status).toHaveBeenCalledWith(403);
     });
 
     it('should return 404 when report not found', async () => {
@@ -147,7 +170,7 @@ describe('CustomReportController Tests', () => {
     it('should return 403 when user lacks access', async () => {
       req.params.id = 'report-005';
       req.user.userId = 'user-002';
-      CustomReport.findOne.mockResolvedValue({ reportId: 'report-005', createdBy: 'user-001', isPublic: false, sharedWith: [] });
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-005', companyId: 'company-001', createdBy: 'user-001', isPublic: false, sharedWith: [] });
 
       await customReportController.getCustomReport(req, res, next);
       expect(res.status).toHaveBeenCalledWith(403);
@@ -162,7 +185,7 @@ describe('CustomReportController Tests', () => {
 
   describe('listCustomReports', () => {
     it('should list reports for regular user', async () => {
-      const mockReports = [{ reportId: 'report-001' }, { reportId: 'report-002' }];
+      const mockReports = [{ reportId: 'report-001', companyId: 'company-001' }, { reportId: 'report-002', companyId: 'company-001' }];
       CustomReport.find.mockResolvedValue(mockReports);
       CustomReport.countDocuments.mockResolvedValue(2);
 
@@ -194,7 +217,7 @@ describe('CustomReportController Tests', () => {
   describe('executeCustomReport', () => {
     it('should execute report successfully', async () => {
       req.params.id = 'report-001';
-      const mockReport = { reportId: 'report-001', name: 'Test Report', createdBy: 'user-001', fields: ['name'], executionCount: 0, isPublic: false, sharedWith: [] };
+      const mockReport = { reportId: 'report-001', companyId: 'company-001', name: 'Test Report', createdBy: 'user-001', fields: ['name'], executionCount: 0, isPublic: false, sharedWith: [] };
       CustomReport.findOne.mockResolvedValue(mockReport);
       CustomReport.updateOne.mockResolvedValue({ modifiedCount: 1 });
       ReportFilter.find.mockResolvedValue([]);
@@ -217,7 +240,7 @@ describe('CustomReportController Tests', () => {
     it('should return 403 when user lacks access', async () => {
       req.params.id = 'report-002';
       req.user.userId = 'user-002';
-      CustomReport.findOne.mockResolvedValue({ reportId: 'report-002', createdBy: 'user-001', isPublic: false, sharedWith: [] });
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-002', companyId: 'company-001', createdBy: 'user-001', isPublic: false, sharedWith: [] });
       await customReportController.executeCustomReport(req, res, next);
       expect(res.status).toHaveBeenCalledWith(403);
     });
@@ -281,7 +304,7 @@ describe('CustomReportController Tests', () => {
     it('should update report successfully', async () => {
       req.params.id = 'report-001';
       req.body = { name: 'Updated Report', fields: ['name', 'email', 'phone'] };
-      const mockReport = { reportId: 'report-001', createdBy: 'user-001' };
+      const mockReport = { reportId: 'report-001', companyId: 'company-001', createdBy: 'user-001' };
       CustomReport.findOne.mockResolvedValue(mockReport);
       CustomReport.updateOne.mockResolvedValue({ modifiedCount: 1 });
       queryBuilderService.validateReportConfig = jest.fn().mockResolvedValue({ isValid: true, errors: [] });
@@ -296,7 +319,7 @@ describe('CustomReportController Tests', () => {
       req.params.id = 'report-001';
       req.user.userId = 'user-002';
       req.body = { name: 'Updated' };
-      CustomReport.findOne.mockResolvedValue({ reportId: 'report-001', createdBy: 'user-001' });
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-001', companyId: 'company-001', createdBy: 'user-001' });
 
       await customReportController.updateCustomReport(req, res, next);
       expect(res.status).toHaveBeenCalledWith(403);
@@ -306,7 +329,7 @@ describe('CustomReportController Tests', () => {
   describe('deleteCustomReport', () => {
     it('should delete report successfully', async () => {
       req.params.id = 'report-001';
-      CustomReport.findOne.mockResolvedValue({ reportId: 'report-001', createdBy: 'user-001' });
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-001', companyId: 'company-001', createdBy: 'user-001' });
       CustomReport.deleteOne.mockResolvedValue({});
       zeroDbService.deleteRows = jest.fn().mockResolvedValue({});
 
@@ -319,7 +342,7 @@ describe('CustomReportController Tests', () => {
     it('should return 403 when user is not creator', async () => {
       req.params.id = 'report-001';
       req.user.userId = 'user-002';
-      CustomReport.findOne.mockResolvedValue({ reportId: 'report-001', createdBy: 'user-001' });
+      CustomReport.findOne.mockResolvedValue({ reportId: 'report-001', companyId: 'company-001', createdBy: 'user-001' });
 
       await customReportController.deleteCustomReport(req, res, next);
       expect(res.status).toHaveBeenCalledWith(403);

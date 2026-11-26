@@ -69,7 +69,6 @@ const KNOWN_BARE_ADMIN_COMPARISONS = {
   'controllers/apiMetricsController.js': 1,
   'controllers/cacheController.js': 3,
   'controllers/clerkyWebhookController.js': 1,
-  'controllers/customReportController.js': 5,
   'controllers/documentController.js': 10,
   'controllers/financialReportAuthController.js': 2,
   'controllers/financialReportingController.js': 2,
