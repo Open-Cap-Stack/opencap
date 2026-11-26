@@ -101,6 +101,46 @@ function validateEnvironment() {
     errors.push('STRIPE_WEBHOOK_SECRET is required in production when Stripe is enabled');
   }
 
+  // Mercury webhook secret (#947 / #1062 / #1336, point 1)
+  //
+  // POST /api/v1/webhooks/mercury is unauthenticated by design — /webhooks is
+  // on app.js's global skip-list for authenticateToken and
+  // verifyCompanyAccess, because Mercury posts to it directly. The
+  // controller's own HMAC check is therefore the ONLY gate on the endpoint,
+  // and that check sits inside `if (webhookSecret)`: with the variable unset
+  // there is no signature requirement and no authentication of any kind, so
+  // anyone who can reach the URL can post arbitrary Mercury events.
+  //
+  // This WARNS rather than erroring — a deliberate asymmetry with the Stripe
+  // rule immediately above. MERCURY_WEBHOOK_SECRET is currently unset in
+  // production, so erroring would fail the next boot: taking the service down
+  // in order to fix a hole, which is precisely the trap all three issues
+  // document. The required ordering is: operator sets the secret, confirm real
+  // webhooks still verify, THEN remove the `if (webhookSecret)` guard so a
+  // missing secret fails closed. Only after that first step should this be
+  // promoted to an error, alongside that change.
+  //
+  // Warning rather than staying silent is the whole point: the gap must not
+  // persist merely because nothing announces it. #947 asked for exactly this
+  // and nothing had implemented it.
+  //
+  // Gated on Mercury actually being configured — warning when the integration
+  // is unused would be noise, and noisy warnings are how real ones get
+  // ignored.
+  const mercuryConfigured = Boolean(
+    process.env.MERCURY_API_KEY || process.env.MERCURY_OWNER_USER_ID
+  );
+  if (mercuryConfigured && !process.env.MERCURY_WEBHOOK_SECRET) {
+    warnings.push(
+      'MERCURY_WEBHOOK_SECRET is not set — the Mercury webhook at ' +
+      'POST /api/v1/webhooks/mercury accepts UNSIGNED, unauthenticated ' +
+      'requests, because its signature verification is skipped entirely when ' +
+      'the secret is absent. Set it, confirm real Mercury webhooks still ' +
+      'verify, then remove the `if (webhookSecret)` guard so a missing secret ' +
+      'fails closed (see #1336 / #947 / #1062 for the required ordering).'
+    );
+  }
+
   // OAuth configuration validation (Issue #381)
   // If GOOGLE_CLIENT_ID is set, validate it's properly configured
   if (process.env.GOOGLE_CLIENT_ID) {
