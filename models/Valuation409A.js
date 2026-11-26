@@ -8,6 +8,37 @@
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #1216: find a fair market value that is already stored on a valuation
+ * record, checking the first-class field and then the persisted AI
+ * reconciliation that produced it.
+ *
+ * Recovery of a stored number only — nothing here derives, estimates or
+ * defaults an FMV. A record with none reports `null`, which is the honest
+ * answer and lets a chart omit the point rather than plot a fiction.
+ *
+ * Note the explicit `!== undefined && !== null` rather than `||`: a stored 0 is
+ * a real value and must not fall through to a different number. That
+ * falsy-zero slip is how this bug class survives its own fix, and the #1234
+ * exercise-price fix hit the same trap in the same codebase.
+ *
+ * @param {Object} valuation - a valuation row
+ * @returns {number|null} the stored FMV, or null when none exists
+ */
+const resolveStoredFairMarketValue = (valuation) => {
+    const candidates = [
+        valuation?.fairMarketValue,
+        valuation?.aiReconciliation?.finalFmvPerShare
+    ];
+
+    for (const candidate of candidates) {
+        if (candidate === undefined || candidate === null || candidate === '') continue;
+        const n = Number(candidate);
+        if (Number.isFinite(n)) return n;
+    }
+    return null;
+};
+
 // Schema definition (for documentation and validation reference)
 const schema = {
     // Unique identifier
@@ -538,6 +569,34 @@ const Valuation409A = {
 
     /**
      * Get company valuation history
+     *
+     * Issue #1216: the frontend's "Valuation history" panel plots valuations
+     * that carry a usable fair market value, and reported "No valuation history
+     * to display" while the lists beside it rendered two real valuations from
+     * the same data. This projection read the FMV from `v.fairMarketValue`
+     * alone, and per #1108 that field is frequently ABSENT — the create path
+     * writes it only when the caller supplies one, so for a manually-created
+     * valuation the key does not exist. Every row came back with
+     * `fairMarketValue: undefined`, nothing was plottable, and the panel
+     * correctly reported nothing. The list endpoint returns whole records and
+     * does not care about FMV, so it showed the same valuations: one dataset,
+     * two answers about whether it exists.
+     *
+     * #1108 stops NEW records reaching a signed or released state with no FMV,
+     * but deliberately does not invent figures for records that already exist.
+     * This closes the other half: where a real computed FMV is ALREADY stored
+     * on the record under a different key, find it instead of reporting a
+     * blank. `aiReconciliation.finalFmvPerShare` is that key —
+     * `valuation409AAgentService` persists the whole reconciliation object in
+     * the same `$set` as `fairMarketValue`, so for an AI-generated valuation
+     * the figure is recoverable from stored data.
+     *
+     * This recovers a persisted number; it does not derive, estimate or
+     * guess one. A record with no FMV anywhere reports `null`, and such rows
+     * are still returned rather than filtered out — this endpoint is also the
+     * audit trail of valuations over time, so dropping them would hide the
+     * requested/draft records the /valuations page legitimately lists.
+     *
      * @param {string} companyId - Company ID
      * @returns {Array} Valuation history
      */
@@ -546,7 +605,7 @@ const Valuation409A = {
         return valuations.map(v => ({
             valuationId: v.valuationId,
             status: v.status,
-            fairMarketValue: v.fairMarketValue,
+            fairMarketValue: resolveStoredFairMarketValue(v),
             effectiveDate: v.effectiveDate,
             expirationDate: v.expirationDate,
             reason: v.reason,
