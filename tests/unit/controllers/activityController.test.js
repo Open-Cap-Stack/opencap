@@ -202,6 +202,10 @@ describe('ActivityController', () => {
         Description: 'Updated description'
       };
 
+      // Issue #904: update now resolves and authorizes the record first.
+
+      databaseAdapter.findById.mockResolvedValue({ _id: req.params.id, companyId: 'COMP-001' });
+
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedActivity);
 
       await activityController.updateActivity(req, res);
@@ -219,17 +223,22 @@ describe('ActivityController', () => {
       req.params = { id: 'nonexistent_id' };
       req.body = { Description: 'Updated description' };
 
+      // Issue #904: the pre-read is what establishes existence now.
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
 
       await activityController.updateActivity(req, res);
 
       expect(res.statusCode).toBe(404);
+      // And nothing may be written for a record that does not exist.
+      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
     });
 
     it('should handle validation errors during update', async () => {
       req.params = { id: 'mongo_123' };
       req.body = { Type: 'INVALID_TYPE' };
 
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-001' });
       databaseAdapter.findByIdAndUpdate.mockRejectedValue(new Error('Validation error'));
 
       await activityController.updateActivity(req, res);
@@ -242,6 +251,10 @@ describe('ActivityController', () => {
     it('should delete an activity successfully', async () => {
       req.params = { id: 'mongo_123' };
 
+      // Issue #904: delete now resolves and authorizes the record first.
+
+      databaseAdapter.findById.mockResolvedValue({ _id: req.params.id, companyId: 'COMP-001' });
+
       databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'mongo_123' });
 
       await activityController.deleteActivity(req, res);
@@ -250,19 +263,24 @@ describe('ActivityController', () => {
       expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('Activity', 'mongo_123');
     });
 
-    it('should return success even when activity not found', async () => {
+    // Issue #904: this previously asserted that DELETE reported success for an
+    // id that was never there — it deleted unconditionally with no existence or
+    // ownership check. A missing record is now a 404 and no delete is attempted.
+    it('should return 404 when the activity does not exist', async () => {
       req.params = { id: 'nonexistent_id' };
 
-      databaseAdapter.findByIdAndDelete.mockResolvedValue(null);
+      databaseAdapter.findById.mockResolvedValue(null);
 
       await activityController.deleteActivity(req, res);
 
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(404);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
 
     it('should handle database errors during delete', async () => {
       req.params = { id: 'mongo_123' };
 
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-001' });
       databaseAdapter.findByIdAndDelete.mockRejectedValue(new Error('Database error'));
 
       await activityController.deleteActivity(req, res);

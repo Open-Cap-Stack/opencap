@@ -137,6 +137,10 @@ describe('ActivityController', () => {
         Description: 'Updated description'
       };
 
+      // Issue #904: update now resolves and authorizes the record first.
+
+      databaseAdapter.findById.mockResolvedValue({ _id: req.params.id, companyId: 'COMP-001' });
+
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedActivity);
 
       await activityController.updateActivity(req, res);
@@ -154,17 +158,25 @@ describe('ActivityController', () => {
       req.params = { id: 'nonexistent_id' };
       req.body = { Description: 'Updated description' };
 
+      // Issue #904: the pre-read is what establishes existence now.
+      databaseAdapter.findById.mockResolvedValue(null);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(null);
 
       await activityController.updateActivity(req, res);
 
       expect(res.statusCode).toBe(404);
+      // And nothing may be written for a record that does not exist.
+      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
     });
   });
 
   describe('deleteActivity', () => {
     it('should delete an activity successfully', async () => {
       req.params = { id: 'mongo_123' };
+
+      // Issue #904: delete now resolves and authorizes the record first.
+
+      databaseAdapter.findById.mockResolvedValue({ _id: req.params.id, companyId: 'COMP-001' });
 
       databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'mongo_123' });
 

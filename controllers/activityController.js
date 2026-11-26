@@ -13,6 +13,32 @@ const databaseAdapter = require('../services/databaseAdapter');
 
 const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
 
+const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
+
+/**
+ * Issue #904: single-record ownership check, shared by the read and both write
+ * handlers. #893 fixed the reads in this file but left updateActivity and
+ * deleteActivity unprotected, so any caller who knew or guessed an activity id
+ * could modify or destroy another company's record.
+ *
+ * Answers 404 rather than 403, so the endpoints cannot be used to probe which
+ * activity ids exist at other companies. A record carrying no companyId belongs
+ * to no tenant and is allowed through, matching assertCompanyOwnership's rule of
+ * rejecting only on a positive mismatch.
+ *
+ * Returns true when allowed; otherwise the response has already been sent.
+ */
+function assertActivityOwnership(req, res, activity) {
+  if (isAdminRole(req.user?.role)) return true;
+
+  if (activity?.companyId && activity.companyId !== req.user?.companyId) {
+    res.status(404).send({ message: 'Activity not found' });
+    return false;
+  }
+
+  return true;
+}
+
 /**
  * Build query filter from request query parameters
  *
@@ -170,10 +196,7 @@ exports.getActivityById = async (req, res) => {
     // activity ids exist at other companies. A record with no companyId belongs
     // to no tenant and is allowed through, matching assertCompanyOwnership's
     // rule of rejecting only on a positive mismatch.
-    const isAdmin = ADMIN_ROLES.has((req.user?.role || '').toLowerCase());
-    if (!isAdmin && activity.companyId && activity.companyId !== req.user?.companyId) {
-      return res.status(404).send({ message: 'Activity not found' });
-    }
+    if (!assertActivityOwnership(req, res, activity)) return undefined;
 
     return res.send(activity);
   } catch (error) {
@@ -188,19 +211,33 @@ exports.getActivityById = async (req, res) => {
  */
 exports.updateActivity = async (req, res) => {
   try {
+    // Issue #904: this wrote FIRST and checked nothing, so an ownership check in
+    // the usual position would have been worthless — the row would already be
+    // modified. Resolve and authorize before mutating. (#893 fixed the reads in
+    // this file but left these two write handlers unprotected.)
+    const existing = await databaseAdapter.findById('Activity', req.params.id);
+    if (!existing) {
+      return res.status(404).send({ message: 'Activity not found' });
+    }
+    if (!assertActivityOwnership(req, res, existing)) return undefined;
+
+    // companyId is the tenant boundary — letting a caller set it would allow
+    // moving an activity into their own company and defeat the check above.
+    const updates = { ...req.body };
+    if (!isAdminRole(req.user?.role)) delete updates.companyId;
+
     const activity = await databaseAdapter.findByIdAndUpdate(
       'Activity',
       req.params.id,
-      req.body,
+      updates,
       { new: true }
     );
     if (!activity) {
-      res.status(404).send({ message: 'Activity not found' });
-    } else {
-      res.send(activity);
+      return res.status(404).send({ message: 'Activity not found' });
     }
+    return res.send(activity);
   } catch (error) {
-    res.status(400).send(error);
+    return res.status(400).send(error);
   }
 };
 
@@ -211,9 +248,18 @@ exports.updateActivity = async (req, res) => {
  */
 exports.deleteActivity = async (req, res) => {
   try {
+    // Issue #904: this deleted unconditionally — no ownership check, and no
+    // existence check either, so it reported success for an id that was never
+    // there. Resolve and authorize before destroying anything.
+    const existing = await databaseAdapter.findById('Activity', req.params.id);
+    if (!existing) {
+      return res.status(404).send({ message: 'Activity not found' });
+    }
+    if (!assertActivityOwnership(req, res, existing)) return undefined;
+
     await databaseAdapter.findByIdAndDelete('Activity', req.params.id);
-    res.send({ message: 'Activity deleted' });
+    return res.send({ message: 'Activity deleted' });
   } catch (error) {
-    res.status(500).send(error);
+    return res.status(500).send(error);
   }
 };

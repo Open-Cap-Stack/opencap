@@ -206,6 +206,84 @@ describe('Issue #893 — activity feed company scoping', () => {
       expect(res.statusCode).toBe(404);
     });
   });
+
+  // Issue #904: #893 fixed the reads in this file but left both write handlers
+  // unprotected. updateActivity wrote FIRST and checked nothing;
+  // deleteActivity deleted unconditionally with no existence check either, so
+  // it reported success for an id that was never there.
+  describe('write handlers (#904)', () => {
+    const call = async (fn, user, body = {}) => {
+      const req = httpMocks.createRequest({ params: { id: 'a-1' }, body });
+      req.user = user;
+      const res = httpMocks.createResponse();
+      await activityController[fn](req, res);
+      return res;
+    };
+
+    beforeEach(() => {
+      databaseAdapter.findById.mockResolvedValue(act(CO_A));
+      databaseAdapter.findByIdAndUpdate = jest.fn().mockResolvedValue(act(CO_A));
+      databaseAdapter.findByIdAndDelete = jest.fn().mockResolvedValue(act(CO_A));
+    });
+
+    it('updateActivity denies another company and writes NOTHING', async () => {
+      const res = await call('updateActivity', { userId: 'u1', role: 'founder', companyId: CO_B }, { description: 'x' });
+
+      expect(res.statusCode).toBe(404);
+      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('deleteActivity denies another company and deletes NOTHING', async () => {
+      const res = await call('deleteActivity', { userId: 'u1', role: 'founder', companyId: CO_B });
+
+      expect(res.statusCode).toBe(404);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
+    });
+
+    it('updateActivity allows the owning company', async () => {
+      const res = await call('updateActivity', { userId: 'u1', role: 'founder', companyId: CO_A }, { description: 'x' });
+
+      expect(res.statusCode).toBe(200);
+      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
+    });
+
+    it('deleteActivity allows the owning company', async () => {
+      const res = await call('deleteActivity', { userId: 'u1', role: 'founder', companyId: CO_A });
+
+      expect(res.statusCode).toBe(200);
+      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalled();
+    });
+
+    it.each(['admin', 'super_admin'])('allows "%s" to update platform-wide', async (role) => {
+      const res = await call('updateActivity', { userId: 'a1', role, companyId: CO_B }, { description: 'x' });
+      expect(res.statusCode).toBe(200);
+    });
+
+    // companyId is the tenant boundary: letting a caller set it would allow
+    // moving a record into their own company and defeat the check above.
+    it('strips a companyId reassignment attempt from a non-admin', async () => {
+      await call('updateActivity', { userId: 'u1', role: 'founder', companyId: CO_A }, { companyId: CO_B, description: 'x' });
+
+      const written = databaseAdapter.findByIdAndUpdate.mock.calls[0][2];
+      expect(written.companyId).toBeUndefined();
+      expect(written.description).toBe('x');
+    });
+
+    it('lets an admin reassign companyId deliberately', async () => {
+      await call('updateActivity', { userId: 'a1', role: 'super_admin', companyId: CO_B }, { companyId: CO_A });
+
+      const written = databaseAdapter.findByIdAndUpdate.mock.calls[0][2];
+      expect(written.companyId).toBe(CO_A);
+    });
+
+    it('deleteActivity 404s a missing record without attempting a delete', async () => {
+      databaseAdapter.findById.mockResolvedValue(null);
+      const res = await call('deleteActivity', { userId: 'u1', role: 'founder', companyId: CO_A });
+
+      expect(res.statusCode).toBe(404);
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
+    });
+  });
 });
 
 // ───────────────────────────────────────────────────────────────── #891
