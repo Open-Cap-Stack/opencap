@@ -48,6 +48,22 @@ function signAdminToken(overrides = {}) {
   );
 }
 
+/**
+ * Issue #1226: a PLATFORM token. The two assertions below that used to expect
+ * `role: 'admin'` to reach every tenant's agents were encoding the #1226 bug —
+ * written for #802, before #1007/#1008 confined `admin` to its own company.
+ * The cross-tenant reach they were asserting is real and intended, but it
+ * belongs to `super_admin`, so those cases now use this token and the `admin`
+ * cases assert confinement instead.
+ */
+function signSuperAdminToken(overrides = {}) {
+  return jwt.sign(
+    { sub: 'user:super-1', role: 'super_admin', ...overrides },
+    process.env.JWT_SECRET,
+    { expiresIn: '1h' }
+  );
+}
+
 const ALL_AGENTS = [
   { row_data: { agent_id: 'agent-mine', agent_name: 'Mine', capabilities: ['read:cap-table'], status: 'pending_review', api_key: 'secret-mine' } },
   { row_data: { agent_id: 'agent-other', agent_name: 'Other', capabilities: ['read:cap-table'], status: 'active', api_key: 'secret-other' } },
@@ -90,8 +106,10 @@ describe('GET /api/v1/agents — ownership scoping', () => {
     expect(ids).not.toContain('agent-other');
   });
 
-  it('allows an admin-tier human token to see every agent', async () => {
-    const token = signAdminToken();
+  it('allows a PLATFORM token to see every agent', async () => {
+    // Issue #1226: was `signAdminToken()`. Cross-tenant reach is intended here,
+    // but it is super_admin's, not a company-scoped admin's.
+    const token = signSuperAdminToken();
 
     const res = await request(app)
       .get('/api/v1/agents')
@@ -101,6 +119,40 @@ describe('GET /api/v1/agents — ownership scoping', () => {
     expect(res.body.agents.map((a) => a.agent_id).sort()).toEqual(
       ['agent-mine', 'agent-other'].sort()
     );
+  });
+
+  it('confines a company-scoped admin, rather than showing it every agent (#1226)', async () => {
+    // These fixture rows carry no company_id at all, so per the #970 rule a
+    // non-platform caller is shown none of them: tenancy that cannot be
+    // determined under any known field is denied, not granted to everyone.
+    // That is the correct outcome for pre-#1218 rows, which were persisted
+    // before /onboard pinned a company.
+    const token = signAdminToken({ companyId: 'some-company' });
+
+    const res = await request(app)
+      .get('/api/v1/agents')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.agents).toEqual([]);
+  });
+
+  it('shows a company-scoped admin its OWN company\'s agents', async () => {
+    // The companion to the above: confinement must not mean "sees nothing".
+    jest.spyOn(zerodbService, 'queryTable').mockResolvedValue({
+      data: [
+        { row_data: { agent_id: 'agent-ours', company_id: 'co-a', status: 'active', api_key: 'k1' } },
+        { row_data: { agent_id: 'agent-theirs', company_id: 'co-b', status: 'active', api_key: 'k2' } },
+      ],
+    });
+    const token = signAdminToken({ companyId: 'co-a' });
+
+    const res = await request(app)
+      .get('/api/v1/agents')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.agents.map((a) => a.agent_id)).toEqual(['agent-ours']);
   });
 
   it('rejects a human token with no admin-tier role', async () => {
@@ -151,14 +203,46 @@ describe('DELETE /api/v1/agents/:agentId — ownership scoping', () => {
     expect(zerodbService.updateRows).not.toHaveBeenCalled();
   });
 
-  it('allows an admin-tier human token to revoke any agent', async () => {
-    const token = signAdminToken();
+  it('allows a PLATFORM token to revoke any agent', async () => {
+    // Issue #1226: was `signAdminToken()`. Revoking another company's agent is
+    // a destructive cross-tenant action, so it is super_admin's alone.
+    const token = signSuperAdminToken();
 
     const res = await request(app)
       .delete('/api/v1/agents/agent-other')
       .set('Authorization', `Bearer ${token}`);
 
     expect(res.status).toBe(200);
+    expect(zerodbService.updateRows).toHaveBeenCalled();
+  });
+
+  it('blocks a company-scoped admin from revoking an agent it does not own (#1226)', async () => {
+    // The beforeEach fixture row has no company_id, so a company-scoped admin
+    // is denied under the #970 rule. 404 rather than 403 so this endpoint
+    // cannot be used to probe which agent ids exist on other tenants.
+    const token = signAdminToken({ companyId: 'some-company' });
+
+    const res = await request(app)
+      .delete('/api/v1/agents/agent-other')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(404);
+    // The assertion that matters: the revocation did not happen.
+    expect(zerodbService.updateRows).not.toHaveBeenCalled();
+  });
+
+  it('still lets a company-scoped admin revoke its OWN company\'s agent', async () => {
+    jest.spyOn(zerodbService, 'queryTable').mockResolvedValue({
+      data: [{ row_data: { agent_id: 'agent-ours', company_id: 'co-a', status: 'active' } }],
+    });
+    const token = signAdminToken({ companyId: 'co-a' });
+
+    const res = await request(app)
+      .delete('/api/v1/agents/agent-ours')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(200);
+    expect(zerodbService.updateRows).toHaveBeenCalled();
   });
 
   it('blocks a human token with no admin-tier role', async () => {

@@ -5,6 +5,99 @@ const { authenticateToken } = require('../../middleware/authMiddleware');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const zerodbService = require('../../services/zerodbService');
+const { isPlatformRole, resourceCompanyId } = require('../../middleware/companyScope');
+
+/**
+ * Issues #1218/#1226: this file used to decide role tiers with its own literals
+ * — `allowedRoles = ['super_admin','admin']` in the onboard handler and a
+ * separate `ADMIN_ROLES = ['super_admin','admin']` further down — both written
+ * before #1007/#1008 established that `admin` is an ordinary PER-COMPANY role
+ * and only `super_admin` crosses company boundaries.
+ *
+ * Three handlers treated `admin` as platform-wide as a result:
+ *
+ *   POST /onboard      (#1218) wrote the body's `company_context` into the
+ *                      minted token's `company_id` with no ownership check
+ *   GET  /             (#1226) skipped its per-agent filter for any `admin`
+ *   DELETE /:agentId   (found while fixing the above) let any `admin` revoke
+ *                      any company's agent — destructive, not just a read leak
+ *
+ * All three now go through `isPlatformRole`, which is the single corrected
+ * definition and which normalises casing — a bare `Array.includes('Super_Admin')`
+ * silently denied a legitimately-privileged caller, since roles come from a DB
+ * user record rather than a validated enum.
+ *
+ * WHY #1218 WAS THE SEVERE ONE. middleware/authMiddleware.js:207 maps an
+ * agent token's `company_id` claim straight onto `req.user.companyId`:
+ *
+ *     companyId: decoded.company_id || null,
+ *
+ * and `req.user.companyId` is the field every tenancy check in the codebase
+ * compares against. A forged `company_context` therefore did not merely
+ * mislabel the credential — it conferred genuine membership of the target
+ * company for a year, with whatever write capabilities were requested
+ * (`/onboard` has no capability cap, unlike `/self-provision`).
+ */
+
+/**
+ * The company an agent minted by this caller may be bound to.
+ *
+ * A platform role may name any company — that is a deliberate platform
+ * operation and the reason this is a role distinction rather than a blanket
+ * "ignore company_context". Everyone else is pinned to their own company,
+ * whatever the body asked for.
+ *
+ * Returns null when the caller has no company of their own to pin to, which
+ * must be refused rather than defaulted: per #996 a null tenancy is not "no
+ * access", it pools unscoped callers together, and per #1033 an undefined
+ * filter value serialises away and matches every tenant. A company-less
+ * write-capable agent token is the worst available outcome, not the safe one.
+ *
+ * @returns {{ companyId: string }|{ error: string }}
+ */
+function resolveAgentCompany(req, requestedCompanyContext) {
+  if (isPlatformRole(req.user?.role)) {
+    // A platform caller may omit the context, in which case fall back to their
+    // own company rather than minting a company-less token.
+    const resolved = requestedCompanyContext || req.user?.companyId || null;
+    return resolved ? { companyId: resolved } : { error: 'NO_COMPANY_CONTEXT' };
+  }
+
+  const callerCompanyId = req.user?.companyId;
+  if (!callerCompanyId) {
+    return { error: 'NO_COMPANY_SCOPE' };
+  }
+
+  // A context naming someone else is refused outright rather than silently
+  // rewritten. Silently rewriting would hand back a 201 with a company_id the
+  // caller did not ask for, which reads as success and hides the attempt from
+  // any log that only records status codes.
+  if (requestedCompanyContext && String(requestedCompanyContext) !== String(callerCompanyId)) {
+    return { error: 'FOREIGN_COMPANY_CONTEXT' };
+  }
+
+  return { companyId: callerCompanyId };
+}
+
+/**
+ * Whether `user` may act on `agentRecord`, for the registry read and the
+ * revocation write.
+ *
+ * Uses `resourceCompanyId` so the row's tenancy is read through the shared
+ * #970 alias list rather than a hand-written `.company_id` lookup, and denies
+ * a row whose tenancy cannot be determined under ANY known field — the #970
+ * rule. Agent rows written before `/onboard` pinned a company carry no
+ * tenancy, and those must not be universally readable and revocable; a
+ * platform role remains the escape hatch for recovering them.
+ */
+function mayActOnAgent(user, agentRecord) {
+  if (isPlatformRole(user?.role)) return true;
+
+  const owner = resourceCompanyId(agentRecord);
+  if (!owner) return false;
+
+  return String(owner) === String(user?.companyId || '');
+}
 
 /**
  * Unwrap ZeroDB response into a plain array of row objects.
@@ -82,8 +175,12 @@ router.post(
   authenticateToken,
   createEndpointRateLimiter('/api/v1/agents/onboard'),
   (req, res) => {
-    const allowedRoles = ['super_admin', 'admin'];
-    if (!req.user || !allowedRoles.includes(req.user.role)) {
+    // Issues #1218/#1226: normalise casing rather than comparing raw strings —
+    // roles arrive from a DB user record, so a stored 'Admin' would previously
+    // have been refused here.
+    const callerRole = String(req.user?.role || '').toLowerCase();
+    const allowedRoles = ['super_admin', 'superadmin', 'admin'];
+    if (!req.user || !allowedRoles.includes(callerRole)) {
       return res.status(403).json({
         error: {
           code: 'FORBIDDEN',
@@ -106,6 +203,24 @@ router.post(
       });
     }
 
+    // Issue #1218: resolve the company BEFORE minting anything. The token is
+    // the payload here — there is no "refuse after the fact", because a signed
+    // JWT handed to the caller cannot be recalled for its full year of life.
+    const resolved = resolveAgentCompany(req, company_context);
+    if (resolved.error) {
+      return res.status(403).json({
+        error: {
+          code: 'FORBIDDEN',
+          message:
+            resolved.error === 'FOREIGN_COMPANY_CONTEXT'
+              ? 'company_context must be your own company'
+              : 'A company scope is required to onboard an agent',
+          status: 403,
+        },
+      });
+    }
+    const agentCompanyId = resolved.companyId;
+
     // Validate requested capabilities — silently drop unknown ones
     const grantedCapabilities = capabilities.filter((c) =>
       VALID_CAPABILITIES.includes(c)
@@ -123,7 +238,10 @@ router.post(
       name: agent_name || agent_id,
       type: 'agent',
       capabilities: grantedCapabilities,
-      company_id: company_context || null,
+      // Issue #1218: was `company_context || null` — the client's value,
+      // unchecked. Now the server-resolved company, which for a non-platform
+      // caller is always their own.
+      company_id: agentCompanyId,
       iat: now,
     };
 
@@ -149,7 +267,10 @@ router.post(
       agent_id: agent_id.trim(),
       agent_name: agent_name || agent_id,
       capabilities: grantedCapabilities,
-      company_id: company_context || null,
+      // Issue #1218: the persisted row is what GET / and DELETE /:agentId
+      // scope against below, so it must carry the resolved company too — a
+      // company-less row there would reopen the hole from the other side.
+      company_id: agentCompanyId,
       api_key: apiKey,
       created_at: new Date().toISOString(),
       status: 'active',
@@ -160,7 +281,7 @@ router.post(
     return res.status(201).json({
       token,
       api_key: apiKey,
-      company_id: company_context || null,
+      company_id: agentCompanyId,
       capabilities: grantedCapabilities,
       provisioned_at: new Date().toISOString(),
       expires_at: new Date((now + expiresIn) * 1000).toISOString(),
@@ -461,8 +582,14 @@ router.get('/capabilities', (req, res) => {
   });
 });
 
-/** Roles treated as admin-tier for agent-registry access (issue #802). */
-const ADMIN_ROLES = ['super_admin', 'admin'];
+/**
+ * Issue #1226: the local `ADMIN_ROLES = ['super_admin','admin']` literal that
+ * used to live here is gone. It was written for #802 — before #1007/#1008 —
+ * and treating `admin` as platform-wide was exactly the #984 local-reimplementation
+ * drift: a private copy of a definition that did not inherit the correction
+ * made to the shared one. Role tier now comes from `isPlatformRole` and row
+ * tenancy from `mayActOnAgent`, both defined once at the top of this file.
+ */
 
 /**
  * The bare agent_id an agent-typed JWT identifies, or null for a human/admin
@@ -493,9 +620,27 @@ router.get('/', requireJwt, async (req, res) => {
       ({ api_key, ...rest }) => rest // strip api_key from response
     );
 
-    if (!ADMIN_ROLES.includes(req.user?.role)) {
+    if (!isPlatformRole(req.user?.role)) {
       const ownAgentId = callerAgentId(req.user);
-      if (!ownAgentId) {
+
+      if (ownAgentId) {
+        // An agent token sees only its own record. Unchanged from #802.
+        agents = agents.filter((a) => a.agent_id === ownAgentId);
+      } else if (String(req.user?.role || '').toLowerCase() === 'admin') {
+        // Issue #1226: a company-tier admin previously skipped this filter
+        // entirely and received every tenant's agents. It now sees its own
+        // company's agents — the useful, non-leaking version of the capability
+        // #802 intended to grant.
+        //
+        // Deliberately `admin` ONLY, not "any caller with a companyId". `admin`
+        // is the single role the pre-fix code already admitted here, so
+        // narrowing its reach from platform-wide to own-company is purely a
+        // restriction. Extending agent enumeration to founder/accountant/
+        // manager — who fall through to the 403 below exactly as before —
+        // would be a new grant and a separate product decision, not part of
+        // closing this leak.
+        agents = agents.filter((a) => mayActOnAgent(req.user, a));
+      } else {
         return res.status(403).json({
           error: {
             code: 'FORBIDDEN',
@@ -504,7 +649,6 @@ router.get('/', requireJwt, async (req, res) => {
           },
         });
       }
-      agents = agents.filter((a) => a.agent_id === ownAgentId);
     }
 
     return res.json({ agents });
@@ -527,7 +671,14 @@ router.get('/', requireJwt, async (req, res) => {
 router.delete('/:agentId', requireJwt, async (req, res) => {
   const { agentId } = req.params;
 
-  if (!ADMIN_ROLES.includes(req.user?.role) && callerAgentId(req.user) !== agentId) {
+  // Issue #1226 (and the instance neither filed issue named): the role gate
+  // runs first and is unchanged in who it admits — a platform role, an `admin`,
+  // or the agent revoking itself. What changed is that an `admin` is no longer
+  // finished here: the COMPANY check below runs against the fetched row.
+  const isSelfRevocation = callerAgentId(req.user) === agentId;
+  const isCompanyAdmin = String(req.user?.role || '').toLowerCase() === 'admin';
+
+  if (!isPlatformRole(req.user?.role) && !isCompanyAdmin && !isSelfRevocation) {
     return res.status(403).json({
       error: {
         code: 'FORBIDDEN',
@@ -545,6 +696,19 @@ router.delete('/:agentId', requireJwt, async (req, res) => {
     });
     const agents = unwrap(result);
     if (agents.length === 0) {
+      return res.status(404).json({
+        error: { code: 'AGENT_NOT_FOUND', message: `Agent ${agentId} not found`, status: 404 },
+      });
+    }
+
+    // The tenancy check has to come AFTER the fetch, because the row is where
+    // the agent's company lives — there is no company in the URL to check
+    // against beforehand. A self-revoking agent is exempt: #802 established
+    // that an agent may always revoke itself, and its own record may legitimately
+    // carry no company (every /self-provision row does).
+    if (!isSelfRevocation && !mayActOnAgent(req.user, agents[0])) {
+      // 404, not 403, so a company-scoped admin cannot use this endpoint to
+      // probe which agent ids exist on other tenants.
       return res.status(404).json({
         error: { code: 'AGENT_NOT_FOUND', message: `Agent ${agentId} not found`, status: 404 },
       });
