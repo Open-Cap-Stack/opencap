@@ -55,7 +55,7 @@ router.use(authenticateToken);
  *       500:
  *         description: Pipeline execution failed
  */
-router.post('/etl/run', hasRole(['super_admin', 'admin']), dataProcessingController.runETLPipeline);
+router.post('/etl/run', hasRole(['super_admin']), dataProcessingController.runETLPipeline);
 
 /**
  * @swagger
@@ -69,7 +69,7 @@ router.post('/etl/run', hasRole(['super_admin', 'admin']), dataProcessingControl
  *       200:
  *         description: List of running pipelines
  */
-router.get('/etl/running', hasRole(['super_admin', 'admin']), dataProcessingController.listRunningPipelines);
+router.get('/etl/running', hasRole(['super_admin']), dataProcessingController.listRunningPipelines);
 
 /**
  * @swagger
@@ -91,7 +91,7 @@ router.get('/etl/running', hasRole(['super_admin', 'admin']), dataProcessingCont
  *       404:
  *         description: Pipeline not found
  */
-router.get('/etl/:pipelineId/status', hasRole(['super_admin', 'admin']), dataProcessingController.getPipelineStatus);
+router.get('/etl/:pipelineId/status', hasRole(['super_admin']), dataProcessingController.getPipelineStatus);
 
 /**
  * @swagger
@@ -113,7 +113,7 @@ router.get('/etl/:pipelineId/status', hasRole(['super_admin', 'admin']), dataPro
  *       400:
  *         description: Cannot cancel pipeline
  */
-router.post('/etl/:pipelineId/cancel', hasRole(['super_admin', 'admin']), dataProcessingController.cancelPipeline);
+router.post('/etl/:pipelineId/cancel', hasRole(['super_admin']), dataProcessingController.cancelPipeline);
 
 // =====================================
 // Batch Processing Routes
@@ -153,7 +153,7 @@ router.post('/etl/:pipelineId/cancel', hasRole(['super_admin', 'admin']), dataPr
  *       400:
  *         description: Invalid job configuration
  */
-router.post('/batch/schedule', hasRole(['super_admin', 'admin']), dataProcessingController.scheduleBatchJob);
+router.post('/batch/schedule', hasRole(['super_admin']), dataProcessingController.scheduleBatchJob);
 
 /**
  * @swagger
@@ -173,7 +173,7 @@ router.post('/batch/schedule', hasRole(['super_admin', 'admin']), dataProcessing
  *       200:
  *         description: List of batch jobs
  */
-router.get('/batch/jobs', hasRole(['super_admin', 'admin']), dataProcessingController.listBatchJobs);
+router.get('/batch/jobs', hasRole(['super_admin']), dataProcessingController.listBatchJobs);
 
 /**
  * @swagger
@@ -187,7 +187,7 @@ router.get('/batch/jobs', hasRole(['super_admin', 'admin']), dataProcessingContr
  *       200:
  *         description: Queue statistics
  */
-router.get('/batch/stats', hasRole(['super_admin', 'admin']), dataProcessingController.getQueueStats);
+router.get('/batch/stats', hasRole(['super_admin']), dataProcessingController.getQueueStats);
 
 /**
  * @swagger
@@ -209,7 +209,7 @@ router.get('/batch/stats', hasRole(['super_admin', 'admin']), dataProcessingCont
  *       404:
  *         description: Job not found
  */
-router.get('/batch/:jobId/status', hasRole(['super_admin', 'admin']), dataProcessingController.getBatchJobStatus);
+router.get('/batch/:jobId/status', hasRole(['super_admin']), dataProcessingController.getBatchJobStatus);
 
 /**
  * @swagger
@@ -239,7 +239,7 @@ router.get('/batch/:jobId/status', hasRole(['super_admin', 'admin']), dataProces
  *       400:
  *         description: Cannot cancel job
  */
-router.post('/batch/:jobId/cancel', hasRole(['super_admin', 'admin']), dataProcessingController.cancelBatchJob);
+router.post('/batch/:jobId/cancel', hasRole(['super_admin']), dataProcessingController.cancelBatchJob);
 
 /**
  * @swagger
@@ -262,7 +262,7 @@ router.post('/batch/:jobId/cancel', hasRole(['super_admin', 'admin']), dataProce
  *       400:
  *         description: Invalid action
  */
-router.post('/batch/queue/:action', hasRole(['super_admin', 'admin']), dataProcessingController.manageQueue);
+router.post('/batch/queue/:action', hasRole(['super_admin']), dataProcessingController.manageQueue);
 
 // =====================================
 // Data Quality Routes
@@ -296,7 +296,7 @@ router.post('/batch/queue/:action', hasRole(['super_admin', 'admin']), dataProce
  *       400:
  *         description: Invalid input
  */
-router.post('/quality/validate', hasRole(['super_admin', 'admin']), dataProcessingController.validateDataQuality);
+router.post('/quality/validate', hasRole(['super_admin']), dataProcessingController.validateDataQuality);
 
 /**
  * @swagger
@@ -325,7 +325,7 @@ router.post('/quality/validate', hasRole(['super_admin', 'admin']), dataProcessi
  *       400:
  *         description: Invalid input
  */
-router.post('/quality/completeness', hasRole(['super_admin', 'admin']), dataProcessingController.checkCompleteness);
+router.post('/quality/completeness', hasRole(['super_admin']), dataProcessingController.checkCompleteness);
 
 /**
  * @swagger
@@ -363,7 +363,7 @@ router.post('/quality/completeness', hasRole(['super_admin', 'admin']), dataProc
  *       400:
  *         description: Invalid input
  */
-router.post('/quality/anomalies', hasRole(['super_admin', 'admin']), dataProcessingController.detectAnomalies);
+router.post('/quality/anomalies', hasRole(['super_admin']), dataProcessingController.detectAnomalies);
 
 /**
  * @swagger
@@ -392,7 +392,7 @@ router.post('/quality/anomalies', hasRole(['super_admin', 'admin']), dataProcess
  *       400:
  *         description: Invalid input
  */
-router.post('/quality/report', hasRole(['super_admin', 'admin']), dataProcessingController.generateQualityReport);
+router.post('/quality/report', hasRole(['super_admin']), dataProcessingController.generateQualityReport);
 
 /**
  * @swagger
@@ -419,7 +419,7 @@ router.post('/quality/report', hasRole(['super_admin', 'admin']), dataProcessing
  *       400:
  *         description: Invalid input
  */
-router.post('/quality/profile', hasRole(['super_admin', 'admin']), dataProcessingController.profileData);
+router.post('/quality/profile', hasRole(['super_admin']), dataProcessingController.profileData);
 
 // =====================================
 // Stream Processing Routes
@@ -437,7 +437,7 @@ router.post('/quality/profile', hasRole(['super_admin', 'admin']), dataProcessin
  *       200:
  *         description: Stream processing metrics
  */
-router.get('/stream/metrics', hasRole(['super_admin', 'admin']), dataProcessingController.getStreamMetrics);
+router.get('/stream/metrics', hasRole(['super_admin']), dataProcessingController.getStreamMetrics);
 
 /**
  * @swagger
@@ -451,6 +451,6 @@ router.get('/stream/metrics', hasRole(['super_admin', 'admin']), dataProcessingC
  *       200:
  *         description: Dead letter queue events
  */
-router.get('/stream/dlq', hasRole(['super_admin', 'admin']), dataProcessingController.getDeadLetterQueue);
+router.get('/stream/dlq', hasRole(['super_admin']), dataProcessingController.getDeadLetterQueue);
 
 module.exports = router;

@@ -46,7 +46,7 @@ router.get('/stats', authenticateToken, hasRole(['super_admin', 'admin']), cache
  *       403:
  *         description: Insufficient permissions
  */
-router.post('/flush', authenticateToken, hasRole(['super_admin', 'admin']), cacheController.flush);
+router.post('/flush', authenticateToken, hasRole(['super_admin']), cacheController.flush);
 
 /**
  * @swagger
@@ -75,7 +75,7 @@ router.post('/flush', authenticateToken, hasRole(['super_admin', 'admin']), cach
  *       200:
  *         description: Cache invalidated successfully
  */
-router.post('/invalidate', authenticateToken, hasRole(['super_admin', 'admin']), cacheController.invalidate);
+router.post('/invalidate', authenticateToken, hasRole(['super_admin']), cacheController.invalidate);
 
 /**
  * @swagger
@@ -105,7 +105,7 @@ router.post('/invalidate', authenticateToken, hasRole(['super_admin', 'admin']),
  *       200:
  *         description: List of cache keys
  */
-router.get('/keys', authenticateToken, hasRole(['super_admin', 'admin']), cacheController.listKeys);
+router.get('/keys', authenticateToken, hasRole(['super_admin']), cacheController.listKeys);
 
 /**
  * @swagger
@@ -136,7 +136,7 @@ router.get('/keys', authenticateToken, hasRole(['super_admin', 'admin']), cacheC
  *       201:
  *         description: Cache key set successfully
  */
-router.post('/keys', authenticateToken, hasRole(['super_admin', 'admin']), cacheController.setKey);
+router.post('/keys', authenticateToken, hasRole(['super_admin']), cacheController.setKey);
 
 /**
  * @swagger
@@ -157,7 +157,7 @@ router.post('/keys', authenticateToken, hasRole(['super_admin', 'admin']), cache
  *       200:
  *         description: Cache key value
  */
-router.get('/keys/:key', authenticateToken, hasRole(['super_admin', 'admin']), cacheController.getKey);
+router.get('/keys/:key', authenticateToken, hasRole(['super_admin']), cacheController.getKey);
 
 /**
  * @swagger
@@ -180,7 +180,7 @@ router.get('/keys/:key', authenticateToken, hasRole(['super_admin', 'admin']), c
  *       404:
  *         description: Key not found
  */
-router.delete('/keys/:key', authenticateToken, hasRole(['super_admin', 'admin']), cacheController.deleteKey);
+router.delete('/keys/:key', authenticateToken, hasRole(['super_admin']), cacheController.deleteKey);
 
 /**
  * @swagger
@@ -228,7 +228,7 @@ router.get('/query-stats', authenticateToken, hasRole(['super_admin', 'admin']),
  *       403:
  *         description: Insufficient permissions
  */
-router.post('/warm', authenticateToken, hasRole(['super_admin', 'admin']), cacheController.warmCache);
+router.post('/warm', authenticateToken, hasRole(['super_admin']), cacheController.warmCache);
 
 /**
  * @swagger
@@ -275,7 +275,7 @@ router.get('/metrics', authenticateToken, hasRole(['super_admin', 'admin']), cac
  *       403:
  *         description: Insufficient permissions
  */
-router.get('/performance-report', authenticateToken, hasRole(['super_admin', 'admin']), cacheController.generatePerformanceReport);
+router.get('/performance-report', authenticateToken, hasRole(['super_admin']), cacheController.generatePerformanceReport);
 
 /**
  * @swagger

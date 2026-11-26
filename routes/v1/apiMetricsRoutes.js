@@ -256,6 +256,6 @@ router.get('/health', authenticateToken, hasRole(['super_admin', 'admin']), metr
  *       403:
  *         description: Admin access required
  */
-router.post('/reset', authenticateToken, hasRole(['super_admin', 'admin']), metricsController.resetMetrics);
+router.post('/reset', authenticateToken, hasRole(['super_admin']), metricsController.resetMetrics);
 
 module.exports = router;

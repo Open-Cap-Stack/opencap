@@ -36,7 +36,10 @@ describe('ApiMetricsController', () => {
       params: {},
       query: {},
       body: {},
-      user: { role: 'admin' }
+      // #1181: resetMetrics wipes EVERY tenant's metrics, so it is a platform
+      // action. The old `!== 'admin'` check admitted a per-company admin and
+      // refused super_admin; this fixture now carries the role it meant.
+      user: { role: 'super_admin' }
     };
 
     res = {
@@ -259,8 +262,8 @@ describe('ApiMetricsController', () => {
       expect(res.status).toHaveBeenCalledWith(200);
     });
 
-    it('should require admin role', async () => {
-      req.user = { role: 'employee' };
+    it('should require a platform role, refusing a company-scoped admin', async () => {
+      req.user = { role: 'admin' };
 
       await controller.resetMetrics(req, res);
 

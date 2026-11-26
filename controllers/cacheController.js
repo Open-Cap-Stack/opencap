@@ -8,6 +8,33 @@
 const cacheService = require('../services/cacheService');
 const queryCacheService = require('../services/queryCacheService');
 const databaseMetricsService = require('../services/databaseMetricsService');
+const { isPlatformRole } = require('../middleware/companyScope');
+
+/**
+ * Issue #1118: the three in-handler gates in this file read
+ * `req.user.role !== 'admin'`, which was wrong in both directions at once.
+ *
+ * `admin` is a PER-COMPANY role (#1007/#1008), and none of the services behind
+ * this controller — `cacheService`, `queryCacheService`,
+ * `databaseMetricsService` — carries a tenant dimension. They are one shared
+ * process-wide cache. So a single company's admin could flush every tenant's
+ * cache, while a genuine `super_admin` was REFUSED, because a bare `!==` admits
+ * exactly one literal and `super_admin` is not it.
+ *
+ * `isPlatformRole` fixes both halves and normalises casing, so a stored
+ * 'Super_Admin' is not silently denied (#1252). It also tolerates an absent
+ * `req.user`, which the bare property read would have thrown a TypeError on.
+ *
+ * Returns true when the request was refused (caller should return early).
+ */
+function refuseUnlessPlatformRole(req, res, action) {
+  if (isPlatformRole(req.user?.role)) return false;
+  res.status(403).json({
+    success: false,
+    message: `Insufficient permissions to ${action}`
+  });
+  return true;
+}
 
 /**
  * Get cache statistics
@@ -35,13 +62,8 @@ async function getStats(req, res) {
  */
 async function flush(req, res) {
   try {
-    // Require admin role
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Insufficient permissions to flush cache'
-      });
-    }
+    // Platform role only — this flushes the shared cache for every tenant.
+    if (refuseUnlessPlatformRole(req, res, 'flush cache')) return;
 
     cacheService.flush();
     res.status(200).json({
@@ -241,13 +263,9 @@ async function getQueryCacheStats(req, res) {
  */
 async function warmCache(req, res) {
   try {
-    // Require admin role
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Insufficient permissions to warm cache'
-      });
-    }
+    // Platform role only — warming runs arbitrary queries against the shared
+    // cache on behalf of every tenant.
+    if (refuseUnlessPlatformRole(req, res, 'warm cache')) return;
 
     const { queries } = req.body;
 
@@ -305,13 +323,9 @@ async function getDatabaseMetrics(req, res) {
  */
 async function generatePerformanceReport(req, res) {
   try {
-    // Require admin role
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Insufficient permissions to generate performance report'
-      });
-    }
+    // Platform role only — the report aggregates query metrics across every
+    // tenant, with no per-company filter available.
+    if (refuseUnlessPlatformRole(req, res, 'generate performance report')) return;
 
     const { startTime, endTime, format } = req.query;
 

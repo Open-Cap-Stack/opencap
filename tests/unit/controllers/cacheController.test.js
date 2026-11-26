@@ -49,7 +49,11 @@ describe('CacheController', () => {
       params: {},
       query: {},
       body: {},
-      user: { userId: 'user123', role: 'admin' }
+      // #1118: these handlers guard PLATFORM-wide cache operations. The
+      // fixture was `role: 'admin'`, a per-company role (#1007/#1008), which
+      // the old inverted `!== 'admin'` check happened to admit while refusing
+      // the real platform operator. super_admin is the role these tests meant.
+      user: { userId: 'user123', role: 'super_admin' }
     };
 
     res = {
@@ -114,8 +118,8 @@ describe('CacheController', () => {
       });
     });
 
-    it('should require admin role', async () => {
-      req.user.role = 'user';
+    it('should require a platform role, refusing a company-scoped admin', async () => {
+      req.user.role = 'admin';
 
       await cacheController.flush(req, res);
 
@@ -422,8 +426,8 @@ describe('CacheController', () => {
       });
     });
 
-    it('should require admin role', async () => {
-      req.user.role = 'user';
+    it('should require a platform role, refusing a company-scoped admin', async () => {
+      req.user.role = 'admin';
       req.body.queries = [];
 
       await cacheController.warmCache(req, res);
@@ -494,8 +498,8 @@ describe('CacheController', () => {
       );
     });
 
-    it('should require admin role', async () => {
-      req.user.role = 'user';
+    it('should require a platform role, refusing a company-scoped admin', async () => {
+      req.user.role = 'admin';
 
       await cacheController.generatePerformanceReport(req, res);
 

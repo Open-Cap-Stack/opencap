@@ -7,6 +7,7 @@
  */
 
 const ApiMetricsService = require('../services/apiMetricsService');
+const { isPlatformRole } = require('../middleware/companyScope');
 
 // Default metrics service instance
 const defaultMetricsService = new ApiMetricsService();
@@ -285,11 +286,18 @@ class ApiMetricsController {
    */
   async resetMetrics(req, res) {
     try {
-      // Check admin role
-      if (!req.user || req.user.role !== 'admin') {
+      // Issue #1181: this read `req.user.role !== 'admin'`, which was wrong in
+      // BOTH directions. `admin` is a per-company role (#1007/#1008) and the
+      // metrics store has no tenant dimension at all, so any one company's
+      // admin could wipe every tenant's API history — while a genuine
+      // `super_admin` was REFUSED, because the bare `!==` admits exactly one
+      // literal. `isPlatformRole` is the right test: platform tier only, and it
+      // normalises casing so a stored 'Super_Admin' is not silently denied
+      // (#1252).
+      if (!isPlatformRole(req.user?.role)) {
         return res.status(403).json({
           success: false,
-          error: 'Admin access required'
+          error: 'Platform administrator access required'
         });
       }
 

@@ -217,7 +217,7 @@ router.get('/alerts/history', hasRole(['super_admin', 'admin']), (req, res) => {
  * POST /api/v1/monitoring/alerts/:alertId/acknowledge
  * Acknowledge an alert
  */
-router.post('/alerts/:alertId/acknowledge', hasRole(['super_admin', 'admin']), (req, res) => {
+router.post('/alerts/:alertId/acknowledge', hasRole(['super_admin']), (req, res) => {
   try {
     const { alertId } = req.params;
     const { acknowledgedBy } = req.body;
@@ -403,7 +403,7 @@ router.get('/performance/report', hasRole(['super_admin', 'admin']), (req, res) 
  * POST /api/v1/monitoring/performance/export
  * Export performance data
  */
-router.post('/performance/export', hasRole(['super_admin', 'admin']), (req, res) => {
+router.post('/performance/export', hasRole(['super_admin']), (req, res) => {
   try {
     const format = req.query.format || 'json';
     const data = performanceOptimizer.exportData(format);
@@ -678,7 +678,7 @@ router.get('/zerodb/operations/recent', hasRole(['super_admin', 'admin']), (req,
  * POST /api/v1/monitoring/zerodb/export
  * Export ZeroDB monitoring data
  */
-router.post('/zerodb/export', hasRole(['super_admin', 'admin']), (req, res) => {
+router.post('/zerodb/export', hasRole(['super_admin']), (req, res) => {
   try {
     if (!zerodbMonitoringService) {
       return res.status(503).json({
@@ -714,7 +714,7 @@ router.post('/zerodb/export', hasRole(['super_admin', 'admin']), (req, res) => {
  * POST /api/v1/monitoring/zerodb/reset
  * Reset ZeroDB monitoring data (admin only)
  */
-router.post('/zerodb/reset', hasRole(['super_admin', 'admin']), (req, res) => {
+router.post('/zerodb/reset', hasRole(['super_admin']), (req, res) => {
   try {
     if (!zerodbMonitoringService) {
       return res.status(503).json({
