@@ -62,16 +62,49 @@ const { execSync } = require('child_process');
  * occurrences. If it reappears here, that fix regressed.
  */
 const KNOWN_BARE_ADMIN_COMPARISONS = {
-  'controllers/accountantController.js': 9,
-  'controllers/apiMetricsController.js': 1,
-  'controllers/cacheController.js': 3,
+  'controllers/accountantController.js': 5,
   'controllers/clerkyWebhookController.js': 1,
-  'controllers/documentController.js': 10,
-  'controllers/investorController.js': 1,
-  'controllers/settingsController.js': 2,
+  'controllers/documentController.js': 2,
   'controllers/subscriptionTierController.js': 1,
   'controllers/valuation409AController.js': 1,
   'middleware/rateLimiter.js': 1,
+  // Issue #1826: this ledger had drifted to 30 against a live count of 11. It
+  // was never lowered as the debt it tracks was paid. Four entries are now
+  // zero and are deleted per this file's own convention; two were lowered:
+  //
+  //   accountantController.js   9 -> 5   four comparisons genuinely removed
+  //   apiMetricsController.js   1 -> 0   DELETED
+  //   cacheController.js        3 -> 0   DELETED
+  //   documentController.js    10 -> 2   #1087's fixes; the eight that went
+  //                                      are now explanatory COMMENTS quoting
+  //                                      the old expression, correctly excluded
+  //                                      by countLiveComparisons. The 2 that
+  //                                      remain are genuine "is this caller an
+  //                                      admin" checks, not tenancy gates.
+  //   investorController.js     1 -> 0   DELETED
+  //   settingsController.js     2 -> 0   DELETED
+  //
+  // Where the 19 units went: #1276 deleted dead controller twins, #1299 added
+  // company ownership to 12 by-id handlers, #1253 reserved tier writes for
+  // platform roles, #1087 and #1441 fixed document and accountant gates. Every
+  // one legitimately removed occurrences, and none lowered the ledger — because
+  // nothing made them. The staleness report at the bottom of this file ALREADY
+  // detected all six, and printed them to console.log while every assertion
+  // passed green. Detected and unenforced is the #1752 shape: a result the
+  // caller never receives.
+  //
+  // WHY THE SLACK WAS THE WHOLE PROBLEM. The per-file check is
+  // `actual > ledger`, so for an entry stale by n units a regression must
+  // reintroduce n+1 occurrences before anything fails. cacheController.js
+  // could have regained THREE bare comparisons in silence, and the four zeroed
+  // files were the likeliest to regress precisely because they had just been
+  // cleaned. A ratchet carrying 19 units of allowance is not ratcheting.
+  //
+  // The same thing bit me from the other direction on #1811 the same night: I
+  // set that guard's ceiling from the count on my base commit, and concurrent
+  // work had moved the real figure by 8 before the merge. Eight units of slack
+  // is eight regressions that land green. So this fix changes the MECHANISM as
+  // well as the numbers — see the exact-match assertion below.
   // Issue #1229: routes/v1/subscriptionTierRoutes.js removed — its entry was
   // 1 and is now 0, so the line is deleted rather than lowered. That one
   // comparison was the file's `requireAdmin`, and it was wrong in BOTH
@@ -174,12 +207,31 @@ describe('Issue #1081 — bare admin role comparisons (ratcheting ledger)', () =
     expect(unsearchable).toEqual([]);
   });
 
-  it('finds a non-trivial number of sites, so the grep still works', () => {
-    // Anti-vacuity: if the pattern or the paths ever stop matching, every
-    // assertion below passes while measuring nothing. That is the exact
-    // failure mode that let these 9 sites hide from #1007's search.
-    const total = Object.values(counts).reduce((a, b) => a + b, 0);
-    expect(total).toBeGreaterThan(10);
+  /**
+   * Anti-vacuity: if the pattern or the paths ever stop matching, every
+   * assertion below passes while measuring nothing — the exact failure mode
+   * that let #1081's nine sites hide from #1007's search.
+   *
+   * Issue #1826 replaced a `total > 10` floor here. That floor was measured
+   * against an actual of 11, so ONE more legitimate fix would have made it
+   * vacuous — and the obvious repair (lower it to 8) recreates the same problem
+   * one fix later. The number was tracking the wrong thing.
+   *
+   * What the check actually needs to prove is that the SWEEP STILL WORKS, and
+   * that is better asserted against a known occurrence than against a count
+   * that is supposed to shrink to zero. `middleware/rateLimiter.js` is the
+   * anchor: it holds exactly one bare comparison, it is a legitimate "is this
+   * caller an admin" rate-limit exemption rather than a tenancy gate, so it is
+   * not expected to be fixed away. If it ever is, this test fails loudly and
+   * whoever does it picks a new anchor — which is the right amount of friction,
+   * and strictly better than a magic number that silently decays into
+   * tautology.
+   */
+  it('still finds the anchor occurrence, so the grep has not gone blind', () => {
+    expect(counts['middleware/rateLimiter.js']).toBeGreaterThanOrEqual(1);
+    // And the sweep as a whole reaches more than one file, so a single
+    // surviving match cannot carry the whole guard.
+    expect(Object.keys(counts).length).toBeGreaterThan(1);
   });
 
   it('introduces no NEW file with a bare admin comparison', () => {
@@ -205,20 +257,63 @@ describe('Issue #1081 — bare admin role comparisons (ratcheting ledger)', () =
     expect(counts['controllers/dataRoomController.js']).toBeUndefined();
   });
 
-  it('reports the remaining debt so the ratchet is visible', () => {
-    const slack = Object.entries(KNOWN_BARE_ADMIN_COMPARISONS)
-      .filter(([f, n]) => (counts[f] || 0) < n)
-      .map(([f, n]) => `${f}: ledger ${n}, actual ${counts[f] || 0}`);
+  /**
+   * Issue #1826: THE LEDGER MUST BE EXACT, not merely an upper bound.
+   *
+   * This replaces a `console.log` that already detected every stale entry and
+   * failed nothing. All six were being printed on every run while the suite
+   * reported 6/6 passing, which is why a 19-unit drift survived four months and
+   * five separate fixes. A detector whose result only reaches a log is the
+   * #1752 shape — the caller never receives it — and here the "caller" is
+   * whoever is about to leave the ledger stale.
+   *
+   * THE TRADE, STATED PLAINLY. Exact-match means the next legitimate fix turns
+   * this test RED until its author lowers the entry in the same change. That is
+   * deliberate, and it is the point: a ledger whose only purpose is to shrink
+   * should make shrinking it part of the change that shrinks the debt. The
+   * alternative is what this issue documents.
+   *
+   * The failure message says exactly which numbers to write, so the remedy is
+   * mechanical rather than an investigation.
+   *
+   * The `>` ratchet above is KEPT rather than replaced. Two assertions that
+   * overlap are worth it here because they fail for different reasons and a
+   * reader needs to tell them apart: `>` means "a regression was introduced",
+   * exact-match means "the ledger is out of date". Collapsing them would make
+   * a genuine security regression and a bookkeeping lapse indistinguishable.
+   */
+  it('the ledger matches the live count exactly (no stale slack)', () => {
+    const stale = Object.entries(KNOWN_BARE_ADMIN_COMPARISONS)
+      .filter(([f, n]) => (counts[f] || 0) !== n)
+      .map(([f, n]) => `  ${f}: ledger ${n}, actual ${counts[f] || 0}`);
 
-    if (slack.length) {
-      // Not a failure — a prompt. A ledger with slack has stopped ratcheting,
-      // so lowering it keeps the guard meaningful rather than decorative.
-      console.log('[#1081] ledger entries that can be lowered:\n  ' + slack.join('\n  '));
+    if (stale.length) {
+      const total = Object.values(counts).reduce((a, b) => a + b, 0);
+      const ledgerTotal = Object.values(KNOWN_BARE_ADMIN_COMPARISONS)
+        .reduce((a, b) => a + b, 0);
+      throw new Error(
+        'KNOWN_BARE_ADMIN_COMPARISONS is stale. An entry above its real count '
+        + 'is dead slack: a regression must exceed the LEDGER, not the actual, '
+        + 'so that many occurrences can reappear silently.\n\n'
+        + `${stale.join('\n')}\n\n`
+        + `ledger total ${ledgerTotal}, live total ${total}.\n`
+        + 'Lower each entry to its actual, deleting any that reach 0, and say '
+        + 'in a comment where the occurrences went.'
+      );
     }
 
-    const total = Object.values(counts).reduce((a, b) => a + b, 0);
-    expect(total).toBeLessThanOrEqual(
-      Object.values(KNOWN_BARE_ADMIN_COMPARISONS).reduce((a, b) => a + b, 0)
-    );
+    expect(stale).toEqual([]);
+  });
+
+  it('every ledger entry names a file that still exists', () => {
+    // An entry for a deleted file is slack the guard can never discharge, and
+    // it inflates the total the ratchet is measured against — the reasoning
+    // this file already records for the financialReport* twins.
+    const fs = require('fs');
+    const path = require('path');
+    const missing = Object.keys(KNOWN_BARE_ADMIN_COMPARISONS)
+      .filter((f) => !fs.existsSync(path.resolve(process.cwd(), f)));
+
+    expect(missing).toEqual([]);
   });
 });
