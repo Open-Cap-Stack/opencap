@@ -206,6 +206,49 @@ const validTransitions = {
 // Create base model
 const baseModel = createModel('valuations', schema);
 
+/**
+ * Issue #1636 (item 2): TWO models share the one physical `valuations` table.
+ *
+ *   models/Valuation409A.js     valuationId   (this file)
+ *   models/ValuationPartner.js  partnerId     valuation firms / providers
+ *
+ * Unlike every earlier instance of this pattern, NEITHER model used a `_type`
+ * discriminator — so there was no discrimination at all rather than an
+ * asymmetry, and the generic reads below were bare passthroughs.
+ *
+ * `controllers/valuation409AExportController.js:668,781` calls
+ * `Valuation409A.find({ companyId })` directly. A 409A is relied on for
+ * STRIKE-PRICE DEFENSIBILITY and that export is auditor-facing, so a
+ * valuation-firm record appearing there as a valuation is not cosmetic.
+ * `findById` is the sharper edge: a partner row id resolving through it would
+ * be treated as a 409A valuation by every caller downstream.
+ *
+ * 7th instance — #1398 `securities` (the precedent this copies), #1613
+ * `financial_reports`, #1626 `stakeholders`, #1636 item 1 `audit_logs`, #1026,
+ * #1033.
+ *
+ * FILTERED CLIENT-SIDE, as all of those do: ZeroDB cannot filter inside
+ * `row_data` (documented at `ZeroDBModel._scanPagesFor`) and every field here
+ * lives there, so naming a type term in the query would be accepted and then
+ * ignored.
+ *
+ * Keyed on the PRESENCE of `valuationId`, with disjointness verified both ways:
+ *
+ *   1. NO migration needed, so existing production rows are correct
+ *      immediately. Load-bearing: neither model has ever written `_type`, so a
+ *      `_type`-based predicate would match nothing and empty both the
+ *      valuation list AND the 409A export.
+ *   2. `valuationId` is `{ unique: true, index: true }` and auto-generated in
+ *      `create` (`val_${uuidv4()}`), so every genuine row has one.
+ *   3. `ValuationPartner` never writes `valuationId`, and this file never
+ *      writes `partnerId` — 0 occurrences each, so discrimination is exact in
+ *      both directions.
+ */
+const isValuationRow = (row) => Boolean(row && typeof row === 'object' && row.valuationId);
+
+/** Keep only genuine 409A valuation rows from a read of the shared table. */
+const onlyValuations = (rows) => (Array.isArray(rows) ? rows.filter(isValuationRow) : []);
+
 // Extended Valuation409A model with custom methods
 const Valuation409A = {
     ...baseModel,
@@ -214,15 +257,20 @@ const Valuation409A = {
 
     // Delegate core methods to baseModel (class methods aren't copied by spread)
     async find(query, options) {
-        return baseModel.find.call(baseModel, query, options);
+        // #1636: excludes ValuationPartner rows in this shared table.
+        return onlyValuations(await baseModel.find.call(baseModel, query, options));
     },
 
     async findOne(query, options) {
-        return baseModel.findOne.call(baseModel, query, options);
+        const found = await baseModel.findOne.call(baseModel, query, options);
+        return isValuationRow(found) ? found : null;
     },
 
     async findById(id, options) {
-        return baseModel.findById.call(baseModel, id, options);
+        // #1636: a partnerId passed here must NOT resolve to something callers
+        // then treat as a 409A valuation.
+        const found = await baseModel.findById.call(baseModel, id, options);
+        return isValuationRow(found) ? found : null;
     },
 
     async updateOne(query, update, options) {

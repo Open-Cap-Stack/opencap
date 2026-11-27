@@ -154,9 +154,52 @@ const schema = {
 // Create base model
 const baseModel = createModel('valuations', schema);
 
+/**
+ * Issue #1636 (item 2): the mirror of models/Valuation409A.js's guard.
+ *
+ * This model shares the physical `valuations` table with `Valuation409A`, and
+ * neither used a `_type` discriminator. This file declares no `find` overrides
+ * at all — it inherits them through `...baseModel` — so every read returned
+ * 409A valuation rows alongside partner rows.
+ *
+ * Keyed on `partnerId` presence to match `Valuation409A.isValuationRow`:
+ * `partnerId` is `{ unique: true, index: true }` and auto-generated in `create`
+ * (`vp_${uuidv4()}`), and `Valuation409A` never writes it (0 occurrences), so
+ * discrimination is exact in both directions. Presence rather than `_type` also
+ * means no migration, which matters because neither model has ever written
+ * `_type`.
+ */
+const isPartnerRow = (row) => Boolean(row && typeof row === 'object' && row.partnerId);
+
+/** Keep only genuine partner rows from a read of the shared table. */
+const onlyPartners = (rows) => (Array.isArray(rows) ? rows.filter(isPartnerRow) : []);
+
 // Extended ValuationPartner model with custom methods
 const ValuationPartner = {
     ...baseModel,
+
+    /**
+     * #1636: the generic reads, which this model previously inherited
+     * unguarded from `...baseModel`.
+     *
+     * Defined here rather than at the end of the literal because this file has
+     * no later "Expose base model methods" re-binding block — checked, unlike
+     * models/Stakeholder.js and models/Activity.js, where such a block sits at
+     * the END and silently overwrites anything defined above it.
+     */
+    async find(query, options) {
+        return onlyPartners(await baseModel.find.call(baseModel, query, options));
+    },
+
+    async findOne(query, options) {
+        const found = await baseModel.findOne.call(baseModel, query, options);
+        return isPartnerRow(found) ? found : null;
+    },
+
+    async findById(id, options) {
+        const found = await baseModel.findById.call(baseModel, id, options);
+        return isPartnerRow(found) ? found : null;
+    },
 
     /**
      * Create a new valuation partner with generated partnerId
