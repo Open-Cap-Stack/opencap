@@ -23,6 +23,33 @@ const { v4: uuidv4 } = require('uuid');
 const { numericField } = require('../utils/numericField');
 
 /**
+ * A share class's conversion ratio, defaulting to 1:1.
+ *
+ * Issue #1962: `numericField(x, 1)` is NOT a drop-in for `(x || 1)`. The
+ * helper returns its fallback only when `Number(value)` is non-finite, and
+ * `Number(null)` is `0` — finite — so `numericField(null, 1)` is **0**, not 1.
+ * Same for `''` and `[]`. A preferred class storing `conversionRatio: null`
+ * (the natural way to record a plain 1:1) therefore converted to ZERO common
+ * shares.
+ *
+ * A ratio of 0 is also not a meaningful conversion ratio — it means the class
+ * converts to nothing — so a non-positive value falls back to 1 rather than
+ * being taken literally.
+ *
+ * One function because the bug was two sites reading the same field two
+ * different ways inside a single calculation (`|| 1` in the numerator,
+ * `numericField(…, 1)` in the denominator). Routing both through here makes
+ * that particular disagreement impossible rather than merely fixed.
+ *
+ * @param {Object} shareClass - a share class row
+ * @returns {number} a positive conversion ratio
+ */
+const conversionRatioOf = (shareClass) => {
+  const ratio = numericField(shareClass?.conversionRatio, 1);
+  return ratio > 0 ? ratio : 1;
+};
+
+/**
  * Issue #1911, item 2 — STATUS OF THIS MODULE: real, unwired, KEPT.
  *
  * I filed #1911 observing that this file holds 8 of the numeric ledger's
@@ -492,7 +519,11 @@ const WaterfallAllocation = {
       if (result.securityType === 'PREFERRED' && !result.participatingPreferred) {
         // Check if conversion is more valuable
         const shares = numericField(result.shares, 0);
-        const conversionRatio = result.conversionRatio || 1;
+        // Issue #1962: via the shared helper, not `|| 1`. These two were
+        // already CORRECT (`*` coerces a string ratio), but having three
+        // spellings of one field in one file is how line 775's disagreement
+        // happened in the first place.
+        const conversionRatio = conversionRatioOf(result);
         const commonEquivShares = shares * conversionRatio;
         totalCommonEquivShares += commonEquivShares;
       }
@@ -521,7 +552,11 @@ const WaterfallAllocation = {
       } else if (result.securityType === 'PREFERRED' && !result.participatingPreferred) {
         // Non-participating preferred: compare preference vs conversion
         const shares = numericField(result.shares, 0);
-        const conversionRatio = result.conversionRatio || 1;
+        // Issue #1962: via the shared helper, not `|| 1`. These two were
+        // already CORRECT (`*` coerces a string ratio), but having three
+        // spellings of one field in one file is how line 775's disagreement
+        // happened in the first place.
+        const conversionRatio = conversionRatioOf(result);
         const commonEquivShares = shares * conversionRatio;
         const conversionValue = (commonEquivShares / totalCommonEquivShares) * remainingProceeds;
 
@@ -722,14 +757,31 @@ const WaterfallAllocation = {
 
       const liqPref = sc.liquidationPreference || 0;
       const shares = numericField(sc.shares, 0);
-      const conversionRatio = sc.conversionRatio || 1;
+      const conversionRatio = conversionRatioOf(sc);
       const commonEquivShares = shares * conversionRatio;
 
       if (commonEquivShares > 0 && liqPref > 0) {
         // Estimate total common-equivalent (simplified)
+        //
+        // Issue #1962: this reduce read the ratio as
+        // `numericField(s.conversionRatio, 1)`, which returns 0 — not 1 — for
+        // a stored null/''/[] , because Number(null) is 0 and therefore
+        // *finite*, so the fallback never fires. A preferred class storing
+        // null (the natural way to record a plain 1:1) contributed ZERO
+        // common-equivalent shares here while contributing its real shares to
+        // `commonEquivShares` four lines up, which still used `|| 1`. The
+        // numerator and denominator of one breakpoint disagreed about the
+        // same row, understating enterpriseValueThreshold (1.40x in the
+        // reproduction) — i.e. telling a holder to convert at an exit where
+        // taking the preference is worth more.
+        //
+        // Both now go through conversionRatioOf, so they cannot drift apart
+        // again.
         const totalCommonEst = shareClasses.reduce((sum, s) => {
           if (s.securityType === 'COMMON') return sum + numericField(s.shares, 0);
-          if (s.securityType === 'PREFERRED') return sum + (numericField(s.shares, 0) * numericField(s.conversionRatio, 1));
+          if (s.securityType === 'PREFERRED') {
+            return sum + (numericField(s.shares, 0) * conversionRatioOf(s));
+          }
           return sum;
         }, 0);
 

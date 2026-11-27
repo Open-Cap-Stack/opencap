@@ -585,6 +585,101 @@ describe('WaterfallAllocation Model', () => {
       expect(breakpoints[0].shareClassId).toBe('seriesA');
     });
 
+    /* ---------------------------------------------------------------- *
+     * Issue #1962 — conversionRatio was read two ways in ONE calculation
+     *
+     * `numericField(x, 1)` returns 0, not 1, for a stored null/''/[]: the
+     * helper falls back only when `Number(value)` is NON-FINITE, and
+     * `Number(null)` is 0, which is finite. So the reduce computing
+     * `totalCommonEst` gave a null-ratio preferred class ZERO common-
+     * equivalent shares, while `commonEquivShares` four lines above still
+     * used `|| 1` and gave it its real shares. Numerator and denominator of
+     * one breakpoint disagreed about the same row.
+     *
+     * Every existing case here passes `conversionRatio: 1`, which is why this
+     * was invisible. The fixtures below use the null-ish forms a real row
+     * carries — `null` being the natural way to store a plain 1:1.
+     * ---------------------------------------------------------------- */
+    describe('#1962 conversionRatio defaults to 1:1 consistently', () => {
+      /**
+       * 4,000,000 common + Series A 2,000,000 preferred (1x on $1) + Series B
+       * 1,000,000 preferred. Series A's ratio is the variable under test.
+       *
+       * totalCommonEst should be 4,000,000 + 2,000,000 + 1,000,000 = 7,000,000
+       * and breakpointEV = liqPref * 7,000,000 / 2,000,000.
+       */
+      function allocationWithRatio(seriesARatio) {
+        return {
+          shareClasses: [
+            { shareClassId: 'common', name: 'Common', securityType: 'COMMON', shares: '4000000' },
+            {
+              shareClassId: 'seriesA',
+              name: 'Series A',
+              securityType: 'PREFERRED',
+              shares: '2000000',
+              liquidationPreference: 1,
+              participatingPreferred: false,
+              conversionRatio: seriesARatio
+            },
+            {
+              shareClassId: 'seriesB',
+              name: 'Series B',
+              securityType: 'PREFERRED',
+              shares: '1000000',
+              liquidationPreference: 1,
+              participatingPreferred: false,
+              conversionRatio: '1'
+            }
+          ]
+        };
+      }
+
+      function seriesAThreshold(ratio) {
+        const breakpoints = WaterfallAllocation.findConversionBreakpoints(
+          allocationWithRatio(ratio)
+        );
+        const a = breakpoints.find(
+          (b) => b.shareClassId === 'seriesA' && b.breakpointType === 'CONVERSION_THRESHOLD'
+        );
+        expect(a).toBeDefined();
+        return a.enterpriseValueThreshold;
+      }
+
+      // Pre-#1962 the null/''/0 cases produced 2.5 instead of 3.5, because
+      // Series A contributed 0 to totalCommonEst (5,000,000 not 7,000,000).
+      it.each([
+        [null, 'null — the natural way to store a plain 1:1'],
+        ['', 'an empty string'],
+        [0, 'a zero, which is not a meaningful ratio'],
+        ['0', 'a zero as a string'],
+        [undefined, 'an absent field'],
+        [1, 'an explicit numeric 1'],
+        ['1', 'an explicit string 1']
+      ])('treats conversionRatio %p as 1:1 (%s)', (ratio) => {
+        expect(seriesAThreshold(ratio)).toBeCloseTo(3.5, 6);
+      });
+
+      it('still honours a real non-1 ratio', () => {
+        // Series A at 2:1 -> commonEquivShares 4,000,000 and totalCommonEst
+        // 4,000,000 + 4,000,000 + 1,000,000 = 9,000,000, so EV = 9/4 = 2.25.
+        expect(seriesAThreshold('2')).toBeCloseTo(2.25, 6);
+        expect(seriesAThreshold(2)).toBeCloseTo(2.25, 6);
+      });
+
+      it('gives the same answer for a string ratio as for its numeric twin', () => {
+        // The two spellings must not diverge — that divergence IS the bug.
+        expect(seriesAThreshold('2')).toBe(seriesAThreshold(2));
+        expect(seriesAThreshold('1')).toBe(seriesAThreshold(1));
+      });
+
+      it('agrees between the numerator and the denominator for one row', () => {
+        // The defect's actual shape: a null ratio counted as 1 in
+        // commonEquivShares but 0 in totalCommonEst. If the two agree, a
+        // null-ratio class and an explicit-1 class are indistinguishable.
+        expect(seriesAThreshold(null)).toBe(seriesAThreshold(1));
+      });
+    });
+
     it('should find cap thresholds for capped participating', () => {
       const allocation = {
         shareClasses: [
