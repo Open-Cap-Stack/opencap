@@ -86,14 +86,36 @@ describe('#1714 updateMyInvestorRecord addresses the LP row by a real id', () =>
     expect(addressedId()).toBe('row-lp-1');
   });
 
-  it('prefers row_id over a stale _id when a row carries BOTH', async () => {
-    // This is the case that separates the three spellings. `row_id` is the
-    // real ZeroDB column and the key `_resolveById` tries first, which is why
-    // utils/rowKey.js documents that order and why the file's other two call
-    // sites already use it. Pre-fix this returned 'stale-id'.
-    await run({ row_id: 'row-lp-1', _id: 'stale-id', spvId: SPV_ID, status: 'invited' });
+  it('prefers _id over row_id when a row carries BOTH', async () => {
+    /**
+     * ISSUE #2101: THIS ASSERTION WAS INVERTED, AND IT PINNED A LIVE OUTAGE.
+     *
+     * It previously expected `'row-lp-1'` — the `row_id` — and called the `_id`
+     * "stale". The opposite is true in a FILTER VALUE. `row_id` is a top-level
+     * ZeroDB column, not a field inside `row_data`, so the filter (which is
+     * evaluated against `row_data`) cannot match on it — see
+     * `services/zerodbService.js:1713` — and `ZeroDBModel` has no
+     * `_id`<->`row_id` re-application, unlike `databaseAdapter`. So addressing
+     * the row by `row_id` matched nothing, `findOneAndUpdate` returned null,
+     * and both LP self-service writes answered 404 with nothing persisted.
+     *
+     * `utils/rowKey.js`'s `row_id`-first order is NOT wrong — it is answering a
+     * different question. It emits an id TO A CLIENT, where `row_id` is the
+     * addressable one, and the file's other two call sites (`projectCoInvestor`,
+     * `projectOwnLPRecord`) are right to use it. Only the two filter sites were
+     * wrong, and they now go through `lpFilter`.
+     *
+     * WHY THIS SUITE COULD NOT SEE THE OUTAGE: it mocks `findOneAndUpdate`
+     * (`:41`), `mockResolvedValue`s a success (`:65`) so the handler's 404
+     * branch is unreachable, and asserts only which id was PASSED (`:60`). The
+     * persistence is pinned in `spvInvestorSelfServicePersists.test.js`
+     * instead, which drives the real model against a `row_data`-only filter
+     * store. This test is kept because the id CHOICE is still worth asserting —
+     * with the expectation corrected.
+     */
+    await run({ row_id: 'row-lp-1', _id: 'model-id-1', spvId: SPV_ID, status: 'invited' });
 
-    expect(addressedId()).toBe('row-lp-1');
+    expect(addressedId()).toBe('model-id-1');
   });
 
   it('does not let an empty-string id fall through to a different key', async () => {

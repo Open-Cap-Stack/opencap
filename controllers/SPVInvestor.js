@@ -570,10 +570,9 @@ exports.updateMyInvestorRecord = async (req, res) => {
       updateData.committedAt = new Date().toISOString();
     }
 
-    const investorId = rowKey(lpRecord);
-
+    // #2101: `lpFilter`, not `{ _id: rowKey(lpRecord) }` — see its docblock.
     const updated = await SPVInvestor.findOneAndUpdate(
-      { _id: investorId, spvId },
+      lpFilter(lpRecord, spvId),
       { $set: updateData },
       { new: true }
     );
@@ -610,6 +609,56 @@ exports.updateMyInvestorRecord = async (req, res) => {
  * @param {string} spvId
  * @returns {Promise<Object|null>} the caller's LP record, or null
  */
+/**
+ * Issue #2101: the row filter that addresses one LP record — by a key the store
+ * can actually match.
+ *
+ * THE BUG THIS REPLACES. Both LP self-service writes built their filter as
+ * `{ _id: rowKey(lpRecord), spvId }`, and `rowKey` tries `row_id` FIRST
+ * (utils/rowKey.js:63). But `row_id` is a TOP-LEVEL ZeroDB column, not a field
+ * inside `row_data`, so the filter — which is evaluated against `row_data` —
+ * cannot match on it. `services/zerodbService.js:1713` states exactly this:
+ * "row_id is a top-level ZeroDB column, not inside row_data, so queryTable
+ * can't match on it."
+ *
+ * The client-side fallback does not rescue it either: its predicate is
+ * `item[key] === value` (ZeroDBModel.js:1032), where `item._id` is
+ * `row_data._id` — a value `ZeroDBModel.create` generates independently at
+ * `:613` and which never equals `row_id`.
+ *
+ * So `findOneAndUpdate` returned null and both handlers answered 404 with
+ * NOTHING persisted. Measured: `PATCH /investors/me` and
+ * `POST /investors/me/commit` both 404, zero writes — so an LP could not
+ * commit capital at all, and `lpTermsAcceptedAt` (the in-app LP-terms
+ * acceptance record, models/SPVInvestor.js:45-51) was never written for anyone.
+ *
+ * WHY `_id` FIRST HERE AND `row_id` FIRST IN rowKey. They are answering
+ * different questions and #1714 was right about its own: `rowKey` emits an id
+ * TO A CLIENT, where `row_id` is the addressable one. This is a FILTER VALUE,
+ * where only a `row_data` field can match. #1714's commit message drew exactly
+ * that distinction — "`_id` in FILTER position is safe, `_id` in VALUE position
+ * is not" — and then cited `databaseAdapter`'s `_id`<->`row_id` re-application
+ * as the safety argument. That re-application exists ONLY in
+ * `databaseAdapter`; `SPVInvestor` is a `ZeroDBModel` and bypasses it.
+ *
+ * `rowKey` is kept as the fallback rather than dropped: a row read through
+ * `databaseAdapter` carries `row_id` and no `_id`, and for THAT row the adapter
+ * does resolve the id clause. Preferring `_id` fixes the `ZeroDBModel` path
+ * without breaking the adapter one.
+ *
+ * ONE DEFINITION, not two call sites fixed twice (#984): the two writes must
+ * not be able to disagree about which key addresses the row, which is how one
+ * of them stayed broken while its sibling worked.
+ *
+ * @param {Object} lpRecord - the caller's own LP row
+ * @param {string} spvId - kept in the filter so a record from another SPV
+ *   cannot be addressed even if the id were wrong (#883/#1174)
+ */
+function lpFilter(lpRecord, spvId) {
+  const id = lpRecord?._id ?? rowKey(lpRecord);
+  return { _id: id, spvId };
+}
+
 async function resolveOwnLPRecord(req, spvId) {
   if (req.lpRecord) return req.lpRecord;
 
@@ -919,10 +968,10 @@ exports.submitCommitment = async (req, res) => {
     }
 
     const now = new Date().toISOString();
-    const investorId = rowKey(lpRecord);
 
+    // #2101: `lpFilter`, not `{ _id: rowKey(lpRecord) }` — see its docblock.
     const updated = await SPVInvestor.findOneAndUpdate(
-      { _id: investorId, spvId },
+      lpFilter(lpRecord, spvId),
       {
         $set: {
           committedAmount: amount,
