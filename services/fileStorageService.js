@@ -440,7 +440,12 @@ class FileStorageService {
    * @returns {Promise<Object>} - New version details
    */
   async createVersion(fileId, newContent, options = {}) {
-    const { preserveMetadata = true } = options;
+    // Issue #1596: `companyId` is supplied by the controller from the RESOLVED
+    // file, and is applied regardless of preserveMetadata. With that flag false
+    // the metadata below was only `{ previousVersion: fileId }` — no companyId
+    // — so the new version was orphaned: invisible to listFiles (which filters
+    // on metadata.companyId) and denied to every caller by resolveOwnedFile.
+    const { preserveMetadata = true, companyId } = options;
 
     // Get original file info
     const original = await zerodbService.client.get(
@@ -454,6 +459,13 @@ class FileStorageService {
     let metadata = { previousVersion: fileId };
     if (preserveMetadata && originalData.file_metadata) {
       metadata = { ...originalData.file_metadata, previousVersion: fileId };
+    }
+    // Tenancy is not user metadata, so it survives preserveMetadata: false.
+    // Falls back to the original row's own value when the caller did not pass
+    // one, so a direct service call cannot orphan a version either.
+    const resolvedCompanyId = companyId || originalData.file_metadata?.companyId;
+    if (resolvedCompanyId) {
+      metadata.companyId = resolvedCompanyId;
     }
 
     const response = await zerodbService.client.post(

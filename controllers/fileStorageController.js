@@ -8,7 +8,46 @@
  */
 
 const fileStorageService = require('../services/fileStorageService');
-const { isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/companyScope');
+const {
+  isCompanyScopeSatisfied,
+  isPlatformRole,
+  // Issue #1596: needed to strip tenancy from the NESTED metadata blob.
+  // stripTenancyFields itself is no help here — it deletes TOP-LEVEL aliases,
+  // and a file's companyId lives one level down inside `metadata`, which is
+  // exactly why this payload survived the #1170/#1174/#1201/#1207 sweeps.
+  COMPANY_ID_ALIASES,
+} = require('../middleware/companyScope');
+
+/**
+ * Issue #1596: return a metadata blob whose tenancy is SERVER-controlled.
+ *
+ * The caller may edit any user metadata they like; they may not choose which
+ * company owns the file. Two outcomes this closes, both confirmed against the
+ * real controller and service:
+ *
+ *   RETENANT — `{ metadata: { companyId: 'victim-co' } }` moved a file the
+ *   caller legitimately owned into another company. listFiles filters on
+ *   metadata.companyId, so it appeared in the victim's listing and their users
+ *   could download it. Self-legitimising: after the move every ownership
+ *   comparison agrees.
+ *
+ *   ORPHAN — `merge` defaults to FALSE, so the service REPLACES the blob. A
+ *   description-only edit erased companyId, leaving the file invisible to every
+ *   listing and denied by resolveOwnedFile to every caller including its owner:
+ *   unreadable and undeletable through any API path. That one needs no malice.
+ *
+ * @param {Object} clientMetadata - the caller's `metadata` payload
+ * @param {Object} ownedFile - the record resolveOwnedFile already authorised
+ * @returns {Object} metadata with the file's true companyId re-stamped
+ */
+const withServerTenancy = (clientMetadata, ownedFile) => {
+  const safe = { ...(clientMetadata || {}) };
+  for (const alias of COMPANY_ID_ALIASES) delete safe[alias];
+  // Re-stamp from the RESOLVED record, not from req.user: a platform role
+  // acting on another company's file must not silently move it to their own.
+  safe.companyId = ownedFile?.metadata?.companyId;
+  return safe;
+};
 // Issue #1352: metadata.fileName is uploader-supplied and is interpolated into
 // a Content-Disposition header.
 const { safeHeaderFilename } = require('../utils/safeHeaderFilename');
@@ -240,9 +279,17 @@ exports.updateFileMetadata = async (req, res) => {
     const { metadata, merge = false } = req.body;
 
     // Issue #1074: authorize before mutating another company's file metadata.
-    if (!(await resolveOwnedFile(req, res, id))) return undefined;
+    const ownedFile = await resolveOwnedFile(req, res, id);
+    if (!ownedFile) return undefined;
 
-    const result = await fileStorageService.updateFileMetadata(id, metadata, { merge });
+    // Issue #1596: the ownership check above answers "may this caller edit this
+    // file?" — never "may this caller change which company owns it?", nor "may
+    // a partial update delete the tenancy field?". Both were possible.
+    const result = await fileStorageService.updateFileMetadata(
+      id,
+      withServerTenancy(metadata, ownedFile),
+      { merge }
+    );
 
     res.status(200).json(result);
   } catch (error) {
@@ -336,12 +383,19 @@ exports.createVersion = async (req, res) => {
       return res.status(400).json({ message: 'No file provided for new version' });
     }
 
-    const options = {
-      preserveMetadata: req.body.preserveMetadata !== 'false'
-    };
-
     // Issue #1074: authorize before adding a version to another company's file.
-    if (!(await resolveOwnedFile(req, res, id))) return undefined;
+    const ownedFile = await resolveOwnedFile(req, res, id);
+    if (!ownedFile) return undefined;
+
+    // Issue #1596: with preserveMetadata false the service built the new row's
+    // metadata as `{ previousVersion: fileId }` — no companyId — orphaning the
+    // version exactly as a tenancy-erasing PATCH did. preserveMetadata governs
+    // USER metadata; tenancy is not user metadata, so it is passed separately
+    // and applied regardless.
+    const options = {
+      preserveMetadata: req.body.preserveMetadata !== 'false',
+      companyId: ownedFile?.metadata?.companyId,
+    };
 
     const result = await fileStorageService.createVersion(id, req.file.buffer, options);
 

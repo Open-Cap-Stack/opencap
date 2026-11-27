@@ -273,9 +273,13 @@ fileStorageService.getFileMetadata.mockResolvedValue({
 
       await fileStorageController.updateFileMetadata(req, res);
 
+      // Issue #1596: the handler now re-stamps the file's own companyId onto
+      // the payload, because `merge` defaults to false and a partial update
+      // therefore REPLACED the blob — erasing the nested tenancy field and
+      // orphaning the file. The server-controlled companyId is expected here.
       expect(fileStorageService.updateFileMetadata).toHaveBeenCalledWith(
         'file-456',
-        { status: 'approved' },
+        { status: 'approved', companyId: 'company-123' },
         { merge: true }
       );
     });
