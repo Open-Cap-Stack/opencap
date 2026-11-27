@@ -518,12 +518,31 @@ describe('#1609 self-certification is idempotent', () => {
     expect(result.verificationId).not.toBe('kyc_existing');
   });
 
-  it('a REJECTED record is not reused either', async () => {
+  it('a REJECTED record is not REUSED — and since #1648, not overridden either', async () => {
+    /**
+     * CORRECTED BY #1648. This test used to assert that a rejected record gets
+     * a fresh approval minted over it (`expect(create).toHaveBeenCalled()`),
+     * and it passed — because that was the behaviour. It was also an
+     * authorization bypass: any investor a reviewer turned down could
+     * re-accredit themselves by resubmitting the form.
+     *
+     * The original intent was narrow and still holds — a rejected record must
+     * not be handed back as if it were a live approval. What was wrong was the
+     * conclusion drawn from it. Not reusing it does not mean replacing it.
+     *
+     * Worth recording as a lesson: a green test asserted the bug. It was
+     * testing the idempotency mechanism in isolation without asking what the
+     * resulting state MEANT.
+     */
     jest.spyOn(KYCVerification, 'find').mockResolvedValue([liveRecord({ status: 'rejected' })]);
     const create = jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => ({ ...d }));
 
-    await kycService.submitSelfCertification('INV-DUP', null, SELF_CERT_BODY, { selfOnly: true });
-    expect(create).toHaveBeenCalled();
+    await expect(
+      kycService.submitSelfCertification('INV-DUP', null, SELF_CERT_BODY, { selfOnly: true }),
+    ).rejects.toMatchObject({ code: 'KYC_REJECTED_STANDS' });
+
+    // The original claim: the rejected record is not returned as an approval.
+    expect(create).not.toHaveBeenCalled();
   });
 
   it('another investor record is never reused, even on a substring-similar id (#979)', async () => {
@@ -544,5 +563,298 @@ describe('#1609 self-certification is idempotent', () => {
 
     await kycService.submitSelfCertification('INV-DUP', 'COMP-MINE', SELF_CERT_BODY, { selfOnly: false });
     expect(create).toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #1648 — the create-create race, and the bigger hole found while
+// investigating it.
+// ---------------------------------------------------------------------------
+
+describe('#1648 a reviewer rejection cannot be overridden by self-certifying again', () => {
+  /**
+   * THE HOLE #1648's INVESTIGATION TURNED UP, which needs no concurrency.
+   *
+   * `checkAccreditationStatus` takes the LATEST decision, and a
+   * self-certification auto-approves with `reviewedAt = now` — so a fresh
+   * self-approval always outranks an older rejection. Verified against the
+   * real service before fixing:
+   *
+   *   reviewer rejects INV-R   -> isAccredited false
+   *   INV-R calls self-certify -> isAccredited TRUE, status 'verified'
+   *
+   * Any investor a reviewer turned down could re-accredit themselves by
+   * resubmitting the form, and `requireAccreditation` gates SAFE and SPV money
+   * paths on that answer.
+   */
+  const Investor = require('../../models/Investor');
+  const KYCVerification = require('../../models/KYCVerification');
+  const KYCAuditLog = require('../../models/KYCAuditLog');
+
+  const rejectedRow = (over = {}) => ({
+    verificationId: 'kyc_rejected',
+    investorId: 'INV-R',
+    companyId: null,
+    verificationType: 'self_certification',
+    status: 'rejected',
+    reviewedAt: new Date(Date.now() - 3600e3).toISOString(),
+    submittedAt: new Date(Date.now() - 7200e3).toISOString(),
+    expiresAt: null,
+    ...over,
+  });
+
+  beforeEach(() => {
+    jest.spyOn(KYCAuditLog, 'create').mockResolvedValue({});
+    jest.spyOn(Investor, 'findOne').mockResolvedValue(null);
+    jest.spyOn(Investor, 'updateByInvestorId').mockResolvedValue({});
+  });
+
+  it('refuses with KYC_REJECTED_STANDS when the latest decision is a rejection', async () => {
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([rejectedRow()]);
+    const create = jest.spyOn(KYCVerification, 'create').mockResolvedValue({});
+
+    await expect(
+      kycService.submitSelfCertification('INV-R', null, SELF_CERT_BODY, { selfOnly: true }),
+    ).rejects.toMatchObject({ code: 'KYC_REJECTED_STANDS' });
+
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('sees a rejection recorded on a DOCUMENT_REVIEW record too', async () => {
+    // The pre-fix filter was `{ investorId, verificationType: 'self_certification' }`,
+    // so a rejection on a document review was invisible to it — and that is the
+    // likeliest shape, since documents are what a reviewer actually reviews.
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([
+      rejectedRow({ verificationId: 'kyc_docrej', verificationType: 'document_review' }),
+    ]);
+    const create = jest.spyOn(KYCVerification, 'create').mockResolvedValue({});
+
+    await expect(
+      kycService.submitSelfCertification('INV-R', null, SELF_CERT_BODY, { selfOnly: true }),
+    ).rejects.toMatchObject({ code: 'KYC_REJECTED_STANDS' });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('a STALE rejection later superseded by an approval does NOT bar the investor', async () => {
+    // "Standing" means the latest decision, not "any rejection ever". An
+    // investor rejected once and approved since must not be permanently barred.
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([
+      rejectedRow({ reviewedAt: new Date(Date.now() - 86400e3 * 30).toISOString() }),
+      rejectedRow({
+        verificationId: 'kyc_approved_after',
+        status: 'approved',
+        reviewedAt: new Date(Date.now() - 86400e3).toISOString(),
+        expiresAt: new Date(Date.now() + 86400e3).toISOString(),
+      }),
+    ]);
+    const create = jest.spyOn(KYCVerification, 'create').mockResolvedValue({});
+
+    const result = await kycService.submitSelfCertification(
+      'INV-R', null, SELF_CERT_BODY, { selfOnly: true },
+    );
+
+    // Reuses the live approval rather than refusing or duplicating.
+    expect(result.verificationId).toBe('kyc_approved_after');
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('another investor rejection is irrelevant, even on a substring-similar id (#979)', async () => {
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([
+      rejectedRow({ investorId: 'INV-R-2' }),
+    ]);
+    const create = jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => ({ ...d }));
+
+    await kycService.submitSelfCertification('INV-R', null, SELF_CERT_BODY, { selfOnly: true });
+    expect(create).toHaveBeenCalled();
+  });
+
+  it('a rejection under a DIFFERENT company does not bar this one', async () => {
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([
+      rejectedRow({ companyId: 'COMP-OTHER' }),
+    ]);
+    const create = jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => ({ ...d }));
+
+    await kycService.submitSelfCertification('INV-R', 'COMP-MINE', SELF_CERT_BODY, { selfOnly: false });
+    expect(create).toHaveBeenCalled();
+  });
+});
+
+describe('#1648 rejecting one duplicate rejects its live siblings', () => {
+  /**
+   * Since duplicates cannot be PREVENTED on this store (see the long note in
+   * submitSelfCertification), they must be made harmless. Rejecting only the
+   * named verificationId would leave a sibling `approved` row standing, and
+   * "latest decision wins" would keep the investor accredited after a reviewer
+   * rejected them.
+   */
+  const Investor = require('../../models/Investor');
+  const KYCVerification = require('../../models/KYCVerification');
+  const KYCAuditLog = require('../../models/KYCAuditLog');
+
+  const approved = (id, over = {}) => ({
+    verificationId: id,
+    investorId: 'INV-DUP',
+    companyId: null,
+    verificationType: 'self_certification',
+    status: 'approved',
+    expiresAt: new Date(Date.now() + 86400e3).toISOString(),
+    ...over,
+  });
+
+  beforeEach(() => {
+    jest.spyOn(KYCAuditLog, 'create').mockResolvedValue({});
+    jest.spyOn(Investor, 'updateByInvestorId').mockResolvedValue({});
+    jest.spyOn(KYCVerification, 'findOne').mockImplementation(async (q) => approved(q.verificationId));
+  });
+
+  it('sweeps every live sibling for the same investor and company', async () => {
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([
+      approved('kyc_a'), approved('kyc_b'), approved('kyc_c'),
+    ]);
+    const updates = [];
+    jest.spyOn(KYCVerification, 'updateOne').mockImplementation(async (filter, upd) => {
+      updates.push({ id: filter.verificationId, status: upd.$set.status });
+      return { modifiedCount: 1 };
+    });
+
+    await kycService.rejectVerification('kyc_a', 'reviewer-1', 'not accredited', null);
+
+    expect(updates.map((u) => u.id).sort()).toEqual(['kyc_a', 'kyc_b', 'kyc_c']);
+    expect(updates.every((u) => u.status === 'rejected')).toBe(true);
+  });
+
+  it('does NOT touch another investor or another company', async () => {
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([
+      approved('kyc_a'),
+      approved('kyc_other_investor', { investorId: 'INV-DUP-2' }),
+      approved('kyc_other_company', { companyId: 'COMP-X' }),
+    ]);
+    const touched = [];
+    jest.spyOn(KYCVerification, 'updateOne').mockImplementation(async (filter) => {
+      touched.push(filter.verificationId);
+      return { modifiedCount: 1 };
+    });
+
+    await kycService.rejectVerification('kyc_a', 'reviewer-1', 'nope', null);
+
+    // #979: a substring-similar investorId must not be swept in.
+    expect(touched).toEqual(['kyc_a']);
+  });
+
+  it('a failing sibling update does not abort the rest', async () => {
+    // A partial sweep that stops early leaves exactly the standing approval
+    // this exists to remove.
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([
+      approved('kyc_a'), approved('kyc_bad'), approved('kyc_c'),
+    ]);
+    const touched = [];
+    jest.spyOn(KYCVerification, 'updateOne').mockImplementation(async (filter) => {
+      touched.push(filter.verificationId);
+      if (filter.verificationId === 'kyc_bad') throw new Error('transient');
+      return { modifiedCount: 1 };
+    });
+
+    await expect(
+      kycService.rejectVerification('kyc_a', 'reviewer-1', 'nope', null),
+    ).resolves.toBeDefined();
+
+    expect(touched).toContain('kyc_c');
+  });
+
+  it('the rejection still succeeds when the investor has no Investor row', async () => {
+    // Same #1609 reason: the denormalized copy must not be able to fail a
+    // reviewer's decision.
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([approved('kyc_a')]);
+    jest.spyOn(KYCVerification, 'updateOne').mockResolvedValue({ modifiedCount: 1 });
+    Investor.updateByInvestorId.mockRejectedValue(
+      Object.assign(new Error('401'), { isAxiosError: true }),
+    );
+
+    await expect(
+      kycService.rejectVerification('kyc_a', 'reviewer-1', 'nope', null),
+    ).resolves.toBeDefined();
+  });
+});
+
+describe('#1648 the create-create race is mitigated, not prevented — stated honestly', () => {
+  const Investor = require('../../models/Investor');
+  const KYCVerification = require('../../models/KYCVerification');
+  const KYCAuditLog = require('../../models/KYCAuditLog');
+
+  beforeEach(() => {
+    jest.spyOn(KYCAuditLog, 'create').mockResolvedValue({});
+    jest.spyOn(Investor, 'findOne').mockResolvedValue(null);
+    jest.spyOn(Investor, 'updateByInvestorId').mockResolvedValue({});
+  });
+
+  it('two GENUINELY concurrent submissions still both create — and that is documented', async () => {
+    /**
+     * REAL concurrency, not two sequential calls. My #1639 idempotency tests
+     * were all sequential, which is the vacuous shape I had already flagged in
+     * #1546's own file — a sequential second call passes on the buggy code too.
+     *
+     * This asserts the LIMIT rather than a fix, so nobody later reads the
+     * idempotency check as a concurrency guarantee. `insertRow` POSTs only
+     * `{ row_data }` and ZeroDB assigns `row_id`, so two creates cannot be made
+     * to converge, and there is no row yet for `expectedVersion` to assert on.
+     */
+    const store = [];
+    jest.spyOn(KYCVerification, 'find').mockImplementation(async () => store.slice());
+    jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => {
+      store.push({ ...d });
+      return { ...d };
+    });
+
+    const [a, b] = await Promise.all([
+      kycService.submitSelfCertification('INV-RACE', null, SELF_CERT_BODY, { selfOnly: true }),
+      kycService.submitSelfCertification('INV-RACE', null, SELF_CERT_BODY, { selfOnly: true }),
+    ]);
+
+    // Both succeeded and two rows exist. Documented, not celebrated.
+    expect(store).toHaveLength(2);
+    expect(a.verificationId).not.toBe(b.verificationId);
+  });
+
+  it('but both carry the SAME verdict, so the accreditation answer is unaffected', async () => {
+    // This is what makes the residual race tolerable: duplicate audit rows,
+    // not a wrong authorization decision.
+    const store = [];
+    jest.spyOn(KYCVerification, 'find').mockImplementation(async () => store.slice());
+    jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => {
+      store.push({ ...d }); return { ...d };
+    });
+
+    await Promise.all([
+      kycService.submitSelfCertification('INV-RACE', null, SELF_CERT_BODY, { selfOnly: true }),
+      kycService.submitSelfCertification('INV-RACE', null, SELF_CERT_BODY, { selfOnly: true }),
+    ]);
+
+    expect(store.every((r) => r.status === 'approved')).toBe(true);
+    const status = await kycService.checkAccreditationStatus('INV-RACE');
+    expect(status.isAccredited).toBe(true);
+  });
+
+  it('and a later rejection clears BOTH, which is the property that matters', async () => {
+    // The race's remaining consequence is neutralised by the sibling sweep.
+    const store = [
+      { verificationId: 'kyc_r1', investorId: 'INV-RACE', companyId: null,
+        verificationType: 'self_certification', status: 'approved',
+        expiresAt: new Date(Date.now() + 86400e3).toISOString() },
+      { verificationId: 'kyc_r2', investorId: 'INV-RACE', companyId: null,
+        verificationType: 'self_certification', status: 'approved',
+        expiresAt: new Date(Date.now() + 86400e3).toISOString() },
+    ];
+    jest.spyOn(KYCVerification, 'find').mockImplementation(async () => store.slice());
+    jest.spyOn(KYCVerification, 'findOne').mockImplementation(async (q) =>
+      store.find((r) => r.verificationId === q.verificationId));
+    jest.spyOn(KYCVerification, 'updateOne').mockImplementation(async (filter, upd) => {
+      const row = store.find((r) => r.verificationId === filter.verificationId);
+      if (row) Object.assign(row, upd.$set);
+      return { modifiedCount: 1 };
+    });
+
+    await kycService.rejectVerification('kyc_r1', 'reviewer-1', 'nope', null);
+
+    expect(store.every((r) => r.status === 'rejected')).toBe(true);
   });
 });

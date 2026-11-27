@@ -257,6 +257,17 @@ exports.submitSelfCertification = async (req, res) => {
 
     return res.status(201).json({ success: true, data: verification });
   } catch (err) {
+    /**
+     * Issue #1648: a standing rejection is a 409, not a 400.
+     *
+     * The request is well-formed — the state of the record is what refuses it,
+     * and the caller cannot fix it by correcting their input. A 400 would tell
+     * an investor to try again with different values, which is exactly the
+     * retry loop that produced #1609's duplicates.
+     */
+    if (err && err.code === 'KYC_REJECTED_STANDS') {
+      return res.status(409).json({ success: false, error: err.message, code: err.code });
+    }
     console.error('Self-certification error:', err.message);
     return res.status(400).json({ success: false, error: err.message });
   }

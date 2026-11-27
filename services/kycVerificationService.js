@@ -384,11 +384,84 @@ async function submitSelfCertification(investorId, companyId, certData, options 
    * idempotency. An EXPIRED or rejected record is deliberately NOT reused —
    * that is a genuine re-certification and must write a fresh one.
    */
-  const existing = await KYCVerification.find({ investorId, verificationType: 'self_certification' });
-  const liveSelfCert = (Array.isArray(existing) ? existing : []).find((r) => {
+  /**
+   * ALL of this investor's verification records, not just self-certifications.
+   *
+   * Issue #1648: the filter used to be
+   * `{ investorId, verificationType: 'self_certification' }`, which could not
+   * see a REJECTION recorded against a document_review record — and a
+   * rejection is exactly what must block a fresh self-approval.
+   */
+  const existing = await KYCVerification.find({ investorId });
+  const mine = (Array.isArray(existing) ? existing : []).filter((r) => {
     // #979: ZeroDB substring-matches string fields, so equality is asserted.
     if (String(r?.investorId ?? '') !== String(investorId)) return false;
-    if (String(r?.companyId ?? '') !== String(companyId ?? '')) return false;
+    return String(r?.companyId ?? '') === String(companyId ?? '');
+  });
+
+  /**
+   * Issue #1648 — AN INVESTOR MUST NOT SELF-APPROVE OVER A REVIEWER'S REJECTION.
+   *
+   * This is a bigger hole than the create-create race #1648 reports, and it
+   * needs no concurrency at all. Verified before fixing:
+   *
+   *   reviewer rejects INV-R        -> isAccredited false
+   *   INV-R calls self-certify      -> isAccredited TRUE, status 'verified'
+   *
+   * `checkAccreditationStatus` resolves conflicts by taking the LATEST
+   * decision, and a self-certification auto-approves with `reviewedAt = now` —
+   * so a brand-new self-approval always outranks an older rejection. Any
+   * investor a reviewer turned down could re-accredit themselves by resubmitting
+   * the form, and `requireAccreditation` gates SAFE and SPV money paths on that
+   * answer.
+   *
+   * Self-certification is a 506(b) attestation, so it is legitimately
+   * self-service for a FIRST submission. Reversing a reviewer's rejection is
+   * not: that is a review decision, and `approveVerification` is the path for
+   * it. So a standing rejection refuses here rather than being silently
+   * overridden.
+   *
+   * "Standing" means the LATEST decision, not "any rejection ever" — an
+   * investor rejected in 2024 and approved in 2025 is approved, and must not be
+   * permanently barred by a stale record.
+   */
+  const decidedAt = (r) => new Date(r?.reviewedAt || r?.submittedAt || 0).getTime() || 0;
+  const latestDecision = mine.slice().sort((a, b) => decidedAt(b) - decidedAt(a))[0];
+  if (latestDecision && latestDecision.status === 'rejected') {
+    const err = new Error(
+      'Accreditation was rejected on review and cannot be re-established by self-certification. '
+      + 'An administrator must approve a new verification.'
+    );
+    err.code = 'KYC_REJECTED_STANDS';
+    throw err;
+  }
+
+  /**
+   * Reuse a live self-certification rather than minting a second one (#1609).
+   *
+   * #1648 is right that this is check-then-act and that two genuinely
+   * concurrent submissions can both pass it. That race is NOT preventable at
+   * this layer, and I verified each suggested remedy rather than assuming:
+   *
+   *   - `createWithUniquenessCheck` is itself an application-level
+   *     read-then-check (its own docstring says so), so it moves the race
+   *     rather than closing it;
+   *   - `guardedTransition`/`guardedMerge` assert `expectedVersion` on an
+   *     UPDATE; there is no row yet, so there is no version to assert;
+   *   - a deterministic row id would make concurrent creates converge, but
+   *     `zerodbService.insertRow` POSTs only `{ row_data }` and ZeroDB assigns
+   *     `row_id` server-side — a caller cannot choose it;
+   *   - an application-level lock is process-local and dies on scale-out,
+   *     which is #1540's exact lesson.
+   *
+   * So duplicates are MITIGATED, not prevented. What makes that acceptable is
+   * that two concurrent self-certifications carry the IDENTICAL verdict, so
+   * `checkAccreditationStatus` answers the same either way — the residue is
+   * duplicate audit rows, not a wrong authorization decision. The rejection
+   * guard above is what stops a duplicate from meaning something worse.
+   */
+  const liveSelfCert = mine.find((r) => {
+    if (r?.verificationType !== 'self_certification') return false;
     if (r?.status !== 'approved') return false;
     if (!r?.expiresAt) return false;
     return new Date(r.expiresAt) > now;
@@ -590,23 +663,75 @@ async function rejectVerification(verificationId, reviewerId, reason, reviewerCo
 
   const now = new Date();
 
-  await KYCVerification.updateOne(
-    { verificationId },
-    {
-      $set: {
-        status: 'rejected',
-        reviewedAt: now.toISOString(),
-        reviewedBy: reviewerId,
-        rejectionReason: reason || 'No reason provided',
-        updatedAt: now.toISOString()
+  const rejection = {
+    status: 'rejected',
+    reviewedAt: now.toISOString(),
+    reviewedBy: reviewerId,
+    rejectionReason: reason || 'No reason provided',
+    updatedAt: now.toISOString()
+  };
+
+  await KYCVerification.updateOne({ verificationId }, { $set: rejection });
+
+  /**
+   * Issue #1648: reject the SIBLING live records too, not just the named id.
+   *
+   * Duplicates are possible (two concurrent self-certifications both pass the
+   * check-then-act guard above — see the note in submitSelfCertification for
+   * why that race is not preventable on this store). Rejecting only the named
+   * verificationId would leave a sibling `approved` row standing, and
+   * `checkAccreditationStatus` takes the LATEST decision — so the investor
+   * would remain accredited after a reviewer rejected them, which is the
+   * outcome the reviewer explicitly acted to prevent.
+   *
+   * Scoped to the same investor AND the same company, with both re-compared
+   * exactly (#979: ZeroDB substring-matches string fields, so the filter alone
+   * would let one tenant's reviewer reject a sibling tenant's record).
+   *
+   * Best-effort per row: one failure must not abort the rest, or a partial
+   * sweep leaves exactly the standing approval this exists to remove.
+   */
+  try {
+    const siblings = await KYCVerification.find({ investorId: verification.investorId });
+    const alsoLive = (Array.isArray(siblings) ? siblings : []).filter((r) => {
+      if (r?.verificationId === verificationId) return false;
+      if (String(r?.investorId ?? '') !== String(verification.investorId ?? '')) return false;
+      if (String(r?.companyId ?? '') !== String(verification.companyId ?? '')) return false;
+      // Only records that currently COUNT as accreditation.
+      return r?.status === 'approved';
+    });
+
+    for (const sibling of alsoLive) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await KYCVerification.updateOne(
+          { verificationId: sibling.verificationId },
+          { $set: { ...rejection, rejectionReason: `${rejection.rejectionReason} (superseded with ${verificationId})` } }
+        );
+      } catch (err) {
+        console.warn(`[kyc #1648] could not reject sibling ${sibling.verificationId}: ${err.message}`);
       }
     }
-  );
+  } catch (err) {
+    console.warn(`[kyc #1648] sibling sweep failed for ${verification.investorId}: ${err.message}`);
+  }
 
-  // Update Investor — mark as not accredited
-  await Investor.updateByInvestorId(verification.investorId, {
-    accreditedInvestor: false
-  });
+  /**
+   * Update Investor — mark as not accredited. Best-effort, same reason as
+   * submitSelfCertification (#1609): a self-registered investor has no
+   * Investor row, and this denormalized copy must not be able to fail a
+   * reviewer's rejection. KYCVerification is the authority.
+   */
+  try {
+    await Investor.updateByInvestorId(verification.investorId, {
+      accreditedInvestor: false
+    });
+  } catch (err) {
+    console.warn(
+      `[kyc #1648] denormalized Investor update skipped for ${verification.investorId}: `
+      + `${err.message}. The rejection itself was recorded.`
+    );
+  }
 
   await KYCAuditLog.create({
     investorId: verification.investorId,
