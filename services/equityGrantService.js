@@ -265,14 +265,51 @@ class EquityGrantService {
       }
     }
 
+    /**
+     * Issue #1816: the requested amount is coerced BEFORE it is compared.
+     *
+     * `validateExercise(grant, 'abc')` returned `{ valid: true, errors: [] }`.
+     * A relational comparison against non-numeric text is `false` in BOTH
+     * directions, so `'abc' <= 0` is false and the value did not pass the
+     * positivity check — it ESCAPED it. The guard that exists to refuse a
+     * non-positive amount refused nothing.
+     *
+     * Scoped precisely, because the neighbouring cases were already fine and a
+     * fix should not be credited with more than it did:
+     *
+     *     'abc'       <= 0  false   -> was ALLOWED  (the gap)
+     *     NaN         <= 0  false   -> was ALLOWED  (the gap)
+     *     undefined   <= 0  false   -> was ALLOWED  (the gap)
+     *     ''          <= 0  true    -> already refused ('' coerces to 0)
+     *     '-5'        <= 0  true    -> already refused
+     *     null        <= 0  true    -> already refused
+     *     '500000'    <= 0  false   -> correctly allowed
+     *
+     * So this is non-numeric text, NaN and undefined specifically — not
+     * strings generally. `NaN` and `undefined` are not in #1816's table; found
+     * by enumerating rather than trusting the listed cases.
+     *
+     * `numericField` maps all three to 0, which the EXISTING `<= 0` check then
+     * refuses. That is deliberately preferred to adding a second
+     * `Number.isFinite` guard: one guard that works beats two that overlap.
+     *
+     * The ceiling comparison is coerced too, as DEFENCE IN DEPTH rather than a
+     * fix. #1816 initially read it as lexicographic and then correctly
+     * retracted that: relational operators coerce when one operand is a
+     * number, and `exercisable.exercisableShares` is a number, so the check
+     * was always sound. Coercing the other side means a later refactor that
+     * changes which side is derived cannot quietly make it lexicographic.
+     */
+    const requested = numericField(sharesToExercise);
+
     // Check exercisable amount
     const exercisable = this.calculateExercisableShares(grant, exerciseDate);
-    if (sharesToExercise > exercisable.exercisableShares) {
+    if (requested > numericField(exercisable.exercisableShares)) {
       errors.push('Requested shares exceed exercisable amount');
     }
 
     // Check positive amount
-    if (sharesToExercise <= 0) {
+    if (requested <= 0) {
       errors.push('Must exercise a positive number of shares');
     }
 
@@ -280,7 +317,10 @@ class EquityGrantService {
       valid: errors.length === 0,
       errors,
       exercisableShares: exercisable.exercisableShares,
-      requestedShares: sharesToExercise
+      // #1816: the amount actually VALIDATED, not the raw input. Echoing
+      // `'abc'` back beside a verdict computed from 0 made the response
+      // disagree with the decision it reported.
+      requestedShares: requested
     };
   }
 

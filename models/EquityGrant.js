@@ -11,6 +11,8 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1816: the shared numeric coercion (#1779/#1784).
+const { numericField } = require('../utils/numericField');
 
 // Valid enums
 const GRANT_TYPES = ['ISO', 'NSO', 'RSU', 'RSA', 'SAR', 'phantom'];
@@ -237,9 +239,46 @@ const EquityGrant = {
    * @returns {Object} Updated grant
    */
   async recordExercise(grantId, exerciseData) {
-    if (exerciseData.sharesExercised < 1) {
+    /**
+     * Issue #1816: this guard had the SAME flaw as the service's, and this is
+     * the one that matters.
+     *
+     * `exerciseData.sharesExercised < 1` is `false` for non-numeric text —
+     * `'abc' < 1` is false, as is `NaN < 1` and `undefined < 1` — so the guard
+     * that exists to require at least one share admitted all three. Per #1261
+     * this is the AUTHORITATIVE write path, so fixing only
+     * `equityGrantService.validateExercise` would leave every other caller of
+     * this model unprotected.
+     *
+     * WHAT ACTUALLY REACHED THE STORE, settled rather than left open (#1816
+     * was careful not to claim ledger corruption as fact):
+     *
+     *   `baseExercised + 'abc'` yields NaN; `NaN > grant.numberOfShares` is
+     *   false, so the overshoot check passes too. The write then carries
+     *   `exercisedShares: NaN` — and `JSON.stringify({x: NaN})` is
+     *   `{"x":null}`, so the STORED value is **null**, not NaN.
+     *
+     * That is worse than storing NaN would have been: null reads back as an
+     * absent count rather than an obviously-corrupt one, silently wiping how
+     * many shares an optionholder has exercised. zerodbService's
+     * refuse-rather-than-write-NaN guard (#972) covers `$inc` only, and this
+     * is a plain field write, so nothing downstream caught it.
+     *
+     * The amount is coerced ONCE here, so `'abc'` becomes 0 and is refused by
+     * the EXISTING check rather than needing a second, overlapping one.
+     *
+     * A COPY rather than mutating the caller's object. Every downstream read
+     * (`_attemptRecordExercise`'s `baseExercised + sharesExercised`, the
+     * ledger entry's `sharesExercised`, and `totalCost`) must see the coerced
+     * amount so the stored count and the ledger agree with what was
+     * validated — but writing back onto the argument would be an invisible
+     * side effect on a caller's object, and this method is retried in a loop.
+     */
+    const sharesExercised = numericField(exerciseData.sharesExercised);
+    if (sharesExercised < 1) {
       throw new Error('Must exercise at least 1 share');
     }
+    const validatedExercise = { ...exerciseData, sharesExercised };
 
     // Issue #1261: one identity for this exercise, generated once and reused
     // across retries, so a retry recognises (and does not duplicate) its own
@@ -249,7 +288,7 @@ const EquityGrant = {
 
     for (let attempt = 1; attempt <= EXERCISE_COMMIT_ATTEMPTS; attempt += 1) {
       // eslint-disable-next-line no-await-in-loop
-      const committed = await this._attemptRecordExercise(grantId, exerciseData, exerciseEventId);
+      const committed = await this._attemptRecordExercise(grantId, validatedExercise, exerciseEventId);
       if (committed.ok) {
         return committed.result;
       }
