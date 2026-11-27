@@ -413,4 +413,108 @@ describe('#1713 no router shadows a more deeply-mounted router', () => {
       expect(found.join('\n')).toMatch(/DELETE \/api\/v1\/companies\/widgets/);
     });
   });
+
+  /**
+   * Issue #1754: `agentOnboardingRoutes` was registered BOTH directly and via
+   * the `routes` object, mounting the same module twice at `/api/v1/agents`.
+   *
+   * That duplicate was inert — the file gates per route rather than with a
+   * blanket `router.use`, so the first mount served everything with each
+   * route's own correct gate and the second was unreachable. But it was inert
+   * because of a property of a DIFFERENT file: convert that file to a blanket
+   * `router.use(authenticateToken)` and the two mounts stop being equivalent,
+   * because the direct one sits ahead of the global /api/v1 gates and the loop
+   * one sits behind them. That is #1563's shape.
+   *
+   * THE PREDICATE IS "SAME FILE AT THE SAME PATH", NOT "SAME FILE".
+   *
+   * My first attempt asserted that no route file appears in both mechanisms.
+   * That failed with 8 hits, and the 8 are all CORRECT — they are the
+   * deliberate frontend-compatibility aliases under app.js's own "Route
+   * aliases for frontend compatibility" heading, each mounting a shared file
+   * at a DIFFERENT second path:
+   *
+   *   stakeholderRoutes           /api/v1/shareholders  <- /api/v1/stakeholders
+   *   securityIssuanceRoutes      /api/v1/securities    <- /api/v1/security-issuances
+   *   safeRoutes                  /api/v1/safe-agreements
+   *   spvRoutes                   /api/v1/spv
+   *   investorRoutes              /api/v1/investors
+   *   documentAccessRoutes        /api/v1/document-access
+   *   fundraisingAnalyticsRoutes  /api/v1/fundraising-analytics
+   *
+   * Mounting one router at two paths is a normal, intentional thing to do.
+   * #1754's defect was narrower: the same file at the SAME path, which is pure
+   * duplication with no second path to serve — and whose two registrations land
+   * on opposite sides of the global /api/v1 gates.
+   *
+   * Recording the wrong first predicate because it is the trap: "no duplicate
+   * registrations" sounds like the right rule and would have condemned seven
+   * deliberate aliases (lesson of #1650 — check whether instances of a pattern
+   * are deliberate before treating the pattern as the bug).
+   */
+  describe('#1754 no route file is registered twice at the SAME path', () => {
+    /** file -> the mount path the routes loop gives it. */
+    function loopMountByFile() {
+      const paths = mountPaths();
+      const out = new Map();
+      for (const key of declarationOrder()) {
+        out.set(`routes/v1/${key}`, paths[key] || defaultMount(key));
+      }
+      return out;
+    }
+
+    it('no direct mount duplicates its own loop mount', () => {
+      const loopMount = loopMountByFile();
+      const doubled = directMountDeclarations()
+        .filter((d) => loopMount.get(d.file) === d.mount)
+        .map(
+          (d) =>
+            `${d.file} is mounted at ${d.mount} BOTH directly (app.js:${d.line}) and via the routes object`
+        );
+
+      expect(doubled).toEqual([]);
+    });
+
+    it('that check can actually fail, and spares the deliberate aliases', () => {
+      const loopMount = loopMountByFile();
+      expect(loopMount.size).toBeGreaterThan(50);
+      const direct = directMountDeclarations();
+      expect(direct.length).toBeGreaterThanOrEqual(8);
+
+      // The seven frontend aliases share a file with the loop at a DIFFERENT
+      // path and must NOT be reported. If this count drops to zero the
+      // predicate has become trivially true and proves nothing.
+      const aliases = direct.filter(
+        (d) => loopMount.has(d.file) && loopMount.get(d.file) !== d.mount
+      );
+      expect(aliases.length).toBeGreaterThanOrEqual(7);
+      expect(aliases.map((d) => d.mount)).toContain('/api/v1/shareholders');
+
+      // And #1754's exact regression IS reported: a direct mount landing on
+      // the same path the loop already gives that same file.
+      const sameFileSamePath = [
+        ...direct,
+        { line: 321, mount: loopMount.get('routes/v1/documentRoutes'), file: 'routes/v1/documentRoutes' },
+      ].filter((d) => loopMount.get(d.file) === d.mount);
+      expect(sameFileSamePath.length).toBe(1);
+
+      // agentOnboardingRoutes is out of the routes object entirely now.
+      expect(loopMount.has('routes/v1/agentOnboardingRoutes')).toBe(false);
+    });
+
+    it('agentOnboardingRoutes keeps its pre-auth-gate position', () => {
+      // The reason the loop entry was the one removed rather than the direct
+      // mount. Two of its routes are public by design, so a mount behind the
+      // global /api/v1 gates would break agent self-provisioning silently.
+      const direct = directMountDeclarations().find(
+        (d) => d.file === 'routes/v1/agentOnboardingRoutes'
+      );
+      expect(direct).toBeTruthy();
+      expect(direct.mount).toBe('/api/v1/agents');
+      // The global gates are `app.use('/api/v1', ...)` inline middlewares,
+      // registered well after this mount. Compare source positions.
+      const firstGlobalGate = appSrc.slice(0, appSrc.indexOf("app.use('/api/v1', (req, res, next)")).split('\n').length;
+      expect(direct.line).toBeLessThan(firstGlobalGate);
+    });
+  });
 });

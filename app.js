@@ -316,7 +316,25 @@ app.use('/', axDiscoveryRoutes);
 const nlwebAskRoutes = require('./routes/nlwebAskRoutes');
 app.use('/', nlwebAskRoutes);
 
-// Agent self-onboarding (public, no auth required) — mounted before auth-protected routes
+// Agent self-onboarding (public, no auth required) — mounted before auth-protected routes.
+//
+// Issue #1754: registered HERE and deliberately NOT in the `routes` object
+// below. It used to be in both, so the same module was mounted twice at this
+// same path (stack layers 35 and 125). That was inert — this file gates per
+// route rather than with a blanket `router.use`, so the first mount served
+// every request with each route's own correct gate and the second was simply
+// unreachable — but it was inert because of a property of ANOTHER file.
+//
+// The position is the whole point and is not interchangeable with the loop's.
+// This sits AHEAD of the global /api/v1 gates (layers 48-50); the loop
+// registers behind them. Two routes here are public by design
+// (agentOnboardingRoutes.js:333 and :456, both commented "Deliberately NOT
+// guarded by authenticateToken — that is the point"), so moving the mount
+// behind those gates would break agent self-provisioning silently. And if this
+// file were ever converted to a blanket `router.use(authenticateToken)`, the
+// duplicate would have stopped being inert and become #1563.
+//
+// So: do not re-add it to `routes`. nestedMountShadowGuard fails if it returns.
 const agentOnboardingRoutes = require('./routes/v1/agentOnboardingRoutes');
 app.use('/api/v1/agents', agentOnboardingRoutes);
 
@@ -435,7 +453,9 @@ const routes = {
   taxDocumentRoutes: safeRequire(path.join(__dirname, 'routes/v1/taxDocumentRoutes')), // Issue #246: Tax Document Download Endpoint
   bulkReportsRoutes: safeRequire(path.join(__dirname, 'routes/v1/bulkReportsRoutes')), // Issue #238: Bulk Reports Endpoint
   dilutionRoutes: safeRequire(path.join(__dirname, 'routes/v1/dilutionRoutes')), // Dilution calculator
-  agentOnboardingRoutes: safeRequire(path.join(__dirname, 'routes/v1/agentOnboardingRoutes')), // AX: Agent self-onboarding
+  // agentOnboardingRoutes is NOT listed here — it is mounted at :321, ahead of
+  // the global /api/v1 gates, because two of its routes are public by design.
+  // See the note there. Re-adding it here re-creates #1754's duplicate mount.
   mcpRoutes: safeRequire(path.join(__dirname, 'routes/v1/mcpRoutes')), // Issue #495: MCP Server
   pluginAuthRoutes: safeRequire(path.join(__dirname, 'routes/v1/pluginAuthRoutes')), // Issue #505: Plugin OAuth
   pluginRoutes: safeRequire(path.join(__dirname, 'routes/v1/pluginRoutes')), // Issue #506: Plugin tools
@@ -1269,8 +1289,6 @@ Object.entries(routes).forEach(([key, route]) => {
       path = '/api/v1/companies';
     } else if (key === 'fundraiseModelRoutes') {
       path = '/api/v1/fundraise-models'; // Issue #195: Fundraising Modeling Engine
-    } else if (key === 'agentOnboardingRoutes') {
-      path = '/api/v1/agents';
     } else if (key === 'mcpRoutes') {
       path = '/api/v1/mcp'; // Issue #495: MCP Server — accessible at /api/v1/mcp and /api/v1/mcp/sse
     } else if (key === 'pluginAuthRoutes') {
