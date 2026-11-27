@@ -96,10 +96,42 @@ const mkRes = () => {
   return res;
 };
 
+/**
+ * Issue #1718: `orgId` is now REQUIRED and must match the `clerkyOrgId` on the
+ * company's `clerky_connections` row, or the event is rejected 403 before any
+ * idempotency work happens.
+ *
+ * Added here so these #1540 cases keep testing what they are about. Without
+ * it every delivery below 403s on tenancy and the idempotency assertions go
+ * vacuous — green for the wrong reason, which is the shape #1650 keeps
+ * finding (fixtures that cannot fail).
+ */
+const ORG_ID = 'clerky_org_ainative';
+
+const CONNECTION_ROW = {
+  row_id: 'conn_1',
+  row_data: { companyId: 'ainative-studio', clerkyOrgId: ORG_ID, status: 'active' },
+};
+
+/**
+ * Answer the CONNECTION table with a valid binding, and delegate every other
+ * table to the per-test behaviour.
+ *
+ * #1718 added a second `queryTable` consumer to this handler, so the previous
+ * blanket `mockResolvedValue({ data: [] })` now means "no Clerky connection"
+ * as well as "no dedup mark". The two reads have to be told apart or the
+ * tenancy guard rejects everything.
+ */
+const withConnection = (rest) => async (table, opts) => {
+  if (table === 'clerky_connections') return { data: [CONNECTION_ROW] };
+  return typeof rest === 'function' ? rest(table, opts) : rest;
+};
+
 const EVENT = {
   eventId: 'evt_clerky_1',
   eventType: 'document.signed',
   companyId: 'ainative-studio',
+  orgId: ORG_ID,
   documentType: 'yc_safe',
   documentName: 'SAFE - Investor A',
   documentText: 'text',
@@ -125,7 +157,7 @@ const freshController = () => {
   // so it resolves from the SAME post-reset registry — read it from there, not
   // from this file's top-level require.
   parserMock = require('../../services/clerkyDocumentParser');
-  svc.queryTable.mockResolvedValue({ data: [] });
+  svc.queryTable.mockImplementation(withConnection({ data: [] }));
   svc.insertRow.mockResolvedValue({});
   parserMock.parseAndQueueForReview.mockResolvedValue({ recordsQueued: 2 });
   return controller;
@@ -139,7 +171,7 @@ const deliver = async (controller, payload = EVENT) => {
 
 beforeEach(() => {
   jest.clearAllMocks();
-  zerodbService.queryTable.mockResolvedValue({ data: [] });
+  zerodbService.queryTable.mockImplementation(withConnection({ data: [] }));
 });
 
 // ---------------------------------------------------------------------------
@@ -166,9 +198,9 @@ describe('#1540 a processed event is recorded durably', () => {
      * the retry is the durable table.
      */
     const controller = freshController();            // "restarted" process
-    svc.queryTable.mockResolvedValue({                // table remembers it
+    svc.queryTable.mockImplementation(withConnection({   // table remembers it
       data: [{ row_id: 'r1', row_data: { eventId: 'evt_clerky_1' } }],
-    });
+    }));
 
     const res = await deliver(controller);
 
@@ -182,9 +214,9 @@ describe('#1540 a processed event is recorded durably', () => {
     // Instance A processed it; instance B has never seen it in memory. Same
     // mechanism as the restart case, which is the point — one fix covers both.
     const instanceB = freshController();
-    svc.queryTable.mockResolvedValue({
+    svc.queryTable.mockImplementation(withConnection({
       data: [{ row_id: 'r1', row_data: { eventId: 'evt_clerky_1' } }],
-    });
+    }));
 
     const res = await deliver(instanceB);
 
@@ -214,7 +246,7 @@ describe('#1540 a processed event is recorded durably', () => {
 
     await deliver(controller);
     jest.clearAllMocks();
-    svc.queryTable.mockResolvedValue({ data: [] });
+    svc.queryTable.mockImplementation(withConnection({ data: [] }));
     svc.insertRow.mockResolvedValue({});
 
     const res = await deliver(controller, { ...EVENT, eventId: 'evt_clerky_2' });
@@ -227,9 +259,9 @@ describe('#1540 a processed event is recorded durably', () => {
     // ZeroDB substring-matches string fields (#979), so the returned rows are
     // re-checked for an exact eventId rather than trusted.
     const controller = freshController();
-    svc.queryTable.mockResolvedValue({
+    svc.queryTable.mockImplementation(withConnection({
       data: [{ row_id: 'r1', row_data: { eventId: 'evt_clerky_10' } }],
-    });
+    }));
 
     const res = await deliver(controller, { ...EVENT, eventId: 'evt_clerky_1' });
 
@@ -257,10 +289,10 @@ describe('#1540 the lookup fails OPEN, deliberately', () => {
     // Reject ONLY the dedup-table read. `findOrCreateDataRoom` uses queryTable
     // too, so rejecting every call would make the handler throw downstream and
     // test the catch block instead of the fail-open.
-    svc.queryTable.mockImplementation(async (table) => {
+    svc.queryTable.mockImplementation(withConnection(async (table) => {
       if (table === TABLE) throw new Error('dedup table unreachable');
       return { data: [{ row_id: 'dr1', row_data: { dataRoomId: 'dr_1', companyId: 'ainative-studio' } }] };
-    });
+    }));
 
     const res = await deliver(controller);
 

@@ -54,6 +54,33 @@ function buildRes() {
 
 const WEBHOOK_SECRET = 'test-clerky-webhook-secret-123';
 
+/**
+ * Issue #1718: the webhook now binds the payload's tenant claim to stored
+ * state — `clerky_connections.clerkyOrgId` must equal `payload.orgId`, or the
+ * event is rejected 403 before any handler runs.
+ *
+ * These fixtures therefore need BOTH an `orgId` on the payload and a matching
+ * connection row from the store. Without them every case below 403s on
+ * tenancy and its real assertion never runs — green for the wrong reason.
+ */
+const TEST_ORG_ID = 'clerky_org_co_1';
+
+const CLERKY_CONNECTION_ROW = {
+  row_id: 'conn_co_1',
+  row_data: { companyId: 'co_1', clerkyOrgId: TEST_ORG_ID, status: 'active' },
+};
+
+/**
+ * Wrap a per-test `queryTable` behaviour so the CONNECTIONS table always
+ * answers with a valid binding, and every other table keeps the behaviour the
+ * test set up. #1718 added a second queryTable consumer to this handler, so a
+ * blanket stub now also means "no Clerky connection".
+ */
+const withClerkyConnection = (rest) => async (table, opts) => {
+  if (table === 'clerky_connections') return { data: [CLERKY_CONNECTION_ROW] };
+  return typeof rest === 'function' ? rest(table, opts) : rest;
+};
+
 describe('clerkyWebhookController', () => {
   let controller;
 
@@ -74,7 +101,7 @@ describe('clerkyWebhookController', () => {
     }
 
     // Default mock returns
-    zerodbService.queryTable.mockResolvedValue({ data: [] });
+    zerodbService.queryTable.mockImplementation(withClerkyConnection({ data: [] }));
     zerodbService.insertRow.mockResolvedValue({ row_id: 'row-1' });
     zerodbService.updateRows.mockResolvedValue({ updated: 1 });
     emailService.sendClerkyDocumentNotification.mockResolvedValue(undefined);
@@ -82,7 +109,7 @@ describe('clerkyWebhookController', () => {
 
   // ── 1. Valid HMAC signature accepted ────────────────────────────────────────
   test('accepts a valid HMAC signature and returns 200', async () => {
-    const payload = { eventId: 'evt_001', eventType: 'document.signed', companyId: 'co_1', documentType: 'certificate_of_incorporation', documentName: 'CoI.pdf', documentText: 'text', signedAt: '2026-05-26T00:00:00Z' };
+    const payload = { eventId: 'evt_001', eventType: 'document.signed', companyId: 'co_1', orgId: TEST_ORG_ID, documentType: 'certificate_of_incorporation', documentName: 'CoI.pdf', documentText: 'text', signedAt: '2026-05-26T00:00:00Z' };
     const req = buildReq(payload, WEBHOOK_SECRET);
     const res = buildRes();
 
@@ -146,7 +173,7 @@ describe('clerkyWebhookController', () => {
 
   // ── 5. Duplicate eventId returns 200 immediately without processing ─────────
   test('returns 200 for duplicate eventId without reprocessing', async () => {
-    const payload = { eventId: 'evt_dup_005', eventType: 'document.signed', companyId: 'co_1', documentType: 'cert', documentName: 'doc.pdf', documentText: 'text', signedAt: '2026-05-26T00:00:00Z' };
+    const payload = { eventId: 'evt_dup_005', eventType: 'document.signed', companyId: 'co_1', orgId: TEST_ORG_ID, documentType: 'cert', documentName: 'doc.pdf', documentText: 'text', signedAt: '2026-05-26T00:00:00Z' };
 
     const req1 = buildReq(payload, WEBHOOK_SECRET);
     const res1 = buildRes();
@@ -155,7 +182,7 @@ describe('clerkyWebhookController', () => {
 
     // Reset mocks to track second call
     jest.clearAllMocks();
-    zerodbService.queryTable.mockResolvedValue({ data: [] });
+    zerodbService.queryTable.mockImplementation(withClerkyConnection({ data: [] }));
     zerodbService.insertRow.mockResolvedValue({ row_id: 'row-1' });
 
     const req2 = buildReq(payload, WEBHOOK_SECRET);
@@ -181,13 +208,13 @@ describe('clerkyWebhookController', () => {
     parserModule.parseAndQueueForReview.mockResolvedValue({ recordsQueued: 3 });
 
     // Mock finding data room
-    zerodbService.queryTable.mockImplementation((table) => {
+    zerodbService.queryTable.mockImplementation(withClerkyConnection((table) => {
       if (table === 'data_rooms') return Promise.resolve({ data: [{ row_data: { dataRoomId: 'dr_1', companyId: 'co_1' } }] });
       if (table === 'users') return Promise.resolve({ data: [{ row_data: { email: 'admin@co.com', role: 'admin' } }] });
       return Promise.resolve({ data: [] });
-    });
+    }));
 
-    const payload = { eventId: 'evt_signed_006', eventType: 'document.signed', companyId: 'co_1', documentType: 'certificate_of_incorporation', documentName: 'CoI.pdf', documentText: 'Some text content', signedAt: '2026-05-26T00:00:00Z' };
+    const payload = { eventId: 'evt_signed_006', eventType: 'document.signed', companyId: 'co_1', orgId: TEST_ORG_ID, documentType: 'certificate_of_incorporation', documentName: 'CoI.pdf', documentText: 'Some text content', signedAt: '2026-05-26T00:00:00Z' };
 
     const req = buildReq(payload, WEBHOOK_SECRET);
     const res = buildRes();
@@ -198,7 +225,7 @@ describe('clerkyWebhookController', () => {
 
   // ── 7. document.voided marks extractions as rejected ────────────────────────
   test('document.voided marks matching PendingExtraction records as rejected', async () => {
-    zerodbService.queryTable.mockImplementation((table) => {
+    zerodbService.queryTable.mockImplementation(withClerkyConnection((table) => {
       if (table === 'pending_extractions') {
         return Promise.resolve({
           data: [
@@ -207,9 +234,9 @@ describe('clerkyWebhookController', () => {
         });
       }
       return Promise.resolve({ data: [] });
-    });
+    }));
 
-    const payload = { eventId: 'evt_voided_007', eventType: 'document.voided', companyId: 'co_1', documentName: 'CoI.pdf' };
+    const payload = { eventId: 'evt_voided_007', eventType: 'document.voided', companyId: 'co_1', orgId: TEST_ORG_ID, documentName: 'CoI.pdf' };
 
     const req = buildReq(payload, WEBHOOK_SECRET);
     const res = buildRes();
@@ -239,13 +266,13 @@ describe('clerkyWebhookController', () => {
 
   // ── 9. Email notification sent on document.signed ───────────────────────────
   test('sends email notification on document.signed event', async () => {
-    zerodbService.queryTable.mockImplementation((table) => {
+    zerodbService.queryTable.mockImplementation(withClerkyConnection((table) => {
       if (table === 'data_rooms') return Promise.resolve({ data: [{ row_data: { dataRoomId: 'dr_1', companyId: 'co_1' } }] });
       if (table === 'users') return Promise.resolve({ data: [{ row_data: { email: 'admin@co.com', role: 'admin' } }] });
       return Promise.resolve({ data: [] });
-    });
+    }));
 
-    const payload = { eventId: 'evt_email_009', eventType: 'document.signed', companyId: 'co_1', documentType: 'cert', documentName: 'doc.pdf', documentText: 'text', signedAt: '2026-05-26T00:00:00Z' };
+    const payload = { eventId: 'evt_email_009', eventType: 'document.signed', companyId: 'co_1', orgId: TEST_ORG_ID, documentType: 'cert', documentName: 'doc.pdf', documentText: 'text', signedAt: '2026-05-26T00:00:00Z' };
 
     const req = buildReq(payload, WEBHOOK_SECRET);
     const res = buildRes();
@@ -256,15 +283,15 @@ describe('clerkyWebhookController', () => {
 
   // ── 10. Email failure does NOT cause webhook to fail ────────────────────────
   test('email failure does not cause webhook to return non-200', async () => {
-    zerodbService.queryTable.mockImplementation((table) => {
+    zerodbService.queryTable.mockImplementation(withClerkyConnection((table) => {
       if (table === 'data_rooms') return Promise.resolve({ data: [{ row_data: { dataRoomId: 'dr_1', companyId: 'co_1' } }] });
       if (table === 'users') return Promise.resolve({ data: [{ row_data: { email: 'admin@co.com', role: 'admin' } }] });
       return Promise.resolve({ data: [] });
-    });
+    }));
 
     emailService.sendClerkyDocumentNotification.mockRejectedValue(new Error('SMTP down'));
 
-    const payload = { eventId: 'evt_emailfail_010', eventType: 'document.signed', companyId: 'co_1', documentType: 'cert', documentName: 'doc.pdf', documentText: 'text', signedAt: '2026-05-26T00:00:00Z' };
+    const payload = { eventId: 'evt_emailfail_010', eventType: 'document.signed', companyId: 'co_1', orgId: TEST_ORG_ID, documentType: 'cert', documentName: 'doc.pdf', documentText: 'text', signedAt: '2026-05-26T00:00:00Z' };
 
     const req = buildReq(payload, WEBHOOK_SECRET);
     const res = buildRes();
@@ -275,13 +302,13 @@ describe('clerkyWebhookController', () => {
 
   // ── 11. safe.executed routes through handleDocumentSigned with yc_safe type ─
   test('safe.executed event processes as document.signed with yc_safe type', async () => {
-    zerodbService.queryTable.mockImplementation((table) => {
+    zerodbService.queryTable.mockImplementation(withClerkyConnection((table) => {
       if (table === 'data_rooms') return Promise.resolve({ data: [{ row_data: { dataRoomId: 'dr_1', companyId: 'co_1' } }] });
       if (table === 'users') return Promise.resolve({ data: [{ row_data: { email: 'admin@co.com', role: 'admin' } }] });
       return Promise.resolve({ data: [] });
-    });
+    }));
 
-    const payload = { eventId: 'evt_safe_011', eventType: 'safe.executed', companyId: 'co_1', documentName: 'SAFE.pdf', documentText: 'safe text', signedAt: '2026-05-26T00:00:00Z' };
+    const payload = { eventId: 'evt_safe_011', eventType: 'safe.executed', companyId: 'co_1', orgId: TEST_ORG_ID, documentName: 'SAFE.pdf', documentText: 'safe text', signedAt: '2026-05-26T00:00:00Z' };
 
     const req = buildReq(payload, WEBHOOK_SECRET);
     const res = buildRes();
@@ -292,13 +319,13 @@ describe('clerkyWebhookController', () => {
 
   // ── 12. grant.issued routes through handleDocumentSigned with option_grant type
   test('grant.issued event processes as document.signed with option_grant type', async () => {
-    zerodbService.queryTable.mockImplementation((table) => {
+    zerodbService.queryTable.mockImplementation(withClerkyConnection((table) => {
       if (table === 'data_rooms') return Promise.resolve({ data: [{ row_data: { dataRoomId: 'dr_1', companyId: 'co_1' } }] });
       if (table === 'users') return Promise.resolve({ data: [{ row_data: { email: 'admin@co.com', role: 'admin' } }] });
       return Promise.resolve({ data: [] });
-    });
+    }));
 
-    const payload = { eventId: 'evt_grant_012', eventType: 'grant.issued', companyId: 'co_1', documentName: 'Grant.pdf', documentText: 'grant text', signedAt: '2026-05-26T00:00:00Z' };
+    const payload = { eventId: 'evt_grant_012', eventType: 'grant.issued', companyId: 'co_1', orgId: TEST_ORG_ID, documentName: 'Grant.pdf', documentText: 'grant text', signedAt: '2026-05-26T00:00:00Z' };
 
     const req = buildReq(payload, WEBHOOK_SECRET);
     const res = buildRes();

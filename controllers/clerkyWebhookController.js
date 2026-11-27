@@ -169,6 +169,114 @@ function verifyClerkySignature(req) {
 }
 
 /**
+ * Issue #1718: bind the payload's tenant claim to stored state.
+ *
+ * THE PROBLEM. Every handler below took `companyId` straight from the webhook
+ * BODY and acted on it — creating data rooms, reading a company's admin email,
+ * queueing extraction records, and flipping `pending_extractions` rows to
+ * `rejected`. The only thing between tenants was `CLERKY_WEBHOOK_SECRET`, a
+ * single platform-wide env var. A platform-wide secret is not a tenant
+ * boundary: anyone holding it could write into, and destructively reject
+ * extractions from, ANY company on the platform. `document.voided` was the
+ * sharpest, because BOTH of its filter values (`sourceDocument`, `companyId`)
+ * came from the caller's payload.
+ *
+ * THE FIX. `clerky_connections` already stores a per-company `clerkyOrgId`
+ * (clerkyIntegrationController sets it on connect and requires it to be a
+ * non-empty string), and already uses it to build storage paths. It was simply
+ * never consulted here. Requiring `connection.clerkyOrgId === payload.orgId`
+ * turns the payload's tenancy claim into something CHECKED against stored
+ * state rather than trusted. No schema change.
+ *
+ * FAILS CLOSED, deliberately, and contrary to `alreadyProcessed` above — which
+ * fails OPEN on purpose and explains why. The two defaults differ because the
+ * blast radii differ: processing a possible duplicate creates a reviewable
+ * extra record, whereas accepting an unverifiable tenant claim IS the
+ * cross-tenant write this exists to stop. #947/#1062/#1336 are the same lesson
+ * three times over in this repo — a webhook guard that passes when its backing
+ * state is missing is not a guard.
+ *
+ * So: no connection row, no `clerkyOrgId` on it, no `orgId` in the payload, or
+ * a mismatch are ALL rejections. That is safe to do unconditionally because
+ * `clerkyOrgId` is required at connect time, so every real connection row
+ * carries one — verified before choosing this branch rather than assumed.
+ *
+ * A lookup ERROR is also a rejection, reported separately from a mismatch so
+ * an outage is not silently indistinguishable from a forged event.
+ *
+ * @returns {{ok: true, connection: Object} | {ok: false, reason: string}}
+ */
+/**
+ * Event types whose handlers READ OR WRITE a company's data, and therefore
+ * require a verified tenant binding (#1718).
+ *
+ * All four reach `handleDocumentSigned` or `handleDocumentVoided`, both of
+ * which take `companyId` from the payload. `safe.executed` and `grant.issued`
+ * are listed explicitly rather than inferred: they route into
+ * `handleDocumentSigned` with a pre-set `documentType`, so a guard that
+ * matched only the literal string 'document.signed' would leave two live
+ * aliases ungated.
+ */
+const TENANT_SCOPED_EVENTS = new Set([
+  'document.signed',
+  'document.voided',
+  'safe.executed',
+  'grant.issued',
+]);
+
+async function verifyTenantBinding(payload) {
+  const companyId = payload?.companyId;
+  const orgId = payload?.orgId;
+
+  if (typeof companyId !== 'string' || !companyId.trim()) {
+    return { ok: false, reason: 'missing companyId' };
+  }
+  if (typeof orgId !== 'string' || !orgId.trim()) {
+    return { ok: false, reason: 'missing orgId' };
+  }
+
+  let rows;
+  try {
+    const result = await zerodbService.queryTable('clerky_connections', {
+      filter: { companyId, status: 'active' },
+      limit: 50,
+    });
+    rows = unwrapRows(result);
+  } catch (err) {
+    // Distinguished from a mismatch on purpose: an unreachable store must not
+    // read as a forged event, and a forged event must not read as an outage.
+    console.error(`[#1718] Clerky connection lookup failed for ${companyId}: ${err.message}`);
+    return { ok: false, reason: 'connection lookup failed' };
+  }
+
+  // #979: ZeroDB substring-matches string fields on reads, so a filter of
+  // `ainative-studio` also returns `ainative-studio-team`'s row — and both are
+  // real tenants here. Matching on the returned row without this re-check
+  // would let a neighbouring tenant's connection authorise a write, which is
+  // the very boundary this function exists to draw.
+  const connection = (Array.isArray(rows) ? rows : [])
+    .find((r) => String(r?.companyId ?? '') === String(companyId));
+
+  if (!connection) {
+    return { ok: false, reason: 'no active Clerky connection for this company' };
+  }
+
+  const storedOrgId = connection.clerkyOrgId;
+  if (typeof storedOrgId !== 'string' || !storedOrgId.trim()) {
+    return { ok: false, reason: 'connection has no clerkyOrgId' };
+  }
+
+  // Exact comparison. Neither value is a secret — an orgId is an identifier,
+  // not a credential, and the HMAC check above is what resists forgery — so a
+  // constant-time compare would add nothing here.
+  if (String(storedOrgId) !== String(orgId)) {
+    return { ok: false, reason: "orgId does not match this company's connection" };
+  }
+
+  return { ok: true, connection };
+}
+
+/**
  * Find or create a Clerky data room for a company.
  */
 async function findOrCreateDataRoom(companyId) {
@@ -300,16 +408,72 @@ exports.handleWebhook = async (req, res) => {
 
   const { eventId, eventType } = payload;
 
-  // 2. Idempotency check — durable, not process-local (#1540)
+  // 2. Tenant binding (#1718) — BEFORE the idempotency mark, and before any
+  //    handler runs.
+  //
+  //    Order matters in both directions. Before the HANDLERS, obviously: the
+  //    whole point is that an unverified tenant claim never reaches a write.
+  //    But also before `markProcessed`, because marking a REJECTED event as
+  //    processed would mean a later legitimate redelivery of that same eventId
+  //    is silently swallowed as a duplicate — turning a rejected forgery into
+  //    a denial-of-service against the real tenant's event.
+  //
+  //    403, not 401: the signature was valid (we are past `verifyClerkySignature`),
+  //    so this is an authenticated caller asking for something it may not have.
+  //    Conflating the two would tell an attacker their secret was wrong when it
+  //    was not, and would mislead an operator debugging a real misconfiguration.
+  //
+  //    Scoped to the event types that actually TOUCH tenant data. The
+  //    `default:` branch below only logs and acknowledges — it reads and
+  //    writes nothing — so requiring a tenant binding there would make an
+  //    unrecognised Clerky event type retry forever instead of being
+  //    acknowledged, buying no security for a real availability cost.
+  //
+  //    An explicit allowlist rather than `eventType !== default`: adding a
+  //    fifth handler that touches company data now requires adding its name
+  //    here, which is a visible decision. The inverse (gate everything except
+  //    a deny-list) fails open for exactly the case that matters — a new
+  //    handler someone forgot to list.
+  const binding = TENANT_SCOPED_EVENTS.has(eventType)
+    ? await verifyTenantBinding(payload)
+    : { ok: true, connection: null };
+  if (!binding.ok) {
+    console.error(
+      `[#1718] Clerky webhook REJECTED (${binding.reason}): `
+      + `eventType=${eventType} eventId=${eventId} claimedCompanyId=${payload?.companyId}`
+    );
+    return res.status(403).json({ message: 'Webhook tenant verification failed' });
+  }
+
+  // 3. Idempotency check — durable, not process-local (#1540)
   if (await alreadyProcessed(eventId)) {
     return res.status(200).json({ received: true, duplicate: true, eventId });
+  }
+
+  // Issue #1718: a delivery with no `eventId` bypasses BOTH the in-memory Set
+  // and the durable table (`alreadyProcessed` and `markProcessed` each return
+  // early on a falsy id), so every retry re-runs `handleDocumentSigned` and
+  // creates duplicate data rooms and extraction records. That silently reverts
+  // #1540's guarantee with nothing logged.
+  //
+  // Not changed to a rejection here: Clerky's delivery format is not ours to
+  // dictate, and refusing un-idd events could drop real customer documents —
+  // the same asymmetry `alreadyProcessed` reasons about. But it is now VISIBLE
+  // rather than silent, which is the difference between a known gap and an
+  // invisible one.
+  if (!eventId) {
+    console.warn(
+      `[#1718] Clerky webhook has no eventId — idempotency is SKIPPED for this `
+      + `delivery and a retry will reprocess it (eventType=${eventType}, `
+      + `companyId=${payload?.companyId})`
+    );
   }
 
   await markProcessed(eventId);
 
   console.log(`Clerky webhook received: ${eventType} (${eventId})`);
 
-  // 3. Route by event type
+  // 4. Route by event type
   try {
     switch (eventType) {
       case 'document.signed':
