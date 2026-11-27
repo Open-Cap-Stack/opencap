@@ -1086,6 +1086,96 @@ describe('x402SettlementService', () => {
       );
       await expect(service.settlePayment(null)).rejects.toThrow();
     });
+
+    /* -------------------------------------------------------------- *
+     * #1868 — a receipt status is read as a NUMBER, not a string form
+     *
+     * The old check compared string forms ('0x1' / '1'), so the
+     * non-canonical '0x01' and a JSON boolean read as SETTLEMENT_REVERTED
+     * — a mined, funds-already-moved settlement reported as a failure.
+     *
+     * Table-driven deliberately: a form check cannot be made exhaustive by
+     * adding spellings, and the point of the fix is that no future spelling
+     * needs adding. Both directions are asserted in one place so a later
+     * "make it lenient" edit cannot loosen the failure side unnoticed.
+     * -------------------------------------------------------------- */
+    describe('#1868 receipt status is interpreted numerically', () => {
+      const SUCCESS_FORMS = [
+        ['0x1', 'the canonical hex quantity Base returns'],
+        ['1', 'a bare decimal string'],
+        [1, 'a JSON number'],
+        ['0X1', 'uppercase hex prefix'],
+        ['0x01', 'a leading zero — non-canonical, but still success'],
+        ['0x0001', 'several leading zeros'],
+        [true, 'a JSON boolean, as some clients render the flag'],
+        [1n, 'a BigInt'],
+      ];
+
+      const FAILURE_FORMS = [
+        ['0x0', 'an honest revert'],
+        ['0', 'a bare decimal zero'],
+        [0, 'a numeric zero'],
+        ['0x00', 'a zero with a leading zero'],
+        [false, 'a false boolean'],
+        [undefined, 'a missing status'],
+        [null, 'an explicit null'],
+        ['', 'an empty string'],
+        ['pending', 'a non-numeric string'],
+        ['0x2', 'a status that is neither 0 nor 1'],
+        [2, 'a numeric 2'],
+        [{}, 'an object'],
+        [['1'], 'a one-element array — BigInt would coerce this to 1n'],
+      ];
+
+      it.each(SUCCESS_FORMS)('treats %p as success (%s)', (status) => {
+        expect(service.isReceiptSuccessful(status)).toBe(true);
+      });
+
+      it.each(FAILURE_FORMS)('treats %p as NOT success (%s)', (status) => {
+        expect(service.isReceiptSuccessful(status)).toBe(false);
+      });
+
+      it('settles a receipt whose status carries a leading zero', async () => {
+        // The end-to-end case the string comparison got wrong: funds moved,
+        // and the payer was told SETTLEMENT_REVERTED.
+        mockRpc(happyRpc({
+          eth_getTransactionReceipt: { status: '0x01', blockNumber: '0x123' },
+        }));
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const settlement = await service.settlePayment(verifiedPayment());
+        expect(settlement.settled).toBe(true);
+        expect(settlement.code).toBeUndefined();
+      });
+
+      it('still reports a genuine revert as a revert', async () => {
+        // The fix must not become a truthiness pass: status 0 is a failure
+        // in every form, and the nonce is freed because nothing moved.
+        mockRpc(happyRpc({ eth_getTransactionReceipt: { status: '0x00' } }));
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const payload = buildSignedPayload();
+        const settlement = await service.settlePayment(
+          service.verifyPayment(encodeHeader(payload))
+        );
+        expect(settlement.settled).toBe(false);
+        expect(settlement.code).toBe('SETTLEMENT_REVERTED');
+        expect(
+          service.isNonceSeen(payload.payload.authorization.from,
+            payload.payload.authorization.nonce)
+        ).toBe(false);
+      });
+
+      it('does not fabricate settlement from an unreadable status', async () => {
+        // Invariant 1: a receipt we cannot interpret is never a pass.
+        mockRpc(happyRpc({ eth_getTransactionReceipt: { blockNumber: '0x123' } }));
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const settlement = await service.settlePayment(verifiedPayment());
+        expect(settlement.settled).toBe(false);
+        expect(settlement.code).toBe('SETTLEMENT_REVERTED');
+      });
+    });
   });
 
   /* ---------------------------------------------------------------- *

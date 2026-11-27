@@ -886,6 +886,50 @@ async function waitForReceipt(txHash, { timeoutMs = RECEIPT_TIMEOUT_MS } = {}) {
 }
 
 /**
+ * Whether a transaction receipt's `status` field means the call SUCCEEDED.
+ *
+ * EIP-658's status is a uint — 1 for success, 0 for a revert — but it arrives
+ * over JSON-RPC as a value we do not control the rendering of, and it was
+ * previously compared by STRING FORM:
+ *
+ *   status !== '0x1' && status !== '1'
+ *
+ * which reads the non-canonical `"0x01"` (and a JSON boolean `true`) as a
+ * REVERT. That is a mined, status-1, funds-already-moved settlement reported
+ * to the payer as having failed (#1868). The JSON-RPC spec does require hex
+ * quantities to carry no leading zeros, so no conforming node emits `"0x01"`
+ * — but a form check cannot be made exhaustive by adding spellings, and the
+ * value is not ours. Compare the NUMBER instead and the whole family goes.
+ *
+ * Fail-safe in both directions:
+ *  - an unparseable, missing or null status is NOT success, so a receipt we
+ *    cannot read can never fabricate a settlement (invariant 1);
+ *  - only a status that numerically equals 1 passes, so a `2` or a `0` is a
+ *    failure rather than a truthiness pass.
+ *
+ * @param {*} status The receipt's `status` field, in whatever form it arrived.
+ * @returns {boolean} true only for an unambiguous success.
+ */
+function isReceiptSuccessful(status) {
+  // Some clients render the flag as a JSON boolean rather than a quantity.
+  if (typeof status === 'boolean') return status;
+  // Scalars only. BigInt coerces a one-element array — BigInt(['1']) is 1n —
+  // so an object or array status must be refused before it reaches BigInt
+  // rather than being allowed to impersonate a success.
+  if (typeof status !== 'string' && typeof status !== 'number'
+    && typeof status !== 'bigint') {
+    return false;
+  }
+  if (status === '') return false;
+  try {
+    return BigInt(status) === 1n;
+  } catch (err) {
+    // Not an integer quantity at all — treat as a failure, never a pass.
+    return false;
+  }
+}
+
+/**
  * Build, sign and broadcast the settlement transaction.
  *
  * @returns {Promise<string>} The transaction hash.
@@ -1047,8 +1091,7 @@ async function settlePayment(verified) {
 
     // status 0x0 means reverted — commonly a spent nonce, insufficient
     // balance, or an expired window.
-    const status = String(receipt.status === undefined ? '' : receipt.status).toLowerCase();
-    if (status !== '0x1' && status !== '1') {
+    if (!isReceiptSuccessful(receipt.status)) {
       releaseNonce(authorization.from, authorization.nonce);
       return {
         settled: false,
@@ -1156,6 +1199,7 @@ module.exports = {
   encodeTransferWithAuthorization,
   isAuthorizationUsedOnChain,
   waitForReceipt,
+  isReceiptSuccessful,
   settlePayment,
   buildPaymentResponseHeader,
   // Replay cache
