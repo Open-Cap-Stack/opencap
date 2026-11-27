@@ -7,6 +7,37 @@
  */
 const { v4: uuidv4 } = require('uuid');
 const crypto = require('crypto');
+/**
+ * Issue #1946 — every total on a 409A export is summed from a ZeroDB row, and
+ * ZeroDB returns declared-numeric fields as STRINGS on read (#1220 measured
+ * this against live production data; #1189 explains why a declared type is not
+ * enforced). So `sum + (row.field || 0)` CONCATENATES rather than adds.
+ *
+ * Reproduced for all six fields before fixing:
+ *
+ *   totalGrantedShares    "02000010000"       (true 30000)
+ *   totalExercisedShares  "050002500"         (true 7500)
+ *   totalRaised           "020000005000000"   (true 7000000)
+ *   totalSharesExercised  "01000500"          (true 1500)
+ *   totalAuthorized       "0100000002000000"  (true 12000000)
+ *   totalDiluted          "080000001500000"   (true 9500000)
+ *
+ * These appear on a FORMAL 409A export — the document a company hands to a
+ * valuation provider or an auditor — so a plausible-looking wrong figure is
+ * strictly worse than an absent one, which is the rule #1873/#1902 established
+ * for this class. A ten-digit share count also looks enough like a real number
+ * to survive a glance, which is why this went unnoticed.
+ *
+ * NOTE ON `sharesExercised`, the one a sweep would miss: it is not read off a
+ * top-level row. `:426-441` builds its transactions by iterating
+ * `grant.exerciseHistory[]`, a NESTED array on an EquityGrant row — so it
+ * carries the same risk while being invisible to any detector that only walks
+ * variables bound to a `find()` call.
+ *
+ * The shared helper rather than a local `Number()`: #1784/#1799 made this one
+ * rule after six separate local copies drifted.
+ */
+const { numericField } = require('../utils/numericField');
 
 // Import models
 const Company = require('../models/Company');
@@ -243,8 +274,8 @@ exports.exportCapTable = async (req, res) => {
       ['pending', 'approved', 'active'].includes(g.status)
     );
 
-    const totalGrantedShares = activeGrants.reduce((sum, g) => sum + (g.numberOfShares || 0), 0);
-    const totalExercisedShares = activeGrants.reduce((sum, g) => sum + (g.exercisedShares || 0), 0);
+    const totalGrantedShares = activeGrants.reduce((sum, g) => sum + numericField(g.numberOfShares), 0);
+    const totalExercisedShares = activeGrants.reduce((sum, g) => sum + numericField(g.exercisedShares), 0);
     const totalUnvestedShares = totalGrantedShares - totalExercisedShares;
 
     // Group grants by type
@@ -258,8 +289,8 @@ exports.exportCapTable = async (req, res) => {
         };
       }
       grantsByType[grant.grantType].count++;
-      grantsByType[grant.grantType].totalShares += grant.numberOfShares || 0;
-      grantsByType[grant.grantType].exercised += grant.exercisedShares || 0;
+      grantsByType[grant.grantType].totalShares += numericField(grant.numberOfShares);
+      grantsByType[grant.grantType].exercised += numericField(grant.exercisedShares);
     }
 
     const capTableExport = {
@@ -336,7 +367,7 @@ exports.exportFinancials = async (req, res) => {
     });
 
     // Calculate total raised
-    const totalRaised = rounds.reduce((sum, r) => sum + (r.amountRaised || 0), 0);
+    const totalRaised = rounds.reduce((sum, r) => sum + numericField(r.amountRaised), 0);
 
     // Get latest round for valuation context
     const latestRound = rounds[0] || null;
@@ -489,7 +520,7 @@ exports.exportTransactions = async (req, res) => {
       })),
       summary: {
         totalExercises: filteredTransactions.length,
-        totalSharesExercised: filteredTransactions.reduce((sum, t) => sum + (t.sharesExercised || 0), 0),
+        totalSharesExercised: filteredTransactions.reduce((sum, t) => sum + numericField(t.sharesExercised), 0),
         totalMaterialEvents: filteredEvents.length,
         eventsRequiring409A: filteredEvents.filter(e => e.requires409AUpdate || e.triggersValuation).length
       }
@@ -600,8 +631,8 @@ exports.exportFullPackage = async (req, res) => {
       })),
       securitiesOutstanding: {
         totalClasses: shareClasses.length,
-        totalAuthorized: shareClasses.reduce((sum, sc) => sum + (sc.authorizedShares || 0), 0),
-        totalDiluted: shareClasses.reduce((sum, sc) => sum + (sc.dilutedShares || 0), 0)
+        totalAuthorized: shareClasses.reduce((sum, sc) => sum + numericField(sc.authorizedShares), 0),
+        totalDiluted: shareClasses.reduce((sum, sc) => sum + numericField(sc.dilutedShares), 0)
       }
     };
 

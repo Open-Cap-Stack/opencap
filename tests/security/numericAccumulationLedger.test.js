@@ -677,7 +677,34 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * They are the fourth blind spot described above, and the reason #1892's own
  * item 2 cannot reuse this detector for that sub-shape.
  */
-const EXPECTED = 111;
+/**
+ * 111 -> 101. Lowered by #1946, which coerced 8 accumulations in
+ * `controllers/valuation409AExportController.js` (numberOfShares and
+ * exercisedShares in both `reduce` and `+=` shapes, amountRaised,
+ * sharesExercised, authorizedShares, dilutedShares) plus 2 in
+ * `models/FundraisingRoundModel.js` (`getTotalRaised`, `getTotalEquityGiven`).
+ *
+ * TAKE THE MEASURED NUMBER, NEVER AN ARITHMETIC ONE. I first wrote 115 -> 101
+ * from the count my own branch saw, then rebased onto #1892/#1963 which had
+ * already lowered it to 111 — so both sides' figures were right about their own
+ * tree and wrong about the merged one. Re-running the detector on the merged
+ * tree reported exactly 101, which is where this sits.
+ *
+ * Anyone lowering this should run it and paste what it says rather than
+ * subtracting their own fix count. This constant is a merge point for
+ * concurrent work in one family, and subtraction is how slack gets left behind
+ * — which is not harmless, because a regression has to EXCEED this number to
+ * fail. The guard caught my stale value on both passes rather than me
+ * remembering, which is the argument for keeping it exact.
+ *
+ * One note for whoever takes the next batch: `sharesExercised` was NOT visible
+ * to a top-level-row scan, because that export reads it from
+ * `grant.exerciseHistory[]`, a nested array on an EquityGrant. The matcher
+ * found it only because it keys on the accumulation shape rather than on row
+ * provenance — worth knowing before anyone assumes a provenance-based detector
+ * would strictly dominate this one.
+ */
+const EXPECTED = 101;
 
 function currentFindings() {
   const out = [];

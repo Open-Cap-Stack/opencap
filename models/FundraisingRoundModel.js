@@ -10,6 +10,10 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1946: amountRaised and equityGiven are declared `type: 'number'`, and
+// ZeroDB returns declared-numeric fields as STRINGS on read (#1220), so the
+// reduces below concatenated instead of adding.
+const { numericField } = require('../utils/numericField');
 
 /**
  * Enhanced round types for financing classification
@@ -326,7 +330,7 @@ const FundraisingRound = {
      */
     async getTotalRaised() {
         const rounds = await baseModel.find({ _type: 'fundraising_round' });
-        return rounds.reduce((total, round) => total + (round.amountRaised || 0), 0);
+        return rounds.reduce((total, round) => total + numericField(round.amountRaised), 0);
     },
 
     /**
@@ -335,7 +339,7 @@ const FundraisingRound = {
      */
     async getTotalEquityGiven() {
         const rounds = await baseModel.find({ _type: 'fundraising_round' });
-        return rounds.reduce((total, round) => total + (round.equityGiven || 0), 0);
+        return rounds.reduce((total, round) => total + numericField(round.equityGiven), 0);
     },
 
     /**
