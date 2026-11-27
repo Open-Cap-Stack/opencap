@@ -3,17 +3,34 @@
  * Issue #123: Add SPV Nested Endpoints
  */
 
-jest.mock('../../../models/SPV', () => ({
-  findById: jest.fn(),
-  findOne: jest.fn(),
-  findByIdAndUpdate: jest.fn(),
-  findOneAndUpdate: jest.fn()
-}));
+// Issue #2033: the enums, maps and validators are the CONTRACT these handlers
+// read, not I/O to be stubbed — the controller derives the status it writes
+// from SPV.LEGACY_STATUS_MAP and validates the asset status against
+// SPVAssetModel.validators. Mocking them away is what let two undeclared
+// status values ('Closed', 'liquidated') live in the controller while this
+// file asserted them back as correct. Only the I/O methods are mocked now.
+jest.mock('../../../models/SPV', () => {
+  const actual = jest.requireActual('../../../models/SPV');
+  return {
+    VALID_STATUSES: actual.VALID_STATUSES,
+    LEGACY_STATUS_MAP: actual.LEGACY_STATUS_MAP,
+    TRANSITION_RULES: actual.TRANSITION_RULES,
+    findById: jest.fn(),
+    findOne: jest.fn(),
+    findByIdAndUpdate: jest.fn(),
+    findOneAndUpdate: jest.fn()
+  };
+});
 
-jest.mock('../../../models/SPVAssetModel', () => ({
-  find: jest.fn(),
-  updateMany: jest.fn()
-}));
+jest.mock('../../../models/SPVAssetModel', () => {
+  const actual = jest.requireActual('../../../models/SPVAssetModel');
+  return {
+    VALID_STATUSES: actual.VALID_STATUSES,
+    validators: actual.validators,
+    find: jest.fn(),
+    updateMany: jest.fn()
+  };
+});
 
 jest.mock('../../../models/SPVInvestment', () => ({
   find: jest.fn()
@@ -52,7 +69,11 @@ describe('SPV Nested Endpoints', () => {
     Name: 'Test SPV',
     Purpose: 'Investment vehicle',
     CreationDate: new Date('2024-01-15'),
-    Status: 'Active',
+    // Issue #2033: was 'Active', which is not a member of
+    // SPV.VALID_STATUSES either. A fixture outside the enum cannot exercise
+    // the lifecycle guards it is meant to stand in for. 'raising' is a real
+    // state and is open, which is what every case here assumes.
+    Status: 'raising',
     ParentCompanyID: 'COMPANY001',
     ComplianceStatus: 'Compliant'
   };
@@ -215,19 +236,35 @@ describe('SPV Nested Endpoints', () => {
       req.body = { reason: 'Investment objectives met' };
       SPV.findById.mockResolvedValue(mockSPV);
       SPVAsset.find.mockResolvedValue([]);
-      const closedSPV = { ...mockSPV, Status: 'Closed' };
-      SPV.findByIdAndUpdate.mockResolvedValue(closedSPV);
+      // Issue #2033: this echoed back whatever the controller wrote and
+      // asserted 'Closed', a value SPV.VALID_STATUSES does not contain — a
+      // fixture agreeing with the bug. The mock now reflects the real write,
+      // and the assertion is made against the model's own enum.
+      SPV.findByIdAndUpdate.mockImplementation(async (_id, update) => ({
+        ...mockSPV,
+        ...update
+      }));
       await spvNestedController.closeSPV(req, res);
       expect(res.statusCode).toBe(200);
-      expect(JSON.parse(res._getData()).spv.Status).toBe('Closed');
+      const persisted = JSON.parse(res._getData()).spv.Status;
+      expect(SPV.VALID_STATUSES).toContain(persisted);
+      expect(persisted).toBe(SPV.LEGACY_STATUS_MAP.closed);
     });
 
-    it('should return 400 when trying to close an already closed SPV', async () => {
+    it('should return 400 when trying to close an SPV that was liquidated', async () => {
       req.params = { id: '507f1f77bcf86cd799439011' };
       req.body = { reason: 'Already closed' };
-      SPV.findById.mockResolvedValue({ ...mockSPV, Status: 'Closed' });
+      // Issue #2033: was Status 'Closed' — a value only this controller's own
+      // buggy write produced, so the case proved nothing about a real row.
+      // The state a liquidation actually leaves behind is the model's
+      // LEGACY_STATUS_MAP.liquidated.
+      SPV.findById.mockResolvedValue({
+        ...mockSPV,
+        Status: SPV.LEGACY_STATUS_MAP.liquidated
+      });
       await spvNestedController.closeSPV(req, res);
       expect(res.statusCode).toBe(400);
+      expect(SPV.findByIdAndUpdate).not.toHaveBeenCalled();
     });
 
     it('should return 400 when SPV has active assets', async () => {
@@ -265,19 +302,39 @@ describe('SPV Nested Endpoints', () => {
       SPVAsset.find.mockResolvedValue(mockAssets);
       SPVAsset.updateMany.mockResolvedValue({ modifiedCount: 2 });
       SPVInvestment.find.mockResolvedValue(mockInvestments);
-      SPV.findByIdAndUpdate.mockResolvedValue({ ...mockSPV, Status: 'Closed' });
+      // Issue #2033: mirrors the real write instead of pinning 'Closed'.
+      SPV.findByIdAndUpdate.mockImplementation(async (_id, update) => ({
+        ...mockSPV,
+        ...update
+      }));
       await spvNestedController.liquidateSPV(req, res);
       expect(res.statusCode).toBe(200);
       const data = JSON.parse(res._getData());
       expect(data.liquidationSummary.totalValue).toBe(850000);
+      // The assets must be marked with a status the asset model declares —
+      // this wrote the undeclared 'liquidated'.
+      const assetUpdate = SPVAsset.updateMany.mock.calls[0][1];
+      expect(SPVAsset.VALID_STATUSES).toContain(assetUpdate.status);
     });
 
-    it('should return 400 when SPV is already closed', async () => {
+    it('should return 400 when SPV has already been liquidated', async () => {
       req.params = { id: '507f1f77bcf86cd799439011' };
       req.body = { distributionMethod: 'proportional' };
-      SPV.findById.mockResolvedValue({ ...mockSPV, Status: 'Closed' });
+      // Issue #2033: THE DOUBLE-PAYOUT CASE. Was Status 'Closed', which no
+      // lifecycle path produces, so the guard this case claims to cover was
+      // unreachable for every real SPV and a second POST /liquidate re-ran the
+      // distribution. Now uses the state liquidation actually writes.
+      SPV.findById.mockResolvedValue({
+        ...mockSPV,
+        Status: SPV.LEGACY_STATUS_MAP.liquidated
+      });
+      SPVAsset.find.mockResolvedValue(mockAssets);
+      SPVInvestment.find.mockResolvedValue(mockInvestments);
       await spvNestedController.liquidateSPV(req, res);
       expect(res.statusCode).toBe(400);
+      // A 400 returned after the assets were re-marked is not a refusal.
+      expect(SPVAsset.updateMany).not.toHaveBeenCalled();
+      expect(SPV.findByIdAndUpdate).not.toHaveBeenCalled();
     });
 
     it('should return 400 when no assets to liquidate', async () => {
@@ -320,7 +377,10 @@ describe('SPV Nested Endpoints', () => {
       SPVAsset.find.mockResolvedValue(mockAssets);
       SPVAsset.updateMany.mockResolvedValue({ modifiedCount: 2 });
       SPVInvestment.find.mockResolvedValue(mockInvestments);
-      SPV.findByIdAndUpdate.mockResolvedValue({ ...mockSPV, Status: 'Closed' });
+      SPV.findByIdAndUpdate.mockImplementation(async (_id, update) => ({
+        ...mockSPV,
+        ...update
+      }));
       await spvNestedController.liquidateSPV(req, res);
       const data = JSON.parse(res._getData());
       expect(data.liquidationSummary.distributions[0].distributionAmount).toBe(425000);

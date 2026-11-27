@@ -163,6 +163,128 @@ const resolveOwnedSPV = async (req, res, id) => {
 };
 
 /**
+ * Issue #2033: the lifecycle status this controller's own close/liquidate
+ * endpoints produce, derived from the SPV model rather than written as a
+ * literal here.
+ *
+ * THE BUG THIS REPLACES. Both handlers wrote and compared `'Closed'`, which is
+ * not a member of `SPV.VALID_STATUSES` — the real lifecycle is
+ * draft -> in_review -> raising -> closing -> wired, plus `canceled` from
+ * anywhere. Two consequences, neither cosmetic:
+ *
+ *   1. `liquidateSPV`'s ONLY idempotency guard was `Status === 'Closed'`. No
+ *      lifecycle path produces that value, so an SPV that reached its real
+ *      terminal state passed the guard and liquidated AGAIN — re-marking every
+ *      asset and re-running the distribution payout. The 400 was reachable
+ *      only for a row this same file had already written.
+ *
+ *   2. Writing `'Closed'` put the row OUTSIDE its own enum, where
+ *      `TRANSITION_RULES['Closed']` is undefined. `SPV.validateTransition`
+ *      then refuses EVERY subsequent transition, and `getSPVsByStatus` (which
+ *      lower-cases and checks membership) matches nothing — the SPV is frozen
+ *      and invisible to status queries.
+ *
+ * WHY THE MAP RATHER THAN A LITERAL. `LEGACY_STATUS_MAP` is the model's own
+ * statement of what the old vocabulary meant: `closed -> wired`,
+ * `liquidated -> canceled`. Reading the answer out of it means a future enum
+ * change moves these with it, instead of silently re-opening exactly this bug.
+ * A hard-coded `'wired'` here would be correct today and is the same shape of
+ * landmine.
+ *
+ * RESOLVED PER REQUEST, NOT AT MODULE LOAD. Reading
+ * `SPV.LEGACY_STATUS_MAP.closed` at require() time couples this module's
+ * loadability to the shape of whatever `models/SPV` resolves to — and four
+ * existing suites mock that module with only its I/O methods, so a
+ * module-level read threw `Cannot read properties of undefined` before a
+ * single test ran. A test's incomplete mock should fail that test, not prevent
+ * the controller from loading at all.
+ *
+ * The fallbacks are the values the map holds today. They are a safety net for
+ * an incomplete mock, never the intended path: the assertion in
+ * tests/security/spvNestedStatusVocabulary.test.js pins the map's real targets
+ * so a divergence between these two surfaces fails there.
+ */
+const closedStatus = () => (SPV.LEGACY_STATUS_MAP && SPV.LEGACY_STATUS_MAP.closed) || 'wired';
+const liquidatedStatus = () => (SPV.LEGACY_STATUS_MAP && SPV.LEGACY_STATUS_MAP.liquidated) || 'canceled';
+
+/**
+ * Issue #2033: has this SPV already been LIQUIDATED?
+ *
+ * This is the guard that matters, because liquidation is the destructive,
+ * money-moving operation: the same request re-marks every asset and re-runs
+ * the distribution payout. It was `Status === 'Closed'`, a value no lifecycle
+ * path produces, so it only ever matched a row this file itself had written.
+ *
+ * Now keyed on the status liquidation actually writes (`canceled`, per the
+ * model's own LEGACY_STATUS_MAP.liquidated), so a second POST /liquidate is
+ * refused. The undeclared `'Closed'` literal is kept in the set because rows
+ * written before this fix carry it: dropping it would make every SPV this
+ * controller already closed liquidatable again, turning a bug fix into the
+ * data loss the bug only threatened.
+ *
+ * WHY `wired` IS NOT IN THIS SET. `wired` means the raise completed and
+ * capital is deployed. Liquidating a wired fund is the ORDINARY path — that is
+ * what liquidation is for — so refusing it would break the feature rather than
+ * guard it.
+ *
+ * KNOWN RESIDUAL, deliberately not papered over. `VALID_STATUSES` has no
+ * member meaning "wound up": `wired` is the raise closing and `canceled` is
+ * the deal falling through. So an SPV closed through `closeSPV` (which writes
+ * `wired`) is not distinguishable by status from one that merely finished
+ * raising, and `closeSPV` is therefore idempotent rather than refusing. That
+ * is harmless — closing twice writes the same status and moves no money —
+ * but it means "has this been closed?" is not answerable from `Status` alone.
+ * Fixing that properly needs a new enum member plus TRANSITION_RULES and
+ * LP-email copy for it, which is a schema and customer-communication decision,
+ * not a bug fix. Filed separately rather than guessed at here. Keying the
+ * guard on `closedAt` instead was considered and rejected: that field is not
+ * declared in spvSchema, so it is the very undeclared-field defect class
+ * (#1873/#1906) this change exists to remove.
+ */
+const isAlreadyLiquidated = (spv) =>
+  spv.Status === liquidatedStatus() || spv.Status === 'Closed';
+
+/**
+ * Issue #2033: which asset statuses count as DISPOSED for tax purposes.
+ *
+ * THE BUG THIS REPLACES. The tax report filtered on
+ * `status === 'sold' || status === 'liquidated'`, and `'liquidated'` is not a
+ * member of `SPVAssetModel.VALID_STATUSES`. Only liquidateSPV itself wrote it,
+ * so an asset disposed through the validated path (`updateStatus`) landed on
+ * `written_off` or `in_litigation` and matched NEITHER branch — contributing
+ * nothing to `realizedGains` on a document used for tax.
+ *
+ * Worse, the two filters together covered only 2 of the 4 declared statuses:
+ * `written_off` and `in_litigation` fell into neither bucket, so `totalGains`
+ * silently omitted them and did not equal realized + unrealized.
+ *
+ * These two sets are therefore a PARTITION of the declared vocabulary, which
+ * is what makes that identity true. A new status added to the model lands in
+ * neither and is caught by the assertion in
+ * tests/security/spvNestedStatusVocabulary.test.js rather than quietly
+ * dropping out of a tax total.
+ *
+ *   disposed  — the position is closed and the gain/loss is settled.
+ *               `written_off` is a realized LOSS, not an absence of one.
+ *   held      — still owned, so any gain is on paper. `in_litigation` is a
+ *               contested holding, not a disposal; reporting it as realized
+ *               would be wrong in the other direction.
+ */
+const DISPOSED_ASSET_STATUSES = new Set(['sold', 'written_off']);
+const HELD_ASSET_STATUSES = new Set(['active', 'in_litigation']);
+
+/**
+ * Issue #2033: the status liquidateSPV marks each asset with.
+ *
+ * 'sold' rather than 'written_off' because the lines in liquidateSPV compute
+ * totalValue from each asset's currentValue and distribute exactly that to the
+ * LPs — the code already treats liquidation as a disposal FOR PROCEEDS. See
+ * the call site for the full reasoning and for why the value is validated
+ * there rather than trusted.
+ */
+const LIQUIDATED_ASSET_STATUS = 'sold';
+
+/**
  * Decide whether one SPVInvestment row belongs to the calling investor.
  *
  * Issue #883: requireLPMembership only establishes that the caller is *an* LP
@@ -474,12 +596,16 @@ exports.getSPVReport = async (req, res) => {
       //
       // Not wrapping them in numericField for tidiness: changing correct code
       // to look more correct is how a cleanup introduces a regression.
+      // Issue #2033: these two filters now partition SPVAssetModel's declared
+      // statuses (see DISPOSED_ASSET_STATUSES above). Previously they listed
+      // the undeclared 'liquidated' and covered only 'sold' and 'active', so
+      // written_off and in_litigation assets contributed to neither total.
       const realizedGains = assets
-        .filter(a => a.status === 'sold' || a.status === 'liquidated')
+        .filter(a => DISPOSED_ASSET_STATUSES.has(a.status))
         .reduce((sum, asset) => sum + ((asset.currentValue || 0) - (asset.acquisitionCost || 0)), 0);
 
       const unrealizedGains = assets
-        .filter(a => a.status === 'active')
+        .filter(a => HELD_ASSET_STATUSES.has(a.status))
         .reduce((sum, asset) => sum + ((asset.currentValue || 0) - (asset.acquisitionCost || 0)), 0);
 
       return res.status(200).json({
@@ -529,8 +655,17 @@ exports.closeSPV = async (req, res) => {
     const spv = await resolveOwnedSPV(req, res, id);
     if (!spv) return undefined;
 
-    // Check if already closed
-    if (spv.Status === 'Closed') {
+    // Issue #2033: refuse an SPV that has been liquidated or cancelled — there
+    // is nothing left to close, and `canceled` is terminal in
+    // TRANSITION_RULES. Previously compared against 'Closed', a value no
+    // lifecycle path produces, so this only matched a row this file wrote.
+    //
+    // Does NOT refuse an already-closed SPV, because `VALID_STATUSES` has no
+    // member distinguishing "wound up" from "finished raising" — see
+    // isAlreadyLiquidated's docblock. Re-closing writes the same status and
+    // moves no money, so idempotence is the honest behaviour here rather than
+    // a guard keyed on a field no schema declares.
+    if (isAlreadyLiquidated(spv)) {
       return res.status(400).json({ message: 'SPV is already closed' });
     }
 
@@ -543,11 +678,13 @@ exports.closeSPV = async (req, res) => {
       });
     }
 
-    // Update SPV status to Closed
+    // Issue #2033: write the status the SPV model declares for a closed SPV,
+    // not the undeclared 'Closed'. `LEGACY_STATUS_MAP.closed` is the model's
+    // own answer, so this stays correct if the enum changes.
     const closedSPV = await SPV.findByIdAndUpdate(
       spv._id,
       {
-        Status: 'Closed',
+        Status: closedStatus(),
         closureReason: reason,
         closedAt: new Date()
       },
@@ -597,8 +734,15 @@ exports.liquidateSPV = async (req, res) => {
     const spv = await resolveOwnedSPV(req, res, id);
     if (!spv) return undefined;
 
-    // Check if already closed
-    if (spv.Status === 'Closed') {
+    // Issue #2033: THE DOUBLE-LIQUIDATION GUARD. This is the only thing
+    // standing between a second POST /liquidate and a second distribution
+    // payout, and it compared against 'Closed' — a value no lifecycle path
+    // produces. An SPV that reached its real terminal state sailed through,
+    // re-marked every asset and re-ran the payout.
+    //
+    // Checked BEFORE the asset/investment reads below so a refusal cannot
+    // depend on what the fund still holds.
+    if (isAlreadyLiquidated(spv)) {
       return res.status(400).json({ message: 'SPV is already closed and cannot be liquidated' });
     }
 
@@ -651,17 +795,56 @@ exports.liquidateSPV = async (req, res) => {
       }));
     }
 
-    // Mark all assets as liquidated
+    // Issue #2033: mark the assets DISPOSED, with a status the asset model
+    // declares. This wrote `status: 'liquidated'`, which is not a member of
+    // SPVAssetModel.VALID_STATUSES — and persisted anyway, because
+    // `_applySchemaValidation` only throws for a model carrying
+    // `enforceSchema: true` (#1189) and this one does not. So the violation
+    // was detected and logged as a warning on every liquidation, and the write
+    // went through. The read side then could not find those assets:
+    // `findByStatus('liquidated')` returns [] unconditionally via its own
+    // isValidStatus guard, and the tax report's realized-gains filter matched
+    // nothing disposed through the validated path.
+    //
+    // WHY 'sold' RATHER THAN 'written_off'. The lines above compute totalValue
+    // from each asset's currentValue and distribute exactly that to the LPs —
+    // i.e. this code already treats liquidation as a disposal FOR PROCEEDS.
+    // 'sold' is the declared status that means that, and it is counted as
+    // realized by the tax report. 'written_off' would describe a zero-recovery
+    // wind-down, which is not what a distribution payout is.
+    //
+    // WHY VALIDATED HERE RATHER THAN RELYING ON THE MODEL. `updateMany` is the
+    // bare base method, and base validation is report-only for this model, so
+    // nothing downstream would refuse a bad value — that is precisely how the
+    // original defect survived. Asserting against the model's own validator
+    // means a future edit to LIQUIDATED_ASSET_STATUS that leaves the enum
+    // fails loudly here instead of silently corrupting a tax report.
+    //
+    // Kept on `updateMany` by `spvId` rather than a per-asset
+    // `SPVAssetModel.updateStatus` loop: updateStatus addresses rows by `_id`,
+    // and a ZeroDB row whose `_id` never made it into row_data has none
+    // (#1622) — that loop would no-op on exactly those rows while reporting
+    // success. The bulk filter uses `spv._id`, which resolveOwnedSPV has
+    // already proven usable.
+    if (!SPVAsset.validators.isValidStatus(LIQUIDATED_ASSET_STATUS)) {
+      throw new Error(
+        `Issue #2033: '${LIQUIDATED_ASSET_STATUS}' is not a declared SPV asset `
+        + `status (${SPVAsset.VALID_STATUSES.join(', ')}). Refusing to write an `
+        + 'undeclared status rather than corrupting the asset rows.'
+      );
+    }
+
     await SPVAsset.updateMany(
       { spvId: spv._id },
-      { status: 'liquidated', liquidatedAt: new Date() }
+      { status: LIQUIDATED_ASSET_STATUS, liquidatedAt: new Date() }
     );
 
-    // Close the SPV
+    // Issue #2033: write the status the SPV model declares for a liquidated
+    // SPV ('canceled', per LEGACY_STATUS_MAP.liquidated), not 'Closed'.
     await SPV.findByIdAndUpdate(
       spv._id,
       {
-        Status: 'Closed',
+        Status: liquidatedStatus(),
         closureReason: 'Liquidation',
         closedAt: new Date()
       },

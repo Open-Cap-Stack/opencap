@@ -63,16 +63,31 @@
 
 process.env.SKIP_DB_SETUP = 'true';
 
-jest.mock('../../models/SPV', () => ({
-  find: jest.fn(),
-  findOne: jest.fn(),
-  findById: jest.fn(),
-  findByIdAndUpdate: jest.fn(),
-}));
-jest.mock('../../models/SPVAssetModel', () => ({
-  find: jest.fn(),
-  updateMany: jest.fn(),
-}));
+// Issue #2033: keep the real enums/maps/validators. The controller derives the
+// status it writes from SPV.LEGACY_STATUS_MAP and validates the asset status
+// against SPVAssetModel.validators, so a mock carrying only I/O methods makes
+// liquidateSPV 500 — and, before the fix, hid two undeclared status values.
+jest.mock('../../models/SPV', () => {
+  const actual = jest.requireActual('../../models/SPV');
+  return {
+    VALID_STATUSES: actual.VALID_STATUSES,
+    LEGACY_STATUS_MAP: actual.LEGACY_STATUS_MAP,
+    TRANSITION_RULES: actual.TRANSITION_RULES,
+    find: jest.fn(),
+    findOne: jest.fn(),
+    findById: jest.fn(),
+    findByIdAndUpdate: jest.fn(),
+  };
+});
+jest.mock('../../models/SPVAssetModel', () => {
+  const actual = jest.requireActual('../../models/SPVAssetModel');
+  return {
+    VALID_STATUSES: actual.VALID_STATUSES,
+    validators: actual.validators,
+    find: jest.fn(),
+    updateMany: jest.fn(),
+  };
+});
 jest.mock('../../models/SPVInvestment', () => ({
   find: jest.fn(),
 }));
