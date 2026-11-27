@@ -396,19 +396,36 @@ describe('SAFEConversionService', () => {
     });
 
     it('approveRoundConversions calls the static with conversionId first', async () => {
-      SAFEConversion.find = jest.fn().mockResolvedValue([
-        { conversionId: 'conv_a', investorName: 'A' },
-        { conversionId: 'conv_b', investorName: 'B' }
+      // Issue #1771 (part 2): the service no longer issues its own
+      // `find({ fundingRoundId, status: 'pending' })`. That inline query was
+      // unscoped, so a round-level approve approved every tenant's pending
+      // conversions sharing the round key. It now reads through the model's
+      // company-scoped `getPendingForRound`, which is the method this double
+      // replaces.
+      //
+      // Mocking the selector rather than `find` keeps this test about what it
+      // was always about (approve's argument ORDER), while the scoping itself
+      // is asserted for real — against the live model and transport — in
+      // tests/security/safeConversionRoundScope.test.js.
+      SAFEConversion.getPendingForRound = jest.fn().mockResolvedValue([
+        { conversionId: 'conv_a', investorName: 'A', companyId: 'COMP-test' },
+        { conversionId: 'conv_b', investorName: 'B', companyId: 'COMP-test' }
       ]);
       SAFEConversion.approve = jest.fn().mockResolvedValue({ status: 'approved' });
 
-      const result = await SAFEConversionService.approveRoundConversions('round_1', 'user_1');
+      const result = await SAFEConversionService.approveRoundConversions(
+        'round_1', 'user_1', 'COMP-test'
+      );
 
       expect(result.approvedCount).toBe(2);
       // Argument ORDER is the bug: approve(conversionId, userId), not
       // approve(userId). Asserting the exact calls pins it.
       expect(SAFEConversion.approve).toHaveBeenNthCalledWith(1, 'conv_a', 'user_1');
       expect(SAFEConversion.approve).toHaveBeenNthCalledWith(2, 'conv_b', 'user_1');
+      // The company the caller was authorized for reaches the selector, rather
+      // than the selector being called unscoped and the result filtered after.
+      expect(SAFEConversion.getPendingForRound)
+        .toHaveBeenCalledWith('round_1', 'COMP-test');
     });
 
     it('executeConversion calls SAFEConversion.execute(conversionId, userId, grantId)', async () => {

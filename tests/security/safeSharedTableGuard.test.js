@@ -479,6 +479,14 @@ describe('Issue #1701 — SAFE/SAFEConversion row-type guard on the shared `secu
     });
 
     it('getTotalSharesForRound sums only conversion rows', async () => {
+      // Issue #1771 (part 2) added a required `companyId` to this selector, so
+      // the call below now passes one. Both fixtures are at COMP-A ON PURPOSE:
+      // that makes the #1701 row-type guard the ONLY thing that can exclude the
+      // SAFE row, which is what this test is for. Had the SAFE row been left at
+      // a different company, the new tenancy filter would exclude it and this
+      // test would pass without the row-type guard doing anything — green for
+      // the wrong reason, and the row-type guard could then be deleted without
+      // a failure here.
       const withShares = {
         row_id: 'row-safe-shares',
         row_data: { safeId: 'safe-2', companyId: 'COMP-A', sharesIssued: 999, status: 'executed' }
@@ -488,6 +496,7 @@ describe('Issue #1701 — SAFE/SAFEConversion row-type guard on the shared `secu
         row_data: {
           conversionId: 'conv-x',
           safeId: 'safe-1',
+          companyId: 'COMP-A',
           fundingRoundId: 'FR-1',
           status: 'executed',
           sharesIssued: 4242
@@ -495,7 +504,7 @@ describe('Issue #1701 — SAFE/SAFEConversion row-type guard on the shared `secu
       };
 
       const { result } = await withTable([withShares, executed], (m) =>
-        m.SAFEConversion.getTotalSharesForRound('FR-1')
+        m.SAFEConversion.getTotalSharesForRound('FR-1', 'COMP-A')
       );
 
       // This figure is how many shares a funding round issued.

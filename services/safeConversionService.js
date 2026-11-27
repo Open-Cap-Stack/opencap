@@ -253,12 +253,32 @@ class SAFEConversionService {
 
   /**
    * Approve all pending conversions for a round
+   *
+   * Issue #1771 (part 2): `companyId` is REQUIRED. This selected on
+   * `fundingRoundId` alone — a caller-chosen grouping key, not a tenancy
+   * boundary — so it approved EVERY pending conversion sharing that key across
+   * all tenants. Measured before the fix: two pending conversions in different
+   * companies, both approved, `approvedCount: 2`.
+   *
+   * Routed through `SAFEConversion.getPendingForRound` rather than keeping the
+   * inline `find`, so the scoping has exactly one definition. The inline query
+   * here is why part (1) of #1771 missed this call site: the model method it
+   * duplicates was on the list and this copy was not.
+   *
+   * An empty result for a round where the caller owns no conversions is the
+   * correct answer and is deliberately indistinguishable from a nonexistent
+   * round — no error reveals that OTHER companies hold conversions under the
+   * key, matching the 404-not-403 anti-enumeration choice in
+   * controllers/safeController.js.
+   *
+   * @param {string} fundingRoundId
+   * @param {string} userId
+   * @param {string} companyId - Owning company; required
    */
-  static async approveRoundConversions(fundingRoundId, userId) {
-    const pendingConversions = await SAFEConversion.find({
-      fundingRoundId,
-      status: 'pending'
-    });
+  static async approveRoundConversions(fundingRoundId, userId, companyId) {
+    const pendingConversions = await SAFEConversion.getPendingForRound(
+      fundingRoundId, companyId
+    );
 
     const results = [];
     for (const conversion of pendingConversions) {
@@ -296,8 +316,26 @@ class SAFEConversionService {
    *   was a bare findOne with no company constraint anywhere in the call chain,
    *   so a future caller that forgets to check would silently re-open a
    *   cross-tenant WRITE that issues shares and mutates cap table state.
-   *   Optional, so the internal executeRoundConversions batch — already scoped
-   *   by fundingRoundId — keeps working unchanged.
+   *
+   *   Issue #1771 (part 2) CORRECTS what this comment used to say. It read:
+   *   "Optional, so the internal executeRoundConversions batch — already scoped
+   *   by fundingRoundId — keeps working unchanged." That premise was false.
+   *   `fundingRoundId` is a caller-chosen grouping key; selecting on it alone
+   *   matched every tenant's conversions sharing the key, so the batch was the
+   *   LEAST scoped caller rather than an already-scoped one. The optional
+   *   default therefore bought nothing and actively argued against adding the
+   *   guard — which is the specific way this stayed open: part (1) of #1771 read
+   *   this comment, trusted it, and scoped the batch's severity down because of
+   *   it. `executeRoundConversions` now passes `companyId` through, so the
+   *   parameter is supplied on every path.
+   *
+   *   Still optional in SIGNATURE, and that is now the only honest reason: the
+   *   single production caller (controllers/safeController.js:1090) passes
+   *   `null` DELIBERATELY for a platform role, to keep platform-wide access. So
+   *   `null` here means "the caller authorized this without a company
+   *   constraint", not "the caller forgot". Making it required would break that
+   *   intent, which is why the round batch below is the thing that changed
+   *   instead of this signature.
    */
   static async executeConversion(conversionId, userId, equityGrantId = null, expectedCompanyId = null) {
     const conversion = await SAFEConversion.findOne({ conversionId });
@@ -376,12 +414,42 @@ class SAFEConversionService {
 
   /**
    * Execute all approved conversions for a round
+   *
+   * Issue #1771 (part 2): `companyId` is REQUIRED, and this is the severe one.
+   * Executing a conversion ISSUES EQUITY and writes `SAFE.recordConversion`, so
+   * an unscoped round execute finalized every tenant's approved conversions
+   * sharing the grouping key into real shares. Measured before the fix: two
+   * approved conversions in different companies, both executed,
+   * `executedCount: 2`.
+   *
+   * TWO layers, deliberately:
+   *
+   *  1. The LIST is scoped, so a foreign conversionId never reaches
+   *     `executeConversion` at all. This is the layer that bounds the damage —
+   *     #898 established for the single-conversion path that a check placed
+   *     after the service call is worthless because the equity is already
+   *     issued, and the same holds here.
+   *  2. `companyId` is also passed through as `expectedCompanyId`, so the
+   *     per-row execute re-asserts tenancy on the record it actually loaded.
+   *
+   * Either alone suffices today. Both together survive one of them being
+   * edited, and (2) is what finally gives #898's parameter a caller on this
+   * path — see the correction in its doc comment above.
+   *
+   * @param {string} fundingRoundId
+   * @param {string} userId
+   * @param {boolean} createEquityGrants
+   * @param {string} companyId - Owning company; required
    */
-  static async executeRoundConversions(fundingRoundId, userId, createEquityGrants = false) {
-    const approvedConversions = await SAFEConversion.find({
-      fundingRoundId,
-      status: 'approved'
-    });
+  static async executeRoundConversions(
+    fundingRoundId, userId, createEquityGrants = false, companyId
+  ) {
+    // Routed through the model's scoped selector rather than scoping inline, so
+    // the tenancy rule has ONE definition. An inline copy here is exactly how
+    // the approve path above drifted out of part (1)'s list.
+    const approvedConversions = await SAFEConversion.getApprovedForRound(
+      fundingRoundId, companyId
+    );
 
     const results = [];
     for (const conversion of approvedConversions) {
@@ -392,7 +460,11 @@ class SAFEConversionService {
           // equityGrantId = await this.createEquityGrant(conversion);
         }
 
-        await this.executeConversion(conversion.conversionId, userId, equityGrantId);
+        // Issue #1771 (part 2): layer (2). The list above is already scoped, so
+        // this is defence in depth on the record `executeConversion` re-loads.
+        await this.executeConversion(
+          conversion.conversionId, userId, equityGrantId, companyId
+        );
 
         results.push({
           conversionId: conversion.conversionId,

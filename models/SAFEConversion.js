@@ -6,6 +6,9 @@
 const { createModel } = require('./base/ZeroDBModel');
 const { guardedTransition } = require('./base/guardedTransition');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1771 (part 2): tenancy is read through the shared alias-aware helper,
+// not a bare `row.companyId`. See the note on `requireRoundCompany` below.
+const { resourceCompanyId } = require('../middleware/companyScope');
 
 // Schema definition (for documentation and validation reference)
 const schema = {
@@ -130,6 +133,71 @@ const isConversionRow = (row) => Boolean(row && row.conversionId);
 
 /** Keep only genuine conversion rows from a read of the shared table. */
 const onlyConversions = (rows) => (Array.isArray(rows) ? rows.filter(isConversionRow) : []);
+
+/**
+ * Issue #1771 (part 2) — `fundingRoundId` is a CALLER-CHOSEN grouping key, so
+ * it is not a tenancy boundary and never was.
+ *
+ * `findByFundingRound`, `getPendingForRound` and `getTotalSharesForRound`
+ * selected on it alone, as did `approveRoundConversions` and
+ * `executeRoundConversions` in services/safeConversionService.js. Measured
+ * against the real models through the real `queryTable` — with #979's
+ * exact-match post-filter live, not stubbed — two pending conversions sharing
+ * `fundingRoundId: 'FR-SHARED'` in different companies both came back from
+ * every one of the five. #979 does not help here and could not: the filter sent
+ * is `{fundingRoundId: 'FR-SHARED'}`, and the other tenant's row matches it
+ * EXACTLY. There is nothing for an exact-match pass to drop.
+ *
+ * ## Why `companyId` is required rather than optional-and-defaulted
+ *
+ * None of the five has a production caller yet, so whatever the no-companyId
+ * path does IS the behaviour the round workflow will inherit when someone wires
+ * it up. An optional parameter would make "unscoped" the default and the guard
+ * opt-in — which is how #898's `executeConversion(…, expectedCompanyId = null)`
+ * ended up protecting only the single-conversion route while the batch caller,
+ * the one that needed it most, passed nothing. Throwing is what makes the
+ * scoped form the only reachable one.
+ *
+ * Throwing is also safe precisely BECAUSE there are no callers: there is no
+ * existing behaviour to break, which is the whole argument for doing this now
+ * rather than after the workflow picks a signature.
+ *
+ * ## Why the filter is applied in JS and not added to the query
+ *
+ * Adding `companyId` to the query object looks like the fix and is not one.
+ * ZeroDB cannot filter inside `row_data` (`ZeroDBModel._scanPagesFor`), so the
+ * term is accepted and ignored — the same asymmetry that makes this shared
+ * `securities` table leak in #1398/#1701, and the same reason #1377 moved
+ * exportController and billingService to post-filtering. A query-term-only
+ * version of this fix passes review and changes nothing.
+ *
+ * Tenancy is read through `resourceCompanyId`, not `row.companyId`, so the fix
+ * covers all six spellings #970 had to teach it (`company_id`, `ownerCompany`,
+ * …) rather than only the literal one. A row whose tenancy is undeterminable
+ * under every known field is DENIED, which is #970's rule — letting legacy
+ * untenanted rows through is the choice that would silently reopen this.
+ */
+const requireRoundCompany = (companyId, caller) => {
+    if (!companyId) {
+        throw new Error(
+            `[SAFEConversion #1771] ${caller}: companyId is required. `
+            + 'fundingRoundId is a caller-chosen grouping key, not a tenancy '
+            + 'boundary — selecting on it alone returns and acts on every '
+            + "tenant's conversions that share the key."
+        );
+    }
+};
+
+/** Keep only rows owned by `companyId`, reading tenancy under every #970 alias. */
+const onlyOwnedBy = (rows, companyId) => (
+    Array.isArray(rows)
+        ? rows.filter((row) => {
+            const owner = resourceCompanyId(row);
+            // #970: undeterminable tenancy is denied, not allowed.
+            return Boolean(owner) && String(owner) === String(companyId);
+        })
+        : []
+);
 
 // Issue #1675/#1701: reaches the base write seams (updateOne/updateMany/
 // deleteOne/deleteMany) and the guard-aware branches of findOne, which resolve
@@ -258,11 +326,19 @@ const SAFEConversion = {
 
     /**
      * Find conversions by funding round
+     *
+     * Issue #1771 (part 2): `companyId` is REQUIRED, and the tenancy filter is
+     * applied in JS rather than added to the query. Both halves are load-bearing
+     * — see the long note on `requireRoundCompany` above.
+     *
      * @param {string} fundingRoundId - Funding round ID
+     * @param {string} companyId - Owning company; required
      * @returns {Array} Conversions
      */
-    async findByFundingRound(fundingRoundId) {
-        return this.find({ fundingRoundId }, { sort: { createdAt: -1 } });
+    async findByFundingRound(fundingRoundId, companyId) {
+        requireRoundCompany(companyId, 'findByFundingRound');
+        const rows = await this.find({ fundingRoundId }, { sort: { createdAt: -1 } });
+        return onlyOwnedBy(rows, companyId);
     },
 
     /**
@@ -279,20 +355,62 @@ const SAFEConversion = {
 
     /**
      * Get pending conversions for a round
+     *
+     * Issue #1771 (part 2): company-scoped. This is the list
+     * `approveRoundConversions` iterates, so an unscoped version is what let a
+     * round-level approve cross the tenant boundary.
+     *
      * @param {string} fundingRoundId - Funding round ID
+     * @param {string} companyId - Owning company; required
      * @returns {Array} Pending conversions
      */
-    async getPendingForRound(fundingRoundId) {
-        return this.find({ fundingRoundId, status: 'pending' });
+    async getPendingForRound(fundingRoundId, companyId) {
+        requireRoundCompany(companyId, 'getPendingForRound');
+        const rows = await this.find({ fundingRoundId, status: 'pending' });
+        return onlyOwnedBy(rows, companyId);
+    },
+
+    /**
+     * Get approved conversions for a round
+     *
+     * Issue #1771 (part 2): added as the scoped counterpart to
+     * `getPendingForRound`, so `executeRoundConversions` — the path that ISSUES
+     * EQUITY — reads through the same one definition of the tenancy rule rather
+     * than keeping its own inline `find({ fundingRoundId, status: 'approved' })`.
+     * That inline duplicate is why part (1) of #1771 enumerated the model's
+     * round selectors and still missed two of the five call sites.
+     *
+     * @param {string} fundingRoundId - Funding round ID
+     * @param {string} companyId - Owning company; required
+     * @returns {Array} Approved conversions
+     */
+    async getApprovedForRound(fundingRoundId, companyId) {
+        requireRoundCompany(companyId, 'getApprovedForRound');
+        const rows = await this.find({ fundingRoundId, status: 'approved' });
+        return onlyOwnedBy(rows, companyId);
     },
 
     /**
      * Get total shares issued for a round
+     *
+     * Issue #1771 (part 2): this figure is HOW MANY SHARES A FUNDING ROUND
+     * ISSUED, and unscoped it summed every tenant's conversions that happened
+     * to carry the same `fundingRoundId`. Measured before the fix: a round that
+     * issued 100 shares reported 1,000,099, because another company's 999,999
+     * was counted in. Nothing downstream reconciles this number against the
+     * share ledger, so it is the kind of cap-table figure that is wrong quietly
+     * (#1026/#1533 are two more live examples in this product).
+     *
      * @param {string} fundingRoundId - Funding round ID
+     * @param {string} companyId - Owning company; required
      * @returns {number} Total shares
      */
-    async getTotalSharesForRound(fundingRoundId) {
-        const conversions = await this.find({ fundingRoundId, status: 'executed' });
+    async getTotalSharesForRound(fundingRoundId, companyId) {
+        requireRoundCompany(companyId, 'getTotalSharesForRound');
+        const conversions = onlyOwnedBy(
+            await this.find({ fundingRoundId, status: 'executed' }),
+            companyId
+        );
         return conversions.reduce((total, conv) => total + (conv.sharesIssued || 0), 0);
     },
 
