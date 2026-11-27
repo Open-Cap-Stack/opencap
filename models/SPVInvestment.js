@@ -14,6 +14,95 @@ const { v4: uuidv4 } = require('uuid');
 // every sum over a stored numeric field needs it.
 const { numericField } = require('../utils/numericField');
 
+/**
+ * Issue #2087: a truncated read must be distinguishable from a complete one.
+ *
+ * THE BUG. Every aggregation here reads through `ZeroDBModel.find`'s default
+ * `limit = 100` with no pagination and no signal, so an SPV with more than 100
+ * investment rows silently under-reported its totals — and
+ * `wouldExceedEquityLimit`, computed from one of them, INVERTED IN THE
+ * FAIL-OPEN DIRECTION. Measured on 150 active rows of 0.6% / $10,000 each:
+ *
+ *     rows in table 150, rows fetched 100
+ *     true equity  90        reported  60.0000000000001
+ *     true amount  1500000   reported  1000000
+ *     wouldExceedEquityLimit(spv, 15), a real 90% -> 105%:  false
+ *
+ * The guard PERMITTED an allocation past 100%. This is the residual of #1829,
+ * which fixed the CONCATENATION in these same functions and whose docblock
+ * named the stakes: a wrong total here "does not merely display wrong — it
+ * inverts a validation guard", and the false negative "surfaces later as an
+ * SPV whose equity does not add up — unreconstructable after the fact".
+ *
+ * `findByDateRange` was worse: it fetches page one and filters IN MEMORY, so a
+ * window whose rows all sit past row 100 returned a false EMPTY. Measured at
+ * 0 of 50.
+ *
+ * WHY A MARKER RATHER THAN A BIGGER LIMIT. #2087 sets out two options for the
+ * limit itself — a higher explicit limit (the one precedent is
+ * `ComparableCompany.js:204`'s `{ limit: 1000 }`) or exhaustive paging — and
+ * says the choice is an owner call because the repo has no pattern for the
+ * latter. It also states the non-negotiable: "At minimum a total computed from
+ * a truncated page should say so, so that wouldExceedEquityLimit can fail
+ * CLOSED rather than open."
+ *
+ * That is what is implemented, because it is correct under EITHER option: a
+ * guard that inverts fail-open on a silent cliff is wrong whichever limit is
+ * chosen, and raising the limit alone only moves the cliff. The limit strategy
+ * is left to the owner rather than guessed — see OPEN DECISION below.
+ *
+ * MECHANICS, following #1082/#1326's `queryFailed` marker. Non-enumerable, so
+ * `Array.isArray`, `.length`, spread, iteration and `JSON.stringify` are
+ * unchanged for every existing caller — the property that made that fix safe
+ * across ~150 sites. Its documented cost is that the marker does NOT survive
+ * `.map`, `.filter` or spread, which is exactly the trap `getInvestorBreakdown`
+ * (filters per type) and `findByDateRange` (filters by date) fall into, so both
+ * re-attach it explicitly.
+ *
+ * OPEN DECISION (deliberately NOT taken here): whether these reads should page
+ * to exhaustion, or carry an explicit higher limit, or stay at one page with
+ * callers handling the signal. Tracked on #2087. Whoever settles it should also
+ * settle the three `SPVInvestment.find(...)` reads in `controllers/SPVNested.js`
+ * — including the one inside `liquidateSPV`, which is a terminal money path —
+ * which are untouched here because they overlap #1622's different defect at the
+ * same lines.
+ */
+const TRUNCATION_MARK = 'readTruncated';
+
+/** Tag a result as read from a truncated page. Non-enumerable, per #1082. */
+const markTruncated = (value) => {
+    if (value === null || typeof value !== 'object') return value;
+    Object.defineProperty(value, TRUNCATION_MARK, {
+        value: true, enumerable: false, writable: true, configurable: true
+    });
+    return value;
+};
+
+/** Did this read hit the page limit, as opposed to returning every row? */
+const wasTruncated = (value) => Boolean(
+    value && typeof value === 'object' && value[TRUNCATION_MARK]
+);
+
+/**
+ * Run a read and mark its result when the page came back full.
+ *
+ * A full page is the only truncation signal available: `find` discards the
+ * `total` that `queryTable` returns, so "did I see everything" cannot be
+ * answered exactly. A result exactly equal to the limit is therefore treated
+ * as possibly-truncated — conservative in the only safe direction, since the
+ * alternative is a guard that fails open. The false positive is a refusal on an
+ * SPV with exactly 100 investments, which is visible and reportable; the false
+ * negative is #1829's unreconstructable one.
+ */
+const DEFAULT_PAGE_LIMIT = 100;
+
+const readWithTruncationCheck = async (read) => {
+    const rows = await read();
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length >= DEFAULT_PAGE_LIMIT) markTruncated(list);
+    return list;
+};
+
 // Valid enums
 const VALID_INVESTOR_TYPES = ['individual', 'institutional', 'accredited', 'qualified'];
 const VALID_STATUSES = ['pending', 'active', 'redeemed', 'cancelled'];
@@ -129,7 +218,8 @@ const SPVInvestment = {
      */
     async findBySPVId(spvId) {
         if (!spvId) return [];
-        return baseModel.find.call(baseModel, { spvId });
+        // Issue #2087: marked when the page came back full — see the module note.
+        return readWithTruncationCheck(() => baseModel.find.call(baseModel, { spvId }));
     },
 
     /**
@@ -139,7 +229,8 @@ const SPVInvestment = {
      */
     async findByInvestorId(investorId) {
         if (!investorId) return [];
-        return baseModel.find.call(baseModel, { investorId });
+        // Issue #2087: see findBySPVId.
+        return readWithTruncationCheck(() => baseModel.find.call(baseModel, { investorId }));
     },
 
     /**
@@ -149,7 +240,10 @@ const SPVInvestment = {
      */
     async findByStatus(status) {
         if (!validators.isValidStatus(status)) return [];
-        return baseModel.find.call(baseModel, { status });
+        // Issue #2087: this read carries NO spvId, so its 100 rows are drawn
+        // from across every SPV in the table — the truncation is effectively
+        // arbitrary, which makes the signal more important here, not less.
+        return readWithTruncationCheck(() => baseModel.find.call(baseModel, { status }));
     },
 
     /**
@@ -159,7 +253,11 @@ const SPVInvestment = {
      */
     async findActiveInvestments(spvId) {
         if (!spvId) return [];
-        return baseModel.find.call(baseModel, { spvId, status: 'active' });
+        // Issue #2087: the read every aggregation below consumes, and the one
+        // whose truncation inverted wouldExceedEquityLimit.
+        return readWithTruncationCheck(
+            () => baseModel.find.call(baseModel, { spvId, status: 'active' })
+        );
     },
 
     /**
@@ -169,7 +267,10 @@ const SPVInvestment = {
      */
     async findByInvestorType(investorType) {
         if (!validators.isValidInvestorType(investorType)) return [];
-        return baseModel.find.call(baseModel, { investorType });
+        // Issue #2087: as findByStatus, this carries no spvId.
+        return readWithTruncationCheck(
+            () => baseModel.find.call(baseModel, { investorType })
+        );
     },
 
     /**
@@ -181,10 +282,19 @@ const SPVInvestment = {
      */
     async findByDateRange(spvId, startDate, endDate) {
         const investments = await this.findBySPVId(spvId);
-        return investments.filter(inv => {
+        const inWindow = investments.filter(inv => {
             const investmentDate = new Date(inv.investmentDate);
             return investmentDate >= startDate && investmentDate <= endDate;
         });
+        // Issue #2087: THE MARKER TRAP. `.filter` builds a NEW array, so the
+        // non-enumerable mark does not come with it (#1326 documents this
+        // exactly). Re-attached, because this method's failure mode is the
+        // worst of the set: it filters IN MEMORY over page one only, so a
+        // window whose rows all sit past row 100 returned a false EMPTY —
+        // measured at 0 of 50 — which reads as "no investments in this
+        // period" rather than as a low total.
+        if (wasTruncated(investments)) markTruncated(inWindow);
+        return inWindow;
     },
 
     /**
@@ -240,6 +350,21 @@ const SPVInvestment = {
      * @param {string} spvId - SPV ID
      * @returns {number} Total investment amount
      */
+    async getTotalInvestmentDetailed(spvId) {
+        const investments = await this.findActiveInvestments(spvId);
+        return {
+            total: investments.reduce(
+                (total, inv) => total + numericField(inv.investmentAmount), 0
+            ),
+            truncated: wasTruncated(investments)
+        };
+    },
+
+    /**
+     * Calculate total investment amount for an SPV
+     * @param {string} spvId - SPV ID
+     * @returns {number} Total investment amount
+     */
     async getTotalInvestment(spvId) {
         const investments = await this.findActiveInvestments(spvId);
         // Issue #1829: `+ (x || 0)` does NOT protect against a string — '1000000'
@@ -249,6 +374,21 @@ const SPVInvestment = {
         // fallback of 0, which is correct for a TOTAL — unlike a price or a
         // limit, where a silent 0 is a wrong answer rather than an empty one.
         return investments.reduce((total, inv) => total + numericField(inv.investmentAmount), 0);
+    },
+
+    /**
+     * Calculate total equity allocated for an SPV
+     * @param {string} spvId - SPV ID
+     * @returns {number} Total equity percentage
+     */
+    async getTotalEquityAllocatedDetailed(spvId) {
+        const investments = await this.findActiveInvestments(spvId);
+        return {
+            total: investments.reduce(
+                (total, inv) => total + numericField(inv.equityPercentage), 0
+            ),
+            truncated: wasTruncated(investments)
+        };
     },
 
     /**
@@ -282,6 +422,11 @@ const SPVInvestment = {
                 totalEquity: typeInvestments.reduce((sum, inv) => sum + numericField(inv.equityPercentage), 0)
             };
         }
+
+        // Issue #2087: the marker trap again — `breakdown` is a fresh object
+        // built from per-type `.filter` results, so nothing carries over. A
+        // breakdown computed from one page is incomplete in every bucket.
+        if (wasTruncated(investments)) markTruncated(breakdown);
 
         return breakdown;
     },
@@ -320,9 +465,61 @@ const SPVInvestment = {
         // fallback of 0 as well, so a non-numeric request value cannot sneak
         // past as NaN — `NaN > 100` is false, which is the fail-OPEN direction
         // on a limit check.
-        const currentTotal = numericField(await this.getTotalEquityAllocated(spvId));
+        //
+        // Issue #2087: FAIL CLOSED WHEN THE TOTAL IS NOT KNOWABLE.
+        //
+        // #1829 fixed the concatenation; the read underneath it still
+        // truncated at one 100-row page, which produced the IDENTICAL
+        // inversion in the same fail-open direction. Measured on 150 active
+        // rows totalling a real 90%: the page reported 60%, so a further 15%
+        // computed as 75 and this returned `false` — permitting an allocation
+        // that takes the SPV to 105%.
+        //
+        // A truncated total cannot support EITHER answer, so the honest
+        // response is to refuse rather than to compute on a number known to be
+        // short. Refusing is the direction that is reportable: an operator sees
+        // the allocation rejected and can say so. The alternative is #1829's
+        // own description of the other direction — "reported as nothing at all
+        // and surfaces later as an SPV whose equity does not add up,
+        // unreconstructable after the fact".
+        //
+        // Note this refuses even a tiny request: the point is that the answer
+        // is unavailable, not that the arithmetic is redone on bad inputs.
+        const { total, truncated } = await this.getTotalEquityAllocatedDetailed(spvId);
+        if (truncated) return true;
+
+        const currentTotal = numericField(total);
         const requestedEquity = numericField(newEquityPercentage);
         return (currentTotal + requestedEquity) > 100;
+    },
+
+    /**
+     * Issue #2087: did this read stop at the page limit?
+     *
+     * The counterpart to the marker, and the reason it is exported rather than
+     * private: any code whose CONCLUSION depends on having seen every
+     * investment row — a total shown to an LP, a limit check, a final
+     * distribution — needs to be able to ask. That is #1082's rule applied to
+     * an aggregate rather than to a failed query.
+     *
+     * Works on the arrays the readers return and on the object
+     * `getInvestorBreakdown` returns.
+     *
+     * @param {Array|Object} result - a value returned by a reader on this model
+     * @returns {boolean}
+     */
+    readWasTruncated(result) {
+        return wasTruncated(result);
+    },
+
+    /**
+     * Issue #2087: alias of readWasTruncated for a breakdown object, so a
+     * caller reads as what it is checking rather than as a type coincidence.
+     * @param {Object} breakdown - from getInvestorBreakdown
+     * @returns {boolean}
+     */
+    breakdownWasTruncated(breakdown) {
+        return wasTruncated(breakdown);
     },
 
     /**

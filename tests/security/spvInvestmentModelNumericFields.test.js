@@ -341,23 +341,45 @@ describe('#1829 SPV model sums must add, not concatenate', () => {
       }
     });
 
-    it('all five sites are coerced', () => {
+    it('every sum over a stored numeric field is coerced', () => {
       const inv = read('models/SPVInvestment.js');
       const ast = read('models/SPVAssetModel.js');
 
-      // 3 investmentAmount/equityPercentage sums in the two totals plus two
-      // more in getInvestorBreakdown = 4 in SPVInvestment, 1 in SPVAssetModel.
-      expect((inv.match(/numericField\(inv\.(investmentAmount|equityPercentage)\)/g) || []))
-        .toHaveLength(4);
+      // Issue #2087: this asserted an exact COUNT of 4, and broke the moment
+      // that issue added `getTotalEquityAllocatedDetailed` /
+      // `getTotalInvestmentDetailed` — legitimately MORE coerced sum sites,
+      // not fewer. An exact count pins the file's shape rather than the
+      // property #1829 protects, and it fails in both useless directions: an
+      // honest sixth sum fails it, while a regression deleting one
+      // `numericField` could pass by adding another elsewhere.
+      //
+      // Asserted as the invariant instead — a floor so it cannot go vacuous
+      // if the regex stops matching, plus the absence of the defect spelling.
+      const coerced = inv.match(/numericField\(inv\.(investmentAmount|equityPercentage)\)/g) || [];
+      expect(coerced.length).toBeGreaterThanOrEqual(4);
+
+      // A bare `+ inv.field` or `+ (inv.field || 0)` in a reducer IS the
+      // #1829 bug, so its absence is the real assertion.
+      expect(inv).not.toMatch(/\+\s*inv\.(investmentAmount|equityPercentage)\b/);
+      expect(inv).not.toMatch(/\+\s*\(\s*inv\.(investmentAmount|equityPercentage)\s*\|\|/);
+
       expect(ast).toContain('numericField(asset.currentValue)');
     });
 
     it('the limit guard coerces BOTH sides', () => {
       const src = read('models/SPVInvestment.js');
 
-      expect(src).toMatch(/numericField\(await this\.getTotalEquityAllocated/);
+      // Issue #2087: the guard now takes its total from
+      // `getTotalEquityAllocatedDetailed`, so it can tell a truncated total
+      // from a complete one and fail CLOSED rather than open — so the old
+      // `numericField(await this.getTotalEquityAllocated` spelling is gone.
+      // The property #1829 protects is unchanged: both operands of the
+      // comparison are coerced, which is what is asserted.
+      expect(src).toMatch(/numericField\(total\)|numericField\(await this\.getTotalEquityAllocated/);
       expect(src).toMatch(/numericField\(newEquityPercentage\)/);
       expect(src).not.toContain('(currentTotal + newEquityPercentage) > 100');
+      // The comparison still runs on the two coerced locals, not on raw reads.
+      expect(src).toContain('(currentTotal + requestedEquity) > 100');
     });
 
     it('the two-SPV-asset-models hazard is recorded where it will be read', () => {
