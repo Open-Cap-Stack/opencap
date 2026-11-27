@@ -11,6 +11,10 @@
 
 const crypto = require('crypto');
 const zerodbService = require('./zerodbService');
+// Issue #1715: stored Google tokens are AES-256-GCM encrypted by app.js and
+// were never decrypted on read, so the ciphertext was sent to Google as a
+// Bearer credential.
+const { decryptStoredToken, encryptTokenForStorage } = require('../utils/oauthTokenStorage');
 
 const DOCUMENTS_TABLE = 'documents';
 
@@ -32,9 +36,31 @@ const MIME_TYPE_MAP = {
 };
 
 /**
- * Check whether a user has a stored Google OAuth token.
+ * Retrieve a usable Google OAuth access token for a user, refreshing it first
+ * if it has expired.
+ *
+ * Issue #1715: this returned the token exactly as stored, and `app.js` stores
+ * it AES-256-GCM encrypted (:705, :808, :906). So the value handed to
+ * `Authorization: Bearer ${token}` below was CIPHERTEXT. Google answered 401,
+ * the Drive/Gmail handlers swallowed it, and the response was
+ * `{ connected: true, files: [] }` — so the feature read as "connected, your
+ * Drive is empty" rather than as broken. That success-shaped failure is why a
+ * status-code assertion passes against this bug, and presumably why no test
+ * caught it (#1550/#1603/#1623 class).
+ *
+ * `services/mercuryService` and `models/AccountingConnection` both handled the
+ * same storage format correctly; this was the one consumer of three that did
+ * not. The helper is now shared (`utils/oauthTokenStorage`) so there is one
+ * place to get it right.
+ *
+ * Decryption is shape-detecting, not unconditional: all three `app.js` write
+ * sites fall back to storing plaintext when `encrypt` throws, so the column is
+ * genuinely mixed and a blanket `decrypt` would break the legacy rows. See the
+ * helper for the full reasoning.
+ *
  * @param {string} userId - The authenticated user's ID
- * @returns {Promise<{ connected: boolean, email: string|null }>}
+ * @param {string} [provider='google'] - The stored integration provider
+ * @returns {Promise<string|null>} a plaintext access token, or null
  */
 async function getStoredToken(userId, provider = 'google') {
   try {
@@ -54,17 +80,30 @@ async function getStoredToken(userId, provider = 'google') {
             const { data: refreshed } = await axios.post('https://oauth2.googleapis.com/token', {
               client_id: process.env.GOOGLE_CLIENT_ID,
               client_secret: process.env.GOOGLE_CLIENT_SECRET,
-              refresh_token: integration.refreshToken,
+              // #1715: this sent the stored ciphertext, so the refresh failed
+              // `invalid_grant` every time. The catch below turns that into
+              // "reconnect your Google account" — advice that cannot work,
+              // because a reconnect stores an encrypted token and the next
+              // refresh fails identically.
+              refresh_token: decryptStoredToken(integration.refreshToken),
               grant_type: 'refresh_token',
             });
             // Update stored token
             await zerodbService.updateRows('integrations', {
               filter: { userId, provider },
               update: {
-                accessToken: refreshed.access_token,
+                // #1715: this wrote the new token back in PLAINTEXT, silently
+                // downgrading at-rest protection for the row on every refresh.
+                // `models/AccountingConnection.js:150-165` exists specifically
+                // to stop that drift on the QuickBooks path; this path had no
+                // equivalent. Re-encrypted here so a refresh preserves the
+                // protection the connect flow established.
+                accessToken: encryptTokenForStorage(refreshed.access_token),
                 tokenExpiry: new Date(Date.now() + refreshed.expires_in * 1000).toISOString(),
               },
             });
+            // The CALLER gets plaintext — it is about to be used as a Bearer
+            // credential. Only the stored copy is encrypted.
             return refreshed.access_token;
           } catch (refreshErr) {
             console.error('Token refresh failed:', refreshErr.message);
@@ -73,7 +112,7 @@ async function getStoredToken(userId, provider = 'google') {
         }
         return null;
       }
-      return integration.accessToken;
+      return decryptStoredToken(integration.accessToken);
     }
   } catch (err) {
     // Table may not exist
@@ -373,6 +412,10 @@ async function importToDataRoom({
 
 module.exports = {
   checkGoogleConnection,
+  // Issue #1715: exported so the token-decryption contract can be asserted at
+  // the choke point every credential use flows through, rather than only
+  // through the two search functions. It is the function the bug lived in.
+  getStoredToken,
   searchDriveFiles,
   searchGmailAttachments,
   importToDataRoom,

@@ -16,6 +16,9 @@
 
 const axios = require('axios');
 const zerodbService = require('./zerodbService');
+// Issue #1715: was a private function here; shared so googleIntegrationService
+// (which had no decryption at all) and any future provider use the same one.
+const { decryptStoredToken } = require('../utils/oauthTokenStorage');
 
 const MERCURY_API_BASE = 'https://api.mercury.com/api/v1';
 const MERCURY_OAUTH_URL = 'https://api.mercury.com/oauth/token';
@@ -30,21 +33,19 @@ let _rateLimitState = {
 
 /**
  * Decrypt token if tokenEncryption is available and token looks encrypted.
+ *
+ * Issue #1715: this function's body was the ONLY correct handling of the stored
+ * token format in the codebase, and it was private to this file — which is a
+ * large part of why `services/googleIntegrationService` shipped without any
+ * decryption at all. Moved to `utils/oauthTokenStorage` so the next integration
+ * has one obvious thing to call. Behaviour is unchanged, deliberately: the
+ * shared helper is this logic verbatim, including the swallow-and-return-
+ * unchanged catch, because this is a live payments path and the fix this
+ * extraction serves is in a different file.
+ *
+ * The local name is kept so this file's two call sites are untouched.
  */
-function _maybeDecryptToken(token) {
-    if (!token) return token;
-    // Encrypted tokens contain two colons (iv:authTag:ciphertext)
-    if (token.split(':').length === 3) {
-        try {
-            const { decrypt } = require('../utils/tokenEncryption');
-            return decrypt(token);
-        } catch (e) {
-            // If decryption fails, assume plaintext token (pre-migration)
-            return token;
-        }
-    }
-    return token;
-}
+const _maybeDecryptToken = decryptStoredToken;
 
 /**
  * Retrieve and optionally refresh the Mercury OAuth token for a user.
