@@ -1,5 +1,37 @@
 /**
- * Issue #1488: #851's email-verification gate fails open in production.
+ * Issue #1488 (#1492's change): make the email-verification precondition
+ * VISIBLE at startup.
+ *
+ * ## READ THIS FIRST — THE ORIGINAL DIAGNOSIS BELOW WAS RETRACTED
+ *
+ * This file was written against the premise that #851's gate fails open in
+ * production. **That premise is wrong and #1488's own author corrected it in
+ * public.** `RESEND_API_KEY` and `EMAIL_PASS` are both set on the
+ * `opencapstack.com` service, so `requireVerification` is `true` and the gate
+ * IS active for real addresses.
+ *
+ * What was actually observed was a probe address — `qa.probe@example.com` —
+ * being refused by Resend with `550 Invalid 'to' field`, which tripped the
+ * deliberate activate-on-send-failure fallback at authController.js:397-443.
+ * The fallback behaved exactly as designed; the response simply could not say
+ * so, which is what made it look like an open gate. #1488 item (1) fixed that
+ * ambiguity by adding `verificationStatus` — see
+ * tests/security/verificationFallbackAttributable.test.js.
+ *
+ * ## SO WHAT IS THIS FILE STILL FOR
+ *
+ * #1492's startup warning, on its own narrower and still-valid merit: if the
+ * email provider is ever REMOVED or LOST, `requireVerification` silently flips
+ * to `false` and every signup auto-activates with nothing logging it. That is a
+ * real future failure mode and was genuinely unmonitored.
+ *
+ * It is therefore a LATENT-REGRESSION guard, not a fix for a live defect, and
+ * the assertions below are scoped to exactly that claim. The header is
+ * corrected rather than deleted because the retracted reasoning is the reason
+ * anyone would otherwise re-file this (#1488 has already been mis-filed once on
+ * this evidence).
+ *
+ * ## THE ORIGINAL (INCORRECT) REPORT, KEPT FOR THE RECORD
  *
  * Found while live-verifying #1440. A real unauthenticated registration against
  * production returned:
@@ -7,10 +39,11 @@
  *     { "success": true, "emailVerificationRequired": false,
  *       "verificationEmailSent": false, "token": "eyJhbGciOi..." }
  *
- * — account created already active and already verified, with a usable JWT in
- * the registration response. No verification step occurred.
+ * — read at the time as an account created already active and already
+ * verified, with no verification step. In fact that is the `send_failed`
+ * fallback, which today reports `verificationStatus: "send_failed"`.
  *
- * CAUSE, controllers/authController.js:277-278:
+ * CLAIMED CAUSE (not the real one), controllers/authController.js:277-278:
  *
  *     const canSendEmail = Boolean(process.env.EMAIL_PASS || process.env.RESEND_API_KEY);
  *     const requireVerification = canSendEmail && !isDevelopment;

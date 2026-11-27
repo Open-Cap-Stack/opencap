@@ -394,12 +394,43 @@ const registerUser = async (req, res) => {
     // account instead of leaving it unreachable — availability of a real signup
     // beats the verification gate, and the gate is a hardening measure, not the
     // last line of defence (route-level authorization still applies).
+    // Issue #1488 item (1): `verificationEmailSent: false` was OVERLOADED.
+    //
+    // It meant two opposite things with a byte-identical response body:
+    //
+    //   gate inactive for this deployment (no provider, or development)
+    //     -> emailVerificationRequired=false  verificationEmailSent=false  token=issued
+    //   gate ACTIVE, send failed, fallback activated the account
+    //     -> emailVerificationRequired=false  verificationEmailSent=false  token=issued
+    //
+    // So an open gate could not be attributed from outside at all. Not
+    // hypothetical: #1488 was filed as a production fail-open vulnerability on
+    // exactly that evidence, and its own author later corrected it — the
+    // provider IS configured in production, and what they had actually hit was
+    // Resend refusing their `@example.com` probe address with
+    // `550 Invalid 'to' field`, tripping this fallback. The fallback worked
+    // correctly; the response had no way to say so.
+    //
+    // `verificationStatus` is a closed enum ('sent' | 'not_required' |
+    // 'send_failed') so the three states are mutually distinguishable without
+    // reading server logs. Observability only — the fallback's behaviour below
+    // is deliberately unchanged, because #514 established that stranding an
+    // account as `pending` with no reachable mailbox is worse than letting it
+    // in, and that reasoning still holds.
+    //
+    // NOT done here: refusing registration on a PERMANENT address rejection (a
+    // 550 never becomes deliverable, unlike a timeout or a 5xx). That is #1488
+    // item (2), and refusing a signup is a conversion-affecting product
+    // decision rather than a hardening one.
     let verificationSent = false;
+    let verificationStatus = 'not_required';
     if (requireVerification) {
       try {
         await sendVerificationEmailToUser(user);
         verificationSent = true;
+        verificationStatus = 'sent';
       } catch (err) {
+        verificationStatus = 'send_failed';
         console.error('Failed to send verification email, activating account:', err.message);
         try {
           await User.findOneAndUpdate(
@@ -447,6 +478,9 @@ const registerUser = async (req, res) => {
         : 'Registration successful.',
       emailVerificationRequired: isPending,
       verificationEmailSent: verificationSent,
+      // Issue #1488: disambiguates the two cases where verificationEmailSent
+      // is false for opposite reasons. See the note above the send block.
+      verificationStatus,
       userId: user.userId || user._id,
       token,
       ainativeToken: token,
