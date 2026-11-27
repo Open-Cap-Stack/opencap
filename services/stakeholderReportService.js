@@ -1023,14 +1023,73 @@ class StakeholderReportService {
     // row cannot capture the headline price. NaN would make the comparator
     // non-transitive, hence the explicit -Infinity rather than relying on
     // `new Date(undefined) - new Date(x)`.
+    /**
+     * Issue #2077: exclude ABANDONED valuations before choosing the latest.
+     *
+     * This read `Valuation409A.find({ companyId })` with no status term, so a
+     * `cancelled` 409A carrying a newer `effectiveDate` than the last approved
+     * one priced the whole report. Measured in #2062's filing: a cancelled
+     * valuation at $0.75 beat an approved one at $187.50 — `currentEquityValue`
+     * understated 250x.
+     *
+     * #2062/PR #2064 fixed the ORDERING and left this as a product decision.
+     * IT IS NOT ONE, and that is what unblocked it. The model's own transition
+     * map (models/Valuation409A.js:196-204) settles it:
+     *
+     *     requested      -> ['in_progress', 'cancelled']
+     *     in_progress    -> ['draft_received', 'cancelled']
+     *     draft_received -> ['under_review', 'cancelled']
+     *     under_review   -> ['approved', 'draft_received', 'cancelled']
+     *     approved       -> ['expired']
+     *     expired        -> []
+     *     cancelled      -> []
+     *
+     * `cancelled` is reachable from every PRE-approval state but NOT from
+     * `approved`. So a cancelled valuation never became an approved price — it
+     * was abandoned before it was one. Pricing off it is not a policy choice,
+     * it is using a number that was never valid.
+     *
+     * WHY `expired` IS DELIBERATELY STILL INCLUDED. It is reachable ONLY from
+     * `approved` (:201), so an expired valuation WAS a real board-approved
+     * price that has since lapsed. Excluding it too would make every
+     * stakeholder of a company whose 409A lapsed last month report a null
+     * equity value — a larger behaviour change than this issue asks for, and a
+     * genuine product call about whether a stale price beats no price. A test
+     * pins the inclusion so it reads as a decision rather than an oversight.
+     *
+     * The in-flight states (`requested`, `in_progress`, `draft_received`,
+     * `under_review`) also stay included: they are pre-approval but NOT
+     * abandoned, and the pre-existing behaviour is to use them. Each is pinned.
+     *
+     * THE CITED BLOCKER DOES NOT EXIST. PR #2064 deferred on
+     * tests/security/stakeholderReportFieldNames.test.js:349-364, read as "a
+     * draft row IS used when it is the only one". Read in full, that test's
+     * fixture carries no `fairMarketValue` at all and asserts
+     * `currentEquityValue === null` — it is about FMV ABSENCE (#1394's rule),
+     * not status eligibility, so it never constrained this.
+     *
+     * Filtered HERE in JS rather than in the query: ZeroDB cannot express
+     * `$nin`, and a `status`-equality filter would exclude the in-flight states
+     * this deliberately keeps. The set is small (one company's valuations), so
+     * there is no over-fetch concern.
+     *
+     * PRECEDENT: models/Valuation409A.js already constrains `status:
+     * 'approved'` at :748, :770 and :785. The model layer had answered this one
+     * way while this service answered it another.
+     */
+    const ABANDONED_STATUSES = new Set(['cancelled']);
+
     let valuations = [];
     try {
       const fetched = await Valuation409A.find({ companyId });
+      const usable = (fetched || []).filter(
+        (v) => !ABANDONED_STATUSES.has(v && v.status)
+      );
       const asTime = (v) => {
         const t = new Date(v && v.effectiveDate).getTime();
         return Number.isFinite(t) ? t : -Infinity;
       };
-      valuations = [...fetched].sort((a, b) => asTime(b) - asTime(a));
+      valuations = [...usable].sort((a, b) => asTime(b) - asTime(a));
     } catch (err) {
       console.warn(`Could not fetch valuations for company ${companyId}: ${err.message}`);
       valuations = [];
