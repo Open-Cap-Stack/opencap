@@ -14,6 +14,10 @@ const {
   // single-record handler here. updateValuation never answered the second
   // question — "may this caller change which company OWNS it?".
   stripTenancyFields,
+  // Issue #1852: reads a row's tenancy under all six #970 spellings. Needed
+  // because Document declares `ownerCompany` while its create path writes
+  // `companyId` — see assertDocumentInValuationCompany below.
+  resourceCompanyId,
 } = require('../middleware/companyScope');
 
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
@@ -48,6 +52,86 @@ const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
  * this copy kept the old conditional while the corrected #970 paragraph was
  * pasted into the comment above it. Only the 404 envelope stays local.
  */
+/**
+ * Issue #1852 — the OTHER caller-supplied id on `addDocument`.
+ *
+ * #897 guarded `valuationId` thoroughly. `documentId` arrived in the same
+ * request body and reached `Valuation409A.addDocument` unvalidated, which
+ * pushes it verbatim onto the valuation's `documents` array — the array
+ * `valuationAuditService` builds a 409A compliance timeline from. Same shape as
+ * #1729/#1771/#1821: a handler that proves one caller-supplied id while a
+ * second id-shaped field in the same request is never looked at.
+ *
+ * ## RESOLUTION IS THE HARD PART HERE, not the comparison
+ *
+ * The obvious guard — `Document.findByDocumentId(documentId)` — would reject
+ * EVERY legitimate document, and fail-closed, which reads as a working
+ * security control. #1764/#1798 established why:
+ * `controllers/documentController.js:229-244` stores the generated id under
+ * `id` and `_id` and never under a `documentId` key, so no API-created document
+ * row has the column that lookup filters on. What a client actually holds is
+ * `id` (= `row_id || row_data.id`), because every document read path unwraps
+ * with `idFields: ['id','_id']`.
+ *
+ * So this mirrors #1798's `findDocumentForRoom` resolution order — `id`, then
+ * `row_id`, then `_id`, with the legacy `documentId` lookup LAST rather than
+ * dropped, so a row that does carry one still resolves. `Document.findById` is
+ * not usable: it tries `_id` only and never `row_id`, so it misses rows from
+ * the raw-insert path (`mercuryImportController.js:106`).
+ *
+ * WIDENING RESOLUTION IS NOT WIDENING ACCESS. The company comparison runs on
+ * whatever is found, so a caller naming another tenant's document is still
+ * refused — the distinction #1142 shows is easy to lose.
+ *
+ * ## Tenancy must be read via the alias list, not `companyId`
+ *
+ * `models/Document.js:47` declares **`ownerCompany`**, while the create path
+ * writes **`companyId`**. A literal comparison against either alone is wrong
+ * for half the rows, so `isCompanyScopeSatisfied` (#984) does the reading — it
+ * covers all six #970 spellings and denies undeterminable tenancy.
+ *
+ * Compared against the VALUATION's company, not the caller's, so a platform
+ * admin attaching a document to company X's valuation still cannot attach
+ * company Y's document: that would be an inconsistent compliance record
+ * whoever creates it. This is a consistency check; the access decision is
+ * `assertValuationOwnership` below.
+ *
+ * 404 with an identical body for "not found" and "another company's", so this
+ * is not an oracle for which document ids exist at other companies.
+ *
+ * @returns {Promise<boolean>} true if allowed; false once a 404 was sent
+ */
+const assertDocumentInValuationCompany = async (req, res, documentId, valuation) => {
+  // eslint-disable-next-line global-require
+  const Document = require('../models/Document');
+
+  const notFound = () => {
+    res.status(404).json({ success: false, error: 'Document not found' });
+    return false;
+  };
+
+  if (!documentId) return notFound();
+
+  const tryFind = async (filter) => Promise.resolve(Document.findOne(filter)).catch(() => null);
+
+  const document = await tryFind({ id: documentId })
+    || await tryFind({ row_id: documentId })
+    || await tryFind({ _id: documentId })
+    || (typeof Document.findByDocumentId === 'function'
+      ? await Promise.resolve(Document.findByDocumentId(documentId)).catch(() => null)
+      : null);
+
+  // A throwing or empty lookup REFUSES rather than letting the id through:
+  // "could not disprove ownership, so allow" would turn an outage in the
+  // documents table into an unvalidated write on a compliance record.
+  if (!document) return notFound();
+
+  const owner = resourceCompanyId(valuation);
+  if (!owner || !isCompanyScopeSatisfied(document, { companyId: owner })) return notFound();
+
+  return true;
+};
+
 const assertValuationOwnership = (req, res, valuation) => {
   if (isAdminRole(req.user?.role)) {
     return true;
@@ -554,6 +638,15 @@ exports.addDocument = async (req, res) => {
     // Issue #897: confirm the record belongs to the caller's company before
     // reading or mutating it. The route gate only establishes a role.
     if (!assertValuationOwnership(req, res, valuation)) return undefined;
+
+    // Issue #1852: the check above proves the VALUATION is the caller's. It
+    // says nothing about `documentId`, which arrives in the same body and is
+    // pushed verbatim onto the valuation's `documents` array — the array
+    // valuationAuditService builds the 409A compliance timeline from. Resolved
+    // and compared against the valuation's own company before it is stored.
+    if (!(await assertDocumentInValuationCompany(req, res, documentId, valuation))) {
+      return undefined;
+    }
 
     const updated = await Valuation409A.addDocument(valuationId, { documentId, type, name }, req.user._id);
 

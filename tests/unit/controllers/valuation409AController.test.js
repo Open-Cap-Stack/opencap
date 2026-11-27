@@ -23,6 +23,17 @@ jest.mock('../../../models/Valuation409A', () => ({
   addDocument: jest.fn(),
 }));
 
+// Issue #1852: addDocument now resolves the caller-supplied `documentId` and
+// requires it to belong to the valuation's company before storing it on the
+// compliance record. That makes Document a real dependency of this handler, so
+// the happy-path case below must supply a document that actually resolves —
+// otherwise it silently asserts the guard's REFUSAL. Tenancy and resolution
+// cases live in tests/security/valuation409AAddDocumentScope.test.js.
+jest.mock('../../../models/Document', () => ({
+  findOne: jest.fn(),
+  findByDocumentId: jest.fn(),
+}));
+
 // Mock the audit service to prevent import errors
 jest.mock('../../../services/valuationAuditService', () => ({
   getValuationAuditTrail: jest.fn(),
@@ -33,6 +44,7 @@ jest.mock('../../../services/valuationAuditService', () => ({
 }));
 
 const Valuation409A = require('../../../models/Valuation409A');
+const Document = require('../../../models/Document');
 const valuation409AController = require('../../../controllers/valuation409AController');
 
 describe('Valuation409A Controller', () => {
@@ -378,6 +390,13 @@ describe('Valuation409A Controller', () => {
 
       Valuation409A.findOne.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123' });
       Valuation409A.addDocument.mockResolvedValue({ valuationId: 'val_123', companyId: 'company_123', documents: [{ documentId: 'doc_123' }] });
+      // Issue #1852: a real document at the valuation's own company, addressed
+      // by `id` — the field documentController's create path writes and every
+      // read path exposes. This keeps the case a HAPPY path: the guard resolves
+      // it, agrees on tenancy, and the write proceeds unchanged.
+      Document.findOne.mockImplementation(async (filter) => (
+        filter && filter.id === 'doc_123' ? { id: 'doc_123', companyId: 'company_123' } : null
+      ));
 
       await valuation409AController.addDocument(mockReq, mockRes);
       expect(Valuation409A.addDocument).toHaveBeenCalledWith(
