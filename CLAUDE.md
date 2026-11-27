@@ -160,31 +160,50 @@ observably open is **17 seconds**. So:
   on purpose (a multi-part issue), or nobody closed it.
 
 The merged git history is the only signal that cannot be stale relative to the
-work, because it *is* the merge:
+work, because it *is* the merge. Run:
 
 ```bash
-git fetch saas-backend main --quiet
-git log --oneline saas-backend/main | grep -E "\(#NNN[ )]"   # empty => genuinely unfixed
+npm run check:issue -- NNN     # 0 = clear, 1 = blocked, 2 = could not tell
 ```
 
 Run it **twice**: once before claiming, and again immediately before opening the
 PR. At ~36 merges/hour a 30-minute fix cycle spans ~18 merges, so a check that
 was clean at claim time is worth nothing at PR time.
 
-Three details in that command are load-bearing, each verified against real
+Three things about the check are load-bearing, each verified against real
 history rather than assumed:
 
-- **Grep the `--oneline` output, do not use `git log --grep`.** `--grep`
-  searches the commit BODY too, and bodies cite related issues constantly:
-  `--grep "#1602"` returns 53 commits and `--grep "(#1602)"` still returns 13,
-  against **1** real fix. Matching subjects only turns an unreadable result
-  into an actionable one.
-- **`[ )]`, not `)`.** Multi-part fixes are titled `(#1771 part 2)` and
-  `(#1764 item 3)`, so a `(#NNN)` pattern misses them — and multi-part issues
-  are exactly the ones that stay OPEN by design, i.e. where the issue state is
-  least informative. Worst possible place for a false negative.
-- **An empty result is the only "go" signal.** A non-empty one means read those
-  commits before writing anything.
+- **It reads commit SUBJECTS, not `git log --grep`.** `--grep` searches the
+  commit BODY too, and bodies cite related issues constantly: `--grep "#1602"`
+  returns 53 commits and `--grep "(#1602)"` still returns 13, against **1**
+  real fix. An unreadable result gets skipped, which is worse than nothing.
+- **It parses the reference convention instead of pattern-matching it.** This
+  rule originally said `grep -E "\(#NNN[ )]"`, and #1853 measured what that
+  misses: **149 of 1074** references (13.9%) over the trailing 800 commits.
+  Worked example — `(#947, #1062, #1336)` hides **all three** issues, because
+  the leading `\(` rules out the last two and the trailing `[ )]` rules out the
+  first (a comma follows it). The only number that one-liner sees in that
+  subject is the PR's own `(#1433)`. Space-separated lists, `(issues #624-#636)`
+  ranges and `(closes #565, #564, #563)` are all real forms in this history and
+  all invisible to it. `(#1771 part 2)` and `(#1764 item 3)`, the multi-part
+  forms the `[ )]` class was added for, still resolve.
+- **Exit 2 is not exit 0.** "I could not tell" must never read as "clear". In
+  particular this clone has remotes for **two different repositories**
+  (`origin` is `opencap`; `saas-backend` is the deployed one), so the check
+  resolves the remote by URL rather than by name — reading `origin/main` would
+  report every issue as unfixed, a false "go" on every single query.
+
+It also reports whether the issue is **already in progress**, read from the
+branch and worktree namespace. History answers "already fixed" and structurally
+cannot answer that one; the namespace does not race either, because like a merge
+it is created by the act of starting work rather than by an announcement about
+it. A branch or worktree named for your issue means another agent already
+started it — that is the signal that caught the #1842 collision, where there was
+no history, no claim comment, and an issue minutes old.
+
+A non-empty result means **read those commits before writing anything**. The
+parse is deliberately permissive: a false BLOCKED costs you reading four subject
+lines, a false CLEAR costs a whole duplicated fix cycle.
 
 Related trap: if `gh pr create` reports *"a pull request for branch ... already
 exists"*, check whether that PR is for **your own** branch before concluding

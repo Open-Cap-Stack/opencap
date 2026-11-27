@@ -26,6 +26,7 @@
     "check:mcp-dist": "node scripts/check-mcp-dist-sync.js",
     "check:mcp-published": "node scripts/check-mcp-published.js",
     "check:mcp-tool-count": "node scripts/check-mcp-tool-count.js",
+    "check:issue": "node scripts/check-issue-claimed.js",
     "verify:mcp": "npm run check:mcp-tool-count && npm run mcp:install && npm run check:mcp-dist && npm run typecheck:mcp && npm run test:mcp && npm run check:mcp-published",
     "test:all": "npm run test && npm run test:e2e",
     "lint": "eslint .",
