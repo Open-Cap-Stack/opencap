@@ -12,6 +12,12 @@ const { v4: uuidv4 } = require('uuid');
 // LP notification alongside the existing email.
 const databaseAdapter = require('../services/databaseAdapter');
 
+// Issue #1805: ZeroDB returns numeric fields as STRINGS for real rows (#1220),
+// so `+` CONCATENATES. The shared helper rather than a sixth private copy —
+// see utils/numericField.js's own docblock on why a per-service helper does
+// not generalise, and #1799's ratchet, which enforces using this one.
+const { numericField } = require('../utils/numericField');
+
 const {
   resolveTargetCompanyId,
   isPlatformRole,
@@ -1343,19 +1349,50 @@ exports.getSPVAnalytics = async (req, res) => {
     const totalSPVs = spvs.length;
     const activeSPVs = spvs.filter(spv => spv.Status === 'raising');
 
-    // Calculate totals (using placeholder values if fields don't exist)
-    const totalAssets = spvs.reduce((sum, spv) => sum + (spv.TotalAssets || 0), 0);
-    const totalCommitted = spvs.reduce((sum, spv) => sum + (spv.CommittedCapital || 0), 0);
-    const totalInvested = spvs.reduce((sum, spv) => sum + (spv.InvestedCapital || 0), 0);
-    const totalValuation = spvs.reduce((sum, spv) => sum + (spv.CurrentValuation || 0), 0);
+    /**
+     * Issue #1805: every accumulation below goes through `numericField`.
+     *
+     * ZeroDB returns numeric fields as STRINGS for real rows — measured on
+     * live data in #1220 — so bare `+` CONCATENATED them:
+     *
+     *     totalAssets        "010000004000000"   should be 5000000
+     *     totalCommitted     "020000005000000"   should be 7000000
+     *     performanceByType  {"Fund":"01020"}    should be {"Fund":30}
+     *
+     * AND averageReturn, WHICH IS THE DANGEROUS ONE. The `total*` fields fail
+     * loudly — "010000004000000" is visibly garbage. This one failed quietly:
+     *
+     *     ("10" + "20") / 2  ->  "1020" / 2  ->  510        should be 15
+     *
+     * 510 is a plausible-looking percentage, wrong by 34x, and the division
+     * coerces the concatenated string back to a number, so the TYPE is already
+     * `number` and tells you nothing. Only the value distinguishes right from
+     * wrong. Same observation as #1772's "the divisions consuming it are the
+     * only unguarded ones", in a different file.
+     *
+     * `numericField` also handles #1189: the base model enforces neither
+     * declared types nor `required`, so a field can arrive absent, null, or as
+     * a non-numeric string. A bare `Number()` would yield NaN and poison the
+     * whole sum, which is a worse answer than 0.
+     *
+     * The `topPerformers` sort below is deliberately UNCHANGED. Subtraction
+     * coerces, so string return rates already sort correctly — verified rather
+     * than assumed, and pinned by test. Rewriting correct code to look more
+     * correct is how a cleanup introduces a regression.
+     */
+    const totalAssets = spvs.reduce((sum, spv) => sum + numericField(spv.TotalAssets), 0);
+    const totalCommitted = spvs.reduce((sum, spv) => sum + numericField(spv.CommittedCapital), 0);
+    const totalInvested = spvs.reduce((sum, spv) => sum + numericField(spv.InvestedCapital), 0);
+    const totalValuation = spvs.reduce((sum, spv) => sum + numericField(spv.CurrentValuation), 0);
 
     // Calculate average return
     const returns = spvs.filter(spv => spv.ReturnRate !== undefined).map(spv => spv.ReturnRate);
     const averageReturn = returns.length > 0
-      ? returns.reduce((sum, r) => sum + r, 0) / returns.length
+      ? returns.reduce((sum, r) => sum + numericField(r), 0) / returns.length
       : 0;
 
-    // Get top performers (sort by return rate, take top 5)
+    // Get top performers (sort by return rate, take top 5).
+    // Subtraction coerces; see the note above on why this is left as-is.
     const topPerformers = [...spvs]
       .sort((a, b) => (b.ReturnRate || 0) - (a.ReturnRate || 0))
       .slice(0, 5);
@@ -1367,7 +1404,7 @@ exports.getSPVAnalytics = async (req, res) => {
       if (!performanceByType[type]) {
         performanceByType[type] = 0;
       }
-      performanceByType[type] += spv.ReturnRate || 0;
+      performanceByType[type] += numericField(spv.ReturnRate);
     });
 
     res.status(200).json({

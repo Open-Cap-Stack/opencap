@@ -5,6 +5,10 @@
  */
 const SPVAsset = require('../models/SPVasset');
 const SPV = require('../models/SPV');
+// Issue #1805: ZeroDB returns numeric fields as STRINGS for real rows (#1220),
+// so `+` CONCATENATES asset values. Shared helper, not a private copy — see
+// utils/numericField.js's docblock and #1799's ratchet.
+const { numericField } = require('../utils/numericField');
 const {
   assertCompanyOwnership,
   resolveTargetCompanyId,
@@ -264,14 +268,18 @@ exports.getAssetTypeValuation = async (req, res) => {
       if (!spvGroups[spvId]) {
         spvGroups[spvId] = { totalValue: 0, count: 0 };
       }
-      spvGroups[spvId].totalValue += asset.Value || 0;
+      // Issue #1805: `+` on a string Value concatenates — "1000000" +
+      // "4000000" gave "010000004000000" rather than 5000000. The per-SPV
+      // group total is the more directly visible half of this: it is what an
+      // LP sees for their own vehicle.
+      spvGroups[spvId].totalValue += numericField(asset.Value);
       spvGroups[spvId].count += 1;
     }
 
     // Create response data
     const responseData = {
       assetType: type,
-      totalValuation: assets.reduce((sum, asset) => sum + (asset.Value || 0), 0),
+      totalValuation: assets.reduce((sum, asset) => sum + numericField(asset.Value), 0),
       assetCount: assets.length,
       assetBreakdown: Object.entries(spvGroups).map(([spvId, data]) => ({
         spvId,
