@@ -57,6 +57,47 @@ const documentTemplateSchema = {
 // Create the base model
 const baseModel = createModel('document_templates', documentTemplateSchema);
 
+/**
+ * Issue #1971: the ONE way a variable name resolves against a values object.
+ *
+ * `extractVariables` emits a dotted placeholder verbatim, so `{{company.name}}`
+ * produces a variable definition literally named `company.name`. `generate`
+ * always resolved that as a PATH; `validateVariables` did a FLAT lookup
+ * (`variables['company.name']`) and therefore reported a value that
+ * substitutes correctly as missing.
+ *
+ * That disagreement was dormant only because nothing called validateVariables
+ * — the service guarded it behind a property that never exists, which is the
+ * #1971 defect. Wiring validation up without fixing this would have refused
+ * every nested-variable template, i.e. converted a silent wrong answer into a
+ * hard refusal of documents that render fine today.
+ *
+ * Shared rather than duplicated so the two cannot drift again: two copies of
+ * one rule is the #984/#1130 shape, and this file already carried a
+ * byte-equivalent copy of `generate`'s substitution over in
+ * `documentTemplateService._processTemplate`, which is exactly how the dead
+ * guard stayed invisible (the duplicate worked, so nothing looked broken).
+ *
+ * Returns `undefined` when any segment is absent, which both callers already
+ * treat as "not provided".
+ *
+ * @param {Object} values - the caller-supplied variable values
+ * @param {string} name - a variable name, possibly dotted
+ * @returns {*} the resolved value, or undefined
+ */
+function resolveVariablePath(values, name) {
+  const parts = String(name).trim().split('.');
+  let current = values;
+  for (const part of parts) {
+    if (current && typeof current === 'object' && part in current) {
+      current = current[part];
+    } else {
+      return undefined;
+    }
+  }
+  return current;
+}
+
 // Extended DocumentTemplate model with business logic
 const DocumentTemplate = {
   ...baseModel,
@@ -172,19 +213,18 @@ const DocumentTemplate = {
       if (!text) return text;
       return text.replace(/\{\{([^}]+)\}\}/g, (match, varName) => {
         const trimmedName = varName.trim();
-        // Support nested object access (e.g., company.name)
-        const parts = trimmedName.split('.');
-        let value = variables;
-        for (const part of parts) {
-          if (value && typeof value === 'object' && part in value) {
-            value = value[part];
-          } else {
-            // Check variable definitions for default value
-            const varDef = template.variables?.find(v => v.name === trimmedName);
-            return varDef && varDef.defaultValue ? varDef.defaultValue : match;
-          }
+        // Issue #1971: nested access (e.g. company.name) now goes through the
+        // shared resolveVariablePath, so this and validateVariables agree by
+        // construction. The behaviour is unchanged — the inlined traversal
+        // this replaces was identical — but the agreement is now structural
+        // rather than coincidental.
+        const value = resolveVariablePath(variables, trimmedName);
+        if (value === undefined) {
+          // Check variable definitions for default value
+          const varDef = template.variables?.find(v => v.name === trimmedName);
+          return varDef && varDef.defaultValue ? varDef.defaultValue : match;
         }
-        return value !== undefined ? String(value) : match;
+        return String(value);
       });
     };
 
@@ -206,7 +246,23 @@ const DocumentTemplate = {
     if (template.variables) {
       for (const varDef of template.variables) {
         if (varDef.required) {
-          const value = variables[varDef.name];
+          // Issue #1971: this was a FLAT lookup, `variables[varDef.name]`,
+          // while `generate` below resolves a dotted name as a path. The two
+          // disagreed, and `extractVariables` emits dotted names verbatim —
+          // so a template authored with `{{company.name}}` gets a variable
+          // definition named `company.name`, which `generate` substitutes
+          // correctly and this function reported as MISSING.
+          //
+          // Harmless while nothing called this (the service's guard was dead,
+          // which is the #1971 defect). The moment validation is actually
+          // wired up, the flat lookup would refuse every nested-variable
+          // template — turning a silent wrong answer into a hard refusal of
+          // documents that render fine today. Found by a test asserting the
+          // fix did not narrow substitution; it had narrowed it.
+          //
+          // Resolved with the same traversal `generate` uses, so the two
+          // functions now agree by construction rather than by coincidence.
+          const value = resolveVariablePath(variables, varDef.name);
           if (value === undefined || value === null || value === '') {
             missingVariables.push(varDef.name);
           }

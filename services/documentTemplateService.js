@@ -11,7 +11,14 @@
 
 const { v4: uuidv4 } = require('uuid');
 const databaseAdapter = require('./databaseAdapter');
-const { TEMPLATE_CATEGORIES } = require('../models/DocumentTemplate');
+// Issue #1971: the model's validateVariables/generate/preview are MODULE-LEVEL
+// functions taking the template as their first argument — NOT instance methods
+// on a row. This service called them as `template.validateVariables(vars)`,
+// which is both the wrong shape and a property that never exists, so the
+// validation never ran. Imported as a whole here so the real functions are
+// reachable; TEMPLATE_CATEGORIES stays destructured for its existing callers.
+const DocumentTemplate = require('../models/DocumentTemplate');
+const { TEMPLATE_CATEGORIES } = DocumentTemplate;
 
 class DocumentTemplateService {
   /**
@@ -219,21 +226,44 @@ class DocumentTemplateService {
       throw new Error('Template not found');
     }
 
-    // Validate required variables
-    if (template.validateVariables) {
-      const validation = template.validateVariables(variables);
-      if (!validation.isValid) {
-        throw new Error(`Missing required variables: ${validation.missingVariables.join(', ')}`);
-      }
+    // Validate required variables.
+    //
+    // Issue #1971: this was `if (template.validateVariables) { … }`, and that
+    // property NEVER exists — the model declares
+    // validateVariables/generate/preview as module-level functions taking the
+    // template first, `databaseAdapter.findById` returns a plain unwrapped
+    // row, and the model does no hydration at all. So the guard was dead and
+    // validation never ran: a template rendered with literal
+    // `{{placeholders}}` and this method answered success.
+    //
+    // Worse than a 500, because equityGrantController:60 generates a Stock
+    // Option Agreement through here and PERSISTS it with
+    // `status: 'pending_signature'` — a stored legal document, queued for
+    // signature, carrying unsubstituted template syntax where a party name or
+    // share count belongs. The tell was documentTemplateController:233's
+    // correct `400 Missing required variables` branch, which could never fire.
+    //
+    // NO TRUTHINESS GUARD, deliberately: `if (DocumentTemplate.validateVariables)`
+    // would be the same bug with a longer name. A step that must always run
+    // must not sit behind a condition, and the function is statically imported.
+    const validation = DocumentTemplate.validateVariables(template, variables);
+    if (!validation.isValid) {
+      throw new Error(`Missing required variables: ${validation.missingVariables.join(', ')}`);
     }
 
-    // Generate the document with variable substitution
-    if (template.generate) {
-      return template.generate(variables);
-    }
-
-    // Fallback if method is not available (for plain objects)
-    return this._processTemplate(template, variables);
+    // Generate the document with variable substitution.
+    //
+    // Routed through the model rather than this file's `_processTemplate`,
+    // which was a BYTE-EQUIVALENT duplicate of DocumentTemplate.generate:
+    // same /\{\{([^}]+)\}\}/g, same dotted-path nested access, same
+    // defaultValue fallback, same { content, htmlContent } return. Verified
+    // before changing the call — had the two differed, this would have altered
+    // the output of every document the system produces rather than only
+    // restoring a validation.
+    //
+    // That duplication is also what hid the defect: the fallback worked, so
+    // nothing looked broken. Two copies of one rule is the #984/#1130 shape.
+    return DocumentTemplate.generate(template, variables);
   }
 
   /**
