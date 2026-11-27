@@ -104,17 +104,37 @@ const repoRoot = path.resolve(__dirname, '..', '..');
  *   advancedAnalyticsService.js:295,304,308,740  sh.equityHoldings
  *     Undeclared on Stakeholder and nowhere else, `|| 0` into analytics sums.
  *
- * PROBABLY LEGITIMATE (#1189 drift — stored but never declared)
+ * CONFIRMED DEFECT — I GOT THIS ONE WRONG FIRST TIME (see #1913)
  *   SPV.js:1383-1386,1407  TotalAssets / CommittedCapital / InvestedCapital /
  *                          CurrentValuation / ReturnRate
- *     models/SPV.js declares 65 fields and none of these, BUT
- *     tests/security/spvAnalyticsNumericFields.test.js:35 already documents
- *     them by name and its fixtures carry them as real stored STRING values
- *     ('1000000'). That is #1189 drift on a populated table, not an absent
- *     field — the same category as `plan.sharesReserved`, which the numeric
- *     ledger records as "a real production number whose model drifted from its
- *     table". Listed, not fixed: renaming or declaring them changes what the
- *     endpoint reports and needs its own review.
+ *     These are real defects: the names are never WRITTEN anywhere in the
+ *     repo. Verified over controllers/, services/, models/, utils/,
+ *     middleware/, jobs/ and scripts/ for both write shapes (`Field:` in an
+ *     object literal and `.Field =`) — no hit for any of the five. The SPV
+ *     write path stores camelCase (`spvType`, `valuation`, `totalRaised`), and
+ *     models/SPV.js keeps PascalCase only for its original six
+ *     (`SPVID`, `Name`, `Status`, `ParentCompanyID`, `CreationDate`,
+ *     `ComplianceStatus`). The dashboard reads PascalCase names from the
+ *     camelCase group, so every aggregate is structurally 0 and topPerformers
+ *     is storage order. Filed and owned by #1913 (SPV theme).
+ *
+ *     MY ORIGINAL ENTRY HERE SAID "probably legitimate — #1189 drift, stored
+ *     but never declared", citing tests/security/spvAnalyticsNumericFields
+ *     .test.js whose fixtures carry `TotalAssets: '1000000'`. That was wrong,
+ *     and the way it was wrong is worth keeping rather than quietly deleting:
+ *     `STRING_SPVS` is a HAND-BUILT FIXTURE constructed to exercise string
+ *     coercion, and I read it as evidence that production rows carry the
+ *     field. A fixture agreeing with the code it tests is exactly #1906's own
+ *     hard part 3 — "a fixture for model X carries keys X does not declare" —
+ *     which I had written into this very file as a known gap two screens
+ *     above, and then walked into while classifying an entry.
+ *
+ *     So the reusable lesson is narrower than "check fixtures": a fixture is
+ *     evidence about the CODE's expectations, never about the DATA. Only a
+ *     write site or a production row is evidence of storage. That is the check
+ *     that distinguishes this group from the genuinely-legitimate
+ *     `plan.sharesReserved` case, which the numeric ledger could point at a
+ *     real production value for.
  *
  * UNDETERMINABLE, AND THEREFORE EXCLUDED FROM THE SCAN ENTIRELY
  *   bulkReportsService.js (4 sites on BulkReportJob)
@@ -349,5 +369,57 @@ describe('#1906 undeclared-field reads that silently become zero', () => {
    */
   it('the sibling numeric ledger it complements still exists', () => {
     expect(fs.existsSync(path.join(repoRoot, 'tests/security/numericAccumulationLedger.test.js'))).toBe(true);
+  });
+
+  /**
+   * A FIXTURE IS EVIDENCE ABOUT THE CODE, NEVER ABOUT THE DATA.
+   *
+   * The first version of this ledger classified the five SPV entries as
+   * "probably legitimate — stored but never declared", citing a test whose
+   * fixtures carry `TotalAssets: '1000000'`. That fixture is hand-built to
+   * exercise string coercion; it says nothing about what production stores.
+   * #1913 then showed the names are never WRITTEN anywhere in the repo, so
+   * they were confirmed defects all along.
+   *
+   * That is #1906's own hard part 3 ("a fixture for model X carries keys X does
+   * not declare") walked into while classifying an entry — in the file that
+   * documents it as a known gap.
+   *
+   * This test makes the distinction mechanical rather than a note somebody has
+   * to remember: for each ledger entry, report whether the field has a WRITE
+   * SITE in production code. A field with no write site cannot be "stored but
+   * undeclared", so that reason is unavailable for it by construction.
+   */
+  describe('classification is checked against write sites, not fixtures', () => {
+    const PRODUCTION_DIRS = ['controllers', 'services', 'models', 'utils', 'middleware', 'jobs'];
+
+    /** Is `field` ever assigned in production code? `field:` or `.field =`. */
+    const hasWriteSite = (field) => {
+      const objectLiteral = new RegExp(`(^|[^.\\w])${field}\\s*:`, 'm');
+      const propAssign = new RegExp(`\\.${field}\\s*=[^=]`, 'm');
+      for (const dir of PRODUCTION_DIRS) {
+        for (const file of listFiles(repoRoot).filter((f) => f.includes(`/${dir}/`))) {
+          let src;
+          try { src = fs.readFileSync(file, 'utf8'); } catch (e) { continue; }
+          if (objectLiteral.test(src) || propAssign.test(src)) return true;
+        }
+      }
+      return false;
+    };
+
+    it('the five SPV fields have NO write site, confirming #1913 over my first reading', () => {
+      for (const field of ['TotalAssets', 'CommittedCapital', 'InvestedCapital', 'CurrentValuation', 'ReturnRate']) {
+        expect(hasWriteSite(field)).toBe(false);
+      }
+    });
+
+    it('the camelCase names the SPV write path actually uses DO have write sites', () => {
+      // Anti-vacuity: without this, a broken `hasWriteSite` returning false for
+      // everything would make the assertion above pass for the wrong reason —
+      // which is the same shape of mistake as the fixture misreading.
+      for (const field of ['totalRaised', 'valuation', 'spvType']) {
+        expect(hasWriteSite(field)).toBe(true);
+      }
+    });
   });
 });
