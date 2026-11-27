@@ -943,13 +943,46 @@ class DatabaseAdapter {
 
     const value = query[key];
     let ids;
+    // Issue #1735: ids the caller asked to EXCLUDE. `null` means "no exclusion
+    // asked for", distinct from `[]` which means "exclude nobody" — the mirror
+    // of `$in: []` meaning "match nothing". Conflating the two would drop
+    // every row for a caller who passed an empty exclusion list.
+    let excludeIds = null;
     // `bare` distinguishes `{ _id: 'x' }` from `{ _id: { $in: ['x'] } }`. They
     // want the same rows, but only the bare form is already served by
     // _resolveById's #964 chain — see the gate in _findInZeroDB.
     let bare = false;
     if (value && typeof value === 'object' && !Array.isArray(value)) {
-      if (!Array.isArray(value.$in)) return null;  // $gt/$ne/... not ours
-      ids = value.$in;
+      // Issue #1735: `$nin` is resolvable here for exactly the reason `$in` is
+      // — ZeroDB cannot evaluate an id predicate at all, because `_id` is not
+      // in `row_data` and `row_id` is a top-level column the filter does not
+      // reach. So BOTH directions have to be applied client-side or neither
+      // works.
+      //
+      // Measured before this change:
+      //   { _id: { $in: [a,b,c], $nin: [b] } }  ->  returned a,b,c
+      //        the $in was extracted and `delete rest[key]` then discarded the
+      //        whole `_id` object, $nin included: the exclusion had NO effect.
+      //   { _id: { $nin: [b] } }                ->  returned a,b,c
+      //        no $in, so this returned null, the clause was NOT stripped, and
+      //        `{_id:{$nin:[...]}}` went to the wire as a row_data filter. No
+      //        row has `_id` there, so it matched EVERYTHING rather than
+      //        nothing — the exclusion inverted into a no-op rather than
+      //        merely failing.
+      const hasIn = Array.isArray(value.$in);
+      const hasNin = Array.isArray(value.$nin);
+      if (!hasIn && !hasNin) return null;  // $gt/$ne/... not ours
+
+      // DELIBERATELY NOT claiming `$ne`. A single-value negation is a
+      // different shape, no caller sends one on an id today, and widening this
+      // function's reach opportunistically is how it would start mishandling
+      // shapes nobody tested. A test pins the refusal.
+      if (hasNin) excludeIds = value.$nin;
+      // `ids` stays undefined for an exclusion-only clause: there is no
+      // positive id list, and inventing an empty one would mean "match
+      // nothing" (the `$in: []` short-circuit) instead of "match all but
+      // these".
+      if (hasIn) ids = value.$in;
     } else if (Array.isArray(value)) {
       ids = value;
     } else if (value === null || value === undefined) {
@@ -961,7 +994,7 @@ class DatabaseAdapter {
 
     const rest = { ...query };
     delete rest[key];
-    return { ids, rest, bare };
+    return { ids, excludeIds, rest, bare };
   }
 
   /**
@@ -1080,7 +1113,13 @@ class DatabaseAdapter {
     // the id clause stripped is BROADER than what the caller asked for — in
     // the empty case there is nothing that could ever match, and sending it
     // would fetch rows only to discard them all.
-    if (idClause && idClause.ids.length === 0) return [];
+    //
+    // Issue #1735: guarded on `ids` being present. An exclusion-only clause
+    // (`{ _id: { $nin: [...] } }`) has no positive id list at all, and an
+    // unguarded `.length` here would throw on it. `ids: []` still means
+    // "none"; `ids: undefined` means "no positive constraint", which is a
+    // query that CAN match and must not be short-circuited.
+    if (idClause && Array.isArray(idClause.ids) && idClause.ids.length === 0) return [];
 
     // Issue #1033: detect a tenancy key whose value evaporates on the wire.
     //
@@ -1102,7 +1141,17 @@ class DatabaseAdapter {
         // broader question than the caller asked, so the rows that actually
         // carry the requested ids may sit past the caller's limit. Same
         // reasoning as #979's read over-fetch, for the same reason.
-        limit: idClause ? this._bulkIdWireLimit(idClause.ids.length, limit) : limit,
+        // Issue #1735: an exclusion-only clause has no `ids`, so size the
+        // over-fetch off the exclusion list instead. It still needs one: the
+        // wire question is broader than the caller's, so the rows that SURVIVE
+        // the exclusion may sit past the caller's limit and would be truncated
+        // away before the filter below ever ran.
+        limit: idClause
+          ? this._bulkIdWireLimit(
+            (idClause.ids || idClause.excludeIds || []).length,
+            limit
+          )
+          : limit,
         sort,
         skip,
         projection
@@ -1123,12 +1172,35 @@ class DatabaseAdapter {
         // clause, so skipping this step would hand the caller every row the
         // remaining constraints matched instead of the ids it asked for.
         if (idClause) {
-          const wanted = new Set(idClause.ids.map((id) => String(id)));
-          unwrapped = unwrapped.filter(
-            (row) =>
-              (row._id !== undefined && row._id !== null && wanted.has(String(row._id))) ||
-              (row.row_id !== undefined && row.row_id !== null && wanted.has(String(row.row_id)))
-          );
+          // Matches either id column, because an adapter row carries `row_id`
+          // and a model-created one also carries `_id` (#1714's finding).
+          const rowIdentifiers = (row) =>
+            [row._id, row.row_id].filter((v) => v !== undefined && v !== null).map(String);
+
+          if (Array.isArray(idClause.ids)) {
+            const wanted = new Set(idClause.ids.map((id) => String(id)));
+            unwrapped = unwrapped.filter((row) =>
+              rowIdentifiers(row).some((id) => wanted.has(id))
+            );
+          }
+
+          // Issue #1735: apply the exclusion the remote could not, for the
+          // same reason as the inclusion above — ZeroDB cannot evaluate an id
+          // predicate at all. Applied AFTER the inclusion, so `$in` and `$nin`
+          // naming the same id correctly yields nothing rather than letting
+          // the `$in` win.
+          //
+          // A row with NO usable identifier is KEPT rather than excluded: it
+          // cannot be proved to be on the exclusion list, and silently
+          // dropping unidentifiable rows would make this a row-hiding bug
+          // instead of an exclusion. Exclusion must be positive evidence.
+          if (Array.isArray(idClause.excludeIds) && idClause.excludeIds.length > 0) {
+            const excluded = new Set(idClause.excludeIds.map((id) => String(id)));
+            unwrapped = unwrapped.filter(
+              (row) => !rowIdentifiers(row).some((id) => excluded.has(id))
+            );
+          }
+
           // Truncate back to the caller's limit, undoing the over-fetch.
           if (limit > 0 && unwrapped.length > limit) unwrapped = unwrapped.slice(0, limit);
         }
