@@ -24,34 +24,66 @@ Set in Railway (backend service):
 ```bash
 AINATIVE_OAUTH_CLIENT_ID=f064e124-9a9e-4ccd-92dc-f7c3b62c9190
 AINATIVE_OAUTH_CLIENT_SECRET=<secret — stored in Railway env vars>
+
+# Issue #1751 / #1780 — OAuth state CSRF binding.
+#
+# AINATIVE_OAUTH_REQUIRE_STATE  (optional, default off — and currently UNSET in
+#   production). When `true`, an absent or unsigned `state` is REFUSED on both
+#   /callback/ainative and /exchange-token. Until it is set, those two paths
+#   accept a legacy unsigned state and the CSRF hole #1751 describes is OPEN.
+#   See the CSRF section below and the table of which paths are bound.
+#
+#   DO NOT SET THIS FIRST. Clients must be using
+#   GET /api/v1/auth/oauth/ainative/start before you enable it — the legacy
+#   frontend path sends no state, so enabling it ahead of that rejects every
+#   genuine login. #1780 records the required ordering. A startup warning
+#   announces the gap on every boot while the flag is off.
+#
+#   Only the literal string `true` (any case) counts. `1`, `yes` and `on` read
+#   as OFF — see utils/oauthState.js `isStateEnforced`.
+AINATIVE_OAUTH_REQUIRE_STATE=false
+
+# AINATIVE_OAUTH_STATE_SECRET  (optional). HMAC key for signing the state.
+#   Falls back to JWT_SECRET when unset, and THROWS if neither is set rather
+#   than signing with an empty key — an empty-keyed HMAC still produces a
+#   stable signature, so every state would verify and the control would look
+#   like it was working. A dedicated key is preferable eventually (the concern
+#   #1249 raises about sharing the login signing key), but it is an improvement
+#   and not a prerequisite; rotating it invalidates in-flight states for 10min.
 ```
 
 ## Authentication Flow
+
+### Current flow — server-initiated (CSRF-bound)
+
+This is the flow to implement. The SERVER mints the PKCE verifier and the signed
+`state`; neither is chosen by the browser. Added by #1751 — see the CSRF section
+for why a client-chosen state and a client-chosen verifier protected nobody.
 
 ```
 User clicks "Sign in with AINative"
         │
         ▼
-Frontend generates PKCE verifier + challenge, stores in sessionStorage
+Browser is sent to the OCS backend, which begins the flow:
+  GET /api/v1/auth/oauth/ainative/start
         │
+        │   server-side: generates an S256 PKCE verifier (never leaves the
+        │   server), and an HMAC-SHA256-signed, 10-minute `state` carrying
+        │   that verifier inside the signature
         ▼
-Redirect to: api.ainative.studio/oauth/authorize
-  ?client_id=...&redirect_uri=...&response_type=code
-  &scope=user:profile&state=...&code_challenge=...&code_challenge_method=S256
+302 to: api.ainative.studio/v1/oauth/authorize
+  ?client_id=...&redirect_uri=<from API_HOST, never the Host header>
+  &response_type=code&state=<signed>&code_challenge=...&code_challenge_method=S256
         │
         ▼
 User logs in on AINative login page
         │
         ▼
-AINative redirects to: opencapstack.com/api/auth/callback/ainative?code=...&state=...
+AINative redirects the browser back to the OCS backend:
+  GET /api/v1/auth/callback/ainative?code=...&state=<signed>
         │
-        ▼
-Next.js API route redirects to: /auth/ainative/callback?code=...&state=...
-        │
-        ▼
-Callback page sends { code, code_verifier, redirect_uri } to OCS backend
-  POST /api/v1/auth/exchange-token
-        │
+        │   server-side: VERIFIES the state signature and TTL, and takes the
+        │   PKCE verifier from the verified payload rather than from the request
         ▼
 Backend exchanges code for access_token (server-side, with client_secret)
   POST api.ainative.studio/v1/oauth/token
@@ -73,6 +105,40 @@ Frontend stores tokens, redirects:
   - Existing user (has companyId) → /dashboard
   - New user (no companyId) → /company-setup
 ```
+
+### Legacy flow — frontend-initiated (NOT CSRF-bound)
+
+Documented because it is still accepted and is what the live frontend does
+today. **Do not build against it.** It is the flow #1751 reproduced the attack
+on, and it remains open while `AINATIVE_OAUTH_REQUIRE_STATE` is unset:
+
+```
+Frontend generates the PKCE verifier + challenge, stores it in sessionStorage,
+builds the authorize URL itself and CHOOSES `state`
+        │
+        ▼
+… AINative … → GET /api/v1/auth/callback/ainative?code=…&state=…
+   or the callback page posts to POST /api/v1/auth/exchange-token
+        │
+        ▼
+state is UNSIGNED, so the server cannot verify it — accepted for compatibility
+and logged loudly, until the flag is enabled
+```
+
+Two reasons it cannot be protected as-is, both of which the server-initiated
+flow above fixes:
+
+1. A server cannot verify a signature on a state it never minted. This is why
+   enabling `AINATIVE_OAUTH_REQUIRE_STATE` before clients move would reject
+   every genuine login rather than only attacks.
+2. The PKCE verifier travels through the browser inside `state`, where a third
+   party can choose it — so PKCE binds the code to the *attacker's* client in
+   the attack scenario rather than to the victim's.
+
+Migration: point the "Sign in with AINative" control at
+`GET /api/v1/auth/oauth/ainative/start` and delete the client-side PKCE and
+`state` generation. Nothing else changes — the callback and token handling are
+the same. Then set the flag (#1780).
 
 ## User Provisioning
 
@@ -115,7 +181,7 @@ Accurate current state:
 
 | path | CSRF-bound? |
 |---|---|
-| `GET /auth/oauth/ainative/start` → `/callback/ainative` | **Yes.** The server mints an HMAC-SHA256-signed, 10-minute state and the callback verifies it. |
+| `GET /api/v1/auth/oauth/ainative/start` → `/api/v1/auth/callback/ainative` | **Yes.** The server mints an HMAC-SHA256-signed, 10-minute state and the callback verifies it. |
 | `/callback/ainative` with a legacy unsigned state | **No**, while `AINATIVE_OAUTH_REQUIRE_STATE` is unset. Accepted for compatibility, logged loudly. |
 | `POST /auth/exchange-token` with no `state` | **No**, same flag, same reason. |
 
@@ -123,7 +189,7 @@ Accurate current state:
 the server-initiated path is protected. The flag exists because there was no
 server-side initiation endpoint when #1751 was filed — the frontend chose
 `state` itself, so requiring a signature in one step would have rejected every
-genuine login. Flip it once clients use `/oauth/ainative/start`.
+genuine login. Flip it once clients use `GET /api/v1/auth/oauth/ainative/start` (#1780).
 
 **PKCE is not a substitute, and was not one here.** PKCE binds an authorization
 code to the client that began the flow — in this attack the attacker *is* that
@@ -139,9 +205,24 @@ choose it; it is now generated server-side and carried inside the signed state.
 - `app/auth/[provider]/callback/page.jsx` — code exchange + redirect logic
 
 ### Backend (opencapstack)
-- `controllers/authController.js` — `exchangeAINativeToken()`
+- `controllers/authController.js`
+  - `ainativeOAuthStart()` — mints the server-side PKCE verifier and the signed
+    state; the entry point of the CSRF-bound flow (#1751)
+  - `ainativeOAuthCallback()` — verifies the state, exchanges the code, issues
+    the OCS JWT + refresh token
+  - `exchangeAINativeToken()` — the JSON variant of the same exchange; honours a
+    signed state when supplied
+- `utils/oauthState.js` — `createState` / `verifyState` (HMAC-SHA256,
+  `timingSafeEqual`, 10-minute TTL, throws when no signing secret is set) and
+  `isStateEnforced()`, the single predicate both gates and the startup warning
+  read so they cannot disagree (#1780)
+- `config/validateEnv.js` — the boot warning emitted while
+  `AINATIVE_OAUTH_REQUIRE_STATE` is off (#1780)
 - `middleware/authMiddleware.js` — `provisionAINativeUser()`
-- `routes/v1/authRoutes.js` — `POST /exchange-token`
+- `routes/v1/authRoutes.js`
+  - `GET  /oauth/ainative/start`  → `/api/v1/auth/oauth/ainative/start`
+  - `GET  /callback/ainative`     → `/api/v1/auth/callback/ainative`
+  - `POST /exchange-token`        → `/api/v1/auth/exchange-token`
 
 ## Related Issues
 - #665 — AINative OAuth 2.0 SSO integration
