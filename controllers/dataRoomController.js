@@ -95,6 +95,73 @@ exports.getDataRooms = async (req, res) => {
   } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
+/**
+ * Issue #2008: shape a STORED document reference without inventing the fields
+ * it does not carry.
+ *
+ * This read used to be:
+ *
+ *   documentType: doc.documentType || 'unknown',
+ *   fileSize:     doc.fileSize     || 0,
+ *   contentType:  doc.contentType  || 'application/octet-stream',
+ *   accessCount:  doc.accessCount  || 0,
+ *
+ * while the ONLY writer — `models/DataRoom.addDocument` — stores three keys:
+ *
+ *   { documentId, addedBy, addedAt: new Date().toISOString() }
+ *
+ * `removeDocument` only filters; nothing else ever touches the array. So six of
+ * the nine keys this shaper read were never written, and the `||` defaults
+ * turned "no such field" into a confident wrong answer on every document in
+ * every data room: 0 bytes, type "unknown", application/octet-stream,
+ * 0 accesses.
+ *
+ * `fileSize: 0` and `accessCount: 0` are the damaging two, because 0 is a
+ * LEGITIMATE value — a user reading "0 accesses" cannot tell it from a document
+ * nobody has opened, and a room showing every file at 0 bytes reads as a broken
+ * upload rather than as absent metadata. That is the #1873/#1869/#1906 class: a
+ * field no schema declares, which `|| 0` renders as a confident zero.
+ *
+ * `accessCount`/`lastAccessedAt` are the sharpest case. Grep across
+ * controllers/ services/ models/ routes/ utils/ middleware/ finds ONE
+ * occurrence of each — this read. Nothing in this repo records data-room
+ * document access at all, so they were not unfilled fields but fields that do
+ * not exist, and no amount of hydration could supply them.
+ *
+ * Presence, not truthiness. `'fileSize' in doc` rather than `doc.fileSize ||`,
+ * so a genuinely empty file still reports `fileSize: 0`. Using truthiness here
+ * would omit a real zero, which is the mirror image of the bug being fixed.
+ *
+ * NOT done here, deliberately: hydrating these from the `documents` table. The
+ * sibling `getDataRoomDocuments` already does that correctly INCLUDING #1876's
+ * per-row tenancy scoping (`isCompanyScopeSatisfied`, deny on undeterminable),
+ * and reusing that one implementation rather than writing a second is #984's
+ * rule. But `getDataRooms` is a LIST endpoint, so hydration there is an N+1
+ * unless the lookup is shared across the page — a contract question about what
+ * a data-room list should cost, filed as #2008's option 2. Omitting is correct
+ * and honest either way, and this shaper passes through any value that IS
+ * present, so hydration can land later without touching it.
+ */
+const shapeDocumentRef = (doc) => {
+  const shaped = {
+    _id: doc.documentId,
+    documentId: doc.documentId,
+    // The id is a truthful stand-in for a name we never stored — unlike a
+    // fabricated size — so this fallback stays.
+    documentName: doc.documentName || doc.documentId,
+    uploadedBy: doc.addedBy,
+    uploadedAt: doc.addedAt
+  };
+
+  for (const field of ['documentType', 'fileSize', 'contentType', 'accessCount', 'lastAccessedAt']) {
+    if (field in doc && doc[field] !== undefined && doc[field] !== null) {
+      shaped[field] = doc[field];
+    }
+  }
+
+  return shaped;
+};
+
 // Helper to transform backend data room to frontend format
 function transformDataRoom(room) {
   return {
@@ -105,18 +172,7 @@ function transformDataRoom(room) {
     companyId: room.ownerCompany,
     createdBy: room.createdBy,
     status: room.status,
-    documents: (room.documents || []).map(doc => ({
-      _id: doc.documentId,
-      documentId: doc.documentId,
-      documentName: doc.documentName || doc.documentId,
-      documentType: doc.documentType || 'unknown',
-      fileSize: doc.fileSize || 0,
-      contentType: doc.contentType || 'application/octet-stream',
-      uploadedBy: doc.addedBy,
-      uploadedAt: doc.addedAt,
-      accessCount: doc.accessCount || 0,
-      lastAccessedAt: doc.lastAccessedAt
-    })),
+    documents: (room.documents || []).map(doc => shapeDocumentRef(doc)),
     members: (room.permissions || []).map(perm => ({
       userId: perm.userId,
       email: perm.email || '',
