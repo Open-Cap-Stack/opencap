@@ -84,18 +84,53 @@ async function handlePayoutFailed(event) {
     `destination=${payout.destination} reason="${failureMessage}"`
   );
 
-  // Attempt to send email alert via emailService if available
+  // Issue #1985: this called `sendAlert` on `valuation409AEmailService` behind
+  // `typeof emailService.sendAlert === 'function'`. No `sendAlert` is defined
+  // anywhere in the repo, so the guard evaluated false on every single
+  // `payout.failed` event — the alert was unreachable BY CONSTRUCTION and has
+  // never fired once. The only trace of money failing to reach an accountant's
+  // bank account was the console.error above, which nobody is paged on.
+  //
+  // Three things changed, and removing the guard is the least important:
+  //
+  // 1. The call goes to `emailService.sendOperatorAlert`, which exists.
+  //    `valuation409AEmailService` was never the right module — it is three
+  //    409A-specific templates, reached here only because this handler
+  //    required it while naming the local variable `emailService`. That
+  //    naming is also what made a call-site audit attribute the bug to the
+  //    wrong module, so the misleading local name goes with it.
+  //
+  // 2. The `typeof` guard is deleted. A guard that silently skips a
+  //    money-movement alert is worse than a crash, because a crash is visible.
+  //
+  // 3. The catch STAYS — a webhook handler must not die because mail is down,
+  //    and `handleStripeConnectWebhook` has already answered Stripe 200 by the
+  //    time this runs — but it now logs at `error`, not `warn`, and says the
+  //    alert was LOST. `console.warn` for a dropped payout alert is the same
+  //    invisibility one layer out; it has to be possible to tell "the alert
+  //    failed to send" from "no payout failed" by reading logs, which was not
+  //    true before and is the actual defect being fixed.
   try {
-    const emailService = require('../services/valuation409AEmailService');
-    if (emailService && typeof emailService.sendAlert === 'function') {
-      await emailService.sendAlert({
-        subject: `Stripe Connect Payout Failed: ${payout.id}`,
-        message: `Payout ${payout.id} for amount ${payout.amount} failed. Reason: ${failureMessage}`
-      });
-    }
+    const emailService = require('../services/emailService');
+    await emailService.sendOperatorAlert({
+      subject: `Stripe Connect payout failed: ${payout.id}`,
+      message:
+        'A Stripe Connect payout failed and the funds did not reach the recipient. ' +
+        `Reason given by Stripe: ${failureMessage}`,
+      detail: {
+        'Payout ID': payout.id,
+        Amount: payout.amount,
+        Currency: payout.currency,
+        Destination: payout.destination,
+        'Failure code': payout.failure_code,
+        'Failure message': failureMessage
+      }
+    });
   } catch (emailErr) {
-    // emailService not available or send failed; already logged above
-    console.warn('[stripe-connect] Could not send payout failure alert email:', emailErr.message);
+    console.error(
+      `[stripe-connect] ALERT NOT SENT for failed payout ${payout.id} ` +
+      `(amount=${payout.amount} destination=${payout.destination}): ${emailErr.message}`
+    );
   }
 }
 

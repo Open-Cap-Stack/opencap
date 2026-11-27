@@ -773,6 +773,110 @@ async function sendSPVCapitalCall({ to, lpName, spvName, amount, dueDate, paymen
   await send(to, `Capital call for ${spvName || 'your SPV commitment'}`, html);
 }
 
+// ─── Operator alerts ──────────────────────────────────────────────────────────
+
+/**
+ * The one place an operator-facing alert is addressed.
+ *
+ * Issue #1985: `stripeConnectWebhookController.handlePayoutFailed` called
+ * `emailService.sendAlert(...)` behind `typeof ... === 'function'`, and no
+ * `sendAlert` is defined anywhere in the repo — so the guard evaluated false
+ * on every `payout.failed` event and the alert was unreachable BY
+ * CONSTRUCTION. Real money failing to reach someone's bank account produced
+ * one `console.error` line nobody is paged on, and no alert, ever.
+ *
+ * Deliberately NOT added to `valuation409AEmailService`, which is where the
+ * broken call pointed. That module is three 409A-specific templates; it was
+ * reached only because the handler required it while naming the local
+ * variable `emailService`, which is also how a call-site audit first
+ * attributed the bug to the wrong module. An operator alert about Stripe
+ * payouts has nothing to do with 409A valuations, and #1917 already paid for
+ * the duplicate-send-path version of this mistake.
+ */
+function resolveOperatorAlertRecipients() {
+  const raw = process.env.OPS_ALERT_EMAIL || '';
+  return raw
+    .split(',')
+    .map((addr) => addr.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Send an operator alert, or throw saying why it could not be sent.
+ *
+ * THROWS rather than returning on an unconfigured recipient, and that is the
+ * whole point of the fix. #1985's defect was not a missing function — it was a
+ * money-movement alert that failed SILENTLY, and the two ways to reproduce
+ * that while "fixing" it are:
+ *
+ *   1. `if (!recipients.length) return;` — the `typeof` guard again, one layer
+ *      along. An unset OPS_ALERT_EMAIL would mean no alerts and no signal,
+ *      which is exactly the state being fixed.
+ *   2. Letting the caller's catch swallow it to `console.warn`. The caller
+ *      must not die on a mail failure (it is a webhook handler), so the catch
+ *      stays — but it has to log at `error` and name the alert that was lost,
+ *      so "the alert did not send" is distinguishable in logs from "no payout
+ *      failed".
+ *
+ * Note `send()` itself already skips with a warning when no provider
+ * credential is set (`:189`), which is correct for transactional mail during
+ * local development. The recipient is different: a deployment with mail
+ * configured but no alert address is a misconfiguration that nothing else
+ * would ever surface.
+ */
+async function sendOperatorAlert({ subject, message, detail }) {
+  const recipients = resolveOperatorAlertRecipients();
+  if (recipients.length === 0) {
+    throw new Error(
+      `No operator alert recipient configured (set OPS_ALERT_EMAIL) — alert not sent: "${subject}"`
+    );
+  }
+
+  // Alert bodies carry provider-supplied strings (Stripe `failure_message`,
+  // account and payout ids), so escape them for the same reason
+  // sendCompanyClaimInvite does: the values are not ours.
+  const detailRows = Object.entries(detail || {})
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(
+      ([k, v]) =>
+        `<div style="margin-top:6px;">${escapeHtml(k)}: <strong>${escapeHtml(v)}</strong></div>`
+    )
+    .join('');
+
+  const html = layout(
+    `
+    <p><strong>Operator alert</strong></p>
+    <p>${escapeHtml(message)}</p>
+    ${detailRows ? `<div class="highlight">${detailRows}</div>` : ''}
+    <p>This alert was raised automatically and needs a human to look at it.</p>
+  `,
+    subject
+  );
+
+  // Fan out per address rather than one comma-joined `to`, matching
+  // sendAccountantQueueNotification: one refused address must not take the
+  // others down, and #1900's send() throws only when NOTHING was accepted.
+  const failures = [];
+  for (const to of recipients) {
+    try {
+      await send(to, subject, html);
+    } catch (err) {
+      failures.push(`${to}: ${err.message}`);
+    }
+  }
+
+  if (failures.length === recipients.length) {
+    throw new Error(
+      `Operator alert "${subject}" reached no recipient — ${failures.join('; ')}`
+    );
+  }
+  if (failures.length > 0) {
+    console.error(
+      `[Email] Operator alert "${subject}" partially delivered; failed for ${failures.join('; ')}`
+    );
+  }
+}
+
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
 module.exports = {
@@ -809,6 +913,12 @@ module.exports = {
   sendSPVWireReceived,
   sendSPVStatusChange,
   sendSPVCapitalCall,
+  // Issue #1985: operator alerts. `resolveOperatorAlertRecipients` is exported
+  // for the same reason the transport resolvers are (#1938) — so a caller or a
+  // preflight can ask whether alerting is configured without duplicating the
+  // env-var name and its parsing, which is how the sender defaults drifted.
+  sendOperatorAlert,
+  resolveOperatorAlertRecipients,
   // Exported for tests and for callers that need to format a figure the same
   // way the templates do.
   _spvInternals: { formatMoney, SPV_STATUS_COPY },
