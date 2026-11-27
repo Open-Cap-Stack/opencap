@@ -32,6 +32,11 @@ const { safeHeaderFilename } = require('../utils/safeHeaderFilename');
 const crypto = require('crypto');
 
 const { unwrapRows } = require('../services/zerodbRowUnwrap');
+// Issue #2122: `size` is declared `type: 'number'` but ZeroDB returns it as a
+// STRING (#1220), and `+` concatenates — so the storage total was a digit
+// stream. `controllers/exportController.js:14-17` already documented this exact
+// hazard and used this helper; this controller had no import for it at all.
+const { numericField } = require('../utils/numericField');
 const TABLE_NAME = 'documents';
 
 /**
@@ -991,9 +996,63 @@ exports.getGeneralAnalytics = async (req, res) => {
         const pendingSignatures = docs.filter(d => d.status === 'pending_signature').length;
         const sharedDocuments = docs.filter(d => d.accessControl?.isPublic || d.accessLevel === 'public').length;
 
-        // Calculate total storage (sum of file sizes)
-        const totalStorageBytes = docs.reduce((sum, d) => sum + (d.size || 0), 0);
-        const totalStorageGB = (totalStorageBytes / (1024 * 1024 * 1024)).toFixed(1);
+        /**
+         * Issue #2122: sum the sizes, don't concatenate them.
+         *
+         * This was `sum + (d.size || 0)`. `models/Document.js:42` declares
+         * `size: { type: 'number', required: true, min: 0 }`, but the ZeroDB
+         * base model enforces neither declared types nor `required` (#1189) and
+         * real rows return numerics as STRINGS (#1220). The accumulator starts
+         * as a numeric 0, so the first iteration was `0 + "524288"` ->
+         * `"0524288"` and every `+` after it concatenated.
+         *
+         * `|| 0` did not help: it guards ABSENCE, not type. A 0 mixed into a
+         * concatenating chain just injects a literal "0" digit.
+         *
+         * MEASURED — three 512 KB documents:
+         *
+         *     totalStorageBytes  "0524288524288524288"
+         *     total_storage_gb   488281738.3 GB
+         *     correct            1572864 bytes = 0.0015 GB
+         *     overstated         3.33e+11x
+         *
+         * So a company with three half-megabyte files was told it was using 488
+         * million terabytes. Beyond being visibly absurd, it silently inverts
+         * any storage-quota or billing decision built on the figure.
+         *
+         * The hazard was already documented one file over:
+         * `controllers/exportController.js:14-17` names it explicitly and routes
+         * every numeric read through `numericField`. This controller did not
+         * import the helper at all, which is the #984/#1148 drift shape — so it
+         * is imported here rather than coerced inline with a fourth local copy
+         * of the rule.
+         *
+         * `numericField(d.size, 0)` and not `Number(d.size) || 0`: the helper
+         * rejects the trailing garbage `parseFloat` would silently accept, and
+         * collapses a non-numeric value to the fallback instead of letting NaN
+         * poison the whole total. The `0` is NOT the #1973 trap — a document
+         * with no recorded size genuinely contributes nothing to a storage
+         * total, so 0 is the right answer rather than a stand-in for a missing
+         * one.
+         *
+         * PRECISION, and why the response now carries BYTES as well.
+         *
+         * Once the sum is correct, `.toFixed(1)` becomes the visible problem:
+         * any real library under ~50 MB renders as `0.0`, which `parseFloat`
+         * turns into exactly 0 — indistinguishable from "no documents at all",
+         * the same confident-absence shape as #1873/#2008. 0.0015 GB is a small
+         * number, not an absent one.
+         *
+         * Widening to `toFixed(4)` improves that but cannot fix it, because any
+         * fixed number of decimal places in GB is lossy for small libraries —
+         * 1572864 bytes is 0.00146484375 GB, which rounds to 0.0015 and no
+         * longer round-trips. So `total_storage_bytes` is added as the exact
+         * figure and `total_storage_gb` is kept, at 4 places, as the
+         * human-readable one. The existing key keeps its name and meaning, so
+         * this is additive for every current consumer.
+         */
+        const totalStorageBytes = docs.reduce((sum, d) => sum + numericField(d.size, 0), 0);
+        const totalStorageGB = (totalStorageBytes / (1024 * 1024 * 1024)).toFixed(4);
 
         // Document types breakdown
         const documentTypes = {};
@@ -1007,6 +1066,10 @@ exports.getGeneralAnalytics = async (req, res) => {
             pending_signatures: pendingSignatures,
             shared_documents: sharedDocuments,
             total_storage_gb: parseFloat(totalStorageGB),
+            // Issue #2122: the exact figure, because any fixed decimal count in
+            // GB is lossy for a small library and rounds a real total toward a
+            // value indistinguishable from zero.
+            total_storage_bytes: totalStorageBytes,
             document_types: documentTypes
         });
     } catch (error) {
