@@ -6,7 +6,16 @@
  */
 
 const eventStreamingService = require('../services/eventStreamingService');
-const { isPlatformRole, stripTenancyFields } = require('../middleware/companyScope');
+const {
+  isPlatformRole,
+  stripTenancyFields,
+  // Issue #1764 (item 3): reads a user row's tenancy under all six #970
+  // spellings, rather than a bare `user.companyId`.
+  resourceCompanyId
+} = require('../middleware/companyScope');
+// Issue #1764 (item 3): recipient ids in `notifyUsers` are resolved to real
+// user rows so their company can be checked. See scopeNotifyUsers below.
+const User = require('../models/User');
 
 /**
  * Issue #1121 — this controller had zero tenancy references in any handler,
@@ -83,6 +92,101 @@ const pinPayloadToCaller = (payload, req) => {
 
 const SCOPE_REQUIRED = { success: false, error: 'Company scope is required to publish events' };
 
+/**
+ * Issue #1764 (item 3) — the OTHER caller-supplied id in this same request.
+ *
+ * `publishEvent` destructures four things from the body, and #1121 hardened
+ * one. `pinPayloadToCaller` above is thorough about `payload`: it strips all
+ * six #970 aliases, re-stamps the caller's company, and refuses outright when
+ * there is no company to attribute to. `notifyUsers` sat in the same
+ * destructure and reached `eventStreamingService.publishEvent` verbatim, where
+ * services/eventStreamingService.js:147-148 loops it into
+ * `websocketService.sendToUser` — a caller-chosen cross-tenant push list.
+ *
+ * This is the #1729 shape: a handler that proves one caller-supplied id while a
+ * second id-shaped field in the same body is never looked at. The hardened one
+ * is whatever the handler's main logic revolves around; the other rides along.
+ *
+ * ## Latent, not live — and the containment was measured, not assumed
+ *
+ * `websocketService` is never initialized (`grep -n websocketService app.js`
+ * returns nothing), so `sendToUser` has no connected sockets and the push goes
+ * nowhere today. `notifyUsers` is also NOT persisted: `logAuditEntry` writes
+ * log_id/event_id/topic/actor_id/action/company_id/metadata and the payload
+ * goes through `zerodbService.publishEvent` — the recipient list appears in
+ * neither, so there is no stored trace and no second delivery channel. It fires
+ * the day the WebSocket server is wired up, which is #1764's premise.
+ *
+ * Fixed now anyway because, unlike #1764's items 1/2, this needs no product
+ * decision: filtering a recipient list to the caller's own company is correct
+ * whether the feature ships or is deleted.
+ *
+ * ## Three choices worth naming
+ *
+ * **Foreign ids are DROPPED, not 400'd.** A publish whose recipient list
+ * happens to contain one stale or foreign id must still deliver the event and
+ * notify the legitimate recipients. Refusing the whole request would turn a
+ * notification-scoping fix into an availability bug, which is the regression
+ * #1007/#1688 are this repo's precedents for — and it would also make the
+ * endpoint an oracle for "does this userId exist at another company?", since
+ * the caller could distinguish foreign from nonexistent by whether it 400s.
+ * Dropping is silent to the caller for the same anti-enumeration reason.
+ *
+ * **An unresolvable id is dropped too.** Per #970, tenancy that cannot be
+ * established under any known field is denied, never assumed. A userId with no
+ * matching user row is exactly that case.
+ *
+ * **A platform role may notify across companies** and keeps the list as given,
+ * matching `pinPayloadToCaller`'s own platform branch directly above and
+ * #1007's rule. Note `admin` is company-scoped here, not platform-wide — only
+ * `super_admin` is — which `isPlatformRole` already encodes; this does not
+ * reimplement the role set.
+ *
+ * Resolution uses the `findByUserId || findById` pair the rest of the repo uses
+ * (settingsController.js:198, mercuryWebhookController.js:51), and tenancy is
+ * read via `resourceCompanyId` so all six #970 spellings count. Lookups are
+ * per-id `findOne`s, not a table walk — deliberately unlike
+ * `assertInvestorInCompany`, whose 10,000-row scan is #1752.
+ */
+const scopeNotifyUsers = async (notifyUsers, req) => {
+  if (!Array.isArray(notifyUsers) || notifyUsers.length === 0) return notifyUsers;
+
+  // A platform operator may deliberately notify across companies.
+  if (isPlatformRole(req.user?.role)) return notifyUsers;
+
+  const owner = req.resolvedCompanyId || req.user?.companyId || null;
+  // No company to scope against: notify nobody rather than everybody. The
+  // publish itself is already refused by pinPayloadToCaller in this case, so
+  // this is belt-and-braces against a future caller that skips that check.
+  if (!owner) return [];
+
+  const allowed = [];
+  for (const userId of notifyUsers) {
+    if (!userId) continue;
+    // Never deny on a lookup failure by letting the id through — a throwing
+    // User model must drop the recipient, not fan out to them.
+    const user = await resolveUser(userId);
+    const userCompany = resourceCompanyId(user);
+    if (userCompany && String(userCompany) === String(owner)) allowed.push(userId);
+  }
+  return allowed;
+};
+
+/** `findByUserId` then `findById`, both throw-safe. Returns null when unresolvable. */
+const resolveUser = async (userId) => {
+  const byUserId = typeof User.findByUserId === 'function'
+    ? await Promise.resolve(User.findByUserId(userId)).catch(() => null)
+    : null;
+  if (byUserId) return byUserId;
+
+  // `findById` is ZeroDBModel's id resolver (#1353) — tried second so a raw
+  // row_id-addressed recipient still resolves rather than being silently
+  // dropped as "nonexistent", which would be an availability bug wearing a
+  // security fix's clothes.
+  if (typeof User.findById !== 'function') return null;
+  return Promise.resolve(User.findById(userId)).catch(() => null);
+};
+
 exports.publishEvent = async (req, res) => {
   try {
     const { topic, payload, metadata, notifyUsers } = req.body;
@@ -93,8 +197,16 @@ exports.publishEvent = async (req, res) => {
     const scopedPayload = pinPayloadToCaller(payload, req);
     if (!scopedPayload) return res.status(403).json(SCOPE_REQUIRED);
 
+    // Issue #1764 (item 3): scoped BEFORE the service call, not inside it. The
+    // service is also called directly by documentController and
+    // triggerEngineService, which supply their own attribution — the same
+    // division of responsibility #1121 chose for `payload`.
+    const scopedNotifyUsers = await scopeNotifyUsers(notifyUsers, req);
+
     const eventMetadata = { ...metadata, actorId: req.user?.userId || 'anonymous', source: 'api' };
-    const result = await eventStreamingService.publishEvent({ topic, payload: scopedPayload, metadata: eventMetadata, notifyUsers });
+    const result = await eventStreamingService.publishEvent({
+      topic, payload: scopedPayload, metadata: eventMetadata, notifyUsers: scopedNotifyUsers
+    });
 
     res.status(201).json({ success: true, data: result });
   } catch (error) {
