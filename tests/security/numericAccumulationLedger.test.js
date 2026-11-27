@@ -413,6 +413,30 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * is a guard that silently tolerates its own staleness, which is decorative.
  * Five units of allowance is five regressions that land green.
  *
+ * 133 -> 131 (#1890): `#1869`/`#1884` fixed more than it recorded, and left
+ * `main` RED on this test. Two separate effects, and the second one is a
+ * mechanism nobody had hit before:
+ *
+ *   1. `services/optionPoolCalculatorService.js` stopped reading
+ *      `grant.quantity` / `vestedQuantity` / `exercisedQuantity` — field
+ *      names that do not exist on an equity grant — and now reads the real
+ *      ones, coerced.
+ *
+ *   2. `models/EquityPlanModel.js` gained `sharesReserved: { type: 'number' }`.
+ *
+ * EFFECT 2 IS THE ONE TO REMEMBER: **a schema change can move this counter
+ * with no arithmetic changing anywhere.** The detector derives its field list
+ * by reading `models/` for `type: 'number'` (deliberately, so a new numeric
+ * field is covered the day it is declared), which means declaring or removing
+ * a declaration moves the count in either direction. Declaring a field can
+ * make previously invisible sites visible — raising the count — or, as here,
+ * accompany a fix that lowers it.
+ *
+ * So when this counter moves and `git diff` shows no `+=` touched, look at
+ * `models/` before concluding the guard is broken. That is not a flaw in
+ * #1869 — the declaration was correct and overdue, since `sharesReserved`
+ * carries 1.5M real shares in production while no schema declared it.
+ *
  * 136 -> 133 (#1879): all three `services/terminationService.js` sites —
  * `totalGrantedShares += grant.totalShares`, `totalVestedShares +=
  * vestingResult.vestedShares`, `totalUnvestedShares +=
@@ -492,7 +516,7 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * #1859's guard for the shapes this one cannot see is behavioural:
  * `tests/security/dilutionNumericCoercion.test.js`.
  */
-const EXPECTED = 133;
+const EXPECTED = 131;
 
 function currentFindings() {
   const out = [];
