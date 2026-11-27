@@ -54,7 +54,29 @@ jest.mock('../../../services/databaseAdapter', () => ({
   findByIdAndUpdate: jest.fn(),
 }));
 
+/**
+ * Issue #1746 moved the three DECISION paths (approve/reject/requestChanges)
+ * off `databaseAdapter.findByIdAndUpdate` and onto the model's own
+ * version-asserted `TransferRequest.transitionTo`, because the adapter has no
+ * `__v` handling at all and two concurrent decisions both landed.
+ *
+ * THE PROPERTY THIS FILE EXISTS TO PROTECT IS UNCHANGED, and that is why the
+ * assertions below were re-pointed rather than deleted: a write must target a
+ * REAL id and never `undefined`. It is now enforced one layer down —
+ * `ZeroDBModel.updateOne` resolves the row and writes by `doc.row_id` when it
+ * has one ("If we have row_id, use it for reliable update"). So the row-id
+ * concern moved inside the model; it did not go away.
+ *
+ * The four non-decision write paths (submitForApproval, executeTransfer,
+ * cancelTransfer, updateROFRStatus) still go through the adapter and are
+ * asserted exactly as before — untouched by #1746.
+ */
+jest.mock('../../../models/TransferRequest', () => ({
+  transitionTo: jest.fn(),
+}));
+
 const databaseAdapter = require('../../../services/databaseAdapter');
+const TransferRequest = require('../../../models/TransferRequest');
 const TransferApprovalService = require('../../../services/transferApprovalService');
 
 /**
@@ -86,6 +108,29 @@ describe('#1650 transferApprovalService resolves the row id the adapter supplies
     jest.clearAllMocks();
     databaseAdapter.findByIdAndUpdate.mockImplementation(adapterFindByIdAndUpdate);
     databaseAdapter.create.mockImplementation((_model, data) => adapterRow('ap-row-1', data));
+    // Mirrors guardedTransition: re-read the row, evaluate the precondition
+    // against THAT read, then write by the row's own id. Asserting through
+    // this keeps #1650's property — a real id, never undefined — observable.
+    TransferRequest.transitionTo.mockImplementation(
+      async (requestId, nextStatus, precondition, fields = {}) => {
+        const current = await databaseAdapter.findOne('TransferRequest', { requestId });
+        if (!current) throw new Error('Transfer request not found');
+        if (typeof precondition === 'function') {
+          const refusal = precondition(current);
+          if (refusal) throw new Error(refusal);
+        }
+        // Routed through the SPY, not the bare helper, so the existing
+        // "writes by row_id" assertions below keep working untouched — they
+        // are the property this file protects, and re-pointing them at a
+        // different matcher would weaken the guard rather than preserve it.
+        return databaseAdapter.findByIdAndUpdate(
+          'TransferRequest',
+          current.row_id,
+          { ...fields, status: nextStatus },
+          { new: true }
+        );
+      }
+    );
   });
 
   describe('every write path targets row_id, never undefined', () => {

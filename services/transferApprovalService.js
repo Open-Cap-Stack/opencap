@@ -10,6 +10,13 @@
  */
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1746: the three decision methods were check-then-act through the
+// generic adapter, which has ZERO `__v` handling — so the version field these
+// rows carry was never consulted and any optimistic guard routed through it
+// was inert. They now go through the model's own version-asserted
+// `transitionTo`. Read its doc comment for what that does and does NOT
+// guarantee: it is a conflict detector, not a compare-and-swap.
+const TransferRequest = require('../models/TransferRequest');
 
 // Valid ROFR status values
 const VALID_ROFR_STATUSES = ['not_applicable', 'pending', 'waived', 'exercised', 'expired'];
@@ -153,17 +160,32 @@ class TransferApprovalService {
   static async approveTransfer(approvalData) {
     const { requestId, approverId, approverRole, comments } = approvalData;
 
-    const request = await databaseAdapter.findOne('TransferRequest', { requestId });
+    // The pre-read and its two checks are GONE rather than kept alongside:
+    // `transitionTo` re-reads the row itself and evaluates the precondition
+    // against THAT read, which is the entire point. Keeping a caller-side
+    // snapshot check as well would re-introduce the stale snapshot the guard
+    // exists to eliminate, and would be #1682's double-fix shape. The
+    // not-found and wrong-status messages are preserved below so callers and
+    // existing tests matching on them keep working.
+    //
+    // Issue #1746: WIN THE TRANSITION FIRST, THEN RECORD THE DECISION.
+    //
+    // This ordering is the half of the fix the version guard alone cannot
+    // deliver, and it is worth stating because the original order looks
+    // harmless. The `TransferApproval` audit row used to be created BEFORE the
+    // status update, so a caller that went on to lose had ALREADY written its
+    // contradictory record — one row saying approved and another saying
+    // rejected for one requestId, with nothing marking which is
+    // authoritative. Even a perfect compare-and-set on the status would leave
+    // that behind, and the audit trail is the compliance artifact this path
+    // exists to produce. A loser now writes nothing at all.
+    const updatedRequest = await TransferRequest.transitionTo(
+      requestId,
+      'approved',
+      (r) => (r.status === 'under_review' ? null : 'Only requests under review can be approved'),
+      { reviewedAt: new Date(), reviewedBy: approverId }
+    );
 
-    if (!request) {
-      throw new Error('Transfer request not found');
-    }
-
-    if (request.status !== 'under_review') {
-      throw new Error('Only requests under review can be approved');
-    }
-
-    // Create approval record
     const approval = await databaseAdapter.create('TransferApproval', {
       approvalId: `AP-${uuidv4().slice(0, 8).toUpperCase()}`,
       requestId,
@@ -173,18 +195,6 @@ class TransferApprovalService {
       comments,
       decidedAt: new Date()
     });
-
-    // Update request status
-    const updatedRequest = await databaseAdapter.findByIdAndUpdate(
-      'TransferRequest',
-      TransferApprovalService.requestKey(request),
-      {
-        status: 'approved',
-        reviewedAt: new Date(),
-        reviewedBy: approverId
-      },
-      { new: true }
-    );
 
     return {
       request: updatedRequest,
@@ -204,17 +214,16 @@ class TransferApprovalService {
       throw new Error('Rejection reason is required');
     }
 
-    const request = await databaseAdapter.findOne('TransferRequest', { requestId });
+    // Issue #1746: transition first, record second — see approveTransfer for
+    // why the original order left a contradictory audit row behind even when
+    // the caller lost.
+    const updatedRequest = await TransferRequest.transitionTo(
+      requestId,
+      'rejected',
+      (r) => (r.status === 'under_review' ? null : 'Only requests under review can be rejected'),
+      { rejectionReason, reviewedAt: new Date(), reviewedBy: approverId }
+    );
 
-    if (!request) {
-      throw new Error('Transfer request not found');
-    }
-
-    if (request.status !== 'under_review') {
-      throw new Error('Only requests under review can be rejected');
-    }
-
-    // Create rejection record
     const approval = await databaseAdapter.create('TransferApproval', {
       approvalId: `AP-${uuidv4().slice(0, 8).toUpperCase()}`,
       requestId,
@@ -224,19 +233,6 @@ class TransferApprovalService {
       comments,
       decidedAt: new Date()
     });
-
-    // Update request status
-    const updatedRequest = await databaseAdapter.findByIdAndUpdate(
-      'TransferRequest',
-      TransferApprovalService.requestKey(request),
-      {
-        status: 'rejected',
-        rejectionReason,
-        reviewedAt: new Date(),
-        reviewedBy: approverId
-      },
-      { new: true }
-    );
 
     return {
       request: updatedRequest,
@@ -256,17 +252,22 @@ class TransferApprovalService {
       throw new Error('Conditions or comments are required');
     }
 
-    const request = await databaseAdapter.findOne('TransferRequest', { requestId });
+    // Issue #1746: transition first, record second — see approveTransfer.
+    //
+    // This one moves BACKWARD to 'pending' rather than to a terminal state,
+    // which is why it has to be guarded too and not dismissed as benign: a
+    // requestChanges racing an approve could previously send the request back
+    // to 'pending' while an 'approved' audit row stood, so the transfer looked
+    // approved in its history and editable in its state.
+    const updatedRequest = await TransferRequest.transitionTo(
+      requestId,
+      'pending',
+      (r) => (r.status === 'under_review'
+        ? null
+        : 'Only requests under review can have changes requested'),
+      { reviewedAt: new Date(), reviewedBy: approverId }
+    );
 
-    if (!request) {
-      throw new Error('Transfer request not found');
-    }
-
-    if (request.status !== 'under_review') {
-      throw new Error('Only requests under review can have changes requested');
-    }
-
-    // Create change request record
     const approval = await databaseAdapter.create('TransferApproval', {
       approvalId: `AP-${uuidv4().slice(0, 8).toUpperCase()}`,
       requestId,
@@ -277,18 +278,6 @@ class TransferApprovalService {
       conditions: conditions || [],
       decidedAt: new Date()
     });
-
-    // Update request status back to pending for modifications
-    const updatedRequest = await databaseAdapter.findByIdAndUpdate(
-      'TransferRequest',
-      TransferApprovalService.requestKey(request),
-      {
-        status: 'pending',
-        reviewedAt: new Date(),
-        reviewedBy: approverId
-      },
-      { new: true }
-    );
 
     return {
       request: updatedRequest,

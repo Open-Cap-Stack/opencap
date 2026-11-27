@@ -13,6 +13,9 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1746: the shared version-asserted transition. Read its header before
+// relying on it — it is a conflict DETECTOR, not a compare-and-swap.
+const { guardedTransition } = require('./base/guardedTransition');
 
 // Valid statuses
 const VALID_STATUSES = ['pending', 'under_review', 'approved', 'rejected', 'completed', 'canceled'];
@@ -296,6 +299,50 @@ const TransferRequest = {
       { requestId },
       { $set: { documents } }
     );
+  },
+
+  /**
+   * Issue #1746: a version-asserted status transition, so two concurrent
+   * decisions on one transfer request cannot both land.
+   *
+   * WHY THIS MODEL CAN HAVE ONE AND #1705's COULD NOT. `RiskAlert`'s race is
+   * create-vs-create: there is no row yet to carry a version, so no guard is
+   * possible at all there. This is a transition on an EXISTING row, and
+   * `transfer_requests` rows carry `__v` (ZeroDBModel.create writes it), so
+   * `expectedVersion` has something real to compare against.
+   *
+   * WHAT IT DOES AND DOES NOT GUARANTEE — do not cite this as prevention.
+   * `guardedTransition`'s own header states the limit (#1659/#1687): the
+   * version check and the whole-row PUT are not atomic, ZeroDB has no
+   * compare-and-swap and no conditional PUT, so a writer whose complete cycle
+   * finishes inside another's in-flight window is still lost with both callers
+   * told they succeeded. #1687 had to correct eleven issues that had repeated
+   * a stronger promise than the code delivers. So: a surfaced conflict here is
+   * trustworthy; the ABSENCE of one is NOT proof there was no contention.
+   *
+   * It is still a large improvement for this model specifically, because the
+   * pre-fix rate was not a narrow window. Measured on the real service,
+   * approve racing reject, 60 trials per latency: 60/60 contradictory audit
+   * pairs at 0ms, 3ms AND 8ms per hop. The `findOne` is awaited, so in any
+   * concurrent pair BOTH reads complete before either write begins — the old
+   * check never saw the other caller at all. Converting a structural 100% into
+   * a mostly-detected conflict is the available win.
+   *
+   * @param {string} requestId - business id of the request
+   * @param {string} nextStatus - status to move to
+   * @param {Function} precondition - (row) => refusal message, or null to allow
+   * @param {Object} fields - additional fields to set alongside the status
+   * @returns {Object} the updated request
+   */
+  async transitionTo(requestId, nextStatus, precondition, fields = {}) {
+    return guardedTransition({
+      model: baseModel,
+      filter: { requestId },
+      notFoundMessage: 'Transfer request not found',
+      precondition,
+      nextStatus,
+      fields
+    });
   },
 
   // Expose base model methods

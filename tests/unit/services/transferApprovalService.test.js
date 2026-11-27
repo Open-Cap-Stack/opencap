@@ -17,12 +17,45 @@ jest.mock('../../../services/databaseAdapter', () => ({
   findOneAndUpdate: jest.fn()
 }));
 
+/**
+ * Issue #1746: the three decision paths now go through the model's
+ * version-asserted `TransferRequest.transitionTo` rather than
+ * `databaseAdapter.findByIdAndUpdate`, because the adapter has no `__v`
+ * handling and two concurrent decisions both landed.
+ *
+ * The model is stubbed here to keep this suite's existing cases working
+ * against the same adapter mock they were written for. That is a deliberately
+ * SHALLOW stub and it cannot observe the race — #1650's header already
+ * records why (synchronous `jest.fn()` mocks leave no window between read and
+ * write) and #1746 confirmed it by measurement. The race is covered in
+ * tests/security/transferDecisionRace.test.js, which drives the REAL
+ * guardedTransition; this file covers the domain behaviour.
+ */
+jest.mock('../../../models/TransferRequest', () => ({
+  transitionTo: jest.fn()
+}));
+
 const databaseAdapter = require('../../../services/databaseAdapter');
+const TransferRequest = require('../../../models/TransferRequest');
 const TransferApprovalService = require('../../../services/transferApprovalService');
 
 describe('TransferApprovalService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    // Mirrors guardedTransition's contract: re-read, evaluate the
+    // precondition against THAT read, then write. Preserves this suite's
+    // domain assertions (including the wrong-status refusal message).
+    TransferRequest.transitionTo.mockImplementation(
+      async (requestId, nextStatus, precondition, fields = {}) => {
+        const current = await databaseAdapter.findOne('TransferRequest', { requestId });
+        if (!current) throw new Error('Transfer request not found');
+        if (typeof precondition === 'function') {
+          const refusal = precondition(current);
+          if (refusal) throw new Error(refusal);
+        }
+        return { ...current, ...fields, status: nextStatus };
+      }
+    );
   });
 
   describe('createTransferRequest', () => {
@@ -208,14 +241,19 @@ describe('TransferApprovalService', () => {
 
       await TransferApprovalService.approveTransfer(approvalData);
 
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
-        'TransferRequest',
-        expect.anything(),
+      // Issue #1746: the same property, through the new path. The write now
+      // goes via the model's version-asserted transition, so the reviewer
+      // fields are asserted on the `fields` argument it receives rather than
+      // on an adapter call that no longer happens. The property under test —
+      // that approving stamps who reviewed it and when — is unchanged.
+      expect(TransferRequest.transitionTo).toHaveBeenCalledWith(
+        'TR-001',
+        'approved',
+        expect.any(Function),
         expect.objectContaining({
           reviewedAt: expect.any(Date),
           reviewedBy: 'approver123'
-        }),
-        expect.anything()
+        })
       );
     });
 
