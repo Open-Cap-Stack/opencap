@@ -56,6 +56,7 @@ const { auditAction } = require('../../middleware/auditLog');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const quickbooksSyncController = require('../../controllers/quickbooksSyncController');
 const quickbooksOAuthController = require('../../controllers/quickbooksOAuthController');
+const accountingTransactionController = require('../../controllers/accountingTransactionController');
 
 router.use(authenticateToken);
 
@@ -76,6 +77,27 @@ router.delete('/', hasRole(CONNECT_ROLES), auditAction('disconnect_quickbooks', 
 // #763 — sync + status
 router.post('/sync', hasRole(SYNC_ROLES), auditAction('sync_quickbooks', 'accounting_connection'), quickbooksSyncController.syncNow);
 router.get('/status', hasRole(READ_ROLES), quickbooksSyncController.getStatus);
+
+// #1683 (epic #759 criterion 3) — list what was actually imported.
+//
+// An EXPLICIT path and method on THIS router, which is already mounted and
+// already serving /sync and /status at this prefix. Nothing is mounted in
+// app.js and no `router.use` is added: #1563 showed that a `router.use` with
+// no path filter at a shared prefix can silently apply to a DIFFERENT router
+// mounted later, and `/api/v1/integrations` (integrationMarketplaceRoutes,
+// which carries a `GET /:id`) is exactly such a shared prefix here.
+//
+// READ_ROLES, matching `GET /status`: this reads data the company already
+// owns, and gating it more tightly than the connection state that describes it
+// would leave `manager` able to see that a sync ran but not what it pulled.
+// Deliberately NOT SYNC_ROLES — reading an import is not authorising one — and
+// `service_provider` stays excluded for the same reason it is excluded from
+// /sync: an outside accountant or law firm should not read the general ledger.
+//
+// Not audited, unlike its neighbours on this router. `auditAction` is carried
+// by the state-CHANGING routes here (#768); an audit row per page view would
+// bury the connect/sync/disconnect entries that trail exists to surface.
+router.get('/transactions', hasRole(READ_ROLES), accountingTransactionController.listTransactions);
 
 module.exports = router;
 module.exports.SYNC_ROLES = SYNC_ROLES;
