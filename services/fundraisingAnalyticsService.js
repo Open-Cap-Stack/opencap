@@ -198,8 +198,8 @@ class FundraisingAnalyticsService {
     // Fetch all fundraising rounds for the company
     const rounds = await databaseAdapter.find('FundraisingRound', { companyId });
 
-    const totalRaised = rounds.reduce((sum, round) => sum + (round.amountRaised || 0), 0);
-    const totalEquityGiven = rounds.reduce((sum, round) => sum + (round.equityGiven || 0), 0);
+    const totalRaised = rounds.reduce((sum, round) => sum + numericField(round.amountRaised), 0);
+    const totalEquityGiven = rounds.reduce((sum, round) => sum + numericField(round.equityGiven), 0);
     const numberOfRounds = rounds.length;
     const averageRoundSize = numberOfRounds > 0 ? totalRaised / numberOfRounds : 0;
 
@@ -256,7 +256,7 @@ class FundraisingAnalyticsService {
     }
 
     // Calculate average dilution
-    const totalEquityGiven = rounds.reduce((sum, r) => sum + (r.equityGiven || 0), 0);
+    const totalEquityGiven = rounds.reduce((sum, r) => sum + numericField(r.equityGiven), 0);
     const averageDilution = rounds.length > 0 ? totalEquityGiven / rounds.length : 0;
 
     // Issue #1940: burn derived from declared fields, runway reported as
@@ -272,7 +272,7 @@ class FundraisingAnalyticsService {
       runwayMonths,
       runwayUnavailableReason,
       burnRate,
-      totalRaised: rounds.reduce((sum, r) => sum + (r.amountRaised || 0), 0),
+      totalRaised: rounds.reduce((sum, r) => sum + numericField(r.amountRaised), 0),
       roundCount: rounds.length,
       generatedAt: new Date()
     };
@@ -299,8 +299,8 @@ class FundraisingAnalyticsService {
     let cumulativeEquity = 0;
 
     const timeline = sortedRounds.map((round, index) => {
-      cumulativeRaised += round.amountRaised || 0;
-      cumulativeEquity += round.equityGiven || 0;
+      cumulativeRaised += numericField(round.amountRaised);
+      cumulativeEquity += numericField(round.equityGiven);
 
       return {
         roundId: round.roundId,
@@ -367,8 +367,8 @@ class FundraisingAnalyticsService {
         };
       }
       byType[type].count += 1;
-      byType[type].totalInvested += inv.investmentAmount || 0;
-      byType[type].totalEquity += inv.equityPercentage || 0;
+      byType[type].totalInvested += numericField(inv.investmentAmount);
+      byType[type].totalEquity += numericField(inv.equityPercentage);
     });
 
     // Calculate percentages for type breakdown
@@ -390,7 +390,7 @@ class FundraisingAnalyticsService {
       equityPercentage: inv.equityPercentage
     }));
 
-    const totalInvested = investors.reduce((sum, inv) => sum + (inv.investmentAmount || 0), 0);
+    const totalInvested = investors.reduce((sum, inv) => sum + numericField(inv.investmentAmount), 0);
 
     return {
       companyId,
@@ -422,7 +422,7 @@ class FundraisingAnalyticsService {
     // Calculate dilution for each round
     let cumulativeDilution = 0;
     const dilutionEvents = sortedRounds.map(round => {
-      const dilution = round.equityGiven || 0;
+      const dilution = numericField(round.equityGiven);
       cumulativeDilution += dilution;
       const founderEquityAfter = 100 - cumulativeDilution;
 
@@ -486,16 +486,16 @@ class FundraisingAnalyticsService {
 
     const companyMetrics = {
       seedRoundSize: seedRounds.length > 0
-        ? seedRounds.reduce((sum, r) => sum + (r.amountRaised || 0), 0) / seedRounds.length
+        ? seedRounds.reduce((sum, r) => sum + numericField(r.amountRaised), 0) / seedRounds.length
         : null,
       seriesARoundSize: seriesARounds.length > 0
-        ? seriesARounds.reduce((sum, r) => sum + (r.amountRaised || 0), 0) / seriesARounds.length
+        ? seriesARounds.reduce((sum, r) => sum + numericField(r.amountRaised), 0) / seriesARounds.length
         : null,
       seriesBRoundSize: seriesBRounds.length > 0
-        ? seriesBRounds.reduce((sum, r) => sum + (r.amountRaised || 0), 0) / seriesBRounds.length
+        ? seriesBRounds.reduce((sum, r) => sum + numericField(r.amountRaised), 0) / seriesBRounds.length
         : null,
       averageDilution: rounds.length > 0
-        ? rounds.reduce((sum, r) => sum + (r.equityGiven || 0), 0) / rounds.length
+        ? rounds.reduce((sum, r) => sum + numericField(r.equityGiven), 0) / rounds.length
         : null
     };
 
@@ -592,8 +592,8 @@ class FundraisingAnalyticsService {
         };
       }
       grouped[type].count += 1;
-      grouped[type].totalRaised += round.amountRaised || 0;
-      grouped[type].totalEquity += round.equityGiven || 0;
+      grouped[type].totalRaised += numericField(round.amountRaised);
+      grouped[type].totalEquity += numericField(round.equityGiven);
     });
     return grouped;
   }
@@ -619,7 +619,7 @@ class FundraisingAnalyticsService {
       return {
         bracket: bracket.label,
         count: inBracket.length,
-        totalEquity: inBracket.reduce((sum, inv) => sum + (inv.equityPercentage || 0), 0)
+        totalEquity: inBracket.reduce((sum, inv) => sum + numericField(inv.equityPercentage), 0)
       };
     });
   }

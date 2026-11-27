@@ -749,8 +749,40 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * persisted and printed: the result is written to a `TaxWithholding` row and
  * onto a share certificate. Do not deprioritise a finding here on the strength
  * of that ordering.
+ *
+ * ──────────────────────────────────────────────────────────────────────────
+ * 100 -> 84: #2001, `services/fundraisingAnalyticsService.js`, removed from
+ * PER_FILE_CAP entirely (16 -> 0). All sixteen money/equity accumulations now
+ * route through `numericField`, which that file ALREADY imported at :14 and
+ * already used correctly in `_resolveBurnAndRunway` (#1940) — a partially
+ * adopted fix, finished. The model half of the same computation had been fixed
+ * separately by #1946 (`models/FundraisingRoundModel.js:333,342`), leaving the
+ * service that actually serves the analytics route as the only concatenating
+ * copy.
+ *
+ * Both numbers pasted from a detector run, per the instruction above: it
+ * reported "Only 84 uncoerced accumulations remain" and
+ * "services/fundraisingAnalyticsService.js: 0 findings remain, cap says 16 ...
+ * (remove the entry entirely)". Neither was derived by subtracting.
+ *
+ * This decrement UNDERSTATES the fix by one site, the same way the #1952 entry
+ * above understates by five, and for the same documented reason. #2001 also
+ * fixed `getDilutionHistory`'s
+ *
+ *   const dilution = round.equityGiven || 0;
+ *   cumulativeDilution += dilution;
+ *
+ * which is the row -> local -> accumulator dataflow shape this file lists as
+ * its third blind spot. What that one site cost is the sharpest measure of the
+ * blind spot available here: `founderEquityRemaining` was reported as **-105**
+ * for a founder who had given up 25%, and `averageDilutionPerRound` as 102.5
+ * against a benchmark of 20 — both rendered on a founder-facing analytics page.
+ * Behavioural coverage is in
+ * `tests/security/fundraisingAnalyticsNumericCoercion.test.js`, which asserts
+ * those DERIVED figures rather than only the accumulators, because a fix that
+ * coerced the sums alone would still have shown a negative founder stake.
  */
-const EXPECTED = 100;
+const EXPECTED = 84;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -822,7 +854,9 @@ const EXPECTED = 100;
  * 0 findings, which per-file alone would accept).
  */
 const PER_FILE_CAP = new Map([
-  ['services/fundraisingAnalyticsService.js', 16],
+  // #2001 removed services/fundraisingAnalyticsService.js (was 16, the largest
+  // entry here). An absent file caps at 0 via `PER_FILE_CAP.get(file) || 0`,
+  // so it is now pinned clean rather than merely reduced.
   ['models/Stakeholder.js', 10],
   ['services/performanceOptimizer.js', 8],
   ['models/CashFlowStatement.js', 7],
@@ -1066,6 +1100,8 @@ describe('#1811 the numeric-accumulation ledger', () => {
       'services/equityGrantService.js',
       'services/waterfallAnalysisService.js',
       'services/safeDilutionService.js',
+      // #2001: was this ledger's largest entry at 16 sites.
+      'services/fundraisingAnalyticsService.js',
     ];
     for (const file of fixed) {
       const offenders = out.filter((o) => o.startsWith(`${file}:`));
