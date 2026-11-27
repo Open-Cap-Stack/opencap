@@ -97,8 +97,40 @@ const SCAN_DIRS = ['controllers', 'routes', 'services'];
  * Deliberately anchored on `|| req.user` rather than on `companyId` alone, so
  * it describes the fallback-to-caller shape and not every mention of the word.
  */
-const OVERRIDE_PATTERN =
-  /req\s*\.\s*(?:query|body|params)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|(?:^|[^.\w])(?:query|body)\s*\.\s*companyId\s*\|\|\s*req\s*\.\s*user|^\s*(?:\}\s*else\s+)?if\s*\(\s*req\s*\.\s*(?:query|body)\s*\.\s*companyId\s*\)\s*\{?\s*$|(?:^|[^.\w])companyId\s*\|\|\s*req\s*\.\s*user/;
+/**
+ * Issue #1815: every `.` here accepts `?.` as well.
+ *
+ * This pattern previously required a LITERAL `req.query.companyId`, and by the
+ * time every site it was built for had been fixed the codebase had moved to
+ * optional chaining. So it matched ZERO live code repo-wide while the suite
+ * stayed green:
+ *
+ *     files scanned                      587
+ *     OVERRIDE_PATTERN hits                8   <- all 8 in COMMENTS
+ *     hits in live code                    0
+ *
+ *     req.query?.companyId || req.user?.companyId   <- could not match
+ *     req.query.companyId  || req.user.companyId    <- the only form it saw
+ *
+ * A reintroduced #950 override written in today's prevailing style landed with
+ * this guard passing. That class produced #834, #843, #950, #988, #989, #1003,
+ * #1018, #1041 and #1042, so it is not a hypothetical shape.
+ *
+ * `D` below is "a dot, optionally a safe-navigation dot". Written once rather
+ * than spelled out at each of the eleven positions, because the previous
+ * version's failure was a missing `?` at one position among many.
+ */
+const D = '\\s*\\??\\.\\s*';
+const OVERRIDE_PATTERN = new RegExp(
+  // Form A: req.query.companyId || req.user
+  `req${D}(?:query|body|params)${D}companyId\\s*\\|\\|\\s*req${D}user`
+  // Form B: a destructured `query`/`body` local
+  + `|(?:^|[^.\\w])(?:query|body)${D}companyId\\s*\\|\\|\\s*req${D}user`
+  // Form C: a bare `if (req.query.companyId) {` scope widening
+  + `|^\\s*(?:\\}\\s*else\\s+)?if\\s*\\(\\s*req${D}(?:query|body)${D}companyId\\s*\\)\\s*\\{?\\s*$`
+  // Form D: a bare identifier destructured on an earlier line
+  + `|(?:^|[^.\\w])companyId\\s*\\|\\|\\s*req${D}user`
+);
 
 /**
  * Occurrences that are legitimate, each with a reason that names WHY.
@@ -213,6 +245,20 @@ function findOccurrences() {
   return hits;
 }
 
+/**
+ * Issue #1815: the ledger's upper bound, so the reporting assertion is
+ * two-sided instead of the `>= 0` tautology it used to be. Lower it when a
+ * site is fixed; never raise it — a newly written override is a bug, not a
+ * baseline.
+ *
+ * A LITERAL, deliberately. My first version computed it from KNOWN_UNFIXED
+ * itself, which makes `sum(KNOWN_UNFIXED) <= LEDGER_CEILING` true for every
+ * possible ledger — the identical tautology this issue exists to remove, just
+ * spelled with more arithmetic. A ceiling has to be stated independently of
+ * the thing it bounds or it is not a ceiling.
+ */
+const LEDGER_CEILING = 1;
+
 const occurrences = findOccurrences();
 
 describe('companyId-override guard (#950)', () => {
@@ -263,22 +309,69 @@ describe('companyId-override guard (#950)', () => {
     expect(regressions).toEqual([]);
   });
 
-  it('reports remaining #950 debt so the ratchet is visible', () => {
+  it('reports remaining #950 debt, and the ledger may only shrink', () => {
     const remaining = Object.values(KNOWN_UNFIXED).reduce((a, b) => a + b, 0);
     // eslint-disable-next-line no-console
     console.log(
       `[companyId override guard] ${remaining} known override(s) across `
       + `${Object.keys(KNOWN_UNFIXED).length} file(s) still to fix (#950)`
     );
-    // Only asserts the ratchet is wired, not a particular debt level.
-    expect(remaining).toBeGreaterThanOrEqual(0);
+    // Issue #1815: this was `expect(remaining).toBeGreaterThanOrEqual(0)` — the
+    // tautology #1235 part (1) removed from companyScopingRouteGuard, which
+    // cannot fail for any value. Two-sided now: the ledger may shrink (and the
+    // ceiling must be lowered with it) but never grow.
+    expect(remaining).toBeLessThanOrEqual(LEDGER_CEILING);
   });
 
-  it('scans a meaningful surface rather than passing vacuously', () => {
-    // If the scan silently stopped finding files, this suite would go green
-    // while proving nothing. Assert the surface is still being walked.
+  /**
+   * Issue #1815: THE FLOOR MUST BE ON THE DETECTOR'S OUTPUT, NOT ON ITS INPUT.
+   *
+   * This case used to assert `scanned > 200` — the number of FILES WALKED. It
+   * read 587 and passed happily while `OVERRIDE_PATTERN` matched zero live
+   * lines, because the file walk was perfectly healthy and the matcher was
+   * dead. Its own comment said "this suite would go green while proving
+   * nothing", which is precisely the state it failed to detect.
+   *
+   * An anti-vacuity floor has to measure the thing that can break. The file
+   * walk cannot silently stop; a regex can silently stop matching. So the floor
+   * is now: the pattern must still find the occurrence the ledger says exists.
+   *
+   * Modelled on businessIdResolutionGuard, which derives its cases by parsing
+   * databaseAdapter.js and THROWS rather than yielding zero.
+   */
+  it('the detector still matches real code, not just comments', () => {
     const scanned = SCAN_DIRS.reduce((n, d) => n + walk(path.join(ROOT, d)).length, 0);
     expect(scanned).toBeGreaterThan(200);
+
+    // The load-bearing half. If the pattern ages out again — a new syntax, a
+    // refactor of how tenancy is read — this goes red instead of the suite
+    // quietly covering nothing.
+    expect(occurrences.length).toBeGreaterThan(0);
+
+    // And specifically the site the ledger accounts for. A pattern that
+    // matched something ELSE while losing this one would still pass the
+    // count check above.
+    const ledgered = Object.keys(KNOWN_UNFIXED);
+    expect(ledgered.length).toBeGreaterThan(0);
+    for (const file of ledgered) {
+      expect(occurrences.some((o) => o.file === file)).toBe(true);
+    }
+  });
+
+  it('matches the optional-chaining spelling, which is what aged it out', () => {
+    // A direct regression test for #1815 rather than a property of the tree:
+    // if someone re-narrows the pattern, this fails even if the repo happens
+    // to contain no `?.` override at that moment.
+    expect(OVERRIDE_PATTERN.test('const c = req.query?.companyId || req.user?.companyId;')).toBe(true);
+    expect(OVERRIDE_PATTERN.test('const c = req.body?.companyId || req.user?.companyId;')).toBe(true);
+    expect(OVERRIDE_PATTERN.test('const c = req.params?.companyId || req.user?.companyId;')).toBe(true);
+    // The old literal form must keep matching too — this is a widening, not a
+    // replacement.
+    expect(OVERRIDE_PATTERN.test('const c = req.query.companyId || req.user.companyId;')).toBe(true);
+    // And it must still NOT match the canonical resolver's own shape, or the
+    // guard fires on correct code and gets allowlisted into uselessness.
+    expect(OVERRIDE_PATTERN.test('const c = resolveTargetCompanyId(req);')).toBe(false);
+    expect(OVERRIDE_PATTERN.test('const c = req.user?.companyId || null;')).toBe(false);
   });
 });
 
