@@ -413,6 +413,38 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * is a guard that silently tolerates its own staleness, which is decorative.
  * Five units of allowance is five regressions that land green.
  *
+ * 123 -> 115 (#1911 item 2): all EIGHT `models/WaterfallAllocation.js`
+ * entries, by RESOLVING the module's status rather than excusing them.
+ *
+ * I filed #1911 observing this file was the fourth-largest entry on this list
+ * while being referenced only by tests, and argued on #1898 that coercing it
+ * "would buy nothing". **That was wrong, and the correction is the useful
+ * part.** Reading both implementations to make #1316's
+ * wire-it-up-or-delete call showed the module is NOT redundant with
+ * `services/waterfallAnalysisService.js`: it implements
+ * `findConversionBreakpoints` (participation-cap thresholds, and the exit
+ * value at which non-participating preferred should convert), for which the
+ * live service has no counterpart. Verified by hand before deciding — a $5M
+ * 1x preference on 5,000,000 preferred against 5,000,000 common gives a
+ * $10,000,000 conversion threshold; a 3x cap on $10M gives $30,000,000.
+ *
+ * So it is real code, intended to run, exposing `find`/`findOne`. The first
+ * thing that wires it up reads stored rows, and every sum here would then
+ * concatenate. Leaving a known defect in real code to keep this number tidy is
+ * backwards.
+ *
+ * AND THE BEHAVIOURAL TESTS FOUND NINE MORE SITES THIS GUARD CANNOT SEE.
+ * Coercing the 8 listed entries left three tests still failing, because nine
+ * further `.shares` reads assign to a LOCAL VARIABLE first
+ * (`const shares = result.shares || 0;` at :436/:494/:512/:523, plus
+ * :344/:368/:374/:589/:724). That is this file's second documented blind spot
+ * — "a stored value reaching an accumulator through a local variable … needs
+ * dataflow, not shape" — and it accounted for MORE sites in this module than
+ * the ledger reported. 17 real defects, 8 of them visible here.
+ *
+ * Worth stating as a ratio: in the one file where both numbers are known, this
+ * guard saw 47% of the family. That is a tripwire doing its job, not a census.
+ *
  * 130 -> 129 (#1898): `controllers/waterfallAnalysisController.js:402`,
  * `avgExitValuation: comparison.reduce((sum, c) => sum + c.exitValuation, 0) / n`.
  * Live bug — min and max beside it were correct because `Math.*` coerces, so
@@ -622,7 +654,7 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * pattern: `tests/security/emailAndReportCounterCoercion.test.js` and
  * `tests/security/emailAndReportModelCounters.test.js`.
  */
-const EXPECTED = 123;
+const EXPECTED = 115;
 
 function currentFindings() {
   const out = [];

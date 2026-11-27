@@ -18,6 +18,57 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1911: the shared numeric coercion (#1784). See the note below on why
+// this file is coerced despite having no caller yet.
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Issue #1911, item 2 — STATUS OF THIS MODULE: real, unwired, KEPT.
+ *
+ * I filed #1911 observing that this file holds 8 of the numeric ledger's
+ * entries while being referenced only by tests, and proposed a
+ * wire-it-up-or-delete decision (#1316's shape). Having read both
+ * implementations to make that call, the answer is KEEP — and the 8 sites are
+ * therefore worth coercing rather than excusing.
+ *
+ * THE EVIDENCE, recorded because "delete" was the outcome that would have
+ * lowered a ledger count, and the reasoning matters more than the preference.
+ *
+ * Nothing outside `tests/` requires this module — verified repo-wide across
+ * `services/`, `controllers/`, `routes/`, `jobs/`, `app.js`, `packages/`,
+ * `scripts/`, `deployment/` and `docs/`. The live waterfall path is
+ * `services/waterfallAnalysisService.js`, reached from
+ * `waterfallAnalysisController.js:13`.
+ *
+ * But it is NOT redundant with that service. It implements
+ * `findConversionBreakpoints`, for which the service has no counterpart:
+ *
+ *   CAP_THRESHOLD         where capped participating preferred stops
+ *                         participating (`cap x originalInvestment`)
+ *   CONVERSION_THRESHOLD  the exit value at which non-participating preferred
+ *                         should convert to common, solved as
+ *                         `pref x totalCommonEquiv / commonEquivShares`
+ *
+ * Both verified against hand-computable cases before concluding: a $5M 1x
+ * preference on 5,000,000 preferred against 5,000,000 common yields a
+ * $10,000,000 conversion threshold; a 3x cap on a $10M investment yields
+ * $30,000,000. Those are right, and they are genuine cap-table modelling —
+ * precisely what a founder needs when a preferred holder's incentive flips.
+ * Deleting unreferenced-but-correct financial modelling because it appeared on
+ * a lint ledger would be the worst available reason to lose it.
+ *
+ * SO WHY COERCE CODE WITH NO CALLER? Because it exposes `find`/`findOne`
+ * (:776-778 pre-edit), so the moment anything wires it up it is reading stored
+ * rows — and ZeroDB returns schema-declared numerics as STRINGS for real rows
+ * (#1220), with the declaration unenforced (#1189). Every `+=` and `reduce`
+ * below would concatenate share counts on its first real call. `|| 0` does not
+ * help: it guards absence, not type, and `'5000000' || 0` is the string.
+ *
+ * This corrects my own reasoning on #1898, where I argued coercing this file
+ * "would buy nothing". That held only while its status was unknown. Once it is
+ * established as real code intended to run, leaving a known defect in it to
+ * keep a ledger number tidy is backwards — the ledger exists to find these.
+ */
 
 // Valid scenario types
 const SCENARIO_TYPES = ['ACQUISITION', 'IPO', 'DISSOLUTION', 'CUSTOM'];
@@ -290,7 +341,7 @@ const WaterfallAllocation = {
           name: sc.name,
           securityType,
           seniorityRank: sc.seniorityRank || 999,
-          shares: sc.shares || 0,
+          shares: numericField(sc.shares, 0),
           liquidationPreference: 0,
           proceedsPreLiqPref: 0,
           proceedsParticipation: 0,
@@ -314,13 +365,13 @@ const WaterfallAllocation = {
         name: sc.name,
         securityType,
         seniorityRank: sc.seniorityRank || 999,
-        shares: sc.shares || 0,
+        shares: numericField(sc.shares, 0),
         liquidationPreference: liqPref,
         proceedsPreLiqPref: prefAmount,
         proceedsParticipation: 0,
         proceedsCommon: 0,
         totalProceeds: prefAmount,
-        pricePerShare: sc.shares > 0 ? prefAmount / sc.shares : 0,
+        pricePerShare: numericField(sc.shares, 0) > 0 ? prefAmount / numericField(sc.shares, 0) : 0,
         returnMultiple: sc.originalInvestment > 0 ? prefAmount / sc.originalInvestment : 0,
         payoutMethod: 'PREFERENCE',
         originalInvestment: sc.originalInvestment || 0,
@@ -349,14 +400,14 @@ const WaterfallAllocation = {
     let totalParticipatingShares = 0;
     for (const result of prefResults) {
       if (result.participatingPreferred && result.securityType === 'PREFERRED') {
-        totalParticipatingShares += result.shares || 0;
+        totalParticipatingShares += numericField(result.shares, 0);
       }
     }
 
     // Include common shares in participation pool
     for (const result of prefResults) {
       if (result.securityType === 'COMMON') {
-        totalParticipatingShares += result.shares || 0;
+        totalParticipatingShares += numericField(result.shares, 0);
       }
     }
 
@@ -382,7 +433,7 @@ const WaterfallAllocation = {
 
       // Only participating preferred gets participation
       if (result.participatingPreferred && result.securityType === 'PREFERRED') {
-        const shares = result.shares || 0;
+        const shares = numericField(result.shares, 0);
         const proRataShare = (shares / totalParticipatingShares) * remainingProceeds;
 
         // Apply participation cap if exists
@@ -427,7 +478,7 @@ const WaterfallAllocation = {
     // Common shares
     for (const result of partResults) {
       if (result.securityType === 'COMMON') {
-        totalCommonEquivShares += result.shares || 0;
+        totalCommonEquivShares += numericField(result.shares, 0);
       }
     }
 
@@ -440,7 +491,7 @@ const WaterfallAllocation = {
     for (const result of partResults) {
       if (result.securityType === 'PREFERRED' && !result.participatingPreferred) {
         // Check if conversion is more valuable
-        const shares = result.shares || 0;
+        const shares = numericField(result.shares, 0);
         const conversionRatio = result.conversionRatio || 1;
         const commonEquivShares = shares * conversionRatio;
         totalCommonEquivShares += commonEquivShares;
@@ -458,7 +509,7 @@ const WaterfallAllocation = {
       const updated = { ...result };
 
       if (result.securityType === 'COMMON') {
-        const shares = result.shares || 0;
+        const shares = numericField(result.shares, 0);
         const proRataShare = (shares / totalCommonEquivShares) * remainingProceeds;
 
         updated.proceedsCommon = proRataShare;
@@ -469,7 +520,7 @@ const WaterfallAllocation = {
         remaining -= proRataShare;
       } else if (result.securityType === 'PREFERRED' && !result.participatingPreferred) {
         // Non-participating preferred: compare preference vs conversion
-        const shares = result.shares || 0;
+        const shares = numericField(result.shares, 0);
         const conversionRatio = result.conversionRatio || 1;
         const commonEquivShares = shares * conversionRatio;
         const conversionValue = (commonEquivShares / totalCommonEquivShares) * remainingProceeds;
@@ -535,7 +586,7 @@ const WaterfallAllocation = {
       shareClassId: r.shareClassId,
       name: r.name,
       securityType: r.securityType,
-      shares: r.shares,
+      shares: numericField(r.shares, 0),
       liquidationPreference: r.liquidationPreference || 0,
       proceedsBreakdown: {
         fromPreference: r.proceedsPreLiqPref || 0,
@@ -584,17 +635,17 @@ const WaterfallAllocation = {
       PREFERRED: {
         count: preferredResults.length,
         totalProceeds: preferredResults.reduce((sum, r) => sum + (r.totalProceeds || 0), 0),
-        shares: preferredResults.reduce((sum, r) => sum + (r.shares || 0), 0)
+        shares: preferredResults.reduce((sum, r) => sum + numericField(r.shares, 0), 0)
       },
       COMMON: {
         count: commonResults.length,
         totalProceeds: commonResults.reduce((sum, r) => sum + (r.totalProceeds || 0), 0),
-        shares: commonResults.reduce((sum, r) => sum + (r.shares || 0), 0)
+        shares: commonResults.reduce((sum, r) => sum + numericField(r.shares, 0), 0)
       },
       OPTIONS: {
         count: optionResults.length,
         totalProceeds: optionResults.reduce((sum, r) => sum + (r.totalProceeds || 0), 0),
-        shares: optionResults.reduce((sum, r) => sum + (r.shares || 0), 0)
+        shares: optionResults.reduce((sum, r) => sum + numericField(r.shares, 0), 0)
       }
     };
 
@@ -610,7 +661,7 @@ const WaterfallAllocation = {
     }));
 
     // Calculate effective price per share
-    const totalShares = results.reduce((sum, r) => sum + (r.shares || 0), 0);
+    const totalShares = results.reduce((sum, r) => sum + numericField(r.shares, 0), 0);
     const effectivePricePerShare = totalShares > 0 ?
       (allocation.totalDistributed || 0) / totalShares : 0;
 
@@ -670,15 +721,15 @@ const WaterfallAllocation = {
       // Solving for EV: EV = preference * totalCommonEquiv / (shares * conversionRatio)
 
       const liqPref = sc.liquidationPreference || 0;
-      const shares = sc.shares || 0;
+      const shares = numericField(sc.shares, 0);
       const conversionRatio = sc.conversionRatio || 1;
       const commonEquivShares = shares * conversionRatio;
 
       if (commonEquivShares > 0 && liqPref > 0) {
         // Estimate total common-equivalent (simplified)
         const totalCommonEst = shareClasses.reduce((sum, s) => {
-          if (s.securityType === 'COMMON') return sum + (s.shares || 0);
-          if (s.securityType === 'PREFERRED') return sum + ((s.shares || 0) * (s.conversionRatio || 1));
+          if (s.securityType === 'COMMON') return sum + numericField(s.shares, 0);
+          if (s.securityType === 'PREFERRED') return sum + (numericField(s.shares, 0) * numericField(s.conversionRatio, 1));
           return sum;
         }, 0);
 
