@@ -145,19 +145,26 @@ describe('#1985 a missing operator-alert recipient must be visible at startup', 
 
 describe('#1985 the warning agrees with the sender it reports on', () => {
   /**
-   * THE REASON THIS BLOCK EXISTS. validateEnv.js parses OPS_ALERT_EMAIL itself
-   * rather than importing the sender's resolver, because #1985's sender is
-   * landing concurrently and its resolver name is not settled — the tradeoff is
-   * argued in full at the warning. Duplicated parses drift (#1938 is this
-   * codebase paying for exactly that), so the duplication is only acceptable
-   * while something asserts the two agree. This is that something.
+   * THE REASON THIS BLOCK EXISTS, and what changed.
    *
-   * It is written to work BEFORE and AFTER the sender merges: when no operator
-   * sender exists yet, the sender-side cases skip and say so rather than
-   * failing, because a missing module is a fact about merge order and not a
-   * regression. Once a sender with a recipient resolver lands, these activate
-   * automatically and pin the agreement — and if the sender's parse disagrees,
-   * this suite fails rather than the warning quietly going wrong.
+   * #2004 shipped the warning with the OPS_ALERT_EMAIL parse DUPLICATED in
+   * validateEnv.js, because #1985's sender was in flight and its resolver name
+   * was unsettled. Duplicated parses drift (#1938 is this codebase paying for
+   * exactly that), so the duplication was only acceptable while something
+   * asserted the two agreed — this block was that something.
+   *
+   * #2007 has since merged `resolveOperatorAlertRecipients`, and the duplicate
+   * is now collapsed: validateEnv.js calls the sender's resolver directly, so
+   * there is only one parse and it cannot drift by construction.
+   *
+   * THE BLOCK IS KEPT ANYWAY, and the cases are now doing a different job:
+   * they pin the resolver's CONTRACT — that whitespace-only and comma-only
+   * values resolve to no recipients. The warning's correctness depends on that
+   * (a resolver that returned `['']` for `','` would silence the warning while
+   * the sender delivered nothing), and nothing else asserts it. The
+   * sender-missing skip path is retained deliberately: it costs one branch and
+   * keeps this suite honest in a tree where the sender has been reverted or not
+   * yet merged, rather than failing for a reason it does not own.
    */
   const ORIGINAL = { ...process.env };
   afterEach(() => { process.env = { ...ORIGINAL }; });
@@ -203,7 +210,7 @@ describe('#1985 the warning agrees with the sender it reports on', () => {
     expect(warningParse()).toEqual(['ops@opencapstack.com', 'oncall@opencapstack.com']);
   });
 
-  it('agrees with the sender on every value, once a sender exists', () => {
+  it('the sender and the warning resolve every value identically', () => {
     const resolve = senderResolver();
     if (!resolve) {
       // Not a silent pass: say why, so a reader does not mistake "skipped"

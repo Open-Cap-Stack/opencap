@@ -297,36 +297,42 @@ function validateEnvironment() {
   // Mercury rule gives — warning about an unused integration is noise, and
   // noisy warnings are how real ones get ignored.
   //
-  // IT PARSES THE LIST, rather than testing the variable for presence. A
+  // IT ASKS THE SENDER, rather than testing the variable for presence. A
   // hand-rolled `!process.env.OPS_ALERT_EMAIL` reads a lone `","` or `" "` as
-  // configured and stays silent, while any sender parses the same value to zero
+  // configured and stays silent, while the sender parses the same value to zero
   // recipients and delivers nothing — a warning that disagrees with the thing it
   // reports on, which is the trap the x402 rule above names. An operator who
   // typed a stray comma would see no warning and conclude it was done.
   //
-  // THE PARSE IS DUPLICATED HERE, deliberately, and the cost is worth stating
-  // plainly because #1938's whole lesson is that two copies of a default drift
-  // until one of them lies. The sibling rules above import their predicate for
-  // exactly that reason. This one does not, because #1985's sender is landing
-  // concurrently and the resolver's NAME is not yet settled — coupling the
-  // warning to a function that does not exist on main would make this warning
-  // the thing that breaks the boot it is supposed to inform. Three lines, and
-  // pinned on both sides by tests/security/opsAlertEmailStartupWarning.test.js,
-  // which asserts this parse and the sender's agree on the empty cases.
-  // COLLAPSE IT INTO THE SENDER'S RESOLVER once that has merged.
-  const opsAlertRecipients = (process.env.OPS_ALERT_EMAIL || '')
-    .split(',')
-    .map((addr) => addr.trim())
-    .filter(Boolean);
-  if (process.env.STRIPE_CONNECT_WEBHOOK_SECRET && opsAlertRecipients.length === 0) {
-    warnings.push(
-      'OPS_ALERT_EMAIL is not set — the Stripe Connect payout.failed '
-      + 'operator alert has no recipient, so a payout that fails to reach '
-      + "an accountant's bank account produces only a console line nobody "
-      + 'is paged on (#1985). Set it to one or more comma-separated '
-      + 'addresses a human actually reads. Note the sender domain must be '
-      + 'Resend-verified or the send is refused outright (#1900).'
-    );
+  // #2004 landed this rule with the parse DUPLICATED here, because #1985's
+  // sender was in flight and the resolver's name was unsettled — coupling the
+  // warning to a function not yet on main would have made the warning the thing
+  // that broke the boot it exists to inform. #2007 has since merged
+  // `resolveOperatorAlertRecipients`, so the duplicate is now collapsed, as
+  // that comment said to do. The sibling rules above import their predicate for
+  // the same reason: #1938's lesson is that two copies of a default drift until
+  // one of them lies.
+  if (process.env.STRIPE_CONNECT_WEBHOOK_SECRET) {
+    let opsAlertRecipients = [];
+    try {
+      // Required lazily for the same reason as ./x402 and ../utils/oauthState
+      // above: a config file must not break startup by failing to import.
+      // eslint-disable-next-line global-require
+      opsAlertRecipients = require('../services/emailService').resolveOperatorAlertRecipients();
+    } catch (err) {
+      warnings.push(`Could not evaluate operator alert configuration: ${err.message}`);
+      opsAlertRecipients = null;
+    }
+    if (opsAlertRecipients && opsAlertRecipients.length === 0) {
+      warnings.push(
+        'OPS_ALERT_EMAIL is not set — the Stripe Connect payout.failed '
+        + 'operator alert has no recipient, so a payout that fails to reach '
+        + "an accountant's bank account produces only a console line nobody "
+        + 'is paged on (#1985). Set it to one or more comma-separated '
+        + 'addresses a human actually reads. Note the sender domain must be '
+        + 'Resend-verified or the send is refused outright (#1900).'
+      );
+    }
   }
 
   // OAuth configuration validation (Issue #381)
