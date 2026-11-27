@@ -19,6 +19,7 @@ const { assertCompanyOwnership,
   stripTenancyFields,
   isCompanyScopeSatisfied,
 } = require('../middleware/companyScope');
+const { numericField } = require('../utils/numericField');
 
 // Issue #1161/#1162: stripTenancyFields (the write-side counterpart to the
 // ownership checks — "may this caller change which company owns this record?")
@@ -1142,12 +1143,14 @@ exports.getCompanySummary = async (req, res) => {
       totalInvestment: 0,
       totalFunded,
       pendingConversionCount: pendingConversion.length,
-      pendingConversionAmount: pendingConversion.reduce((sum, s) => sum + s.investmentAmount, 0)
+      // Issue #1950: investmentAmount round-trips as a STRING for real ZeroDB
+      // rows (#1220), so `+` concatenated instead of adding here and below.
+      pendingConversionAmount: pendingConversion.reduce((sum, s) => sum + numericField(s.investmentAmount), 0)
     };
 
     for (const safe of safes) {
       summary.byStatus[safe.status] = (summary.byStatus[safe.status] || 0) + 1;
-      summary.totalInvestment += safe.investmentAmount;
+      summary.totalInvestment += numericField(safe.investmentAmount);
     }
 
     res.json({

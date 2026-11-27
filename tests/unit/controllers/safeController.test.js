@@ -236,6 +236,29 @@ describe('SAFE Controller', () => {
       expect(data.totalFunded).toBe(250000);
       expect(data.pendingConversionCount).toBe(2);
     });
+
+    /**
+     * Issue #1950: ZeroDB returns declared numeric fields as STRINGS for real
+     * rows (#1220). The test above uses real JS numbers, which passes against
+     * the broken `+=`/`+` code regardless of whether it's fixed — this one
+     * uses the real round-trip shape so a regression here actually fails.
+     */
+    it('sums string-numeric investmentAmount fields without concatenating (#1950)', async () => {
+      req.params.companyId = 'c1';
+      SAFE.find.mockResolvedValue([
+        { safeId: 'safe_1', status: 'funded', investmentAmount: '500000' },
+        { safeId: 'safe_2', status: 'funded', investmentAmount: '250000' }
+      ]);
+      SAFE.getTotalFundedAmount.mockResolvedValue(750000);
+      SAFE.getPendingConversion.mockResolvedValue([
+        { investmentAmount: '100000' },
+        { investmentAmount: '50000' }
+      ]);
+      await ctrl.getCompanySummary(req, res);
+      const data = res.json.mock.calls[0][0].data;
+      expect(data.totalInvestment).toBe(750000);
+      expect(data.pendingConversionAmount).toBe(150000);
+    });
   });
 
   describe('cross-tenant company scoping (#794)', () => {
