@@ -1004,10 +1004,33 @@ class StakeholderReportService {
     // Verify stakeholder exists
     const stakeholder = await findStakeholder(stakeholderId, companyId);
 
-    // Get valuations for the company
+    // Get valuations for the company, NEWEST FIRST.
+    //
+    // #1873 fixed which FIELDS this report reads and left which ROW it reads.
+    // `valuations[0]` below was storage order: `ZeroDBModel.find` destructures
+    // `sort` from its options and passes `sort: sort || {}`, so a call with no
+    // options is unordered. With a 2023 409A at $0.50 and a 2025 one at $2.50,
+    // 75,000 shares reported $37,500 instead of $187,500.
+    //
+    // Sorted HERE rather than by passing `{ sort: { effectiveDate: -1 } }`,
+    // deliberately: that option delegates to ZeroDB's own ordering, which
+    // sorts `effectiveDate` as a STRING. That is correct for ISO dates but
+    // wrong for a row carrying 'March 15, 2026' (the #2015 shape — 'M' > '2',
+    // so it outranks every ISO date), and gives no control over rows with no
+    // effectiveDate at all. Comparing parsed timestamps handles both.
+    //
+    // An unparseable or absent date sorts LAST (never "latest"), so one bad
+    // row cannot capture the headline price. NaN would make the comparator
+    // non-transitive, hence the explicit -Infinity rather than relying on
+    // `new Date(undefined) - new Date(x)`.
     let valuations = [];
     try {
-      valuations = await Valuation409A.find({ companyId });
+      const fetched = await Valuation409A.find({ companyId });
+      const asTime = (v) => {
+        const t = new Date(v && v.effectiveDate).getTime();
+        return Number.isFinite(t) ? t : -Infinity;
+      };
+      valuations = [...fetched].sort((a, b) => asTime(b) - asTime(a));
     } catch (err) {
       console.warn(`Could not fetch valuations for company ${companyId}: ${err.message}`);
       valuations = [];

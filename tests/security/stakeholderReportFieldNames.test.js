@@ -375,6 +375,154 @@ describe('#1873 — reports read the field names their models actually declare',
       expect(r.data.currentEquityValue).toBe(0);
       expect(r.data.summary.totalShares).toBe(0);
     });
+
+    /**
+     * "LATEST" WAS NEVER ORDERED — the half #1873 left behind.
+     *
+     * #1873 fixed WHICH FIELDS are read (`fairMarketValue`, `effectiveDate`),
+     * and its docblock records taking this very figure from $0 to $187,500.
+     * It did not fix WHICH ROW is read:
+     *
+     *     valuations = await Valuation409A.find({ companyId });   // :1010
+     *     const latestValuation = valuations.length > 0 ? valuations[0] : null;
+     *
+     * `models/base/ZeroDBModel.js:726` destructures `sort` from `options` and
+     * passes `sort: sort || {}`. Called with no options there is NO ordering,
+     * so `valuations[0]` is whatever ZeroDB returns first — storage order.
+     *
+     * The correct shape exists in the same model and its own siblings use it:
+     * `models/Valuation409A.js:686` (`sort: { createdAt: -1 }`) and `:698`
+     * (`sort: { effectiveDate: -1 }`). This call site is the outlier.
+     *
+     * WHY #1873's SUITE IS GREEN. `FMV_VALUATIONS` holds exactly ONE row, so
+     * `[0]` is trivially the latest and ordering cannot be observed. Every
+     * assertion above passes against a single-row fixture — the same
+     * fixture-shaped blind spot as #1922/#1904/#1920. These use two and three.
+     *
+     * MEASURED. 75,000 shares; a 2023 409A at $0.50 and a 2025 409A at $2.50:
+     *   storage order picks 2023 -> $37,500
+     *   the true latest is  2025 -> $187,500
+     *
+     * SCOPE — ordering only, deliberately. The call also has no status filter,
+     * so a `cancelled` or `expired` 409A can set the price (reproduced: a
+     * cancelled row at $0.01 gives $750). NOT fixed here: the "unpriceable
+     * holding" test above deliberately drives a `status: 'draft'` row and
+     * expects it to be used when it is all that exists, so excluding
+     * non-approved rows is a product decision about whether an unapproved 409A
+     * may price a report — filed separately, not decided in passing.
+     */
+    describe('picks the LATEST valuation, not an arbitrary one', () => {
+      /** Deliberately oldest-first, as storage order may hand them back. */
+      const OLDEST_FIRST = [
+        {
+          valuationId: 'V-2023', companyId: CO, fairMarketValue: '0.50',
+          effectiveDate: '2023-01-01', status: 'approved', valuationMethod: 'income',
+        },
+        {
+          valuationId: 'V-2025', companyId: CO, fairMarketValue: '2.50',
+          effectiveDate: '2025-06-01', status: 'approved', valuationMethod: 'income',
+        },
+      ];
+
+      it('POSITIVE CONTROL: with the newest row first, the price is already right', async () => {
+        // Pins that these tests exercise a reachable, working path, so a
+        // failure below is attributable to ORDER alone — not to a broken
+        // fixture, the wrong model mock, or an unpriceable row.
+        EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+        Valuation409A.find.mockResolvedValue([...OLDEST_FIRST].reverse());
+
+        const r = await service.generateValuationsReport(STK, CO);
+
+        expect(r.data.currentEquityValue).toBe(187500);
+      });
+
+      it('prices off the 2025 409A even when the 2023 one is returned first', async () => {
+        // The defect: identical rows, reversed — $37,500 instead of $187,500.
+        EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+        Valuation409A.find.mockResolvedValue(OLDEST_FIRST);
+
+        const r = await service.generateValuationsReport(STK, CO);
+
+        expect(r.data.summary.latestPricePerShare).toBe(2.5);
+        expect(r.data.currentEquityValue).toBe(187500);
+      });
+
+      it('lists the newest valuation first, so the table agrees with the price', async () => {
+        // Asserted on `data.valuations[0].date`, NOT on a
+        // `summary.latestValuationDate`: that field does not exist. The
+        // summary carries only totalShares / latestPricePerShare /
+        // valuationCount (service lines 1098-1102), so asserting an invented
+        // name would compare undefined to undefined and pass against the
+        // UNFIXED code — the "measured something adjacent to the code" trap.
+        //
+        // Beyond tidiness: the rendered report prints the valuations table
+        // AND one headline price. If the table is in storage order the reader
+        // cannot tell which row produced the figure shown to them.
+        EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+        Valuation409A.find.mockResolvedValue(OLDEST_FIRST);
+
+        const r = await service.generateValuationsReport(STK, CO);
+
+        expect(r.data.valuations[0].date).toBe('2025-06-01');
+        expect(r.data.valuations[0].pricePerShare).toBe(2.5);
+        expect(r.data.summary.latestPricePerShare).toBe(2.5);
+      });
+
+      it('orders by effectiveDate rather than by array position', async () => {
+        // Three rows with the newest in the MIDDLE, so neither [0] nor the
+        // last element is correct and no off-by-one passes by luck.
+        EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+        Valuation409A.find.mockResolvedValue([
+          { valuationId: 'V-A', companyId: CO, fairMarketValue: '0.50', effectiveDate: '2023-01-01', status: 'approved' },
+          { valuationId: 'V-B', companyId: CO, fairMarketValue: '4.00', effectiveDate: '2026-02-01', status: 'approved' },
+          { valuationId: 'V-C', companyId: CO, fairMarketValue: '1.00', effectiveDate: '2024-01-01', status: 'approved' },
+        ]);
+
+        const r = await service.generateValuationsReport(STK, CO);
+
+        expect(r.data.summary.latestPricePerShare).toBe(4);
+        expect(r.data.currentEquityValue).toBe(300000);
+      });
+
+      it('compares dates chronologically, not as strings', async () => {
+        // A non-ISO date must not win on lexicographic order — the #2015
+        // shape, where 'March 15, 2026' outranks every ISO date since 'M' > '2'.
+        EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+        Valuation409A.find.mockResolvedValue([
+          { valuationId: 'V-WORDY', companyId: CO, fairMarketValue: '0.10', effectiveDate: 'March 15, 2020', status: 'approved' },
+          { valuationId: 'V-ISO', companyId: CO, fairMarketValue: '2.50', effectiveDate: '2025-06-01', status: 'approved' },
+        ]);
+
+        const r = await service.generateValuationsReport(STK, CO);
+
+        expect(r.data.summary.latestPricePerShare).toBe(2.5);
+      });
+
+      it('still works when a row carries no effectiveDate at all', async () => {
+        // An undated row cannot be "latest" over a dated one, and must not
+        // poison the sort into returning undefined.
+        EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+        Valuation409A.find.mockResolvedValue([
+          { valuationId: 'V-NODATE', companyId: CO, fairMarketValue: '0.01', status: 'approved' },
+          { valuationId: 'V-DATED', companyId: CO, fairMarketValue: '2.50', effectiveDate: '2025-06-01', status: 'approved' },
+        ]);
+
+        const r = await service.generateValuationsReport(STK, CO);
+
+        expect(r.data.summary.latestPricePerShare).toBe(2.5);
+        expect(r.data.currentEquityValue).toBe(187500);
+      });
+
+      it('a single valuation is unaffected', async () => {
+        // Regression control for #1873's own fixture shape.
+        EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+        Valuation409A.find.mockResolvedValue(FMV_VALUATIONS);
+
+        const r = await service.generateValuationsReport(STK, CO);
+
+        expect(r.data.currentEquityValue).toBe(187500);
+      });
+    });
   });
 
   // ── transactions: five reads, zero matches ──────────────────────────────
