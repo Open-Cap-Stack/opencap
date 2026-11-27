@@ -12,6 +12,11 @@
 const databaseAdapter = require('./databaseAdapter');
 const { COMPANY_ID_ALIASES } = require('../middleware/companyScope');
 const { v4: uuidv4 } = require('uuid');
+// Issue #2125: share counts and dollar amounts are declared `type: 'number'`
+// but ZeroDB returns them as STRINGS (#1220), and `+` CONCATENATES — so
+// `getMarketStatistics` reported an average price per share of $24.8M instead
+// of $5,000. Shared helper rather than a local coercion, per #1784.
+const { numericField } = require('../utils/numericField');
 
 /**
  * Issue #1179 — every by-ID method here fetched and mutated rows by business
@@ -594,8 +599,57 @@ class SecondaryTransactionService {
     const completedTransactions = transactions.filter(t => t.status === 'completed');
     const activeListings = listings.filter(l => l.status === 'active' || l.status === 'partially_sold');
 
-    const totalVolume = completedTransactions.reduce((sum, t) => sum + t.totalAmount, 0);
-    const totalShares = completedTransactions.reduce((sum, t) => sum + t.numberOfShares, 0);
+    /**
+     * Issue #2125: sum these, don't concatenate them.
+     *
+     * `models/SecondaryTransaction.js:39-41` declares `numberOfShares`,
+     * `pricePerShare` and `totalAmount` all `{ type: 'number', required: true }`,
+     * and `models/SecondaryMarketListing.js:35` declares `sharesAvailable:
+     * { type: 'number', default: null }`. But rows come straight from
+     * `databaseAdapter.find` above, so per #1220 every numeric arrives as a
+     * STRING, and the base model enforces neither declared types nor `required`
+     * (#1189).
+     *
+     * MEASURED — $250,000 for 100 shares and $500,000 for 50 shares:
+     *
+     *   totalVolume           "0250000500000"   correct  750000
+     *   totalShares           "010050"          correct  150
+     *   averagePricePerShare  $24,875,671.64    correct  $5,000     4,975x
+     *
+     * THE DERIVED AVERAGE WAS THE DANGEROUS ONE, and it is why this was worth
+     * fixing rather than noting. `averagePricePerShare` uses `/`, which
+     * COERCES, so it returned a clean-looking dollar figure rather than obvious
+     * nonsense — and the `Math.round(x * 100) / 100` below formatted it to two
+     * decimal places. So the field a reader is most likely to trust at a glance
+     * was a plausibly-shaped share price wrong by three orders of magnitude,
+     * sitting beside two fields that were visibly digit salad. `totalVolume` is
+     * rounded the same way, so it too reported a number rather than showing its
+     * working.
+     *
+     * LATENT, NOT LIVE — stated so the diff is not mistaken for an outage fix.
+     * `getMarketStatistics` has no callers: a grep across services/,
+     * controllers/, routes/ and tests/ finds only its own definition. Fixed
+     * anyway on the reasoning this codebase already applies at
+     * `services/safeDilutionService.js:149-153` (#1709): a dead function that
+     * is silently wrong is worse than no function, because whoever wires it up
+     * will assume it works. That applies with force here, since
+     * `averagePricePerShare` is exactly the figure someone would put on a
+     * dashboard without re-deriving it.
+     *
+     * `numericField(x, 0)` and not `Number(x) || 0`: the helper rejects the
+     * trailing garbage `parseFloat` would half-read (a '250000 USD' would
+     * otherwise contribute 250000), and collapses a non-numeric value to the
+     * fallback instead of letting NaN poison the whole total. The `0` is NOT
+     * the #1973 trap — a transaction with no recorded amount contributes
+     * nothing to a volume total, and `sharesAvailable` is declared `default:
+     * null`, so null is the DECLARED absent value rather than an anomaly.
+     */
+    const totalVolume = completedTransactions.reduce(
+      (sum, t) => sum + numericField(t && t.totalAmount, 0), 0
+    );
+    const totalShares = completedTransactions.reduce(
+      (sum, t) => sum + numericField(t && t.numberOfShares, 0), 0
+    );
     const averagePricePerShare = totalShares > 0 ? totalVolume / totalShares : 0;
 
     return {
@@ -608,7 +662,11 @@ class SecondaryTransactionService {
       totalVolume: Math.round(totalVolume * 100) / 100,
       totalSharesTraded: totalShares,
       averagePricePerShare: Math.round(averagePricePerShare * 100) / 100,
-      sharesAvailableForSale: activeListings.reduce((sum, l) => sum + (l.sharesAvailable || 0), 0)
+      // Issue #2125: the third concatenation site. `|| 0` guarded absence, not
+      // type, so a string availability concatenated just like the two above.
+      sharesAvailableForSale: activeListings.reduce(
+        (sum, l) => sum + numericField(l && l.sharesAvailable, 0), 0
+      )
     };
   }
 }
