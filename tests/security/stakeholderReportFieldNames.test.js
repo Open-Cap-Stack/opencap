@@ -46,13 +46,37 @@ process.env.SKIP_DB_SETUP = 'true';
 process.env.NODE_ENV = 'test';
 
 jest.mock('../../models/EquityGrant', () => ({ find: jest.fn() }));
-jest.mock('../../models/Activity', () => ({ find: jest.fn() }));
 jest.mock('../../models/Valuation409A', () => ({ find: jest.fn() }));
 jest.mock('../../models/Stakeholder', () => ({ findOne: jest.fn() }));
 jest.mock('../../models/StakeholderReport', () => ({ create: jest.fn(), find: jest.fn() }));
 
+/**
+ * Issue #1910: activity rows now arrive via `databaseAdapter.find('Activity', …)`
+ * rather than `models/Activity`. The model binds to `audit_logs` while the
+ * adapter maps the 'Activity' model name to `activities`, and every writer in
+ * the repo uses the adapter — so the model-based read could never see a row
+ * this application wrote. The service no longer requires the model at all.
+ *
+ * `Activity` below is a thin shim over the adapter mock, so this file's #1873
+ * cases keep reading as "given these activity rows, the projection uses the
+ * declared field names" instead of restating the plumbing in each one.
+ *
+ * Deliberately NOT left as a `models/Activity` mock: mocking a module the
+ * service no longer requires is how a suite silently stops exercising the code
+ * it names (#1512's shape). It would have stayed green here while asserting
+ * nothing — which is exactly the failure this file exists to prevent.
+ */
+jest.mock('../../services/databaseAdapter', () => ({ find: jest.fn() }));
+const databaseAdapter = require('../../services/databaseAdapter');
+const Activity = {
+  find: {
+    mockResolvedValue: (rows) => databaseAdapter.find.mockImplementation(
+      async (model) => (model === 'Activity' ? rows : [])
+    ),
+  },
+};
+
 const EquityGrant = require('../../models/EquityGrant');
-const Activity = require('../../models/Activity');
 const Valuation409A = require('../../models/Valuation409A');
 const Stakeholder = require('../../models/Stakeholder');
 const StakeholderReport = require('../../models/StakeholderReport');

@@ -13,7 +13,13 @@
 const StakeholderReport = require('../models/StakeholderReport');
 const Stakeholder = require('../models/Stakeholder');
 const EquityGrant = require('../models/EquityGrant');
-const Activity = require('../models/Activity');
+// Issue #1910: activity rows are read through the adapter, not through
+// `models/Activity`, because the model binds to `audit_logs` while the adapter
+// maps the 'Activity' model name to `activities` — and every writer in the repo
+// goes through the adapter. The model is no longer imported here so a future
+// edit cannot reintroduce the mismatched read by reaching for a name already in
+// scope. See the note in `aggregateTransactionData`.
+const databaseAdapter = require('./databaseAdapter');
 const Valuation409A = require('../models/Valuation409A');
 const zerodbService = require('./zerodbService');
 const { isValidEmailFormat } = require('../utils/emailFormat');
@@ -313,11 +319,62 @@ const aggregateHoldingsData = async (stakeholderId, companyId) => {
  * @returns {Promise<Object>} Aggregated transaction data
  */
 const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}) => {
+  /**
+   * Issue #1910, piece A — read the table the writers actually write to.
+   *
+   * `models/Activity.js` binds to `audit_logs` (`:31`, `:79`), while
+   * `services/databaseAdapter.js:943` maps the 'Activity' model name to
+   * `activities`. Those are two different physical tables, and the split
+   * between them was total rather than occasional:
+   *
+   *   WRITERS, all through the adapter -> `activities`
+   *     controllers/activityController.js:150   databaseAdapter.create('Activity', payload)
+   *     services/bulkMessageService.js:507      databaseAdapter.create('Activity', activityData)
+   *
+   *   READERS through the model -> `audit_logs`
+   *     this line                               THE ONLY ONE, repo-wide
+   *
+   * So every activity ever written landed in `activities`, and this was the
+   * single call site looking in `audit_logs`. It could not have matched a row
+   * written by this application.
+   *
+   * WHY THE READER MOVES AND NOT THE MAPPING — the load-bearing choice.
+   *
+   * Changing `databaseAdapter`'s mapping to `audit_logs` would be the smaller
+   * diff and is the wrong fix, for two independent reasons:
+   *
+   *   1. It would repoint `activityController`'s five handlers (create, list,
+   *      get, update, delete) at a table none of their rows are in, breaking
+   *      a working activity feed to fix an unused read. The adapter side is
+   *      internally consistent today; this read is the outlier.
+   *   2. `audit_logs` is a SHARED table (#1636: `Activity` + `SecurityAudit`,
+   *      discriminated client-side on the presence of `activityId` because
+   *      ZeroDB cannot filter inside `row_data`). Moving the high-traffic
+   *      activity feed onto a shared table would widen that discriminator's
+   *      exposure rather than narrow it.
+   *
+   * Reading through the adapter also keeps this on the same code path as every
+   * other read in this service, so it inherits the adapter's id-resolution and
+   * filter handling instead of a second set of semantics.
+   *
+   * NOTE ON WHAT THIS DOES *NOT* FIX — piece B of #1910.
+   *
+   * `stakeholderId` is still a field no write path has ever stored on an
+   * activity row (`models/Activity.js` declares activityId, activityType,
+   * changesMade, relatedObjects, timestamp, userInvolved, createdAt,
+   * updatedAt — and neither writer sets a stakeholderId). So this query still
+   * matches nothing, now for ONE reason instead of two. That is deliberate:
+   * resolving the predicate means either starting to write the field on an
+   * audit-adjacent record (#1305 records that a planted activity row is a
+   * fabricated audit entry, so that deserves its own scrutiny) or resolving
+   * via `userInvolved`/`relatedObjects`. A modelling decision, not a rename,
+   * and bundling it here would mix a routing fix with a schema change.
+   */
   const query = { stakeholderId, companyId };
 
   let activities = [];
   try {
-    activities = await Activity.find(query);
+    activities = await databaseAdapter.find('Activity', query);
   } catch (err) {
     console.warn(`Could not fetch activities for ${stakeholderId}: ${err.message}`);
     activities = [];

@@ -11,7 +11,6 @@ jest.mock('../../../models/Stakeholder');
 jest.mock('../../../models/EquityGrant', () => ({
   find: jest.fn()
 }));
-jest.mock('../../../models/Activity');
 jest.mock('../../../models/Valuation409A', () => ({
   find: jest.fn()
 }));
@@ -19,10 +18,39 @@ jest.mock('../../../services/zerodbService', () => ({
   createTable: jest.fn().mockResolvedValue({ success: true })
 }));
 
+/**
+ * Issue #1910: activity rows now arrive via `databaseAdapter.find('Activity', …)`
+ * instead of `models/Activity`. The model binds to `audit_logs` while the
+ * adapter maps 'Activity' to `activities`, and every writer in the repo uses
+ * the adapter — so the model-based read could never return a row this
+ * application wrote. The service no longer requires the model.
+ *
+ * `Activity` below is a shim over the adapter mock, exposing the two methods
+ * this file uses, so the existing cases (including the error-resilience block
+ * that asserts a throwing activity read does not break the report) keep their
+ * original meaning without being rewritten.
+ *
+ * Deliberately NOT kept as a `models/Activity` mock: mocking a module the
+ * service no longer requires leaves the suite green while exercising nothing —
+ * #1512's failure shape, and the reason the 6 failures this replaced were
+ * worth reading rather than silencing.
+ */
+jest.mock('../../../services/databaseAdapter', () => ({ find: jest.fn() }));
+const databaseAdapter = require('../../../services/databaseAdapter');
+const Activity = {
+  find: {
+    mockResolvedValue: (rows) => databaseAdapter.find.mockImplementation(
+      async (model) => (model === 'Activity' ? rows : [])
+    ),
+    mockRejectedValue: (err) => databaseAdapter.find.mockImplementation(
+      async (model) => { if (model === 'Activity') throw err; return []; }
+    ),
+  },
+};
+
 const StakeholderReport = require('../../../models/StakeholderReport');
 const Stakeholder = require('../../../models/Stakeholder');
 const EquityGrant = require('../../../models/EquityGrant');
-const Activity = require('../../../models/Activity');
 const Valuation409A = require('../../../models/Valuation409A');
 const zerodbService = require('../../../services/zerodbService');
 const stakeholderReportService = require('../../../services/stakeholderReportService');
