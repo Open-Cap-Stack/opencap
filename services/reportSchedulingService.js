@@ -16,6 +16,12 @@ const { isValidEmailFormat } = require('../utils/emailFormat');
 // concatenates; `|| 0`/`|| 1` guard absence, not type. #1784 made
 // utils/numericField the one definition of the rule.
 const { numericField } = require('../utils/numericField');
+// Issue #1944: an adapter-created row carries `row_id` and NOT `_id` in
+// production (#1661), so the execution row must be addressed by `rowKey` with
+// `executionId` as the business-id fallback. `ReportExecution` IS mapped to
+// `executionId` in `_businessIdField` (#1748), so either resolves — but
+// preferring the row key avoids a second resolution round-trip.
+const { rowKey } = require('../utils/rowKey');
 
 class ReportSchedulingService {
   /**
@@ -491,13 +497,151 @@ class ReportSchedulingService {
       { new: true }
     );
 
-    // In a real implementation, we would:
-    // 1. Generate the report based on reportType
-    // 2. Store the file
-    // 3. Send emails to recipients
-    // 4. Update execution status
+    // Issue #1944: drive the execution to a TERMINAL status, always.
+    //
+    // This used to be a comment ("In a real implementation, we would… 4. Update
+    // execution status") and nothing else, while `updateExecutionStatus` and
+    // `updateDeliveryStatus` sat twenty lines below with ZERO call sites
+    // repo-wide. So every execution ever triggered stayed at `running` forever:
+    // no timeout, no failure path, nothing that could ever flip it, and
+    // `getExecutionHistory` could not distinguish it from a run in progress.
+    //
+    // The schedule advance ABOVE is what made that consequential rather than
+    // untidy — `nextRunAt` has already moved, so the due run is CONSUMED. The
+    // caller got 200, `processSchedules` counted `processed++`, and the run was
+    // never retried. A customer's monthly report silently never arrived while
+    // every surface reported success.
+    //
+    // WHY THIS FAILS INSTEAD OF GENERATING
+    //
+    // #1944 suggested delegating to `bulkReportsService`'s `reportMethodMap`.
+    // Measured before implementing: the vocabularies are DISJOINT.
+    //
+    //   ScheduledReport.REPORT_TYPES  cap_table, financial_summary,
+    //                                 investor_report, vesting_summary,
+    //                                 equity_plan, transaction_history,
+    //                                 compliance, custom
+    //   reportMethodMap               holdings, transactions, valuations, tax
+    //
+    // Zero overlap, so that delegation would send every scheduled report down
+    // the `Unsupported report type` branch. And all four
+    // `stakeholderReportService` generators are `(stakeholderId, companyId,
+    // options)` — PER STAKEHOLDER, where a scheduled report is per COMPANY, so
+    // there is no stakeholderId to pass. No generator exists for any of the
+    // eight scheduled types (each grepped).
+    //
+    // Writing one is a feature, not this bug fix. So the gap is made HONEST:
+    // the run fails with a reason that names the type and says generation is
+    // unimplemented. Marking it `completed` would be strictly WORSE than the
+    // bug being fixed — `completed` with no artifact is #1900's
+    // `verificationEmailSent: true`, and `completed` is believed in a way
+    // `running` is not. #1488's remediation shape: a loud attributable failure
+    // beats a silent success.
+    //
+    // When a generator does exist, the `try` below is where it goes, and the
+    // terminal-status plumbing around it already works.
+    const executionKey = rowKey(execution, ['executionId']);
 
-    return execution;
+    try {
+      const artifact = await ReportSchedulingService.generateReportArtifact(schedule);
+
+      await ReportSchedulingService.updateExecutionStatus(executionKey, {
+        status: 'completed',
+        fileUrl: artifact.fileUrl,
+        fileSize: artifact.fileSize,
+      });
+      await ReportSchedulingService.markRecipients(execution, executionKey, 'sent');
+    } catch (error) {
+      await ReportSchedulingService.updateExecutionStatus(executionKey, {
+        status: 'failed',
+        error: error.message,
+      });
+      // The recipients were never written to, so leaving them `pending` would
+      // read as "about to be sent" indefinitely — the same lie at row level.
+      await ReportSchedulingService.markRecipients(execution, executionKey, 'failed', error.message);
+
+      // Rethrown so `processSchedules` counts this as `failed` rather than
+      // `processed`, and so `POST /:id/run` does not answer 200 for a report it
+      // did not produce. That counter is the metric an operator would use to
+      // conclude the feature works.
+      throw error;
+    }
+
+    return await databaseAdapter.findById('ReportExecution', executionKey);
+  }
+
+  /**
+   * Produce the report artifact for a schedule.
+   *
+   * Issue #1944: deliberately unimplemented, and deliberately a NAMED throw
+   * rather than a silent no-op or a fabricated success.
+   *
+   * No generator exists for any of `ScheduledReport.REPORT_TYPES` — see the
+   * reasoning in `runScheduledReport`. This exists as the single seam where one
+   * goes, so that adding `cap_table` generation later is a change to this
+   * method only, with the execution-status plumbing already correct around it.
+   *
+   * The message names the report type and says generation is unimplemented, so
+   * an operator reading `getExecutionHistory` can tell "we never built this"
+   * from "this company's data is bad" — two situations with completely
+   * different responses.
+   */
+  static async generateReportArtifact(schedule) {
+    const error = new Error(
+      `Report generation is not implemented for reportType '${schedule.reportType}' `
+      + '(issue #1944): no generator exists for any ScheduledReport type, so this run '
+      + 'produced no file and delivered nothing.'
+    );
+    error.code = 'REPORT_GENERATION_NOT_IMPLEMENTED';
+    error.reportType = schedule.reportType;
+    throw error;
+  }
+
+  /**
+   * Issue #1944: move every recipient's delivery row off `pending`.
+   *
+   * `updateDeliveryStatus` writes one recipient at a time via an arrayFilters
+   * `$set`, which ZeroDB does not support — so it is called per recipient here
+   * AND the whole array is written as a fallback, because a positional update
+   * that silently matches nothing is the #1452 shape (a no-op that looks like a
+   * success). The array write is authoritative; the per-recipient calls keep
+   * the existing helper on a live code path so it cannot rot back into dead
+   * code.
+   */
+  static async markRecipients(execution, executionKey, status, error = null) {
+    const recipients = (execution.deliveryStatus || []).map((entry) => entry.recipient);
+    if (recipients.length === 0) return;
+
+    for (const recipient of recipients) {
+      try {
+        await ReportSchedulingService.updateDeliveryStatus(executionKey, recipient, {
+          status,
+          ...(error ? { error } : {}),
+          attemptedAt: new Date(),
+        });
+      } catch (deliveryError) {
+        // A delivery-bookkeeping failure must never mask the execution's own
+        // terminal status, which is the thing this issue is about.
+        console.warn(
+          `#1944 markRecipients: could not update delivery row for ${recipient}: `
+          + deliveryError.message
+        );
+      }
+    }
+
+    await databaseAdapter.findByIdAndUpdate(
+      'ReportExecution',
+      executionKey,
+      {
+        deliveryStatus: recipients.map((recipient) => ({
+          recipient,
+          status,
+          ...(error ? { error } : {}),
+          attemptedAt: new Date(),
+        })),
+      },
+      { new: true }
+    );
   }
 
   /**

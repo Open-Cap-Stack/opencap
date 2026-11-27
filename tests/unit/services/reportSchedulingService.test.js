@@ -342,7 +342,20 @@ describe('ReportSchedulingService', () => {
   describe('runScheduledReport', () => {
     const scheduleId = 'RS-12345678';
 
-    it('should create an execution record and run the report', async () => {
+    /**
+     * Issue #1944: this case was named "...and RUN THE REPORT" while asserting
+     * only that a `status: 'running'` row had been created. Nothing in it
+     * checked that the report ran — so the suite read as covering this path
+     * while in fact pinning the stub as correct, which is a large part of why
+     * the defect survived.
+     *
+     * Renamed to what it actually verifies, and extended to assert the run
+     * reaches a TERMINAL status. Generation is unimplemented for every
+     * ScheduledReport type, so that status is `failed` with a named reason —
+     * see tests/unit/services/reportSchedulingExecutionTerminal.test.js for
+     * why failing honestly beats reporting `completed` with no artifact.
+     */
+    it('should create an execution record and drive it to a terminal status', async () => {
       const schedule = {
         scheduleId,
         reportType: 'cap_table',
@@ -356,14 +369,23 @@ describe('ReportSchedulingService', () => {
 
       databaseAdapter.findOne.mockResolvedValue(schedule);
       databaseAdapter.create.mockResolvedValue({
+        row_id: 'row-exec-1',
         executionId: 'RE-001',
         scheduleId,
-        status: 'running'
+        status: 'running',
+        deliveryStatus: [{ recipient: 'user@company.com', status: 'pending' }]
       });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
+      databaseAdapter.findById.mockResolvedValue({ executionId: 'RE-001', status: 'failed' });
 
-      const result = await ReportSchedulingService.runScheduledReport(scheduleId);
+      // The run REJECTS now, because it cannot produce the report. That
+      // rejection is what makes processSchedules count `failed` and the
+      // controller answer 400 instead of 200.
+      await expect(ReportSchedulingService.runScheduledReport(scheduleId)).rejects.toThrow(
+        /not implemented/i
+      );
 
+      // The row still starts at `running` — that part was always correct.
       expect(databaseAdapter.create).toHaveBeenCalledWith(
         'ReportExecution',
         expect.objectContaining({
@@ -372,7 +394,17 @@ describe('ReportSchedulingService', () => {
           startedAt: expect.any(Date)
         })
       );
-      expect(result).toHaveProperty('executionId');
+
+      // ...and is then transitioned off it, which is the part that never
+      // happened before. Asserted on the stored status, not on the helper
+      // merely having been called — a call-only assertion passes whether or
+      // not the result is interpreted.
+      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
+        'ReportExecution',
+        'row-exec-1',
+        expect.objectContaining({ status: 'failed', error: expect.stringMatching(/cap_table/) }),
+        expect.any(Object)
+      );
     });
 
     it('should update schedule lastRunAt after execution', async () => {
@@ -385,10 +417,14 @@ describe('ReportSchedulingService', () => {
       };
 
       databaseAdapter.findOne.mockResolvedValue(schedule);
-      databaseAdapter.create.mockResolvedValue({ executionId: 'RE-001' });
+      databaseAdapter.create.mockResolvedValue({ row_id: 'row-exec-1', executionId: 'RE-001' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
+      databaseAdapter.findById.mockResolvedValue({ executionId: 'RE-001', status: 'failed' });
 
-      await ReportSchedulingService.runScheduledReport(scheduleId);
+      // #1944: the schedule advance must survive the run failing — otherwise a
+      // due schedule would be re-run on every cron tick. Swallowed here
+      // because this case is about the advance, which is asserted below.
+      await ReportSchedulingService.runScheduledReport(scheduleId).catch(() => {});
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'ScheduledReport',
