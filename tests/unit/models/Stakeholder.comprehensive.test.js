@@ -174,10 +174,52 @@ describe('Stakeholder Model (ZeroDB)', () => {
     });
 
     describe('countDocuments', () => {
-      it('should count documents matching query', async () => {
-        zerodbService.queryTable.mockResolvedValue({ total: 5, data: [] });
+      /**
+       * Issue #1658 changed this contract deliberately, so this case changed
+       * with it rather than the fix being bent to keep it green.
+       *
+       * It used to assert the count came from the transport's `total` field
+       * (`{ total: 5, data: [] }` -> 5), which `ZeroDBModel.countDocuments`
+       * obtains cheaply with `limit: 1`. Efficient, and WRONG on this table:
+       * `stakeholders` is shared with `models/Investor.js` (#1626), so `total`
+       * counts investor rows too while the now-guarded `find` does not. The
+       * result was a paginated total that disagreed with the number of rows the
+       * page could actually show — #1654's symptom, fixed the same way there
+       * for `Valuation409A`.
+       *
+       * A count is the one read that cannot be post-filtered (the transport
+       * hands back a number, so there are no rows left to discriminate), so the
+       * only correct count is over the guarded rows. Fetching rows to count
+       * them is the accepted cost, per #1654: the figure is user-visible, and
+       * this model's reads are already per-company rather than whole-table.
+       */
+      it('counts the guarded rows, not the transport total (#1658)', async () => {
+        zerodbService.queryTable.mockResolvedValue({
+          total: 5, // deliberately disagrees with the rows below
+          data: [
+            { row_data: { stakeholderId: 's1', projectId: 'proj-123' } },
+            { row_data: { stakeholderId: 's2', projectId: 'proj-123' } }
+          ]
+        });
+
         const count = await Stakeholder.countDocuments({ projectId: 'proj-123' });
-        expect(count).toBe(5);
+
+        expect(count).toBe(2);
+      });
+
+      it('excludes Investor rows from the count on this shared table (#1626/#1658)', async () => {
+        zerodbService.queryTable.mockResolvedValue({
+          total: 2,
+          data: [
+            { row_data: { stakeholderId: 's1', projectId: 'proj-123' } },
+            // An Investor row: same physical table, no stakeholderId.
+            { row_data: { investorId: 'i1', projectId: 'proj-123', _type: 'investor' } }
+          ]
+        });
+
+        const count = await Stakeholder.countDocuments({ projectId: 'proj-123' });
+
+        expect(count).toBe(1);
       });
     });
 

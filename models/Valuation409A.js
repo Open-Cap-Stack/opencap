@@ -273,12 +273,60 @@ const Valuation409A = {
         return isValuationRow(found) ? found : null;
     },
 
+    /**
+     * Issue #1658: the WRITE methods, guarded for the same reason as the reads.
+     *
+     * #1649 guarded find/findOne/findById and #1654 guarded countDocuments, but
+     * these two stayed bare passthroughs — the asymmetry #1654's own comment
+     * warned about: "a guarded find beside an unguarded count invites the next
+     * caller to pick the wrong one."
+     *
+     * Resolved through this model's OWN guarded `findOne`, so the discriminator
+     * has exactly one definition and cannot drift from the reads.
+     *
+     * NOT currently exploitable — every call site builds its filter as
+     * `val.valuationId ? { valuationId: val.valuationId } : { row_id: val.row_id }`
+     * from an object already obtained via a guarded read, including
+     * `valuation409AController.js:484`, which looked like it used a raw request
+     * value but is preceded by a guarded `findOne` plus an ownership assertion.
+     * So this is hardening, done while the guard is cheap and nothing depends
+     * on the gap.
+     *
+     * A refusal is a no-op result, NOT a throw: that matches what every other
+     * non-matching filter returns here, and an over-strict write guard destroys
+     * data availability rather than merely hiding rows (#1007).
+     * `isValuationRow` keys on `valuationId` being PRESENT, never on `_type`,
+     * so a legacy row stays writable.
+     */
     async updateOne(query, update, options) {
+        const target = await Valuation409A.findOne(query, options);
+        if (!target) return { modified_count: 0, matched_count: 0 };
         return baseModel.updateOne.call(baseModel, query, update, options);
     },
 
+    async updateMany(query, update, options) {
+        // Unbounded by construction, so it uses the guarded list: if no 409A
+        // row matches, nothing is written at all.
+        const targets = await Valuation409A.find(query, options);
+        if (!targets || targets.length === 0) return { modified_count: 0, matched_count: 0 };
+        return baseModel.updateMany.call(baseModel, query, update, options);
+    },
+
+    /**
+     * #1658, destructive side. #818 is this repo's precedent for a filter bug
+     * deleting every row of a table in production, so a foreign target means NO
+     * delete request is issued at all, not merely a zero count reported.
+     */
     async deleteOne(query) {
+        const target = await Valuation409A.findOne(query);
+        if (!target) return { deleted_count: 0 };
         return baseModel.deleteOne.call(baseModel, query);
+    },
+
+    async deleteMany(query) {
+        const targets = await Valuation409A.find(query);
+        if (!targets || targets.length === 0) return { deleted_count: 0 };
+        return baseModel.deleteMany.call(baseModel, query);
     },
 
     /**

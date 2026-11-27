@@ -432,15 +432,62 @@ const Company = {
         const found = await baseModel.findById.call(baseModel, id, options);
         return isCompanyRow(found) ? found : null;
     },
-    updateOne: baseModel.updateOne.bind(baseModel),
-    updateMany: baseModel.updateMany.bind(baseModel),
+    // #1658: the WRITE methods, guarded for the same reason as the reads above.
+    //
+    // #1636 item 3 guarded find/findOne/findById but left these bare passthroughs, which
+    // is the asymmetry #1654's own comment warns about: "a guarded find beside
+    // an unguarded count invites the next caller to pick the wrong one." The
+    // same invitation existed for update/delete.
+    //
+    // Resolved through THIS MODEL'S OWN guarded `findOne`, so the discriminator
+    // logic has exactly one definition and cannot drift from the reads.
+    //
+    // NOT currently exploitable — every call site today builds its filter from
+    // an object already obtained via a guarded read — so this is hardening. It
+    // is done now because the guard is cheap while nothing depends on the gap.
+    //
+    // A refusal is a no-op result, NOT a throw: that matches what every other
+    // non-matching filter returns, and an over-strict write guard destroys data
+    // availability rather than merely hiding rows (#1007). `isCompanyRow` keys on the
+    // key field being PRESENT, never on `_type`, so a legacy row with no
+    // `_type` — which is what every pre-existing production row looks like —
+    // stays writable.
+    updateOne: async (query, update, options) => {
+        const target = await Company.findOne(query, options);
+        if (!target) return { modified_count: 0, matched_count: 0 };
+        return baseModel.updateOne.call(baseModel, query, update, options);
+    },
+    updateMany: async (query, update, options) => {
+        // Unbounded by construction, so it gets the read guard rather than a
+        // single-row resolve: if no row of this model matches, nothing is
+        // written at all.
+        const targets = await Company.find(query, options);
+        if (!targets || targets.length === 0) return { modified_count: 0, matched_count: 0 };
+        return baseModel.updateMany.call(baseModel, query, update, options);
+    },
     findOneAndUpdate: baseModel.findOneAndUpdate.bind(baseModel),
     findByIdAndUpdate: baseModel.findByIdAndUpdate.bind(baseModel),
-    deleteOne: baseModel.deleteOne.bind(baseModel),
-    deleteMany: baseModel.deleteMany.bind(baseModel),
+    // #1658, destructive side. #818 is this repo's precedent for a filter bug
+    // deleting every row of a table in production, so a foreign target means NO
+    // delete request is issued at all, not merely a zero count reported.
+    deleteOne: async (query) => {
+        const target = await Company.findOne(query);
+        if (!target) return { deleted_count: 0 };
+        return baseModel.deleteOne.call(baseModel, query);
+    },
+    deleteMany: async (query) => {
+        const targets = await Company.find(query);
+        if (!targets || targets.length === 0) return { deleted_count: 0 };
+        return baseModel.deleteMany.call(baseModel, query);
+    },
     findOneAndDelete: baseModel.findOneAndDelete.bind(baseModel),
     findByIdAndDelete: baseModel.findByIdAndDelete.bind(baseModel),
-    countDocuments: baseModel.countDocuments.bind(baseModel),
+    // #1658 / #1654 generalised: counted via the GUARDED read, because a count
+    // is the one read that CANNOT be post-filtered — the transport hands back a
+    // number, so there are no rows left to discriminate. An unguarded count
+    // beside a guarded list makes a paginated total disagree with the rows the
+    // page can actually show.
+    countDocuments: async (query) => (await Company.find(query)).length,
     exists: baseModel.exists.bind(baseModel),
     distinct: baseModel.distinct.bind(baseModel),
     aggregate: baseModel.aggregate.bind(baseModel)

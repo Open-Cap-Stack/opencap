@@ -202,6 +202,49 @@ const ValuationPartner = {
     },
 
     /**
+     * Issue #1658: the write/count mirror of Valuation409A's guards.
+     *
+     * This model previously inherited updateOne/deleteOne/countDocuments
+     * unguarded through `...baseModel`, which is the same exposure as an
+     * explicit bare passthrough by a different route.
+     *
+     * Resolved through this model's own guarded reads, so the discriminator has
+     * one definition. A refusal is a no-op result rather than a throw, and
+     * `isPartnerRow` keys on `partnerId` being PRESENT (never on `_type`), so a
+     * legacy partner row stays writable — an over-strict write guard destroys
+     * availability rather than merely hiding rows (#1007).
+     */
+    async updateOne(query, update, options) {
+        const target = await ValuationPartner.findOne(query, options);
+        if (!target) return { modified_count: 0, matched_count: 0 };
+        return baseModel.updateOne.call(baseModel, query, update, options);
+    },
+
+    async updateMany(query, update, options) {
+        const targets = await ValuationPartner.find(query, options);
+        if (!targets || targets.length === 0) return { modified_count: 0, matched_count: 0 };
+        return baseModel.updateMany.call(baseModel, query, update, options);
+    },
+
+    /** #1658 / #818: no DELETE request at all for a non-partner target. */
+    async deleteOne(query) {
+        const target = await ValuationPartner.findOne(query);
+        if (!target) return { deleted_count: 0 };
+        return baseModel.deleteOne.call(baseModel, query);
+    },
+
+    async deleteMany(query) {
+        const targets = await ValuationPartner.find(query);
+        if (!targets || targets.length === 0) return { deleted_count: 0 };
+        return baseModel.deleteMany.call(baseModel, query);
+    },
+
+    /** #1658 / #1654: a count cannot be post-filtered, so count the guarded read. */
+    async countDocuments(query) {
+        return (await ValuationPartner.find(query)).length;
+    },
+
+    /**
      * Issue #1636 follow-up: this model declared no countDocuments at all, so
      * it inherited baseModel's unguarded one through the spread and returned 2
      * on a mixed table where the guarded `find` above correctly returns 1.
