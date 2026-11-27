@@ -371,6 +371,38 @@ describe('TenderOfferService', () => {
       // Each should get 50% of their submission (500 shares each)
       expect(result).toHaveProperty('prorata');
     });
+
+    // Issue #1877: real ZeroDB rows return `sharesOffered` as a string
+    // (#1220). With string inputs, `submissions.reduce((sum, s) => sum +
+    // s.sharesOffered, 0)` concatenated instead of summing, inflating
+    // totalOffered and rounding every submission's sharesAccepted to 0 — an
+    // oversubscribed offer accepted nothing from anyone.
+    it('should prorate correctly when sharesOffered arrives as a string (ZeroDB row shape)', async () => {
+      const offer = {
+        _id: 'offer-123',
+        offerId: 'TO-12345678',
+        status: 'open',
+        pricePerShare: 10,
+        totalBudget: 40000, // availableShares = 4000
+        totalSharesTendered: 6000
+      };
+
+      const submissions = [
+        { row_id: 'sub-1', stakeholderId: 'STK-001', sharesOffered: '1000', status: 'pending' },
+        { row_id: 'sub-2', stakeholderId: 'STK-002', sharesOffered: '2000', status: 'pending' },
+        { row_id: 'sub-3', stakeholderId: 'STK-003', sharesOffered: '3000', status: 'pending' }
+      ];
+
+      databaseAdapter.findById.mockResolvedValue(offer);
+      databaseAdapter.find.mockResolvedValue(submissions);
+      databaseAdapter.findByIdAndUpdate.mockResolvedValue({ modified_count: 1, matched_count: 1 });
+
+      const result = await tenderOfferService.closeTenderOffer('offer-123');
+
+      expect(result.isOversubscribed).toBe(true);
+      expect(result.totalSharesAccepted).toBe(666 + 1333 + 2000);
+      expect(result.prorata.totalOffered).toBe(6000);
+    });
   });
 
   describe('settleOffer', () => {
@@ -481,6 +513,40 @@ describe('TenderOfferService', () => {
       const result = tenderOfferService.calculateProrataAllocation(submissions, 0);
 
       expect(result[0].sharesAccepted).toBe(0);
+    });
+
+    // Issue #1877: ZeroDB returns declared-number fields as strings for real
+    // rows (#1220). `sharesOffered` is declared `type: 'number'` on
+    // TenderSubmission but arrives as a string on anything read through
+    // databaseAdapter.find/findById, and `reduce((sum, s) => sum +
+    // s.sharesOffered, 0)` then CONCATENATES instead of summing, inflating
+    // totalOffered by orders of magnitude and rounding every allocation to 0.
+    it('should sum string-typed sharesOffered numerically, not by concatenation', () => {
+      const submissions = [
+        { stakeholderId: 'STK-001', sharesOffered: '1000' },
+        { stakeholderId: 'STK-002', sharesOffered: '2000' },
+        { stakeholderId: 'STK-003', sharesOffered: '3000' }
+      ];
+      const availableShares = 4000; // real total offered is 6000: oversubscribed
+
+      const result = tenderOfferService.calculateProrataAllocation(submissions, availableShares);
+
+      expect(result[0].sharesAccepted).toBe(666);
+      expect(result[1].sharesAccepted).toBe(1333);
+      expect(result[2].sharesAccepted).toBe(2000);
+      expect(result[0].prorataPercentage).toBeCloseTo((4000 / 6000) * 100, 5);
+    });
+
+    it('should accept all string-typed sharesOffered when not oversubscribed', () => {
+      const submissions = [
+        { stakeholderId: 'STK-001', sharesOffered: '1000' },
+        { stakeholderId: 'STK-002', sharesOffered: '2000' }
+      ];
+
+      const result = tenderOfferService.calculateProrataAllocation(submissions, 5000);
+
+      expect(result[0].sharesAccepted).toBe(1000);
+      expect(result[1].sharesAccepted).toBe(2000);
     });
   });
 

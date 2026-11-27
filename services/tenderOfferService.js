@@ -10,6 +10,7 @@
 
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 /**
  * Issue #969: resolve the key a TenderSubmission row can actually be written by.
@@ -347,7 +348,7 @@ class TenderOfferService {
     const allocations = this.calculateProrataAllocation(submissions, availableShares);
 
     // Check if oversubscribed
-    const totalOffered = submissions.reduce((sum, s) => sum + s.sharesOffered, 0);
+    const totalOffered = submissions.reduce((sum, s) => sum + numericField(s.sharesOffered), 0);
     const isOversubscribed = totalOffered > availableShares;
     const prorataPercentage = isOversubscribed
       ? (availableShares / totalOffered) * 100
@@ -560,7 +561,7 @@ class TenderOfferService {
       return [];
     }
 
-    const totalOffered = submissions.reduce((sum, s) => sum + s.sharesOffered, 0);
+    const totalOffered = submissions.reduce((sum, s) => sum + numericField(s.sharesOffered), 0);
 
     if (totalOffered === 0) {
       return submissions.map(s => ({
@@ -574,7 +575,7 @@ class TenderOfferService {
     if (totalOffered <= availableShares) {
       return submissions.map(s => ({
         ...s,
-        sharesAccepted: s.sharesOffered,
+        sharesAccepted: numericField(s.sharesOffered),
         prorataPercentage: 100
       }));
     }
@@ -585,7 +586,7 @@ class TenderOfferService {
     // Allocate shares proportionally
     return submissions.map(s => ({
       ...s,
-      sharesAccepted: Math.floor(s.sharesOffered * (availableShares / totalOffered)),
+      sharesAccepted: Math.floor(numericField(s.sharesOffered) * (availableShares / totalOffered)),
       prorataPercentage
     }));
   }
