@@ -319,9 +319,44 @@ async function checkAndSendReminders() {
 
     const remindersSent = grant.remindersSent || [];
 
-    // Find the matching reminder threshold
+    // Find the matching reminder threshold.
+    //
+    // Issue #1721: mark every threshold the grant has ALREADY passed as
+    // covered, not just the one being sent.
+    //
+    // This is a SECOND defect, independent of #1698's wrong-filter-key fix
+    // directly below. #1698 made the write land; this one decides what the
+    // write records, and on its own it reproduces the same symptom — the same
+    // reminder re-sending run after run. Verified against main WITH #1698
+    // merged: 6 of this change's tests were still red.
+    //
+    // `REMINDER_SCHEDULE` is ordered DESCENDING ([25, 14, 7, 3, 1]) and this
+    // loop takes the FIRST unsent match, so "first" is the furthest-out
+    // threshold — the opposite of the "most relevant threshold per grant per
+    // run" the comment at the bottom of the loop claims.
+    //
+    // A grant with 5 days remaining satisfies 25, 14 AND 7 at once. Sending one
+    // per run and recording only that one left the nearer ones unsent, so each
+    // subsequent run found a different unsent threshold and sent again:
+    //
+    //     run 1: fires 25   (remindersSent [])
+    //     run 2: fires 14   (remindersSent [25])
+    //     run 3: fires 7    (remindersSent [25,14])
+    //
+    // And those emails are IDENTICAL: `send83bDeadlineReminder` renders the
+    // real `daysRemaining` (emailService.js:295-299), not the threshold, so all
+    // three say "5 days remaining". That is three copies of one message, not an
+    // escalation.
+    //
+    // Backfilling the passed thresholds preserves what the schedule is for — a
+    // grant found early still gets 25, then 14, then 7, then 3, then 1 as each
+    // becomes due — while a grant first seen late gets ONE reminder for where
+    // it genuinely is, and still escalates as later thresholds arrive.
+    const alreadyPassed = REMINDER_SCHEDULE.filter((t) => daysRemaining <= t);
+    const nextThreshold = alreadyPassed.find((t) => !remindersSent.includes(t));
+
     for (const threshold of REMINDER_SCHEDULE) {
-      if (daysRemaining <= threshold && !remindersSent.includes(threshold)) {
+      if (threshold === nextThreshold) {
         const stakeholder = stakeholderMap[grant.stakeholderId];
         if (!stakeholder || !stakeholder.email) continue;
 
@@ -351,7 +386,11 @@ async function checkAndSendReminders() {
           // is the job's ONLY idempotency key — the suppression check above
           // reads it — the same deadline reminder re-sent on every run while
           // this function reported a success count.
-          const updatedReminders = [...remindersSent, threshold];
+          // Issue #1721: record every threshold this grant has already passed,
+          // not only the one just sent — see the `alreadyPassed` reasoning
+          // above. Union, so a threshold recorded by an earlier run is never
+          // dropped.
+          const updatedReminders = [...new Set([...remindersSent, ...alreadyPassed])];
           const filter = rowFilter(grant);
           if (!filter) {
             // No usable key. Writing `{ _id: undefined }` here would serialise

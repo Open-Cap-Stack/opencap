@@ -143,7 +143,12 @@ describe('#1698 83(b) reminder job records the reminder it sent', () => {
 
       // The property that matters, and the one the old suite could not see:
       // the write LANDED. Asserting the stored row, not the call shape.
-      expect(grants[0].remindersSent).toEqual([25]);
+      //
+      // #1721 changed [25] to [25, 14]: at 13 days remaining the grant has
+      // passed BOTH thresholds, and recording only the largest left 14 unsent
+      // for the next run to fire on. See the termination case below, whose
+      // comment identified this quirk and deliberately scoped it out.
+      expect(grants[0].remindersSent).toEqual([25, 14]);
     });
 
     it('records the threshold it sent, so that threshold never fires twice', async () => {
@@ -154,10 +159,10 @@ describe('#1698 83(b) reminder job records the reminder it sent', () => {
 
       await eightythreeBService.checkAndSendReminders();
 
-      // REMINDER_SCHEDULE is traversed largest-first and `break`s on the first
-      // qualifying entry, so 13 days remaining records 25 — the largest unsent
-      // threshold the deadline has already fallen inside.
-      expect(grants[0].remindersSent).toEqual([25]);
+      // #1721: every threshold the deadline has already fallen inside is
+      // recorded by the single send, not just the largest. At 13 days that is
+      // 25 and 14; 7, 3 and 1 stay unsent so they can still fire later.
+      expect(grants[0].remindersSent).toEqual([25, 14]);
 
       await eightythreeBService.checkAndSendReminders();
 
@@ -173,13 +178,22 @@ describe('#1698 83(b) reminder job records the reminder it sent', () => {
       // upper bound. Post-fix the array accumulates and the send count is
       // capped by the schedule's own length.
       //
-      // Stated precisely rather than flatteringly: the cap is 5 (one per
-      // REMINDER_SCHEDULE entry), NOT 1. A grant sitting at 1 day remaining
-      // qualifies for all five thresholds and walks one per run before going
-      // quiet. That burst is a separate, pre-existing scheduling quirk — it is
-      // bounded and self-terminating, which is categorically different from
-      // the unbounded loop this fix removes. Pinning the bound here, and not
-      // pretending the quirk is fixed, is the honest assertion.
+      // #1721 closed the quirk this comment identified and scoped out. The
+      // original note read, correctly:
+      //
+      //     the cap is 5 (one per REMINDER_SCHEDULE entry), NOT 1. A grant
+      //     sitting at 1 day remaining qualifies for all five thresholds and
+      //     walks one per run before going quiet. That burst is a separate,
+      //     pre-existing scheduling quirk [...] Pinning the bound here, and
+      //     not pretending the quirk is fixed, is the honest assertion.
+      //
+      // That was the right call at the time and the right diagnosis. The burst
+      // is now gone: all five thresholds a 1-day grant has passed are recorded
+      // by the first send, so the cap is 1. Worth noting WHY the burst was not
+      // merely cosmetic — the five emails were byte-identical, since
+      // send83bDeadlineReminder renders the real daysRemaining rather than the
+      // threshold (emailService.js:295-299). Five copies of one message, not
+      // an escalation.
       const grants = installMatchingAdapter(
         [adapterRow(grantDueIn(1, { row_id: 'row-grant-1' }))],
         [adapterRow({ row_id: 'sh-1', email: 'alice@example.com', firstName: 'Alice' })]
@@ -190,7 +204,7 @@ describe('#1698 83(b) reminder job records the reminder it sent', () => {
       }
 
       expect(emailService.send83bDeadlineReminder.mock.calls.length)
-        .toBe(5); // one per REMINDER_SCHEDULE entry, then silent
+        .toBe(1); // #1721: one send, then silent — was 5, one per entry
       expect(grants[0].remindersSent).toEqual([25, 14, 7, 3, 1]);
 
       // And the last 20 runs sent nothing at all.
@@ -227,7 +241,10 @@ describe('#1698 83(b) reminder job records the reminder it sent', () => {
       const sent = await eightythreeBService.checkAndSendReminders();
 
       expect(sent).toBe(1);
-      expect(grants[0].remindersSent).toEqual([25]);
+      // #1721: [25, 14] — 13 days remaining has passed both thresholds. The
+      // KEY assertion below is what this case is actually about and is
+      // unchanged.
+      expect(grants[0].remindersSent).toEqual([25, 14]);
 
       const [, filter] = databaseAdapter.update.mock.calls
         .find(([model]) => model === 'EquityGrant');
@@ -247,7 +264,7 @@ describe('#1698 83(b) reminder job records the reminder it sent', () => {
       // Whichever key is chosen it must MATCH; asserting the row changed proves
       // that independently of which one the implementation picked.
       expect(Object.keys(filter)).toHaveLength(1);
-      expect(grants[0].remindersSent).toEqual([25]);
+      expect(grants[0].remindersSent).toEqual([25, 14]); // #1721, as above
     });
   });
 

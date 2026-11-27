@@ -262,7 +262,13 @@ describe('eightythreeBService', () => {
       const now = new Date();
       const grantDate = new Date(now);
       grantDate.setDate(grantDate.getDate() - 17); // 13 days remaining
-      // With 13 days remaining, the first threshold hit iterating [25,14,7,3,1] is 25 (13 <= 25)
+      // Issue #1721: 13 days remaining has passed BOTH 25 and 14. This comment
+      // used to read "the first threshold hit iterating [25,14,7,3,1] is 25",
+      // which described the defect accurately and pinned it as expected: the
+      // loop took only the largest, leaving 14 for the next run to fire on
+      // with an IDENTICAL email (the body renders daysRemaining, not the
+      // threshold). Both passed thresholds are now recorded by the one send;
+      // 7, 3 and 1 stay unsent so they can still fire as the deadline nears.
 
       // Issue #1698: these fixtures used to be `{ _id: 'grant-1' }` — a row
       // shape `databaseAdapter.create` CANNOT produce in production, where rows
@@ -302,7 +308,7 @@ describe('eightythreeBService', () => {
       expect(databaseAdapter.update).toHaveBeenCalledWith(
         'EquityGrant',
         { row_id: 'grant-1' },
-        { remindersSent: [25] }
+        { remindersSent: [25, 14] }
       );
     });
 
