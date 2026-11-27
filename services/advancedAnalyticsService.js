@@ -23,6 +23,20 @@ const {
   totalShares,
   ownershipPercentage,
 } = require('../utils/stakeholderShares');
+/**
+ * Issue #2035: share-class numerics are coerced before they are summed.
+ *
+ * `models/ShareClass.js` declares `authorizedShares`, `dilutedShares` and
+ * `ownershipPercentage` as `type: 'number'`, and ZeroDB returns
+ * declared-numeric fields as STRINGS — measured on this exact `share_classes`
+ * table in #1220 (`issuedShares "500000"` / `authorizedShares "2000000"`).
+ *
+ * This import is NEW, and its absence is why the four sites below survived
+ * #1942's pass over this same file: that fix routed its share-field reads
+ * through `utils/stakeholderShares` rather than adding a numeric coercion, so
+ * there was no coercer in scope here to reach for.
+ */
+const { numericField } = require('../utils/numericField');
 
 class AdvancedAnalyticsService {
   constructor() {
@@ -79,16 +93,25 @@ class AdvancedAnalyticsService {
       return hasGrantedShares || hasEquityGrants;
     });
 
+    // Issue #2035: coerced, so these ADD rather than concatenate. A
+    // 10,000,000-share company was reported as holding "080000002000000"
+    // authorized and "060000004000000" diluted shares on this endpoint, which
+    // routes/v1/advancedAnalyticsRoutes.js:22 exposes to nine roles including
+    // `investor`, `employee` and `client`.
     const totalAuthorizedShares = shareClasses.reduce(
-      (sum, sc) => sum + (sc.authorizedShares || 0), 0
+      (sum, sc) => sum + numericField(sc.authorizedShares), 0
     );
     const totalDilutedShares = shareClasses.reduce(
-      (sum, sc) => sum + (sc.dilutedShares || 0), 0
+      (sum, sc) => sum + numericField(sc.dilutedShares), 0
     );
 
     const ownershipDistribution = {};
     shareClasses.forEach(sc => {
-      ownershipDistribution[sc.name] = sc.ownershipPercentage || 0;
+      // Issue #2035: emitted as a NUMBER. The values here were already
+      // correct — nothing sums them — but they were passed through as the
+      // stored strings ("60"/"40"), which handed the same coercion hazard to
+      // every consumer of the response one hop away.
+      ownershipDistribution[sc.name] = numericField(sc.ownershipPercentage);
     });
 
     const result = {
@@ -127,9 +150,25 @@ class AdvancedAnalyticsService {
     const newInvestorOwnership = (newInvestment.amount / postMoneyValuation) * 100;
     const dilutionPercentage = newInvestorOwnership;
 
+    /**
+     * Issue #2035: coerced, and this pair is the one that mattered most.
+     *
+     * `preDilution.foundersOwnership` was the string "06040" for a cap table
+     * summing to 100% — visibly broken. But `postDilution.foundersOwnership`
+     * below multiplies it, and `"06040" * (1 - 0.2)` is **4832**: a plain
+     * NUMBER, reading as a real percentage, wrong by 60x, with nothing
+     * downstream able to tell it came from a concatenation. Likewise
+     * `postDilution.totalShares` came out as 75000005000000 against a true
+     * 12,500,000.
+     *
+     * That laundering — an obviously-broken intermediate producing a
+     * plausible final figure — is the same shape #2001 found as a -105%
+     * founder stake, which is why the regression test pins the DERIVED values
+     * and not only these sums.
+     */
     const preDilution = {
-      foundersOwnership: shareClasses.reduce((sum, sc) => sum + (sc.ownershipPercentage || 0), 0),
-      totalShares: shareClasses.reduce((sum, sc) => sum + (sc.dilutedShares || 0), 0),
+      foundersOwnership: shareClasses.reduce((sum, sc) => sum + numericField(sc.ownershipPercentage), 0),
+      totalShares: shareClasses.reduce((sum, sc) => sum + numericField(sc.dilutedShares), 0),
       valuation: totalPreMoney
     };
 

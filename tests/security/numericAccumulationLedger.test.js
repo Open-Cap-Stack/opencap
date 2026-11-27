@@ -781,8 +781,50 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * `tests/security/fundraisingAnalyticsNumericCoercion.test.js`, which asserts
  * those DERIVED figures rather than only the accumulators, because a fix that
  * coerced the sums alone would still have shown a negative founder stake.
+ * ──────────────────────────────────────────────────────────────────────────
+ * 84 -> 80: #2035, `services/advancedAnalyticsService.js`, cap 6 -> 2.
+ *
+ * NOTE ON THE BASELINE: this landed immediately after #2001 above, and both
+ * branches edited this constant from the SAME pre-#2001 baseline of 100 —
+ * #2001 measured 84, #2035 measured 96. Neither number is right once both
+ * fixes apply, so the rebase was resolved by RE-RUNNING the detector against
+ * the combined tree rather than by keeping either side. The quoted detector
+ * output below is from that combined run.
+ *
+ * Four share-class accumulations now route through `numericField`:
+ * `totalAuthorizedShares` and `totalDilutedShares` in `getCapTableSummary`,
+ * and `preDilution.foundersOwnership` / `preDilution.totalShares` in
+ * `getDilutionAnalysis`. All three fields are declared `type: 'number'` in
+ * models/ShareClass.js, and #1220 measured this exact `share_classes` table
+ * returning them as strings.
+ *
+ * Both numbers pasted from a detector run, per the instruction above: it
+ * reported, on the PRE-rebase tree, "Only 96 uncoerced accumulations remain"
+ * and "services/advancedAnalyticsService.js: 2 findings remain, cap says 6 ...
+ * (set it to 2)". After rebasing onto #2001 the per-file caps were re-summed
+ * against the combined tree and came to 80, which is the value below. The
+ * per-file figure of 2 is unchanged by the rebase, since #2001 touched a
+ * different file. Neither number was derived by subtracting.
+ *
+ * THE REMAINING 2 ARE DELIBERATE. They are the moving average at :235 and the
+ * regression sums at :271-272, which accumulate arrays the service itself
+ * computed rather than stored row fields — the cap stays at 2 rather than
+ * dropping to 0 because those are not defects, and `concentrationIndex` at
+ * :340 already reads declared share fields correctly after #1942.
+ *
+ * Worth recording WHY these four survived #1942, which passed over this same
+ * file: that fix routed its share-field reads through
+ * `utils/stakeholderShares.js` instead of adding a numeric coercion, so the
+ * file carried no `numericField` import and these arithmetic sites were
+ * outside its scope. A fix landing next door is not coverage.
+ *
+ * What the four cost: `getCapTableSummary` reported a 10,000,000-share company
+ * as "080000002000000" authorized, and `getDilutionAnalysis` told a founder
+ * they would hold **4832%** post-round, on an endpoint
+ * routes/v1/advancedAnalyticsRoutes.js:22 exposes to nine roles including
+ * `investor`, `employee` and `client`.
  */
-const EXPECTED = 84;
+const EXPECTED = 80;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -861,7 +903,7 @@ const PER_FILE_CAP = new Map([
   ['services/performanceOptimizer.js', 8],
   ['models/CashFlowStatement.js', 7],
   ['models/Investor.js', 7],
-  ['services/advancedAnalyticsService.js', 6],
+  ['services/advancedAnalyticsService.js', 2],  // #2035: was 6
   ['services/zerodbMonitoringService.js', 5],
   ['services/safeConversionService.js', 3],
   ['services/secondaryTransactionService.js', 3],
