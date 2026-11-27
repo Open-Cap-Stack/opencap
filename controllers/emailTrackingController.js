@@ -268,10 +268,30 @@ exports.handleWebhook = async (req, res) => {
     const events = parseWebhookPayload(provider, req.body);
 
     // Process each event
+    //
+    // Issue #1925: processWebhook resolved a tracking row by this payload's
+    // `messageId` with NO company term and then wrote to it. `messageId` is
+    // the PROVIDER's external id, written from the request body at
+    // createEmailRecord — not an internal row id — so a tenant holding another
+    // tenant's value reached their record, and every branch wrote: a
+    // platform-global email suppression (and #1348 made removal operator-only,
+    // so the victim's own admins could not undo it), a caller-chosen
+    // bounceType, forged opens/clicks on their analytics, or an arbitrary
+    // status transition.
+    //
+    // The caller's identity is appended AFTER the spread, and that order is
+    // load-bearing: `event` comes from `req.body`, so a payload carrying its
+    // own `callerCompanyId` would otherwise overwrite the real one and reopen
+    // the bug this closes — the #1126/#1182 shape where a caller declares the
+    // owner. (parseWebhookPayload builds fresh objects with a fixed key set,
+    // so injection is not reachable today; the ordering is what keeps that
+    // true if a provider branch is ever changed to pass a payload through.)
     const results = await Promise.all(
       events.map(event => emailTrackingService.processWebhook({
         provider,
-        ...event
+        ...event,
+        callerCompanyId: req.user?.companyId ?? null,
+        callerRole: req.user?.role ?? null,
       }))
     );
 

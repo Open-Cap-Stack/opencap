@@ -15,6 +15,10 @@ const crypto = require('crypto');
 // `|| 0` does NOT coerce — `'3' || 0` is the string. #1784 made this the one
 // definition of the rule; do not add a local copy.
 const { numericField } = require('../utils/numericField');
+// Issue #1925: the ONE rule for "may this caller act on this tracking row".
+// Shared rather than reimplemented per site — #984's lesson, where the same
+// comparison was copied per call site and one copy missed a later correction.
+const { isCompanyScopeSatisfied } = require('../middleware/companyScope');
 
 // Configuration
 const config = {
@@ -59,6 +63,48 @@ class EmailTrackingService {
       ?? record?._id
       ?? record?.id
       ?? null;
+  }
+
+  /**
+   * Issue #1925: may this caller act on a row resolved by `messageId`?
+   *
+   * WHY A POST-FETCH CHECK AND NOT A FILTER TERM. The obvious fix was
+   * `findOne(MODEL, { messageId, companyId })`, and it is the wrong one twice
+   * over:
+   *
+   *   - `createEmailRecord` writes `companyId: emailData.companyId || null`,
+   *     so a row CAN carry null — rows predating #1078/#1354 do. A scoped
+   *     filter matches none of them, turning a cross-tenant leak into a silent
+   *     fail-closed that refuses the legitimate owner too. That is the #1764
+   *     shape, where a room-authorization "fix" refused every caller including
+   *     real ones and nobody noticed, because a refusal reads as security
+   *     working.
+   *   - An `undefined` companyId in a filter object serialises away and
+   *     matches EVERY tenant (#1033). So the filter-term version is not merely
+   *     incomplete, it inverts for exactly the caller who has no scope.
+   *
+   * `isCompanyScopeSatisfied` instead: per #970 it DENIES a resource whose
+   * tenancy cannot be determined under any known field, so an untenanted
+   * legacy row is refused rather than universally matched — the same way the
+   * by-ID read handlers already refuse it through
+   * `emailTrackingController.scopedRecordOr404`. One rule, two layers.
+   *
+   * OPT-IN ON THE PRESENCE OF A CALLER, and this is load-bearing rather than
+   * laxity. `processWebhook` and `updateDeliveryStatus` are reached from places
+   * that are not an HTTP request with a `req.user` — a genuine provider
+   * callback, a retry, a job. Making the check unconditional would fail-closed
+   * every one of those; the untrusted caller is the HTTP surface, and that is
+   * the surface that supplies an identity. A caller that supplies one is held
+   * to it; a caller that supplies none is an internal path that already had
+   * the authority.
+   *
+   * @param {Object|null} record - the resolved tracking row
+   * @param {Object} [caller] - { companyId, role }, or undefined for internal callers
+   * @returns {boolean} true when the caller may act on the row
+   */
+  _callerMayActOnRecord(record, caller) {
+    if (!caller) return true;
+    return isCompanyScopeSatisfied(record, caller);
   }
 
   /**
@@ -188,9 +234,19 @@ class EmailTrackingService {
    * @param {Object} additionalData - Additional data (bounce info, etc.)
    * @returns {Object} Updated record
    */
-  async updateDeliveryStatus(messageId, status, additionalData = {}) {
+  async updateDeliveryStatus(messageId, status, additionalData = {}, caller = undefined) {
     const record = await databaseAdapter.findOne(this.MODEL_NAME, { messageId });
-    if (!record) {
+    // Issue #1925: this resolver had no company term, and it is reachable
+    // independently of processWebhook — so a controller-side guard would have
+    // left this second door open (#1130/#1702: a guard verified at the layer
+    // that has it, while another path reaches the same surface).
+    //
+    // The cross-tenant case raises the SAME error as a missing record, so a
+    // messageId belonging to another tenant is indistinguishable from one that
+    // does not exist. Without that, this is an oracle for "has company B
+    // emailed this person?", which is itself the disclosure independent of the
+    // write.
+    if (!record || !this._callerMayActOnRecord(record, caller)) {
       throw new Error(`Email record not found for messageId: ${messageId}`);
     }
 
@@ -347,11 +403,42 @@ class EmailTrackingService {
    * @returns {Object} Processing result
    */
   async processWebhook(payload) {
-    const { provider, event, messageId } = payload;
+    const { provider, event, messageId, callerCompanyId, callerRole } = payload;
+    // Issue #1925: `callerCompanyId`/`callerRole` are the HTTP caller's own
+    // identity, supplied by the controller from `req.user` — never from the
+    // request body, which is what `messageId` and every other field here are.
+    // Absent for internal callers; see _callerMayActOnRecord for why that is
+    // deliberate rather than a hole.
+    const caller = (callerCompanyId !== undefined || callerRole !== undefined)
+      ? { companyId: callerCompanyId, role: callerRole }
+      : undefined;
 
     // Find the email record
     const record = await databaseAdapter.findOne(this.MODEL_NAME, { messageId });
-    if (!record) {
+    // Issue #1925: this resolver had NO company term, and `messageId` is a
+    // caller-supplied PROVIDER id (written from the request body at
+    // `createEmailRecord`) rather than an internal row id — so a tenant
+    // holding another tenant's value reached their row and every branch below
+    // then wrote to it.
+    //
+    // The worst of those writes is the spam/unsubscribe suppression:
+    // EmailSuppression rows carry no companyId (there is no model file, and no
+    // write path stamps one), so the entry is PLATFORM-GLOBAL — one tenant
+    // could permanently stop every tenant from emailing another tenant's
+    // recipient. And #1348 reduced suppression REMOVAL to platform roles,
+    // precisely because the table has no owner to compare against — which
+    // means the forged entry was not recoverable by the victim's own admins.
+    // Hardening one direction made the other direction's damage permanent.
+    //
+    // The `unsubscribe` branch is worse in kind: it writes reason
+    // 'unsubscribed', indistinguishable from a genuine opt-out, which is the
+    // record relied on for CAN-SPAM/GDPR. So it could fabricate evidence of
+    // consent withdrawal, not merely deny mail.
+    //
+    // Refused with the SAME shape as a missing record, so a cross-tenant
+    // messageId cannot be told apart from a nonexistent one — otherwise this
+    // is an oracle for "has company B emailed this person?".
+    if (!record || !this._callerMayActOnRecord(record, caller)) {
       return { processed: false, reason: 'Record not found' };
     }
 
