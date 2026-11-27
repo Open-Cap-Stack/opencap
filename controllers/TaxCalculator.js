@@ -161,8 +161,39 @@ exports.updateTaxCalculation = async (req, res) => {
     // Strip before anything is derived from the payload.
     const updates = stripTenancyFields(req.body, req.user);
 
+    // Issue #1565: CalculatedTax is derived, never supplied. The old guard was
+    //
+    //   if ((SaleAmount !== undefined || TaxRate !== undefined) && !updates.CalculatedTax)
+    //
+    // which let the caller switch server-side recalculation OFF just by
+    // including the field — `stripTenancyFields` removes only companyId
+    // aliases, so the body's value reached `findByIdAndUpdate` verbatim and the
+    // stored "calculated" figure could diverge from the inputs it is defined as
+    // being derived from.
+    //
+    // #1073's comment above already named this bypass ("could skip even the
+    // fetch by supplying CalculatedTax directly"); that fix closed the tenancy
+    // half and left the integrity half open.
+    //
+    // Dropping the field unconditionally, BEFORE the branch, rather than just
+    // deleting `&& !updates.CalculatedTax` — which would have left two of the
+    // three ways in still open:
+    //
+    //   - a body with ONLY CalculatedTax never enters the branch at all, so the
+    //     divergent write would still land by that route;
+    //   - `!updates.CalculatedTax` is a TRUTHINESS test, so `CalculatedTax: 0`
+    //     was the one client value that DID get recalculated while every
+    //     non-zero one did not. Presence, not truthiness, is the correct test,
+    //     and deleting the field sidesteps the distinction entirely.
+    //
+    // This matches `calculateTax`, which does not even destructure
+    // CalculatedTax from the body and always computes it — so a client value is
+    // already ignored at create time. Validating the caller's number instead
+    // would have made update accept something create rejects.
+    delete updates.CalculatedTax;
+
     // If updating SaleAmount or TaxRate, recalculate CalculatedTax
-    if ((SaleAmount !== undefined || TaxRate !== undefined) && !updates.CalculatedTax) {
+    if (SaleAmount !== undefined || TaxRate !== undefined) {
       // Use provided values or existing values
       const updatedSaleAmount = SaleAmount !== undefined ? SaleAmount : currentCalculation.SaleAmount;
       const updatedTaxRate = TaxRate !== undefined ? TaxRate : currentCalculation.TaxRate;
@@ -172,7 +203,9 @@ exports.updateTaxCalculation = async (req, res) => {
         return res.status(400).json({ message: 'Invalid tax calculation data' });
       }
 
-      // Calculate new tax amount
+      // Calculate new tax amount. A legitimate zero (TaxRate: 0) is stored as
+      // zero — after the delete above there is no client value left for a falsy
+      // result to be confused with.
       updates.CalculatedTax = updatedSaleAmount * updatedTaxRate;
     }
 
