@@ -59,10 +59,73 @@
  * THE DEFAULTS ARE LOAD-BEARING. `cliffPeriodMonths` keeps 12 and
  * `vestingPeriodMonths` keeps 48, matching the destructuring defaults they
  * replace. These are defaults for an ABSENT field, so the fallback must not be
- * 0: `numericField(x)` with no second argument returns 0 for null/''/absent
- * (#1973), and a 0-month vesting period would divide by zero while a 0-month
- * cliff would vest everything immediately. Passing the real default explicitly
- * is the whole point of `numericField`'s two-argument form.
+ * 0: a 0-month vesting period would divide by zero while a 0-month cliff would
+ * vest everything immediately.
+ *
+ * Issue #2117: the paragraph above was RIGHT, and the code below did not
+ * achieve it. `numericField(x, N)` alone is not enough — its fallback fires
+ * only when `Number(value)` is NON-finite, and `Number(null)`, `Number('')`
+ * and `Number([])` are all 0, which IS finite. So only `undefined` ever
+ * reached the stated default:
+ *
+ *     numericField(null, 48)      = 0
+ *     numericField('',   48)      = 0
+ *     numericField([],   48)      = 0
+ *     numericField(undefined, 48) = 48
+ *
+ * And `models/VestingSchedule.js:57-58` declares `default: 12`/`default: 48`
+ * which the ZeroDB base model never applies (#1189), so a row genuinely can
+ * carry an explicit `null`.
+ *
+ * MEASURED — 100,000 shares, 48-month schedule, 12-month cliff, start
+ * 2026-01-01, read at 2028-01-01, i.e. exactly 50% vested:
+ *
+ *   correct   vestedShares 50000, vestingPercentage 50, timeline 37 entries
+ *   null/''   vestedShares null,  vestingPercentage null, timeline 0 entries
+ *
+ * `vestedShares: null` is `NaN` through `JSON.stringify`, so an employee
+ * holding 50,000 vested shares was told they hold an unknown quantity — while
+ * `cliffReached: true` and `monthsElapsed: 24` were CORRECT in the same
+ * payload, which is what made it read as a rendering problem rather than a
+ * calculation failure. `generateVestingTimeline` returned `[]` outright:
+ * `sharesPerPeriod` became `Infinity` and the loop guard `1 <= 0` was false.
+ *
+ * THE FLOOR GOES ON ONE FIELD, NOT BOTH — and working out which took running
+ * the existing suite rather than reasoning about it. My first version floored
+ * both and broke three pre-existing tests, because the two fields differ in a
+ * way the shared #1973 framing hides:
+ *
+ *   vestingPeriodMonths   a DIVISOR (`:354`, `:202`, `:211`). 0 is not a
+ *                         configuration but an arithmetic impossibility — it
+ *                         yields Infinity/NaN, not a schedule. There is no
+ *                         "0-month vesting period" to respect, so it is floored.
+ *
+ *   cliffPeriodMonths     0 is LEGITIMATE and means "no cliff".
+ *                         `generateVestingTimeline:442` tests
+ *                         `cliffPeriodMonths > 0` precisely to skip the cliff
+ *                         event, and this service's own suite encodes it three
+ *                         times. NOT floored.
+ *
+ * For the cliff, absence and zero are genuinely indistinguishable once
+ * `Number()` has collapsed them — and 0 is the SAFE reading of that ambiguity,
+ * because it vests on the normal schedule from month one rather than
+ * withholding shares behind a cliff the holder may never have agreed to.
+ *
+ * Contrast #2113's `postTerminationExercisePeriodDays`, where 0 is likewise
+ * legitimate but absence had to be distinguished from zero with an explicit
+ * presence check, because there the two have opposite consequences. So the
+ * #1973 trap has at least three different correct resolutions depending on
+ * whether 0 is impossible, safe, or meaningfully distinct from absence — which
+ * is the reusable lesson, and the reason not to copy any one of these fixes to
+ * another site by reflex.
+ *
+ * `totalShares` deliberately keeps a plain `numericField(x, 0)`: 0 IS the right
+ * answer for an absent share count, since a schedule with no shares vests
+ * nothing. Applying a floor there by symmetry would be wrong.
+ *
+ * The idiom is not invented here — `services/equityPlanReportService.js:665`
+ * already carries it, with its own explanation of why the trailing floor is
+ * required. This file was written for the same issue family and omitted it.
  *
  * SCOPE HONESTY. Only defects 1-3 above are live. Several `totalShares` reads
  * are consumed solely by `-`, `/` and `*`, which coerce, so normalising them
@@ -87,9 +150,28 @@ const { numericField } = require('../utils/numericField');
 function withNumericPeriods(schedule) {
   return {
     ...schedule,
+    // 0 is the correct answer for an absent share count — no floor. See the
+    // header's note on why this line is deliberately not symmetric with the
+    // two below.
     totalShares: numericField(schedule.totalShares, 0),
+    // Issue #2117: `cliffPeriodMonths` gets NO floor, because 0 is a
+    // legitimate value here meaning "no cliff" — `generateVestingTimeline:442`
+    // tests `cliffPeriodMonths > 0` precisely to skip the cliff event, and
+    // three pre-existing tests in this service's own suite encode it ("should
+    // handle no cliff period", ":109"; "daily vesting next event", ":305"; "no
+    // cliff period in timeline"). A floor here broke all three — caught by
+    // running the existing suite, not by review.
+    //
+    // So an absent cliff and a zero cliff are genuinely indistinguishable once
+    // `Number()` has collapsed them, and 0 is the SAFE reading of that
+    // ambiguity: it vests on the normal schedule from month one rather than
+    // withholding shares behind a cliff the holder may not have agreed to.
     cliffPeriodMonths: numericField(schedule.cliffPeriodMonths, 12),
-    vestingPeriodMonths: numericField(schedule.vestingPeriodMonths, 48)
+    // `vestingPeriodMonths` DOES get the floor: it is a divisor
+    // (`:354`, `:202`, `:211`), so 0 is not a configuration but an arithmetic
+    // impossibility — it yields Infinity/NaN rather than any schedule. There is
+    // no "0-month vesting period" to respect.
+    vestingPeriodMonths: numericField(schedule.vestingPeriodMonths, 48) || 48
   };
 }
 
