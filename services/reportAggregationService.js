@@ -8,6 +8,9 @@
 
 const zeroDbService = require('./zerodbService');
 const queryBuilderService = require('./queryBuilderService');
+// Issue #1919: the shared ZeroDB row unwrap (#1326) — see normalizeRows below
+// for the two properties a local copy was discarding.
+const { unwrapRows } = require('./zerodbRowUnwrap');
 
 /**
  * Issue #1904: bring a ZeroDB read to the shape the aggregation engine reads.
@@ -35,15 +38,65 @@ const queryBuilderService = require('./queryBuilderService');
  * originals onward, while the platform-wide branch did not even reduce the
  * response to an array, so `performGroupedAggregation`'s `data.map` threw.
  *
- * `row_data || r` rather than `row_data` alone: this service is also called
- * with already-flat rows (every fixture in tests/security/customReportScoping
- * is shaped that way, and `performInMemoryAggregation` is exported for direct
- * use), so accepting both shapes is the behaviour, not a convenience. A row
- * that genuinely has no `row_data` is passed through untouched.
+ * Accepting an already-flat row rather than requiring `row_data`: this service
+ * is also called with flat rows (every fixture in
+ * tests/security/customReportScoping is shaped that way, and
+ * `performInMemoryAggregation` is exported for direct use), so tolerating both
+ * shapes is the behaviour, not a convenience. A row that genuinely has no
+ * `row_data` is passed through untouched.
+ *
+ * ## Issue #1919: delegated to the SHARED unwrap, not a local copy
+ *
+ * This was a local `rows.map((r) => r.row_data ? r.row_data : r)`. Correct on
+ * the headline bug — every aggregate value above is unchanged by this swap —
+ * but it discarded two things the shared `unwrapRows` (#1326) keeps. Measured
+ * against the real service with a mocked transport, not inferred:
+ *
+ *                                              local      unwrapRows
+ *   markRowsFailed([], 'TABLE_NOT_FOUND') ->
+ *     queryDidFail(rows)                       false      true
+ *   {row_id:'R1', row_data:{...}}              no row_id  row_id kept
+ *   {row_id:'E',  row_data:{}}                 {}         {row_id:'E'}
+ *
+ * THE MARKER IS THE ONE THAT MATTERS, and it is #1863 in a worse place.
+ * `queryTable` resolves a MARKED empty array for a missing or unreachable
+ * table (`markRowsFailed`, on a non-enumerable property so `.length`,
+ * iteration and JSON.stringify are unchanged). A `.map()` produces a fresh
+ * array, so the marker was gone — and an unreachable `equity_grants` then
+ * aggregated to a confident `SUM: 0` / `COUNT: 0`, indistinguishable from a
+ * company that genuinely has no grants. `assertRealRows`'s own docblock is
+ * about exactly this: "An empty result here means the request did not reach a
+ * table, NOT that the table is empty."
+ *
+ * #1904's whole finding is that a confident zero in a report reads as a fact
+ * about the company's cap table. An outage producing that same zero is the
+ * same harm with no bug to point at.
+ *
+ * ACTING on the marker — reporting unavailability instead of aggregating — is
+ * deliberately NOT done here. That is a response-contract change for two live
+ * endpoints (`POST /reports/custom/:id/execute` and `/preview`) and belongs on
+ * its own issue, decided the way #1863's was. This change only stops throwing
+ * away the information needed to decide.
+ *
+ * `row_id` is the secondary gain: a row whose payload is empty became `{}` —
+ * counted but unaddressable — and `row_id` is the only id a ZeroDB row
+ * reliably has (#1661).
+ *
+ * Verified a drop-in for every shape this service sees: wrapped rows, a bare
+ * array, a `{data}` envelope, already-flat rows, `undefined`/`null`, and an
+ * empty result. #1915's 19 cases and #916's 14 pass unchanged.
+ *
+ * Also the consolidation #1326 exists for: `zerodbService.js:1335` already
+ * names `reportAggregationService` as one of the services that rediscovered
+ * this unwrap independently. A fourth local copy is how #984's drift happened
+ * — a correction to the shared rule would not have reached it.
+ *
+ * @param {*} result - whatever queryTable resolved
+ * @param {string} tableName - names the table in the queryFailed marker
+ * @returns {Array<Object>} flat rows; marked when the query did not land
  */
-function normalizeRows(result) {
-  const rows = Array.isArray(result) ? result : (result?.data || []);
-  return rows.map((r) => (r && typeof r === 'object' && r.row_data ? r.row_data : r));
+function normalizeRows(result, tableName) {
+  return unwrapRows(result, tableName);
 }
 
 class ReportAggregationService {
@@ -270,7 +323,7 @@ class ReportAggregationService {
       // returns are the shape the aggregation engine reads — and so the
       // platform-wide branch returns an ARRAY like the scoped one does, rather
       // than the raw `{ data, total }` response object it used to hand back.
-      const rows = normalizeRows(results);
+      const rows = normalizeRows(results, tableName);
 
       // ZeroDB substring-matches string fields and does not post-filter reads,
       // so a companyId that prefixes another tenant's would match their rows.
@@ -455,7 +508,7 @@ class ReportAggregationService {
       // (every aggregation read `undefined`), and the platform-wide branch
       // passed `fetched` straight through — the whole `{ data, total }` object,
       // on which `performGroupedAggregation`'s `data.map` throws.
-      const rows = normalizeRows(fetched);
+      const rows = normalizeRows(fetched, tableName);
       const rawData = companyId
         ? rows.filter((row) => !row?.companyId || row.companyId === companyId)
         : rows;
