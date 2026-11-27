@@ -178,27 +178,72 @@ class FinancialAnalyticsService {
       };
     }
 
-    // Extract metric values
-    const dataPoints = financialData.map(report => {
-      let value;
+    /**
+     * Issue #1945 follow-up: coerce the stored metric, don't concatenate it.
+     *
+     * ZeroDB returns numeric columns as STRINGS for real rows (#1220, measured
+     * against live production data), and `report.totalRevenue || 0` passed that
+     * string straight through. Two `+` accumulations downstream then
+     * concatenated instead of adding:
+     *
+     *   summary.average   dataPoints.reduce((sum, dp) => sum + dp.value, 0)
+     *   _calculateTrend   values.reduce((a, b) => a + b, 0)  -> sumY -> slope
+     *
+     * Measured on three real quarters of rising revenue ($1.0M, $1.2M, $1.5M):
+     *
+     *   summary.average   3.33e+19                  instead of  1,233,333.33
+     *   sumY              "0100000012000001500000"  instead of  3,700,000
+     *   slope             -1.0e+20                  instead of  +250,000
+     *   trend.strength    3.0                       instead of  0.2027
+     *
+     * So a company whose revenue grew 50% was reported as averaging $33
+     * quintillion a quarter, on a NEGATIVE regression slope. `trend.direction`
+     * still read 'up' because `growthRate` uses `-`, which coerces — and
+     * `summary.min`/`max` were right for the same reason. Only `+` is the
+     * hazard, which is exactly why this looked plausible: the headline
+     * direction was correct while the magnitude was off by fourteen orders of
+     * magnitude, and a reader checking "is revenue up?" got the right answer.
+     *
+     * `numericField(x, 0)` rather than `Number(x) || 0`: the shared helper
+     * (#1779) rejects the trailing garbage `parseFloat` would silently accept,
+     * and collapses `undefined`/`NaN`/`Infinity` to the fallback instead of
+     * letting NaN poison every subsequent sum. The `0` fallback is NOT a new
+     * default — `|| 0` already established it, and #1189 means a declared field
+     * really can arrive absent, since the ZeroDB base model enforces neither
+     * declared types nor `required`. A NON-zero fallback here would be the
+     * #1973 trap; 0 is what `numericField` returns for absence anyway, so it is
+     * stated explicitly rather than relied upon implicitly.
+     *
+     * A GENUINE ZERO SURVIVES: a company really can post $0 revenue in a
+     * quarter, and `numericField('0', 0)` is 0 — this changes the type, not the
+     * value.
+     *
+     * All three metric arms are coerced, not just `revenue`. A fix that
+     * coerced one arm would leave `expenses` and `profitability` concatenating
+     * on live paths; `getFinancialSummary` calls this with `revenue`, but the
+     * controller passes the caller's `metric` straight through.
+     *
+     * This also makes `_calculatePeriodChanges`' `prev.value > 0` guard mean
+     * what it reads as. On strings that comparison is LEXICOGRAPHIC (#1220) —
+     * it happened to give the right answer on these rows, but it was right by
+     * accident, not by construction.
+     */
+    const metricField = (report) => {
       switch (metric) {
-        case 'revenue':
-          value = report.totalRevenue || 0;
-          break;
         case 'expenses':
-          value = report.totalExpenses || 0;
-          break;
+          return report.totalExpenses;
         case 'profitability':
-          value = report.netIncome || 0;
-          break;
+          return report.netIncome;
+        case 'revenue':
         default:
-          value = report.totalRevenue || 0;
+          return report.totalRevenue;
       }
-      return {
-        date: report.reportDate,
-        value
-      };
-    });
+    };
+
+    const dataPoints = financialData.map(report => ({
+      date: report.reportDate,
+      value: numericField(metricField(report), 0)
+    }));
 
     // Calculate trend
     const trend = this._calculateTrend(dataPoints.map(dp => dp.value));

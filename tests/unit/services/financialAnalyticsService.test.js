@@ -171,6 +171,143 @@ describe('Financial Analytics Service', () => {
       expect(result.trend.direction).toBe('insufficient_data');
       expect(result.dataPoints).toHaveLength(0);
     });
+
+    /**
+     * ZeroDB returns numeric columns as STRINGS for real rows (#1220, measured
+     * against live production data). Every other test in this describe block
+     * hands `analyzeTrends` JavaScript NUMBERS, which is why this survived: the
+     * defect is invisible to a number fixture and unmissable with a real one.
+     *
+     * `analyzeTrends` extracted `report.totalRevenue || 0` with no coercion, so
+     * `value` was the stored string. Three `+` accumulations then concatenated:
+     *
+     *   summary.average   dataPoints.reduce((sum, dp) => sum + dp.value, 0)
+     *   _calculateTrend   values.reduce((a, b) => a + b, 0)        -> sumY
+     *   _calculatePeriodChanges' sibling sites coerce via `-`/`*` and were fine
+     *
+     * Only `+` is the hazard — `-`, `*`, `/`, `Math.min/max` all coerce — which
+     * is why `growthRate`, `min` and `max` were correct and nothing looked
+     * obviously broken.
+     */
+    describe('#1945 follow-up: stored numerics arrive as strings', () => {
+      // Revenue genuinely rising $1.0M -> $1.2M -> $1.5M. Quoted exactly as
+      // ZeroDB hands them back.
+      const dbShapedRows = () => ([
+        { reportDate: '2026-03-31', totalRevenue: '1000000', totalExpenses: '800000', netIncome: '200000' },
+        { reportDate: '2026-06-30', totalRevenue: '1200000', totalExpenses: '900000', netIncome: '300000' },
+        { reportDate: '2026-09-30', totalRevenue: '1500000', totalExpenses: '1000000', netIncome: '500000' }
+      ]);
+
+      it('averages string revenue numerically instead of concatenating it', async () => {
+        databaseAdapter.find = jest.fn().mockResolvedValue(dbShapedRows());
+
+        const result = await financialAnalyticsService.analyzeTrends('COMP001', { metric: 'revenue' });
+
+        // (1000000 + 1200000 + 1500000) / 3
+        expect(result.summary.average).toBeCloseTo(1233333.33, 2);
+        // Before the fix this was 3.33e+19 — a company averaging $1.2M in
+        // quarterly revenue was reported at $33 quintillion.
+        expect(result.summary.average).toBeLessThan(2000000);
+      });
+
+      it('reports a positive trend slope for genuinely rising revenue', async () => {
+        databaseAdapter.find = jest.fn().mockResolvedValue(dbShapedRows());
+
+        const result = await financialAnalyticsService.analyzeTrends('COMP001', { metric: 'revenue' });
+
+        // sumY concatenated to "0100000012000001500000", which drove the
+        // regression slope to -1.0e+20: rising revenue reported as falling.
+        expect(result.trend.direction).toBe('up');
+        expect(result.trend.strength).toBeCloseTo(0.2027, 3);
+        expect(result.trend.strength).toBeLessThan(1);
+      });
+
+      it('coerces each dataPoint value to a number, not a string', async () => {
+        databaseAdapter.find = jest.fn().mockResolvedValue(dbShapedRows());
+
+        const result = await financialAnalyticsService.analyzeTrends('COMP001', { metric: 'revenue' });
+
+        for (const dp of result.dataPoints) {
+          expect(typeof dp.value).toBe('number');
+        }
+        expect(result.dataPoints.map(dp => dp.value)).toEqual([1000000, 1200000, 1500000]);
+        expect(result.summary.first).toBe(1000000);
+        expect(result.summary.last).toBe(1500000);
+      });
+
+      it('computes period-over-period changes from numbers', async () => {
+        databaseAdapter.find = jest.fn().mockResolvedValue(dbShapedRows());
+
+        const result = await financialAnalyticsService.analyzeTrends('COMP001', { metric: 'revenue' });
+
+        expect(result.periodChanges).toHaveLength(2);
+        // 1200000 -> 1500000 is +25%, +$300,000.
+        expect(result.periodChanges[1].change).toBeCloseTo(25, 6);
+        expect(result.periodChanges[1].changeAmount).toBe(300000);
+        expect(typeof result.periodChanges[1].fromValue).toBe('number');
+      });
+
+      it('compares the period-change guard numerically, not lexicographically', async () => {
+        // `_calculatePeriodChanges` gates on `prev.value > 0`. On strings that
+        // comparison is LEXICOGRAPHIC (#1220), so it happened to pass here —
+        // but the same coercion that fixes the sums is what makes this guard
+        // mean what it reads as. Pinned so a partial fix that coerces only the
+        // accumulators cannot leave a string on the guard's left-hand side.
+        databaseAdapter.find = jest.fn().mockResolvedValue([
+          { reportDate: '2026-03-31', totalRevenue: '0' },
+          { reportDate: '2026-06-30', totalRevenue: '500000' }
+        ]);
+
+        const result = await financialAnalyticsService.analyzeTrends('COMP001', { metric: 'revenue' });
+
+        // Growth from a real zero is undefined, so the guard must report 0.
+        expect(result.periodChanges[0].change).toBe(0);
+        expect(result.periodChanges[0].changeAmount).toBe(500000);
+      });
+
+      it('treats an absent metric as 0, not NaN', async () => {
+        // #1189: the ZeroDB base model enforces neither declared types nor
+        // `required`, so a field can arrive absent. The pre-existing `|| 0`
+        // established 0 as the intended fallback; coercion must preserve it
+        // rather than let `undefined` poison the sum with NaN.
+        databaseAdapter.find = jest.fn().mockResolvedValue([
+          { reportDate: '2026-03-31', totalRevenue: '1000000' },
+          { reportDate: '2026-06-30' },
+          { reportDate: '2026-09-30', totalRevenue: '1500000' }
+        ]);
+
+        const result = await financialAnalyticsService.analyzeTrends('COMP001', { metric: 'revenue' });
+
+        expect(result.dataPoints.map(dp => dp.value)).toEqual([1000000, 0, 1500000]);
+        expect(Number.isFinite(result.summary.average)).toBe(true);
+        expect(result.summary.average).toBeCloseTo(833333.33, 2);
+      });
+
+      it('keeps a genuine zero distinct from an absent field', async () => {
+        // A company really can post $0 revenue in a quarter. Coercion must not
+        // turn the string '0' into anything else.
+        databaseAdapter.find = jest.fn().mockResolvedValue([
+          { reportDate: '2026-03-31', totalRevenue: '0' },
+          { reportDate: '2026-06-30', totalRevenue: '0' }
+        ]);
+
+        const result = await financialAnalyticsService.analyzeTrends('COMP001', { metric: 'revenue' });
+
+        expect(result.dataPoints.map(dp => dp.value)).toEqual([0, 0]);
+        expect(result.summary.average).toBe(0);
+      });
+
+      it('coerces the expenses and profitability metrics too', async () => {
+        // All four switch arms read a stored numeric; a fix that coerced only
+        // the revenue arm would leave two live paths concatenating.
+        for (const [metric, expected] of [['expenses', 900000], ['profitability', 333333.33]]) {
+          databaseAdapter.find = jest.fn().mockResolvedValue(dbShapedRows());
+          const result = await financialAnalyticsService.analyzeTrends('COMP001', { metric });
+          expect(result.summary.average).toBeCloseTo(expected, 2);
+          expect(result.dataPoints.every(dp => typeof dp.value === 'number')).toBe(true);
+        }
+      });
+    });
   });
 
   describe('calculateRatios', () => {
