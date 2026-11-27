@@ -114,6 +114,29 @@ describe('Financial Report Controller (ZeroDB)', () => {
       );
     });
 
+    // Issue #1603 defect 2 on the create path: the same disarmable guard let a
+    // report be born with totals that reconcile to no line items at all.
+    // `POST { reportType: 'annual', totalRevenue: 500000 }` inserted
+    // totalRevenue 500000 / netIncome 500000 against an empty breakdown.
+    it('ignores client-supplied totals on create and derives them (#1603)', async () => {
+      mockReq.body = {
+        companyId: 'company-123',
+        reportType: 'annual',
+        reportingPeriod: 'FY 2024',
+        totalRevenue: 500000,
+        totalExpenses: 0,
+        netIncome: 500000
+      };
+      zerodbService.insertRow.mockResolvedValue({ rows: [] });
+
+      await financialReportController.createFinancialReport(mockReq, mockRes);
+
+      const inserted = zerodbService.insertRow.mock.calls[0][1];
+      expect(inserted.totalRevenue).toBe(0);
+      expect(inserted.totalExpenses).toBe(0);
+      expect(inserted.netIncome).toBe(0);
+    });
+
     it('should handle ZeroDB errors gracefully', async () => {
       mockReq.body = validReportData;
       zerodbService.insertRow.mockRejectedValue(new Error('ZeroDB connection failed'));
@@ -414,6 +437,153 @@ describe('Financial Report Controller (ZeroDB)', () => {
       );
     });
 
+    // Issue #1603 defect 1: the case above passes BOTH `revenue` and
+    // `expenses`, so the partial-update path — by far the common one — was
+    // never exercised. calculateTotals was called with the request body alone,
+    // so a body with neither breakdown derived both totals from `{}` and wrote
+    // three zeroes over real figures. updateRows is a merge, so the breakdowns
+    // survived and the row became internally inconsistent: revenue says $155k,
+    // totalRevenue says 0. getFinancialReportAnalytics sums totalRevenue, so
+    // the whole company then reported zero revenue — the #1080 shape, a
+    // plausible zero rather than an error, which is why nothing surfaced.
+    //
+    // Asserts the WRITTEN PAYLOAD, not the status code: the broken handler
+    // returned 200.
+    const storedReport = {
+      companyId: 'company-123',
+      reportingPeriod: 'Q1 2024',
+      reportName: 'Q4 draft',
+      revenue: { sales: 100000, services: 50000, other: 5000 },
+      expenses: { salaries: 60000, marketing: 20000, operations: 15000, other: 15000 },
+      totalRevenue: 155000,
+      totalExpenses: 110000,
+      netIncome: 45000
+    };
+
+    it('does not zero the totals on a rename-only update (#1603)', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      mockReq.body = { reportName: 'Q4 final' };
+
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: storedReport }]
+      });
+      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+
+      await financialReportController.updateFinancialReport(mockReq, mockRes);
+
+      const update = zerodbService.updateRows.mock.calls[0][1].update;
+      expect(update.reportName).toBe('Q4 final');
+      // Recomputed from the STORED breakdown, not from an absent one.
+      expect(update.totalRevenue).toBe(155000);
+      expect(update.totalExpenses).toBe(110000);
+      expect(update.netIncome).toBe(45000);
+    });
+
+    // Issue #1603 defect 1, the other partial shape: editing ONE side of the
+    // ledger must recompute that side from the new values and leave the other
+    // side at its stored figure rather than zeroing it.
+    it('recomputes only the edited side of a one-sided update (#1603)', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      mockReq.body = { expenses: { salaries: 70000, marketing: 25000, operations: 18000, other: 7000 } };
+
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: storedReport }]
+      });
+      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+
+      await financialReportController.updateFinancialReport(mockReq, mockRes);
+
+      const update = zerodbService.updateRows.mock.calls[0][1].update;
+      expect(update.totalExpenses).toBe(120000);
+      expect(update.totalRevenue).toBe(155000);
+      expect(update.netIncome).toBe(35000);
+    });
+
+    // Issue #1603 defect 2: `data.totalRevenue !== undefined && !data.revenue`
+    // is the #1565/#1574 shape — a guard the caller disarms by OMITTING a
+    // field. Omit the breakdown and the total was taken verbatim, so a stored
+    // report's totals need not reconcile to any line items. These figures feed
+    // 409A exports, so the totals must be derived-only.
+    it('ignores client-supplied totals and derives them (#1603)', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      mockReq.body = { totalRevenue: 99999999, totalExpenses: 0, netIncome: 99999999 };
+
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: storedReport }]
+      });
+      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+
+      await financialReportController.updateFinancialReport(mockReq, mockRes);
+
+      const update = zerodbService.updateRows.mock.calls[0][1].update;
+      expect(update.totalRevenue).toBe(155000);
+      expect(update.totalExpenses).toBe(110000);
+      expect(update.netIncome).toBe(45000);
+    });
+
+    // Issue #1603: the 200 response body is what the UI re-renders from, so a
+    // response that still echoed the caller's bogus total would show it as
+    // accepted even though the stored row is correct.
+    it('returns the derived totals, not the submitted ones (#1603)', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      mockReq.body = { totalRevenue: 99999999 };
+
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-abc', row_data: storedReport }]
+      });
+      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+
+      await financialReportController.updateFinancialReport(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      const body = mockRes.json.mock.calls[0][0];
+      expect(body.totalRevenue).toBe(155000);
+    });
+
+    // Issue #1603, found while fixing it rather than in the report:
+    // `financial_reports` is a SHARED table. models/IncomeStatement,
+    // models/BalanceSheet, models/CashFlowStatement and models/FinancialMetrics
+    // all live in it, discriminated by `documentType` — and this controller
+    // never filters on it, so any of their row_ids resolves here and passes the
+    // ownership check.
+    //
+    // An IncomeStatement stores `netIncome` as incomeBeforeTax -
+    // incomeTaxExpense over FLAT `revenueTotal`/`cogsTotal` fields, with no
+    // `revenue` object. So an unconditional derive would compute 0 - 0 and
+    // overwrite a real netIncome with a plausible zero — defect 1 again, across
+    // document types, and the naive "merge then always derive" fix would have
+    // introduced it. The totals are only recomputed for rows that actually
+    // carry the revenue/expenses shape.
+    it('does not write report totals onto a foreign document type in the shared table (#1603)', async () => {
+      mockReq.params.id = '507f1f77bcf86cd799439011';
+      mockReq.body = { reportingPeriod: 'FY2025 restated' };
+
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{
+          row_id: 'row-is',
+          row_data: {
+            companyId: 'company-123',
+            documentType: 'income_statement',
+            revenueTotal: 4000000,
+            cogsTotal: 1500000,
+            incomeBeforeTax: 900000,
+            incomeTaxExpense: 200000,
+            netIncome: 700000
+          }
+        }]
+      });
+      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+
+      await financialReportController.updateFinancialReport(mockReq, mockRes);
+
+      const update = zerodbService.updateRows.mock.calls[0][1].update;
+      expect(update.reportingPeriod).toBe('FY2025 restated');
+      // The income statement's own netIncome must not be clobbered with 0.
+      expect(update.netIncome).toBeUndefined();
+      expect(update.totalRevenue).toBeUndefined();
+      expect(update.totalExpenses).toBeUndefined();
+    });
+
     it('should handle ZeroDB errors gracefully', async () => {
       mockReq.params.id = '507f1f77bcf86cd799439011';
       mockReq.body = updateData;
@@ -659,6 +829,23 @@ describe('Financial Report Controller (ZeroDB)', () => {
 
       expect(zerodbService.insertRow).toHaveBeenCalled();
       expect(mockRes.status).toHaveBeenCalledWith(201);
+    });
+
+    // Issue #1603: the third calculateTotals call site, which the report did
+    // not mention. Same disarmable guard, same consequence, and bulk import is
+    // the likeliest place for a spreadsheet to carry pre-totalled columns with
+    // no line-item breakdown.
+    it('ignores client-supplied totals in bulk create (#1603)', async () => {
+      mockReq.body = [
+        { companyId: 'company-123', reportType: 'quarterly', totalRevenue: 777777, netIncome: 777777 }
+      ];
+      zerodbService.insertRow.mockResolvedValue({ rows: [] });
+
+      await financialReportController.bulkCreateFinancialReports(mockReq, mockRes);
+
+      const inserted = zerodbService.insertRow.mock.calls[0][1];
+      expect(inserted[0].totalRevenue).toBe(0);
+      expect(inserted[0].netIncome).toBe(0);
     });
 
     it('should return 400 for non-array input', async () => {

@@ -59,7 +59,42 @@ describe('Financial Report Controller - calculateTotals', () => {
     expect(insertedData.netIncome).toBe(2650);
   });
 
-  it('should coerce string totalRevenue/totalExpenses when no breakdown provided', async () => {
+  // Issue #1603: this asserted the PRE-FIX behaviour that the fix exists to
+  // remove — a caller-supplied total with no line items being stored verbatim.
+  // That is the #1565/#1574 shape (a guard disarmed by OMITTING a field), and
+  // a stored report whose totals reconcile to nothing feeds 409A exports.
+  // Inverted rather than deleted, the way #1303 inverted the query-param
+  // companyId case in the sibling suite: the point being pinned is still type
+  // coercion, so it must stay asserted — just on the DERIVED figures, which is
+  // where coercion actually matters now ('1000' + 1 must be 1001, not '10001').
+  it('ignores a caller-supplied total with no breakdown, and coerces the derived figures (#1603)', async () => {
+    req.body = {
+      companyId: 'company-1',
+      reportingPeriod: 'Q1 2026',
+      reportType: 'quarterly',
+      totalRevenue: '5000',
+      totalExpenses: '3000',
+      revenue: { sales: '1000', other: '500' },
+      expenses: { salaries: '200' }
+    };
+
+    zerodbService.insertRow.mockResolvedValue({ rows: [req.body] });
+
+    await controller.createFinancialReport(req, res);
+
+    const insertedData = zerodbService.insertRow.mock.calls[0][1];
+    // Derived from the breakdown, NOT the '5000'/'3000' the caller sent.
+    expect(typeof insertedData.totalRevenue).toBe('number');
+    expect(insertedData.totalRevenue).toBe(1500);
+    expect(typeof insertedData.totalExpenses).toBe('number');
+    expect(insertedData.totalExpenses).toBe(200);
+    expect(insertedData.netIncome).toBe(1300);
+  });
+
+  // Issue #1603: and with no breakdown at all, the supplied totals are simply
+  // discarded rather than stored — a report cannot be born asserting revenue
+  // it has no line items for.
+  it('stores zero rather than a caller-supplied total when there is no breakdown (#1603)', async () => {
     req.body = {
       companyId: 'company-1',
       reportingPeriod: 'Q1 2026',
@@ -73,11 +108,9 @@ describe('Financial Report Controller - calculateTotals', () => {
     await controller.createFinancialReport(req, res);
 
     const insertedData = zerodbService.insertRow.mock.calls[0][1];
-    expect(typeof insertedData.totalRevenue).toBe('number');
-    expect(insertedData.totalRevenue).toBe(5000);
-    expect(typeof insertedData.totalExpenses).toBe('number');
-    expect(insertedData.totalExpenses).toBe(3000);
-    expect(insertedData.netIncome).toBe(2000);
+    expect(insertedData.totalRevenue).toBe(0);
+    expect(insertedData.totalExpenses).toBe(0);
+    expect(insertedData.netIncome).toBe(0);
   });
 });
 

@@ -32,19 +32,39 @@ const isValidObjectId = (id) => {
 };
 
 /**
- * Calculate financial totals from revenue and expenses
- * @param {Object} data - Financial report data
- * @returns {Object} - Data with calculated totals
+ * Issue #1603: the three totals are DERIVED, never accepted.
+ *
+ * This was
+ *   const totalRevenue = data.totalRevenue !== undefined && !data.revenue
+ *     ? Number(data.totalRevenue) : computedRevenue;
+ * which is the #1565/#1574 shape — a guard the caller disarms by OMITTING a
+ * field. `PUT { totalRevenue: 99999999 }` with no breakdown was taken
+ * verbatim, so a stored report's totals need not reconcile to any line items
+ * at all; `POST { reportType: 'annual', totalRevenue: 500000 }` did the same
+ * on the way in. These figures feed 409A exports, so they are now computed
+ * from the breakdown and a client-supplied total is discarded, the way #1565
+ * discards CalculatedTax.
+ *
+ * Sums EVERY numeric key of the breakdown rather than the three hardcoded
+ * names it used to (`sales`/`services`/`other`). The old list silently dropped
+ * any other key — a report with `revenue.subscriptions` undercounted with no
+ * error — and models/financialReport.js's own calculateTotals already reduces
+ * over Object.values, so this removes a divergence rather than inventing one.
+ * Number() coercion is kept: several writers store these as strings and '1000'
+ * + 1 must be 1001, not '10001'.
+ *
+ * @param {Object} data - Financial report data (already merged with the stored
+ *   row on the update path — see deriveTotalsFor)
+ * @returns {Object} - Data with the three totals recomputed
  */
+const sumBreakdown = (breakdown) => Object.values(breakdown || {}).reduce((sum, value) => {
+  const n = Number(value);
+  return sum + (Number.isFinite(n) ? n : 0);
+}, 0);
+
 const calculateTotals = (data) => {
-  const revenue = data.revenue || {};
-  const expenses = data.expenses || {};
-
-  const computedRevenue = Number(revenue.sales || 0) + Number(revenue.services || 0) + Number(revenue.other || 0);
-  const computedExpenses = Number(expenses.salaries || 0) + Number(expenses.marketing || 0) + Number(expenses.operations || 0) + Number(expenses.other || 0);
-
-  const totalRevenue = data.totalRevenue !== undefined && !data.revenue ? Number(data.totalRevenue) : computedRevenue;
-  const totalExpenses = data.totalExpenses !== undefined && !data.expenses ? Number(data.totalExpenses) : computedExpenses;
+  const totalRevenue = sumBreakdown(data.revenue);
+  const totalExpenses = sumBreakdown(data.expenses);
 
   return {
     ...data,
@@ -52,6 +72,90 @@ const calculateTotals = (data) => {
     totalExpenses,
     netIncome: totalRevenue - totalExpenses
   };
+};
+
+/**
+ * Issue #1603: `financial_reports` is a SHARED table. models/financialReport,
+ * models/IncomeStatement, models/BalanceSheet, models/CashFlowStatement and
+ * models/FinancialMetrics all sit in it, discriminated by `documentType` —
+ * and this controller never filters on it, so a row_id belonging to any of
+ * them resolves here and passes the ownership check.
+ *
+ * That makes an unconditional derive actively destructive rather than merely
+ * wrong: an IncomeStatement stores `netIncome` as
+ * `incomeBeforeTax - incomeTaxExpense` over `revenueTotal`/`cogsTotal` (flat
+ * fields, no `revenue` object), so deriving `0 - 0` would overwrite a real
+ * figure with a plausible zero — defect 1 again, across document types. A
+ * BalanceSheet has neither field and would just gain three bogus ones.
+ *
+ * So the totals are only recomputed for rows that actually carry a
+ * revenue/expenses breakdown, or that already carry one of the totals (a
+ * legacy report whose breakdown was never stored still gets its netIncome
+ * kept consistent). Anything else is left alone.
+ */
+const hasReportTotalsShape = (data) => (
+  (data.revenue !== undefined && data.revenue !== null)
+  || (data.expenses !== undefined && data.expenses !== null)
+  || data.totalRevenue !== undefined
+  || data.totalExpenses !== undefined
+);
+
+/**
+ * Issue #1603 defect 1: derive the totals from the row as it will EXIST after
+ * the write, not from the request body alone.
+ *
+ * The update handler called `calculateTotals(req.body)`. `zerodbService.
+ * updateRows` is a read-modify-write MERGE, so on a body with neither
+ * breakdown the derived totals came out 0 and landed on a row whose
+ * `revenue`/`expenses` survived untouched. Renaming a report, or changing its
+ * reportDate, silently zeroed its totals — the row then said revenue $155k and
+ * totalRevenue $0, and getFinancialReportAnalytics (which sums totalRevenue)
+ * reported zero revenue for the whole company. The #1080 shape: a plausible
+ * zero rather than an error, so nothing surfaced.
+ *
+ * Merging the breakdowns KEY-BY-KEY rather than replacing them wholesale
+ * matches models/financialReport.js's findOneAndUpdate, so a body that edits
+ * one line item does not drop the siblings it did not mention.
+ */
+const deriveTotalsFor = (existingData, patch) => {
+  const base = existingData || {};
+
+  // The returned value is the WRITE PAYLOAD, so it carries only the caller's
+  // fields plus the derived totals — never the whole merged row. Echoing every
+  // stored field back into an updateRows merge would be a no-op at best and
+  // would resurrect fields a prior write had removed.
+  const payload = { ...patch };
+
+  // Key-by-key so a body editing one line item does not drop its siblings.
+  // This mirrors models/financialReport.js's findOneAndUpdate.
+  const revenue = patch.revenue && base.revenue
+    ? { ...base.revenue, ...patch.revenue }
+    : (patch.revenue !== undefined ? patch.revenue : base.revenue);
+  const expenses = patch.expenses && base.expenses
+    ? { ...base.expenses, ...patch.expenses }
+    : (patch.expenses !== undefined ? patch.expenses : base.expenses);
+
+  if (patch.revenue !== undefined) payload.revenue = revenue;
+  if (patch.expenses !== undefined) payload.expenses = expenses;
+
+  const shapeProbe = {
+    revenue,
+    expenses,
+    totalRevenue: patch.totalRevenue !== undefined ? patch.totalRevenue : base.totalRevenue,
+    totalExpenses: patch.totalExpenses !== undefined ? patch.totalExpenses : base.totalExpenses
+  };
+
+  if (!hasReportTotalsShape(shapeProbe)) {
+    // Not a revenue/expenses-shaped report — leave the totals untouched, and
+    // drop any the client supplied so defect 2 is closed here too.
+    delete payload.totalRevenue;
+    delete payload.totalExpenses;
+    delete payload.netIncome;
+    return payload;
+  }
+
+  const { totalRevenue, totalExpenses, netIncome } = calculateTotals({ revenue, expenses });
+  return { ...payload, totalRevenue, totalExpenses, netIncome };
 };
 
 /**
@@ -143,8 +247,10 @@ const createFinancialReport = async (req, res) => {
       });
     }
 
-    // Calculate totals and prepare report data (use merged body with aliases)
-    const reportData = calculateTotals({
+    // Derive the totals; a client-supplied total is discarded (#1603 defect 2).
+    // No stored row to merge against on create, so the empty base is correct
+    // and this reduces to "compute from the breakdown you sent".
+    const reportData = deriveTotalsFor({}, {
       ...body,
       userId: req.user?.userId,
       createdAt: new Date().toISOString(),
@@ -329,8 +435,13 @@ const updateFinancialReport = async (req, res) => {
     // leaves platform roles able to move a record deliberately.
     const safeBody = stripTenancyFields(req.body, req.user);
 
-    // Calculate totals and prepare update data
-    const updateData = calculateTotals({
+    // Issue #1603: derive against the STORED row, not the body alone. This was
+    // `calculateTotals({ ...safeBody, ... })`, and because updateRows is a
+    // read-modify-write merge, a body with no breakdown wrote three zeroes
+    // over real figures while the breakdown survived — a rename destroyed the
+    // totals and zeroed the company's revenue in analytics. existingData is
+    // already in hand from the ownership check above.
+    const updateData = deriveTotalsFor(existingData, {
       ...safeBody,
       lastModifiedBy: req.user?.userId,
       updatedAt: new Date().toISOString()
@@ -636,8 +747,11 @@ const bulkCreateFinancialReports = async (req, res) => {
       });
     }
 
-    // Add user ID and calculate totals for each report
-    const reportsWithUser = req.body.map(report => calculateTotals({
+    // Add user ID and derive totals for each report. Issue #1603: the third
+    // calculateTotals call site — bulk import is the likeliest place for a
+    // spreadsheet to carry pre-totalled columns with no line items, so a
+    // supplied total is discarded here as on the single create.
+    const reportsWithUser = req.body.map(report => deriveTotalsFor({}, {
       ...report,
       userId: req.user.userId,
       createdAt: new Date().toISOString(),
