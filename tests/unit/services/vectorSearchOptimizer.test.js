@@ -22,11 +22,27 @@ jest.mock('../../../services/zerodbService', () => ({
 
 jest.mock('../../../services/vectorService', () => ({
   generateEmbedding: jest.fn(),
-  searchDocuments: jest.fn()
+  searchDocuments: jest.fn(),
+  /*
+   * #2110: the REAL `resolveCompanyId`, not a stub. It is the single place that
+   * knows about the `company_id`/`companyId` split, so a hand-written stub here
+   * would let the cache key and the tenant filter disagree about which rows
+   * belong to whom — the exact defect (#1982 defect 3) this mock would then be
+   * hiding.
+   */
+  resolveCompanyId: jest.requireActual('../../../services/vectorService').resolveCompanyId
 }));
 
 const zerodbService = require('../../../services/zerodbService');
 const vectorService = require('../../../services/vectorService');
+
+/*
+ * #2110: `searchWithCache` now denies an unscoped search, so these tests —
+ * which exercise caching, metrics and lifecycle rather than tenancy — carry a
+ * scope. Their intent is unchanged; the tenancy behaviour itself is covered in
+ * tests/security/vectorSearchCacheTenancy.test.js.
+ */
+const TENANT = { companyId: 'COMP-TEST' };
 
 describe('VectorSearchOptimizer', () => {
   let optimizer;
@@ -354,9 +370,9 @@ describe('VectorSearchOptimizer', () => {
           total_count: 1
         };
 
-        optimizer.setQueryCache(query, 'documents', cachedResults);
+        optimizer.setQueryCache(query, 'documents', cachedResults, TENANT);
 
-        const results = await optimizer.searchWithCache(query, 'documents');
+        const results = await optimizer.searchWithCache(query, 'documents', TENANT);
 
         expect(results).toEqual({ ...cachedResults, cached: true });
         expect(results.cached).toBe(true);
@@ -372,13 +388,13 @@ describe('VectorSearchOptimizer', () => {
         vectorService.generateEmbedding.mockResolvedValue([0.1, 0.2, 0.3]);
         zerodbService.searchVectors.mockResolvedValue(searchResults);
 
-        const results = await optimizer.searchWithCache(query, 'documents');
+        const results = await optimizer.searchWithCache(query, 'documents', TENANT);
 
         expect(zerodbService.searchVectors).toHaveBeenCalled();
         expect(results.cached).toBe(false);
 
         // Verify result was cached
-        const cachedResult = optimizer.getQueryCache(query, 'documents');
+        const cachedResult = optimizer.getQueryCache(query, 'documents', TENANT);
         expect(cachedResult).toBeDefined();
       });
 
@@ -390,14 +406,14 @@ describe('VectorSearchOptimizer', () => {
         const query = 'expiring query';
         const cachedResults = { results: [] };
 
-        shortTTLOptimizer.setQueryCache(query, 'documents', cachedResults);
+        shortTTLOptimizer.setQueryCache(query, 'documents', cachedResults, TENANT);
 
         await new Promise(resolve => setTimeout(resolve, 100));
 
         vectorService.generateEmbedding.mockResolvedValue([0.1, 0.2, 0.3]);
         zerodbService.searchVectors.mockResolvedValue({ vectors: [] });
 
-        const results = await shortTTLOptimizer.searchWithCache(query, 'documents');
+        const results = await shortTTLOptimizer.searchWithCache(query, 'documents', TENANT);
 
         expect(results.cached).toBe(false);
         expect(zerodbService.searchVectors).toHaveBeenCalled();
@@ -414,10 +430,10 @@ describe('VectorSearchOptimizer', () => {
         zerodbService.searchVectors.mockResolvedValue({ vectors: [] });
 
         // First search with limit 10
-        await optimizer.searchWithCache(query, 'documents', { limit: 10 });
+        await optimizer.searchWithCache(query, 'documents', { ...TENANT, limit: 10 });
 
         // Second search with different limit should miss cache
-        await optimizer.searchWithCache(query, 'documents', { limit: 20 });
+        await optimizer.searchWithCache(query, 'documents', { ...TENANT, limit: 20 });
 
         expect(zerodbService.searchVectors).toHaveBeenCalledTimes(2);
       });
@@ -601,8 +617,8 @@ describe('VectorSearchOptimizer', () => {
         vectorService.generateEmbedding.mockResolvedValue([0.1, 0.2, 0.3]);
         zerodbService.searchVectors.mockResolvedValue({ vectors: [] });
 
-        await optimizer.searchWithCache('query1', 'documents');
-        await optimizer.searchWithCache('query2', 'documents');
+        await optimizer.searchWithCache('query1', 'documents', TENANT);
+        await optimizer.searchWithCache('query2', 'documents', TENANT);
 
         const metrics = optimizer.getPerformanceMetrics();
 
@@ -647,7 +663,7 @@ describe('VectorSearchOptimizer', () => {
         zerodbService.searchVectors.mockResolvedValue({ vectors: [] });
 
         for (let i = 0; i < 5; i++) {
-          await optimizer.searchWithCache(`query${i}`, 'documents');
+          await optimizer.searchWithCache(`query${i}`, 'documents', TENANT);
         }
 
         const metrics = optimizer.getPerformanceMetrics();
@@ -674,7 +690,7 @@ describe('VectorSearchOptimizer', () => {
         vectorService.generateEmbedding.mockResolvedValue([0.1, 0.2, 0.3]);
         zerodbService.searchVectors.mockResolvedValue({ vectors: [] });
 
-        await optimizer.searchWithCache('query', 'documents');
+        await optimizer.searchWithCache('query', 'documents', TENANT);
         optimizer.resetMetrics();
 
         const metrics = optimizer.getPerformanceMetrics();
@@ -689,7 +705,7 @@ describe('VectorSearchOptimizer', () => {
         vectorService.generateEmbedding.mockResolvedValue([0.1, 0.2, 0.3]);
         zerodbService.searchVectors.mockResolvedValue({ vectors: [] });
 
-        await optimizer.searchWithCache('query', 'documents');
+        await optimizer.searchWithCache('query', 'documents', TENANT);
 
         const report = optimizer.getMetricsReport();
 

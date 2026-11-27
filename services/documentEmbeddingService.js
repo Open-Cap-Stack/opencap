@@ -416,6 +416,41 @@ class DocumentEmbeddingService {
     const namespace = options.namespace || 'documents';
     const filters = options.filters || {};
 
+    /*
+     * Issue #2110 (landmine A): deny by default, mirroring
+     * `semanticSearchService:123-131` and #2022.
+     *
+     * This was `if (filters.companyId)` — a CONDITIONAL filter, so a caller
+     * that omitted the scope received every tenant's rows out of the shared
+     * `'documents'` namespace. The same pre-fix shape #1982 dissected, with
+     * both weaknesses intact: conditional rather than denying, and no
+     * per-tenant namespace to fall back on.
+     *
+     * ## Why this had to be fixed TOGETHER with the key spelling below
+     *
+     * The comparison read `vector_metadata?.companyId` while
+     * `vectorService.indexDocument` writes `company_id` — a third spelling of
+     * the same key, so the filter matched nothing and the function failed
+     * CLOSED. That accident was load-bearing by accident: fixing the spelling
+     * alone would have turned a function that returned nothing into one that
+     * returned EVERYTHING for an unscoped caller. #1982 defect 3 is this exact
+     * trap, which is why `resolveCompanyId` is now the only thing here that
+     * knows about the two spellings.
+     *
+     * Refusing rather than returning empty: a missing scope is a programming
+     * error (every caller has the company in hand, #834/#1136), and an empty
+     * result would hide it until someone "fixed" the emptiness by removing the
+     * scope.
+     */
+    const companyId = vectorService.resolveCompanyId(filters)
+      || vectorService.resolveCompanyId(options);
+    if (!companyId) {
+      throw new Error(
+        'documentEmbeddingService.searchSimilarDocuments: a companyId is '
+        + 'required (pass options.filters.companyId)'
+      );
+    }
+
     try {
       // Generate embedding for query
       const queryEmbedding = await vectorService.generateEmbedding(query);
@@ -426,11 +461,12 @@ class DocumentEmbeddingService {
       // Filter results if needed
       let filteredResults = results.vectors || [];
 
-      if (filters.companyId) {
-        filteredResults = filteredResults.filter(
-          v => v.vector_metadata?.companyId === filters.companyId
-        );
-      }
+      // #2110: unconditional, and matching EITHER metadata spelling, so the
+      // tenant closure is neither optional nor dependent on which convention
+      // the indexer happened to use.
+      filteredResults = filteredResults.filter(
+        (v) => vectorService.resolveCompanyId(v && v.vector_metadata) === companyId
+      );
 
       if (filters.category) {
         filteredResults = filteredResults.filter(

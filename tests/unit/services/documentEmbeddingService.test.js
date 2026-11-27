@@ -307,13 +307,17 @@ describe('DocumentEmbeddingService', () => {
             {
               id: 'vec-1',
               similarity_score: 0.95,
-              vector_metadata: { documentId: 'doc-1', title: 'Report 1' },
+              // #2110: `company_id` is the spelling `vectorService.indexDocument`
+              // writes, and the scoped search now filters on it. Fixtures that
+              // omitted it were only passing because the old filter was
+              // conditional AND compared the wrong key.
+              vector_metadata: { documentId: 'doc-1', title: 'Report 1', company_id: 'company-1' },
               document: 'Financial report content'
             },
             {
               id: 'vec-2',
               similarity_score: 0.87,
-              vector_metadata: { documentId: 'doc-2', title: 'Report 2' },
+              vector_metadata: { documentId: 'doc-2', title: 'Report 2', company_id: 'company-1' },
               document: 'Another financial document'
             }
           ],
@@ -322,7 +326,8 @@ describe('DocumentEmbeddingService', () => {
 
         const result = await documentEmbeddingService.searchSimilarDocuments(query, {
           limit: 10,
-          namespace: 'documents'
+          namespace: 'documents',
+          filters: { companyId: 'company-1' }   // #2110: deny-by-default
         });
 
         expect(result).toBeDefined();
@@ -350,7 +355,9 @@ describe('DocumentEmbeddingService', () => {
       it('should handle empty search results', async () => {
         zerodbService.searchVectors.mockResolvedValue({ vectors: [] });
 
-        const result = await documentEmbeddingService.searchSimilarDocuments('obscure query');
+        const result = await documentEmbeddingService.searchSimilarDocuments('obscure query', {
+          filters: { companyId: 'company-1' }   // #2110: deny-by-default
+        });
 
         expect(result.results).toHaveLength(0);
         expect(result.total_count).toBe(0);

@@ -15,6 +15,75 @@ const zerodbService = require('./zerodbService');
 const vectorService = require('./vectorService');
 
 /**
+ * Issue #2110: resolve the company for a search, from either the options object
+ * or its `filters` sub-object, in either spelling.
+ *
+ * Two places accept the scope (`options.companyId` and
+ * `options.filters.companyId`), because the sibling services disagree about
+ * which, and a caller that picks the "wrong" one must not silently become an
+ * unscoped search. `vectorService.resolveCompanyId` handles the
+ * `company_id`/`companyId` split — #1982 defect 3 was precisely those two
+ * spellings disagreeing, so there is exactly one place here that knows about it.
+ *
+ * @param {Object} options - search options
+ * @returns {string|null} the resolved company id, or null if none was supplied
+ */
+function resolveSearchCompanyId(options) {
+  if (!options || typeof options !== 'object') return null;
+  return (
+    vectorService.resolveCompanyId(options)
+    || vectorService.resolveCompanyId(options.filters)
+  );
+}
+
+/**
+ * Issue #2110: the company keys, removed from an options object.
+ *
+ * Used when building a cache key, where the tenant is already its own named
+ * segment. Both spellings go, at the top level and inside `filters`, so two
+ * callers differing only in convention produce one key rather than two.
+ *
+ * @param {Object} options - search options
+ * @returns {Object} a copy with the company keys removed
+ */
+function withoutCompanyKeys(options) {
+  if (!options || typeof options !== 'object') return options;
+  const { companyId, company_id: snakeCompanyId, filters, ...rest } = options;
+  if (filters && typeof filters === 'object') {
+    const {
+      companyId: fCamel, company_id: fSnake, ...filterRest
+    } = filters;
+    // Drop `filters` entirely when the company was all it carried, so
+    // `{filters:{companyId}}` and `{}` are the same key for one tenant.
+    if (Object.keys(filterRest).length > 0) rest.filters = filterRest;
+  }
+  return rest;
+}
+
+/**
+ * Issue #2110: serialise with SORTED keys, so two callers passing the same
+ * options in a different order share one cache entry.
+ *
+ * `JSON.stringify` preserves insertion order, so `{limit, companyId}` and
+ * `{companyId, limit}` produced two entries for one logical query — a silent
+ * halving of the hit rate that a tenant-blind key made invisible. Recursive,
+ * because a nested `filters` object has the same problem.
+ *
+ * @param {*} value - the value to serialise
+ * @returns {string} a stable JSON representation
+ */
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(',')}]`;
+  }
+  const keys = Object.keys(value).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`)
+    .join(',')}}`;
+}
+
+/**
  * LRU Cache implementation for embeddings and query results
  */
 class LRUCache {
@@ -433,14 +502,64 @@ class VectorSearchOptimizer {
   // ==================== Query Result Caching ====================
 
   /**
-   * Generate cache key for query
+   * Issue #2110: the tenant is a NAMED component of the key, not a side effect
+   * of stringifying `options`.
+   *
+   * ## The defect this closes
+   *
+   * The key was `${namespace}:${query}:${JSON.stringify(options)}`. Every other
+   * member of this family (#1982/#2022) is fixable by a guard above it; a cache
+   * keyed without a tenant discriminator is not, because the leak happens AFTER
+   * any guard has already passed:
+   *
+   *   - tenant A searches "Series A SPA", passes its scope check, rows cached
+   *   - tenant B searches the identical text, passes ITS OWN scope check
+   *     legitimately, and is served A's rows
+   *
+   * Both requests are correctly authorised and the guard sees nothing wrong.
+   * Shared query text across tenants is not exotic for a cap-table product
+   * where everyone searches for the same document types.
+   *
+   * ## Why stringifying `options` was not already a defence — MEASURED
+   *
+   *     {companyId:'COMP-A'}   -> documents:<q>:{"companyId":"COMP-A"}
+   *     {company_id:'COMP-A'}  -> documents:<q>:{"company_id":"COMP-A"}  <- misses its own entry
+   *     {}                     -> documents:<q>:{}                       <- EVERY unscoped
+   *                                                                         caller shares ONE
+   *
+   * So the closure held only for a caller using one exact spelling, and the
+   * default path funnelled every tenant into a single shared entry. That is the
+   * "doubly incidental" shape #1982 criticised: unenforced, undocumented, and
+   * silently lost the moment a caller omits the field.
+   *
+   * The company key is resolved through `vectorService.resolveCompanyId`, which
+   * accepts both spellings, so two callers differing only in convention share
+   * one entry rather than halving the hit rate — #1982 defect 3 was exactly two
+   * spellings of this key disagreeing. `options` is serialised with SORTED
+   * keys so key order cannot fragment the cache either.
+   *
    * @param {string} query - Search query
    * @param {string} namespace - Search namespace
    * @param {Object} options - Search options
    * @returns {string} Cache key
    */
   _generateQueryCacheKey(query, namespace, options = {}) {
-    return `${namespace}:${query}:${JSON.stringify(options)}`;
+    const companyId = resolveSearchCompanyId(options);
+    // An unscoped key stays representable so `invalidateQueryCache` and the
+    // pre-existing unscoped callers behave predictably. What stops the shared
+    // entry EXISTING is `searchWithCache` refusing to create one.
+    const tenant = companyId || '-';
+    /*
+     * The company keys are STRIPPED from the serialised remainder, because the
+     * tenant is already its own segment. Leaving them in would reintroduce the
+     * fragmentation this fix exists to remove: `{companyId:'A'}` and
+     * `{company_id:'A'}` are the same logical query, and would otherwise land
+     * on two entries despite sharing a tenant segment — the hit-rate half of
+     * #1982 defect 3, now with the leak closed but the cache still halved.
+     */
+    return `${namespace}:${tenant}:${query}:${stableStringify(
+      withoutCompanyKeys(options)
+    )}`;
   }
 
   /**
@@ -527,6 +646,35 @@ class VectorSearchOptimizer {
    * @returns {Promise<Object>} Search results
    */
   async searchWithCache(query, namespace, options = {}) {
+    /*
+     * Issue #2110: deny by default, mirroring `semanticSearchService:123-131`.
+     *
+     * This has to come FIRST, before the cache lookup and before any store
+     * round trip, for two reasons:
+     *
+     *  1. It is what stops the tenant-blind `<ns>:-:<query>:{}` entry from
+     *     ever being created. The key change alone does not: every unscoped
+     *     caller would still share that one entry, which is the cross-tenant
+     *     hit this issue is about.
+     *  2. The COLD path leaked too, which the filed issue did not claim.
+     *     `searchResults.vectors` was returned raw, with no companyId
+     *     predicate anywhere — so an unscoped caller got every tenant's rows
+     *     on a cache miss as well as on a hit. A route guard above this cannot
+     *     help with either half.
+     *
+     * Refusing rather than returning empty: every caller of a vector search in
+     * this repo already has the company in hand (#834/#1136), so a missing
+     * scope is a programming error, and an empty 200 would hide it until
+     * someone "fixed" the emptiness by removing the scope.
+     */
+    const companyId = resolveSearchCompanyId(options);
+    if (!companyId) {
+      throw new Error(
+        'vectorSearchOptimizer.searchWithCache: a companyId is required '
+        + '(pass options.companyId or options.filters.companyId)'
+      );
+    }
+
     const cacheKey = this._generateQueryCacheKey(query, namespace, options);
 
     // Check cache
@@ -538,7 +686,14 @@ class VectorSearchOptimizer {
     // Perform search
     const startTime = Date.now();
 
-    // Generate embedding for query
+    /*
+     * The EMBEDDING cache is deliberately keyed on the query text alone, and
+     * that is correct rather than a fourth instance of this bug: an embedding
+     * of a given string is identical for every tenant and carries no tenant
+     * data, so keying it per tenant would multiply the cache by the tenant
+     * count and destroy the only thing it exists for. Noted here because it
+     * sits inside the function being hardened and reads like the same shape.
+     */
     let queryEmbedding = this.getCachedEmbedding(query);
     if (!queryEmbedding) {
       queryEmbedding = await vectorService.generateEmbedding(query);
@@ -555,10 +710,22 @@ class VectorSearchOptimizer {
     const latency = Date.now() - startTime;
     this.metrics.recordSearchLatency(latency);
 
+    /*
+     * #2110: filter to the resolved tenant. Defence in depth rather than the
+     * primary control — the primary control is that this function is only
+     * reachable with a scope — but it is what makes the SHARED namespace safe,
+     * and this service has no per-tenant-namespace routing of its own the way
+     * `semanticSearchService` does (#2022). Written as a filter over
+     * `resolveCompanyId` so it matches whichever spelling the indexer wrote.
+     */
+    const vectors = (searchResults.vectors || []).filter(
+      (v) => vectorService.resolveCompanyId(v && v.vector_metadata) === companyId
+    );
+
     const results = {
       query,
-      results: searchResults.vectors || [],
-      total_count: (searchResults.vectors || []).length,
+      results: vectors,
+      total_count: vectors.length,
       search_time_ms: latency
     };
 
