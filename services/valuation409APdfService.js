@@ -84,6 +84,50 @@ function fmt$(n) { return n != null ? `$${Number(n).toLocaleString()}` : '—'; 
 function fmtPct(n) { return n != null ? `${Number(n).toFixed(1)}%` : '—'; }
 
 /**
+ * Render a rate that is ALREADY in percent units.
+ *
+ * Every rate this report prints — DLOM, WACC, volatility, risk-free rate,
+ * PWERM probabilities, growth rates — was previously rendered as
+ * `fmtPct(x * 100)`, which is correct only for a FRACTION. These fields are
+ * percent, so a 25% DLOM printed as "2500.0%" in a signed, auditor-facing
+ * 409A.
+ *
+ * WHY PERCENT, and why this is not a judgement call. Two DLOM stores exist in
+ * this repo with opposite units, and conflating them is how the bug survived:
+ *
+ *   - `models/ValuationAssumptions.js:84` declares `dlom` with `max: 1`, and
+ *     `models/RiskFactors.js:91` uses 0.30/0.45 — FRACTIONS. This service
+ *     never reads either (no require, no reference).
+ *   - `Valuation409A.aiDCFResult` / `aiOPMResult` — what this service DOES
+ *     read — are persisted verbatim from the LLM at
+ *     `valuation409AAgentService.js:462-463`, with no unit normalisation on
+ *     any hop, from prompts that ask for percent:
+ *       :221 "WACC/Discount Rate: ... 25-40%"
+ *       :224 "Apply DLOM ...: 20-35% as appropriate"
+ *       :269 "volatility 60-80% ... risk-free rate 4.5%", "IPO (20% prob)"
+ *       :271 "Apply DLOM of 20-30% as appropriate."
+ *
+ * Corroborated by this file having already contradicted itself: the Financial
+ * Snapshot rows print `fin.revenueGrowthRate` and `fin.grossMargin` through
+ * bare `fmtPct` with no rescale, and those are the same percent-scale
+ * `financialInputs` the prompts interpolate as `${...}%`.
+ *
+ * Named separately from `fmtPct` rather than fixed in place: `fmtPct` is the
+ * generic formatter, and the unit assumption is the thing that was wrong here,
+ * so it belongs in the name. ZeroDB hands numerics back as strings, hence the
+ * explicit finite check rather than relying on `toFixed` to produce "NaN%".
+ *
+ * @param {number|string|null|undefined} n - a rate in PERCENT (25 means 25%)
+ * @returns {string} e.g. "25.0%", or "—" when absent or unparseable
+ */
+function fmtRatePct(n) {
+  if (n == null) return '—';
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '—';
+  return `${v.toFixed(1)}%`;
+}
+
+/**
  * Issue #1518: render a liquidation preference as the MULTIPLE it is.
  *
  * The cap-table row previously passed this field through fmt$, so a standard
@@ -395,7 +439,7 @@ async function generatePDF(valuationId, capTableData = {}) {
       addKVRow(doc, 'Weighted Equity Value', fmt$(recon.weightedEquityValue));
     }
     if (val.aiDCFResult?.dlom != null) {
-      addKVRow(doc, 'DLOM (DCF)', fmtPct(val.aiDCFResult.dlom * 100));
+      addKVRow(doc, 'DLOM (DCF)', fmtRatePct(val.aiDCFResult.dlom));
     }
 
     // ── COMPANY OVERVIEW ──────────────────────────────────────────────────────
@@ -492,7 +536,7 @@ async function generatePDF(valuationId, capTableData = {}) {
           c.industry || '—',
           c.revenueMultiple != null ? `${c.revenueMultiple}x` : '—',
           c.ebitdaMultiple != null ? `${c.ebitdaMultiple}x` : '—',
-          c.revenueGrowthRate != null ? fmtPct(Number(c.revenueGrowthRate) * 100) : '—'
+          fmtRatePct(c.revenueGrowthRate)
         ])
       );
 
@@ -537,16 +581,16 @@ async function generatePDF(valuationId, capTableData = {}) {
           fmt$(p.revenue),
           fmt$(p.ebitda),
           fmt$(p.freeCashFlow),
-          p.growthRate != null ? fmtPct(Number(p.growthRate) * 100) : '—'
+          fmtRatePct(p.growthRate)
         ])
       );
 
       doc.moveDown(0.3);
       addSectionHeader(doc, 'DCF Key Assumptions');
-      if (dcf.discountRate != null) addKVRow(doc, 'Discount Rate (WACC)', fmtPct(Number(dcf.discountRate) * 100));
+      if (dcf.discountRate != null) addKVRow(doc, 'Discount Rate (WACC)', fmtRatePct(dcf.discountRate));
       if (dcf.terminalValue != null) addKVRow(doc, 'Terminal Value', fmt$(dcf.terminalValue));
       if (dcf.enterpriseValue != null) addKVRow(doc, 'Enterprise Value', fmt$(dcf.enterpriseValue));
-      if (dcf.dlom != null) addKVRow(doc, 'DLOM Applied', fmtPct(Number(dcf.dlom) * 100));
+      if (dcf.dlom != null) addKVRow(doc, 'DLOM Applied', fmtRatePct(dcf.dlom));
       if (dcf.equityValue != null) addKVRow(doc, 'DCF Equity Value (post-DLOM)', fmt$(dcf.equityValue));
     }
 
@@ -574,7 +618,7 @@ async function generatePDF(valuationId, capTableData = {}) {
           [
             ...opm.scenarios.map(s => [
               s.name || '—',
-              fmtPct(s.probability != null ? s.probability * 100 : null),
+              fmtRatePct(s.probability),
               fmt$(s.exitValue),
               s.commonShareValue != null ? `$${Number(s.commonShareValue).toFixed(4)}` : '—'
             ]),
@@ -586,14 +630,14 @@ async function generatePDF(valuationId, capTableData = {}) {
         // OPM path — key inputs
         addSectionHeader(doc, 'OPM Key Inputs');
         if (opm.enterpriseValue != null) addKVRow(doc, 'Enterprise Value', fmt$(opm.enterpriseValue));
-        if (opm.volatility != null) addKVRow(doc, 'Volatility', fmtPct(opm.volatility * 100));
-        if (opm.riskFreeRate != null) addKVRow(doc, 'Risk-Free Rate', fmtPct(opm.riskFreeRate * 100));
+        if (opm.volatility != null) addKVRow(doc, 'Volatility', fmtRatePct(opm.volatility));
+        if (opm.riskFreeRate != null) addKVRow(doc, 'Risk-Free Rate', fmtRatePct(opm.riskFreeRate));
         if (opm.timeToExit != null) addKVRow(doc, 'Time to Exit (years)', opm.timeToExit);
       }
 
       // Common outputs
       doc.moveDown(0.2);
-      if (opm.dlom != null) addKVRow(doc, 'DLOM Applied', fmtPct(opm.dlom * 100));
+      if (opm.dlom != null) addKVRow(doc, 'DLOM Applied', fmtRatePct(opm.dlom));
       if (opm.fmvPerShare != null) addKVRow(doc, 'FMV Per Share (pre-DLOM)', `$${Number(opm.fmvPerShare).toFixed(4)}`);
       if (opm.adjustedFmvPerShare != null) addKVRow(doc, 'FMV Per Share (post-DLOM)', `$${Number(opm.adjustedFmvPerShare).toFixed(4)}`);
     }
@@ -610,10 +654,10 @@ async function generatePDF(valuationId, capTableData = {}) {
     const dcfDlom = val.aiDCFResult?.dlom;
     const opmDlom = val.aiOPMResult?.dlom;
 
-    if (dcfDlom != null) addKVRow(doc, 'DCF DLOM Applied', fmtPct(dcfDlom * 100));
-    if (opmDlom != null) addKVRow(doc, 'OPM DLOM Applied', fmtPct(opmDlom * 100));
+    if (dcfDlom != null) addKVRow(doc, 'DCF DLOM Applied', fmtRatePct(dcfDlom));
+    if (opmDlom != null) addKVRow(doc, 'OPM DLOM Applied', fmtRatePct(opmDlom));
     if (dcfDlom != null && opmDlom != null) {
-      addKVRow(doc, 'Blended DLOM (average)', fmtPct(((dcfDlom + opmDlom) / 2) * 100));
+      addKVRow(doc, 'Blended DLOM (average)', fmtRatePct((Number(dcfDlom) + Number(opmDlom)) / 2));
     }
     addKVRow(doc, 'Methodology', 'Restricted Stock Studies / QMDM');
     doc.moveDown(0.3);
@@ -691,4 +735,4 @@ async function generatePDF(valuationId, capTableData = {}) {
 
 // fmtMultiple is exported for test: a suite that reimplements the formatter
 // proves nothing about the shipped one (the #1480 mock trap).
-module.exports = { generatePDF, fmtMultiple, formatParticipation };
+module.exports = { generatePDF, fmtMultiple, formatParticipation, fmtRatePct };

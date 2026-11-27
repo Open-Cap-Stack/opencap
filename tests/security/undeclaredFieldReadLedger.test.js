@@ -315,7 +315,11 @@ const repoRoot = path.resolve(__dirname, '..', '..');
 //       `assessment: 'insufficient_data'` — the label said "I don't know" while
 //       the number said "lowest possible risk", and only the number reached the
 //       weighted headline.
-const EXPECTED_FINDINGS = 2;
+// #2039's fix removed one more (valuation409APdfService's double-scaled rate
+// reads were also undeclared-field reads on one path) — re-measured against the
+// combined tree per the ledger's own rule: lowering this number is part of
+// fixing a file, not optional bookkeeping. 2 -> 1.
+const EXPECTED_FINDINGS = 1;
 
 /** The two known instances, at the revisions where they were still live. */
 const CONTROLS = [
