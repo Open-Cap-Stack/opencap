@@ -577,12 +577,26 @@ class TriggerEngineService {
       }
     }
 
-    // Deduplicate recipients by ID
+    // Deduplicate recipients by ID.
+    //
+    // Issue #1695: this keyed on `r._id?.toString()`, which is undefined for
+    // every adapter-returned row in production. The first recipient therefore
+    // seeded `seen` with `undefined` and EVERY LATER RECIPIENT COLLIDED WITH
+    // IT — so a trigger resolving three admins notified exactly one of them and
+    // reported success. The dedup, whose whole job is to avoid over-notifying,
+    // was silently under-notifying instead.
+    //
+    // A row with no usable key at all (rowKey returns undefined) is kept as
+    // DISTINCT rather than collapsed: collapsing is precisely the bug above,
+    // and two keyless rows are two different people. Over-notifying in that
+    // corner is the safe direction; dropping a recipient is not.
     const seen = new Set();
     return recipients.filter(r => {
-      const id = r._id?.toString();
-      if (seen.has(id)) return false;
-      seen.add(id);
+      const id = rowKey(r);
+      if (id === undefined) return true;
+      const key = String(id);
+      if (seen.has(key)) return false;
+      seen.add(key);
       return true;
     });
   }
@@ -632,15 +646,30 @@ class TriggerEngineService {
     const companyId = trigger?.companyId || null;
 
     for (const recipient of recipients) {
+      // Issue #1695: `recipient._id` is undefined on every adapter-returned
+      // row in production, so BOTH of these fields were written undefined.
+      // They are `required: true` in models/Notification.js, but
+      // databaseAdapter.create goes straight to zerodbService.insertRow
+      // without model validation — so the row was STORED broken rather than
+      // refused, which is the worse failure.
+      //
+      // `recipient` is the delivery address: controllers/Notification.js:84
+      // scopes every list read with `filter.recipient = String(ownId)` and :52
+      // authorises a single read with `String(notification?.recipient) ===
+      // String(ownId)`. An undefined value matches no user, ever — the same
+      // "written but unreadable" shape as #1379, whose fix is the comment
+      // block directly above this loop.
+      const recipientId = rowKey(recipient);
+
       await databaseAdapter.create('Notification', {
         notificationId: `notif_${uuidv4()}`,
         notificationType: 'system',
         title: message.subject,
         message: message.body,
-        recipient: recipient._id?.toString(),
+        recipient: recipientId === undefined ? undefined : String(recipientId),
         Timestamp: new Date(),
         RelatedObjects: JSON.stringify({ triggerId: trigger.triggerId }),
-        UserInvolved: recipient._id,
+        UserInvolved: recipientId,
         companyId,
         isRead: false
       });
@@ -701,7 +730,11 @@ class TriggerEngineService {
         channels: message.channels
       } : null,
       recipientCount: recipients?.length || 0,
-      recipientIds: recipients?.map(r => r._id) || [],
+      // Issue #1695: was `r._id`, so this wrote `[null, null, …]` in
+      // production. TriggerHistory exists to answer "who was notified for this
+      // event"; an array of nulls cannot, and — unlike a wrong value — cannot
+      // be reconstructed after the fact either (#1365's category).
+      recipientIds: recipients?.map(r => rowKey(r)) || [],
       errorMessage: error?.message,
       errorStack: error?.stack,
       companyId: trigger.companyId
