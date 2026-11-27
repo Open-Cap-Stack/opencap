@@ -461,12 +461,32 @@ describe('#1873 — reports read the field names their models actually declare',
        * stakeholder in every tax year, and the report presented that as their
        * cost basis. "Not available" is correct and actionable; "$0" is a number
        * someone files a return against.
+       *
+       * ── Issue #1909 amends ONE assertion in this case, and strengthens it ──
+       *
+       * The behaviour this case protects is unchanged and is still the point:
+       * with no exercise records, cost basis is UNAVAILABLE and must never be
+       * a zero. #1909 made that conditional on the data rather than
+       * unconditional, because the records #1902 called "required" do exist on
+       * `EquityGrant.exerciseHistory` — so a stakeholder who HAD exercised was
+       * also told "unavailable", which is this case's own bug in reverse.
+       *
+       * Only the brittle reason-string match changes. The old text said cost
+       * basis "cannot be derived", a claim about the system; the new text says
+       * no exercise records were found for the period, a claim about the data —
+       * which is the honest one now that the data is actually consulted.
+       *
+       * To keep this case from passing for the WRONG reason — i.e. still green
+       * against a build that never looks at the grants at all — it now also
+       * asserts the exercise ledger was consulted, company-scoped. Without
+       * that, reverting #1909's fix entirely would leave this test green.
        */
       Activity.find.mockResolvedValue([{
         activityId: 'A-2', activityType: 'FinancialReportCreated',
         timestamp: '2023-05-01T00:00:00Z', changesMade: 'created report',
         userInvolved: 'u', companyId: CO, stakeholderId: STK
       }]);
+      EquityGrant.find.mockResolvedValue([]);
 
       const r = await service.generateTaxReport(STK, CO, { taxYear: 2023 });
 
@@ -474,7 +494,16 @@ describe('#1873 — reports read the field names their models actually declare',
       expect(r.data.costBasis.totalCost).toBeNull();
       expect(r.data.costBasis.totalShares).toBeNull();
       expect(r.data.costBasis.averageCostPerShare).toBeNull();
-      expect(String(r.data.costBasis.reason)).toMatch(/cannot be derived/i);
+      // Still NOT a zero — the assertion with the filing consequence.
+      expect(r.data.costBasis.totalCost).not.toBe(0);
+      expect(r.data.costBasis.averageCostPerShare).not.toBe(0);
+      expect(String(r.data.costBasis.reason)).toMatch(/no exercise records/i);
+
+      // #1909: the ledger must actually have been consulted, and scoped.
+      expect(EquityGrant.find).toHaveBeenCalled();
+      for (const call of EquityGrant.find.mock.calls) {
+        expect(call[0]).toHaveProperty('companyId', CO);
+      }
     });
 
     it('never presents a zero cost basis as a real figure', async () => {

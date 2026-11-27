@@ -483,21 +483,228 @@ const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}
  * and prices (EquityGrant.exerciseHistory, SecurityIssuance,
  * SecondaryTransaction) — a feature, not a field rename, and out of scope here.
  *
- * @param {Array} transactions - output of aggregateTransactionData
- * @returns {{available: false, reason: string, totalCost: null,
- *            totalShares: null, averageCostPerShare: null}}
+ * ──────────────────────────────────────────────────────────────────────────
+ * Issue #1909: that reasoning was right about Activity and WRONG about the
+ * premise. The records it declares "required" already exist and are reachable.
+ *
+ * `EquityGrant.exerciseHistory` carries, per entry, `sharesExercised` and
+ * `exercisePrice` — and the price is the GRANT's own `strikePrice`, never the
+ * caller's figure (#1234 inverted that precedence deliberately, and
+ * #1809/#1779 added the type gate so an absent strike price throws rather than
+ * silently recording an exercise at $0). So the authoritative cost basis for
+ * an exercise is already persisted at the moment the exercise is recorded.
+ * `generateTaxReport` just never loaded the grants to read it.
+ *
+ * Concretely, the issue's own example: 30,000 options exercised at $0.25 is a
+ * determinable $7,500 over 30,000 shares, reported as "unavailable".
+ *
+ * THREE BEHAVIOURS, ONLY ONE CORRECT — and the middle one is the hardest to
+ * notice is wrong, because "unavailable" reads as a property of the system:
+ *
+ *   `$0.00`                       #1873's bug — a fabricated figure
+ *   `available: false` ALWAYS     #1902 — honest, but wrong when data exists
+ *   computed when computable      #1909, below
+ *
+ * `available: false` therefore becomes CONDITIONAL ON THE DATA rather than
+ * unconditional. #1902's guarantee survives intact in every no-data case: no
+ * grants, no exercises, no exercises in the requested year, or a grant read
+ * that failed outright. None of those may report a zero.
+ *
+ * WHY `totalCost` ON THE ENTRY IS NOT USED AS AN INPUT. The writer sets
+ * `totalCost = sharesExercised * exercisePrice`, so it is a derived summary of
+ * the two operands beside it, not independent evidence. Summing the stored
+ * product would mean a legacy entry predating the field contributes nothing
+ * while its shares still count (deflating the average), and a drifted entry
+ * could contradict the very share count it is divided by — an internally
+ * inconsistent figure on a tax document. Recomputing from the operands makes
+ * `totalCost / totalShares` arithmetically guaranteed to agree with both.
+ *
+ * WHY STRINGS ARE COERCED THROUGH `numericField` AND NOT `||`/`Number()`:
+ * ZeroDB returns `type: 'number'` fields as strings for real rows (#1220
+ * measured it on live data; #1189 explains why the declared type is never
+ * enforced). `'20000' + '10000'` is `'2000010000'` — finite, plausible, and
+ * strictly worse than this issue's "unavailable" because no reviewer spots it.
+ * The shared helper is used rather than a seventh local copy (#1784/#1799).
+ *
+ * WHY A $0 PRICE IS A PRICE. RSAs and founder stock legitimately exercise at
+ * $0, and the model's own presence/type gate exists so `||` cannot skip a
+ * genuine zero. An entry is incomplete only when its price is genuinely
+ * ABSENT or unparseable — distinguished the same way the model distinguishes
+ * it, by shape and not by truthiness.
+ *
+ * WHY PARTIAL RESULTS CARRY `complete: false` RATHER THAN BEING SILENTLY
+ * TRIMMED. If some entries compute and others do not, reporting only the
+ * computable sum as though it were the whole basis UNDERSTATES a tax basis
+ * without saying so. That is #1873's `vestedShares` mistake in a new place,
+ * and #1873's own answer — surface the unknown count (`vestingUnknownCount`)
+ * rather than letting unknowns contribute zero — is the one applied here.
+ *
+ * @param {Array} transactions - output of aggregateTransactionData, kept only
+ *   for `activityCount`; no money is derived from it (see above)
+ * @param {Array} exerciseEntries - `exerciseHistory` entries already filtered
+ *   to the reporting period, from every grant held by the stakeholder
+ * @param {{reason?: string}} [context] - overrides the unavailability reason,
+ *   e.g. when the grant read itself failed
+ * @returns {Object} cost basis, `available: false` with nulls when not
+ *   computable from the supplied entries
  */
-const calculateCostBasis = (transactions) => ({
-  available: false,
-  reason: 'Cost basis cannot be derived from activity records, which carry no '
-    + 'share counts or prices. Exercise and issuance records are required.',
-  totalCost: null,
-  totalShares: null,
-  averageCostPerShare: null,
-  // Kept so a consumer can still see how many activities were in range, which
-  // is real information, unlike the zeros this used to return.
-  activityCount: Array.isArray(transactions) ? transactions.length : 0
-});
+const calculateCostBasis = (transactions, exerciseEntries = [], context = {}) => {
+  const activityCount = Array.isArray(transactions) ? transactions.length : 0;
+  const entries = Array.isArray(exerciseEntries) ? exerciseEntries : [];
+
+  let totalShares = 0;
+  let totalCost = 0;
+  let computedEntryCount = 0;
+  let incompleteEntryCount = 0;
+
+  for (const entry of entries) {
+    const shares = numericField(entry?.sharesExercised, null);
+
+    // Same presence/TYPE gate the model uses when WRITING the price, so a
+    // genuine 0 is kept and an absent/empty/non-numeric one is refused.
+    // `numericField` alone is insufficient here: `Number(null)`, `Number('')`
+    // and `Number([])` are all a finite 0, which would turn a missing price
+    // into a free exercise — the exact substitution #1809's fix had to avoid.
+    const rawPrice = entry?.exercisePrice;
+    const priceIsUsableShape = typeof rawPrice === 'number'
+      || (typeof rawPrice === 'string' && rawPrice.trim() !== '');
+    const price = priceIsUsableShape ? numericField(rawPrice, null) : null;
+
+    // A non-positive share count contributes nothing; it is not evidence of a
+    // missing record, so it is skipped without being counted as incomplete.
+    if (shares === null || price === null) {
+      incompleteEntryCount += 1;
+      continue;
+    }
+    if (shares <= 0) continue;
+
+    totalShares += shares;
+    totalCost += shares * price;
+    computedEntryCount += 1;
+  }
+
+  if (computedEntryCount === 0 || totalShares <= 0) {
+    return {
+      available: false,
+      reason: context.reason
+        || 'No exercise records were found for this period. Cost basis requires '
+          + 'exercise or issuance records; activity records carry no share '
+          + 'counts or prices.',
+      totalCost: null,
+      totalShares: null,
+      averageCostPerShare: null,
+      // Surfaced even when nothing computed: "we found 3 entries and could use
+      // none of them" is a different, actionable statement from "there were
+      // none", and conflating the two is how this issue happened.
+      incompleteEntryCount,
+      complete: false,
+      // Kept so a consumer can still see how many activities were in range,
+      // which is real information, unlike the zeros this used to return.
+      activityCount
+    };
+  }
+
+  return {
+    available: true,
+    totalCost,
+    totalShares,
+    averageCostPerShare: totalCost / totalShares,
+    exerciseCount: computedEntryCount,
+    incompleteEntryCount,
+    // False means the figures above are REAL but not the whole basis. A
+    // consumer must be able to tell a complete tax basis from a partial one.
+    complete: incompleteEntryCount === 0,
+    reason: incompleteEntryCount === 0
+      ? null
+      : `${incompleteEntryCount} exercise record(s) lacked a usable share count `
+        + 'or price and are excluded; the figures shown are incomplete.',
+    activityCount
+  };
+};
+
+/**
+ * Issue #1909: every `exerciseHistory` entry for a stakeholder's grants that
+ * falls inside the reporting period.
+ *
+ * The grant lookup deliberately reuses `aggregateHoldingsData`'s two-key
+ * pattern: grants are written under `employeeId` in some paths and
+ * `stakeholderId` in others, and a cost-basis load that tried only one would
+ * report "unavailable" for a second, unrelated reason — indistinguishable from
+ * this issue being unfixed.
+ *
+ * Both lookups carry `companyId`. #1068 is the precedent that matters here: a
+ * stakeholder lookup that received the company and then never filtered on it
+ * read as correct to anyone auditing the controller. A new unscoped grant read
+ * would reopen that in a new place, on a document containing another tenant's
+ * share counts.
+ *
+ * A read FAILURE is reported as a failure, not as an empty ledger. Returning
+ * `[]` on error would let an unreachable table aggregate to a confident
+ * "no exercises" and then to #1902's "unavailable" for the wrong reason — the
+ * #1082/#1919 shape, where an UNREACHABLE table yields a confident SUM: 0.
+ *
+ * @param {string} stakeholderId
+ * @param {string} companyId
+ * @param {{startDate?: string, endDate?: string}} dateRange
+ * @returns {Promise<{entries: Array, failed: boolean, error: string|null}>}
+ */
+const collectExerciseEntries = async (stakeholderId, companyId, dateRange = {}) => {
+  let grants = [];
+  try {
+    // `Array.isArray` rather than a bare `.length`: the base model's local
+    // fallback paths can return a non-array (#1602/#1608 is the live example),
+    // and a `.length` on one would throw INSIDE this try and be reported as a
+    // read failure — escalating a recoverable shape problem into "records
+    // could not be read" on a tax document.
+    const byEmployeeId = await EquityGrant.find({ employeeId: stakeholderId, companyId });
+    grants = Array.isArray(byEmployeeId) ? byEmployeeId : [];
+    if (grants.length === 0) {
+      const byStakeholderId = await EquityGrant.find({ stakeholderId, companyId });
+      grants = Array.isArray(byStakeholderId) ? byStakeholderId : [];
+    }
+  } catch (err) {
+    console.warn(`Could not fetch equity grants for cost basis ${stakeholderId}: ${err.message}`);
+    return { entries: [], failed: true, error: err.message };
+  }
+
+  const start = dateRange.startDate ? new Date(dateRange.startDate) : null;
+  const end = dateRange.endDate ? new Date(dateRange.endDate) : null;
+
+  const entries = [];
+  for (const grant of grants) {
+    const history = Array.isArray(grant?.exerciseHistory) ? grant.exerciseHistory : [];
+    for (const entry of history) {
+      // `exerciseDate` is what the writer stamps for WHEN the exercise
+      // happened; `timestamp` is when the row was written. They differ for a
+      // backfilled or imported exercise, so filtering on the latter would
+      // select on the wrong axis — the same distinction #1873 had to make
+      // between an Activity's `timestamp` and its `createdAt`.
+      const when = entry?.exerciseDate || entry?.timestamp;
+
+      // An entry with no date at all cannot be attributed to a tax year.
+      // Including it in every year would overstate each one; it is passed
+      // through only when the caller asked for no range, and otherwise
+      // reported as incomplete rather than silently dropped.
+      if (start || end) {
+        if (!when) {
+          entries.push({ ...entry, sharesExercised: null, exercisePrice: null });
+          continue;
+        }
+        const at = new Date(when);
+        if (Number.isNaN(at.getTime())) {
+          entries.push({ ...entry, sharesExercised: null, exercisePrice: null });
+          continue;
+        }
+        if (start && at < start) continue;
+        if (end && at > end) continue;
+      }
+
+      entries.push(entry);
+    }
+  }
+
+  return { entries, failed: false, error: null };
+};
 
 /**
  * Render holdings report template
@@ -954,8 +1161,33 @@ class StakeholderReportService {
       endDate
     });
 
-    // Calculate cost basis
-    const costBasis = calculateCostBasis(transactionData.transactions);
+    /**
+     * Issue #1909: cost basis comes from the exercise ledger, not from the
+     * activity log. The same `startDate`/`endDate` the transactions were
+     * filtered on scopes the exercises, so both halves of the report describe
+     * the same tax year — an unfiltered lifetime basis presented under one
+     * year's heading would be a wrong number on a filed document, which is
+     * worse than #1902's honest "unavailable".
+     */
+    const exercises = await collectExerciseEntries(stakeholderId, companyId, {
+      startDate,
+      endDate
+    });
+
+    const costBasis = calculateCostBasis(
+      transactionData.transactions,
+      exercises.entries,
+      // A read failure must degrade to "unavailable" with a reason that says
+      // so, never to a computed zero and never to a reason implying the
+      // stakeholder has no exercises.
+      exercises.failed
+        ? {
+          reason: 'Cost basis could not be determined: the equity grant records '
+            + `could not be read (${exercises.error}). This is not a statement `
+            + 'that no exercises occurred.'
+        }
+        : {}
+    );
 
     const taxData = {
       transactions: transactionData.transactions,
