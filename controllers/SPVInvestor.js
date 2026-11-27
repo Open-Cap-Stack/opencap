@@ -11,6 +11,14 @@ const SPV = require('../models/SPV');
 const SPVTimeline = require('../models/SPVTimeline');
 const emailService = require('../services/emailService');
 const { buildPaymentReference } = require('../utils/spvPaymentReference');
+// Issue #1714: one resolver for "what id do I address this LP row by?". This
+// file asked that question three times in three different spellings, one of
+// them `_id`-first against the order utils/rowKey.js documents (row_id is the
+// real ZeroDB column and the key `_resolveById` tries first). `rowKey` also
+// skips per-key on undefined/null/'' rather than `||`-ing the whole chain —
+// the falsy slip its own doc comment calls "how this bug class survives its
+// own fix".
+const { rowKey } = require('../utils/rowKey');
 
 /**
  * Maximum number of emails that can be invited in a single request.
@@ -91,7 +99,7 @@ const CO_INVESTOR_VIEW_FIELDS = ['name', 'investorName', 'entityName', 'status']
 
 function projectCoInvestor(inv) {
   if (!inv || typeof inv !== 'object') return null;
-  const view = { id: inv.row_id || inv._id || inv.id || null };
+  const view = { id: rowKey(inv) ?? null };
   for (const field of CO_INVESTOR_VIEW_FIELDS) {
     if (inv[field] !== undefined) view[field] = inv[field];
   }
@@ -562,7 +570,7 @@ exports.updateMyInvestorRecord = async (req, res) => {
       updateData.committedAt = new Date().toISOString();
     }
 
-    const investorId = lpRecord._id || lpRecord.id || lpRecord.row_id;
+    const investorId = rowKey(lpRecord);
 
     const updated = await SPVInvestor.findOneAndUpdate(
       { _id: investorId, spvId },
@@ -648,7 +656,7 @@ const OWN_LP_VIEW_FIELDS = [
  */
 function projectOwnLPRecord(lpRecord) {
   if (!lpRecord) return null;
-  const view = { id: lpRecord.row_id || lpRecord._id || lpRecord.id || null };
+  const view = { id: rowKey(lpRecord) ?? null };
   for (const field of OWN_LP_VIEW_FIELDS) {
     if (lpRecord[field] !== undefined) view[field] = lpRecord[field];
   }
@@ -911,7 +919,7 @@ exports.submitCommitment = async (req, res) => {
     }
 
     const now = new Date().toISOString();
-    const investorId = lpRecord.row_id || lpRecord._id || lpRecord.id;
+    const investorId = rowKey(lpRecord);
 
     const updated = await SPVInvestor.findOneAndUpdate(
       { _id: investorId, spvId },
