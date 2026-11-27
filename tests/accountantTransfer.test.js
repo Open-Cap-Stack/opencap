@@ -35,11 +35,36 @@ const TransferLog = require('../models/TransferLog');
 const stripeService = require('../services/stripeService');
 const accountantController = require('../controllers/accountantController');
 
+/**
+ * Issue #1778: the caller needs a `companyId`.
+ *
+ * `releaseToCompany` calls `assertCompanyOwnership(req, res, valuation)`, which
+ * #1441 added deliberately — the endpoint is company-bounded rather than
+ * super_admin-only. This fixture predates that check and carried no
+ * `companyId`, so the gate correctly refused a scopeless caller against a
+ * valuation that has one, and the five transfer tests answered
+ * "Access denied: resource belongs to another company" instead of their own
+ * assertions.
+ *
+ * The consequence was worse than red noise: none of those five had REACHED its
+ * subject since #1441, so the Stripe transfer call, the TransferLog write and
+ * the error-tolerance behaviour were all silently unexercised while the file
+ * still looked like it covered them.
+ *
+ * Fixed at the fixture, never by loosening the ownership check — that would
+ * convert test debt into a cross-tenant hole.
+ *
+ * `comp-1` matches `mockValuation.companyId` below. A test that needs a
+ * MISMATCH in order to exercise the refusal path should override this
+ * explicitly, rather than relying on the field being absent.
+ */
+const CALLER_COMPANY = 'comp-1';
+
 // Helper to build mock req/res
 function mockReqRes(overrides = {}) {
   const req = {
     params: { valuationId: 'val-001' },
-    user: { userId: 'admin-1', role: 'admin' },
+    user: { userId: 'admin-1', role: 'admin', companyId: CALLER_COMPANY },
     ...overrides
   };
   const res = {
@@ -191,6 +216,93 @@ describe('releaseToCompany — Stripe transfer', () => {
 
     // Release still succeeds
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+  });
+});
+
+/**
+ * Issue #1778: coverage for the check that caused this issue in the first place.
+ *
+ * Found by mutation while verifying the fixture fix: deleting
+ * `assertCompanyOwnership` from `releaseToCompany` entirely left all seven
+ * tests GREEN. So the gate #1441 added — the one every test above now has to
+ * satisfy — was itself unguarded, and a future author could remove it to make
+ * a failing fixture pass and see nothing go red.
+ *
+ * That is the exact failure mode this issue warns against ("nobody 'fixes' it
+ * by weakening assertCompanyOwnership instead of the fixture"), so the warning
+ * is now a test rather than a note. Satisfying a guard in a fixture is not the
+ * same as testing the guard.
+ *
+ * Release moves money (a Stripe transfer) and publishes an authoritative FMV,
+ * so a cross-tenant release is not a cosmetic scoping slip.
+ */
+describe('releaseToCompany — company ownership (#1441, guarded per #1778)', () => {
+  const mockValuation = {
+    valuationId: 'val-001',
+    status: 'accountant_approved',
+    companyId: 'comp-1',
+    requestedBy: 'user-1',
+    fairMarketValue: 150000
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    Valuation409A.findOne.mockResolvedValue(mockValuation);
+    Valuation409A.updateOne.mockResolvedValue({});
+    User.findOne.mockResolvedValue({ userId: 'user-1', email: 'user@example.com' });
+    stripeService.getStripe.mockReturnValue(null);
+  });
+
+  it('refuses an admin of a DIFFERENT company', async () => {
+    const { req, res } = mockReqRes({
+      user: { userId: 'admin-2', role: 'admin', companyId: 'comp-2' }
+    });
+
+    await accountantController.releaseToCompany(req, res);
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    // The release must not have happened — asserting the WRITE, not just the
+    // status, because a 403 alongside a completed update would be worse than
+    // either alone.
+    expect(Valuation409A.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('refuses a SIBLING company whose id is a prefix of the owner\'s', async () => {
+    // #979: ZeroDB substring-matches string fields, and this platform really
+    // has `ainative-studio` alongside `ainative-studio-team`. An ownership
+    // comparison that is not exact would admit the neighbour.
+    Valuation409A.findOne.mockResolvedValue({ ...mockValuation, companyId: 'comp-1-extra' });
+
+    const { req, res } = mockReqRes({
+      user: { userId: 'admin-1', role: 'admin', companyId: 'comp-1' }
+    });
+
+    await accountantController.releaseToCompany(req, res);
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(Valuation409A.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('refuses a caller with NO company scope — the pre-fix fixture shape', async () => {
+    // This is literally what the old fixture was, kept as a test so the
+    // scopeless case is covered on purpose rather than by accident.
+    const { req, res } = mockReqRes({
+      user: { userId: 'admin-1', role: 'admin' }
+    });
+
+    await accountantController.releaseToCompany(req, res);
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(Valuation409A.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL: the owning company IS allowed, so this is not a blanket refusal', async () => {
+    const { req, res } = mockReqRes();
+
+    await accountantController.releaseToCompany(req, res);
+
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+    expect(Valuation409A.updateOne).toHaveBeenCalled();
   });
 });
 
