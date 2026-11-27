@@ -333,8 +333,23 @@ exports.sendCommunication = async (req, res) => {
     }
 
     // Initialize delivery tracking
+    //
+    // Issue #1618: was `investor._id`, which is ALWAYS undefined here — these
+    // rows come from `segmentInvestors` → `databaseAdapter.find('Investor')`,
+    // and the adapter's unwrap attaches `row_id`, never `_id` (#1178). So
+    // every `deliveryTracking` entry on every send carried
+    // `investorId: undefined`, and the persisted audit trail could never say
+    // which investor a pending/sent/failed status belonged to — "did investor
+    // X receive this" and "retry only the failures" were both unanswerable.
+    //
+    // Resolved through the service's own `investorKey()` helper rather than
+    // reaching for `row_id` here, so there is one definition of "the id an
+    // investor row is addressed by". That helper already existed, already
+    // documented this exact hazard for #1302, and was already used for
+    // segmentation filtering — it was simply skipped at the write sites, which
+    // is the drift this repo keeps paying for.
     const deliveryTracking = investors.map(investor => ({
-      investorId: investor._id,
+      investorId: investorCommunicationService.investorKey(investor),
       status: 'pending',
       channel: communication.deliveryChannel
     }));

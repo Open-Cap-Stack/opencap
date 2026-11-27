@@ -71,6 +71,19 @@ jest.mock('../../services/investorCommunicationService', () => ({
   getInvestorPreferences: jest.fn(),
   updateInvestorPreferences: jest.fn(),
   unsubscribe: jest.fn(),
+  // Issue #1618: `sendCommunication` now resolves each investor's id through
+  // the service's `investorKey()` helper instead of reading `investor._id`,
+  // which is always undefined on a ZeroDB row. This hand-written mock replaces
+  // the WHOLE module, so omitting the method made the controller call
+  // `undefined(...)` and every sendCommunication case 500 — the #1541/#1512
+  // local-mock drift hazard, hit for real here.
+  //
+  // Implemented rather than left as a bare jest.fn() so the scoping assertions
+  // in this file still exercise a realistic id instead of `undefined`, which is
+  // the value the issue is about.
+  investorKey: (investor) => (
+    investor?.investorId ?? investor?.row_id ?? investor?._id ?? investor?.id ?? null
+  ),
 }));
 
 const httpMocks = require('node-mocks-http');

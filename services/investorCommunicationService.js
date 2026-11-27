@@ -212,7 +212,30 @@ class InvestorCommunicationService {
     const filteredInvestors = [];
 
     for (const investor of investors) {
-      const preferences = await this.getInvestorPreferences(investor._id, companyId);
+      // Issue #1618: was `investor._id`, which is ALWAYS undefined on a
+      // ZeroDB-native row — the adapter's unwrap attaches `row_id`, never
+      // `_id` (#1178). An undefined value does not reach the wire at all:
+      // `JSON.stringify({ investorId: undefined, companyId })` is
+      // `'{"companyId":"..."}'` (#1033), so this lookup degraded from "this
+      // investor's preferences" to "any preference row for this company" and
+      // findOne returned the first match.
+      //
+      // The consequence is not a broken audit field, it is who gets sent to.
+      // Every investor in a segmentation batch was evaluated against the SAME
+      // arbitrary investor's preferences: one person's `unsubscribedAll`
+      // suppressed the whole company's segment, and one person's opt-in
+      // overrode everyone else's real opt-out — an unsubscribed investor
+      // receiving communications anyway. CAN-SPAM/TCPA-adjacent.
+      //
+      // Neither existing guard catches this, both for stated reasons. #1033's
+      // detector covers only TENANCY keys ("an undefined `status` filter widens
+      // a query within one tenant, which is a correctness bug, not a
+      // cross-tenant leak") and #979's exact-match post-filter treats an
+      // undefined filter value as "match everything", so it cannot re-narrow
+      // what already evaporated.
+      const preferences = await this.getInvestorPreferences(
+        this.investorKey(investor), companyId
+      );
 
       // Check if investor has unsubscribed
       if (preferences.unsubscribedAll) {
@@ -263,7 +286,10 @@ class InvestorCommunicationService {
 
     for (const investor of investors) {
       const status = {
-        investorId: investor._id,
+        // Issue #1618: was `investor._id` (always undefined on a ZeroDB row),
+        // so every delivery-status entry carried the same `undefined` and
+        // nothing could attribute a sent/failed result to a specific investor.
+        investorId: this.investorKey(investor),
         channels: {}
       };
 
@@ -318,7 +344,8 @@ class InvestorCommunicationService {
     if (!investor.email || !this.isValidEmail(investor.email)) {
       throw new Error('Invalid email address');
     }
-    return { success: true, channel: 'email', investorId: investor._id };
+    // Issue #1618: `investor._id` is undefined on a ZeroDB row.
+    return { success: true, channel: 'email', investorId: this.investorKey(investor) };
   }
 
   /**
@@ -331,7 +358,8 @@ class InvestorCommunicationService {
     if (!investor.phone) {
       throw new Error('No phone number available');
     }
-    return { success: true, channel: 'sms', investorId: investor._id };
+    // Issue #1618: `investor._id` is undefined on a ZeroDB row.
+    return { success: true, channel: 'sms', investorId: this.investorKey(investor) };
   }
 
   /**
@@ -341,7 +369,8 @@ class InvestorCommunicationService {
    */
   async sendPortalNotification(communication, investor) {
     // Create a notification in the system
-    return { success: true, channel: 'portal', investorId: investor._id };
+    // Issue #1618: `investor._id` is undefined on a ZeroDB row.
+    return { success: true, channel: 'portal', investorId: this.investorKey(investor) };
   }
 
   /**
