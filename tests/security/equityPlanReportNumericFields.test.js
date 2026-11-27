@@ -406,3 +406,191 @@ describe('#1811 generateVestingScheduleReport', () => {
     expect(r.summary.vestingPercentage).toBe('25.00');
   });
 });
+
+/**
+ * THE SIXTEENTH SITE — `_calculateUpcomingVestingEvents`, missed by #1811's
+ * sweep of this same file.
+ *
+ * #1811 fixed fifteen accumulations here; this was not one of them. It is the
+ * only numeric site in the file that is a `Date` mutation rather than an
+ * accumulation, so a sweep grepping for `+=` and `reduce` does not see it:
+ *
+ *     currentDate.setMonth(currentDate.getMonth() + cliffMonths);
+ *
+ * `getMonth()` returns a NUMBER and `cliffMonths` is a raw row field, so
+ * `number + string` CONCATENATES rather than adds. For a January start
+ * `getMonth()` is 0, so `0 + '12'` is `'012'` → month 12. For any other start
+ * month it detonates: a November start gives `10 + '12'` = `'1012'` → month
+ * 1012 → the year 2100.
+ *
+ * The loop is bounded by `currentDate <= endDate`, so a cliff date in the next
+ * century fails on the first iteration and `upcomingVestingEvents` returns
+ * EMPTY.
+ *
+ * MEASURED against the real service before changing anything. One schedule,
+ * `{vestingStartDate: '2024-01-01', cliffPeriodMonths, vestingPeriodMonths,
+ * totalShares: '1000000'}`, 12-month forecast window:
+ *
+ *   numeric row (what a fixture supplies)  12 events, first 2026-12-04
+ *   string row  (what ZeroDB returns)       0 events
+ *
+ * WHY THIS IS WORSE THAN AN ERROR. Every other figure in the same response is
+ * `numericField`-coerced by #1811 and therefore correct. So the report states,
+ * with authority: "1 active schedule, 1,000,000 shares, 750,000 unvested — and
+ * nothing vesting in the next 12 months." No error, no NaN, and no internal
+ * contradiction to notice. A founder planning dilution, or an employee
+ * checking their next tranche, reads a confident zero.
+ *
+ * WHY THE SUITE ABOVE IS GREEN. Its `SCHEDULES` fixture declares neither
+ * `cliffPeriodMonths` nor `vestingPeriodMonths`, so `|| 0` and `|| 48` supply
+ * NUMERIC defaults and the concatenation never happens. A fixture omitting
+ * exactly the two fields that carry the bug is the fixture-shaped blind spot
+ * this file's own header warns about — so these tests set them explicitly, as
+ * strings, which is what a real row carries (#1220).
+ *
+ * Live and customer-facing: `routes/v1/equityPlanReportRoutes.js:24`
+ * POST /generate/vesting-schedule, open to super_admin/admin/founder/manager.
+ */
+describe('generateVestingScheduleReport upcoming vesting events', () => {
+  /**
+   * Standard grant: monthly, 48-month term, 12-month cliff. Vesting starts
+   * 2024-01-01 so the cliff (2025-01-01) is already past, which puts a
+   * forecast window starting today in the middle of the vesting term — where
+   * twelve monthly events must exist.
+   */
+  const WITH_CLIFF = [
+    {
+      scheduleId: 'VS-1', stakeholderId: 'sh1', status: 'active',
+      totalShares: '1000000', vestedShares: '250000', unvestedShares: '750000',
+      vestingStartDate: '2024-01-01', vestingEndDate: '2032-01-01',
+      vestingFrequency: 'monthly',
+      cliffPeriodMonths: '12', vestingPeriodMonths: '48',
+    },
+  ];
+
+  /** A November start, where the concatenation is unmistakable. */
+  const NOV_START = [
+    { ...WITH_CLIFF[0], scheduleId: 'VS-NOV', vestingStartDate: '2024-11-01' },
+  ];
+
+  const mockSchedules = (schedules) => {
+    databaseAdapter.find = jest.fn((model) =>
+      Promise.resolve(model === 'VestingSchedule' ? schedules : []));
+  };
+
+  it('POSITIVE CONTROL: numeric cliff/period fields do produce events', async () => {
+    // Without this, "0 events" below could mean the bug OR a fixture that
+    // cannot produce events at all (wrong model name, inactive status, a
+    // window outside the vesting term). This pins that the ONLY difference
+    // between producing twelve events and producing none is the TYPE of the
+    // two fields.
+    mockSchedules([
+      { ...WITH_CLIFF[0], cliffPeriodMonths: 12, vestingPeriodMonths: 48 },
+    ]);
+
+    const r = await service.generateVestingScheduleReport(COMPANY);
+
+    expect(r.upcomingVestingEvents.length).toBe(12);
+  });
+
+  it('a string cliffPeriodMonths still produces the forecast', async () => {
+    // The defect: identical fixture, two fields as strings, zero events.
+    mockSchedules(WITH_CLIFF);
+
+    const r = await service.generateVestingScheduleReport(COMPANY);
+
+    expect(r.upcomingVestingEvents.length).toBe(12);
+  });
+
+  it('a non-January vesting start does not throw the cliff into the next century', async () => {
+    // Asserted separately from the January case because January is the one
+    // month where the concatenation yields a merely wrong date ('012' → month
+    // 12) rather than an absurd one, so a test written only against January
+    // understates the bug.
+    mockSchedules(NOV_START);
+
+    const r = await service.generateVestingScheduleReport(COMPANY);
+
+    expect(r.upcomingVestingEvents.length).toBe(12);
+    for (const ev of r.upcomingVestingEvents) {
+      expect(new Date(ev.vestingDate).getFullYear()).toBeLessThan(2100);
+    }
+  });
+
+  it('the events carry a real share count, not a concatenated one', async () => {
+    // 1,000,000 over (48 - 12) / 1 = 36 monthly events = 27,777 each. `-` and
+    // `/` coerce, so this figure was already right before the fix — pinned so
+    // that a fix which repairs the date but not the arithmetic, or vice versa,
+    // cannot pass.
+    mockSchedules(WITH_CLIFF);
+
+    const r = await service.generateVestingScheduleReport(COMPANY);
+
+    expect(r.upcomingVestingEvents.length).toBeGreaterThan(0);
+    for (const ev of r.upcomingVestingEvents) {
+      expect(typeof ev.sharesVesting).toBe('number');
+      expect(ev.sharesVesting).toBe(27777);
+    }
+  });
+
+  it('the forecast agrees with the summary it is printed beside', async () => {
+    // The whole point. The summary was always right, which is what made the
+    // empty forecast credible. These two halves of one response must not be
+    // able to disagree again.
+    mockSchedules(WITH_CLIFF);
+
+    const r = await service.generateVestingScheduleReport(COMPANY);
+
+    expect(r.summary.totalSchedules).toBe(1);
+    expect(r.summary.totalUnvested).toBe(750000);
+    // A schedule with 750,000 unvested shares mid-term cannot have nothing
+    // vesting in the next twelve months.
+    expect(r.upcomingVestingEvents.length).toBeGreaterThan(0);
+  });
+
+  it('a genuinely absent cliff is still treated as no cliff, not as a default', async () => {
+    // `|| 0` guarded ABSENCE and must keep doing so. A fix written as
+    // `numericField(x, 12)` would invent a twelve-month cliff nobody recorded.
+    //
+    // The vesting start is deliberately RECENT (3 months ago) rather than
+    // WITH_CLIFF's 2024 date. My first version of this test reused the 2024
+    // start and a `numericField(x, 12)` mutant SURVIVED it: with a start two
+    // years back, a 0-month and a 12-month cliff are both already past, so
+    // both yield twelve events and the assertion could not tell them apart —
+    // it was making a claim it did not verify.
+    //
+    // With a start 3 months ago, no cliff means vesting is already underway
+    // (events inside the window), whereas an invented 12-month cliff would
+    // push the first event 9 months out and yield only 4.
+    const start = new Date();
+    start.setMonth(start.getMonth() - 3);
+
+    mockSchedules([
+      {
+        ...WITH_CLIFF[0],
+        vestingStartDate: start.toISOString().slice(0, 10),
+        cliffPeriodMonths: undefined,
+      },
+    ]);
+
+    const r = await service.generateVestingScheduleReport(COMPANY);
+
+    // 12-month window, monthly, no cliff, vesting already 3 months in.
+    expect(r.upcomingVestingEvents.length).toBe(12);
+  });
+
+  it('an unparseable cliff does not silently become month NaN', async () => {
+    // `setMonth(NaN)` yields an Invalid Date, whose every comparison is false
+    // — the same empty-forecast outcome by a different route. Degrading to
+    // "no cliff" is the honest reading of an unusable value.
+    mockSchedules([
+      { ...WITH_CLIFF[0], cliffPeriodMonths: 'not a number' },
+    ]);
+
+    const r = await service.generateVestingScheduleReport(COMPANY);
+
+    for (const ev of r.upcomingVestingEvents) {
+      expect(Number.isNaN(new Date(ev.vestingDate).getTime())).toBe(false);
+    }
+  });
+});

@@ -630,8 +630,39 @@ class EquityPlanReportService {
 
     const vestingStart = new Date(schedule.vestingStartDate);
     const vestingEnd = schedule.vestingEndDate ? new Date(schedule.vestingEndDate) : null;
-    const cliffMonths = schedule.cliffPeriodMonths || 0;
-    const vestingPeriodMonths = schedule.vestingPeriodMonths || 48;
+    // #1811's sixteenth site in this file, missed by that sweep because it is a
+    // Date mutation rather than an accumulation:
+    //
+    //     currentDate.setMonth(currentDate.getMonth() + cliffMonths)
+    //
+    // `getMonth()` is a NUMBER and these were raw row fields, so `number +
+    // string` CONCATENATED. A November start gave `10 + '12'` = '1012', i.e.
+    // month 1012 — the year 2100 — and the `currentDate <= endDate` loop below
+    // then failed on its first iteration, returning an EMPTY forecast.
+    //
+    // That was worse than an error: every other figure in this response is
+    // numericField-coerced and correct, so the report read as a fact — "N
+    // active schedules, X shares, Y unvested, nothing vesting in 12 months."
+    //
+    // The defaults stay 0 and 48. `|| 0` guarded ABSENCE and must keep doing
+    // so: a schedule with no recorded cliff has no cliff, and defaulting it to
+    // 12 here would invent a cliff nobody wrote. numericField's second
+    // argument is the absent/unparseable fallback, which is why 0 is passed
+    // explicitly rather than relying on its own default.
+    // ONLY `cliffMonths` was a live defect. The other two coercions below are
+    // defensive consistency, not fixes, and are deliberately not claimed as
+    // such: `vestingPeriodMonths` and `totalShares` are consumed by `-` and
+    // `/`, which coerce, so they already produced the right numbers. Verified
+    // by mutation — reverting either one fails no test, because there is no
+    // wrong behaviour to detect. They are coerced so the two halves of this
+    // function cannot drift apart again, and so an unparseable value yields 0
+    // rather than NaN.
+    //
+    // `|| 48` after numericField is load-bearing, not redundant: `Number(null)`
+    // and `Number('')` are both 0 and therefore finite, so numericField alone
+    // returns 0 for a null period where the intended default is 48.
+    const cliffMonths = numericField(schedule.cliffPeriodMonths, 0);
+    const vestingPeriodMonths = numericField(schedule.vestingPeriodMonths, 48) || 48;
     const frequency = schedule.vestingFrequency || 'monthly';
 
     // Get frequency in months
@@ -641,8 +672,11 @@ class EquityPlanReportService {
 
     // Calculate shares per vesting event
     const totalVestingEvents = Math.floor((vestingPeriodMonths - cliffMonths) / frequencyMonths);
+    // `/` coerces, so this arrived at the right number even unfixed — coerced
+    // anyway so the two halves of this function cannot drift apart again, and
+    // so an unparseable totalShares yields 0 rather than NaN shares vesting.
     const sharesPerEvent = totalVestingEvents > 0
-      ? Math.floor(schedule.totalShares / totalVestingEvents)
+      ? Math.floor(numericField(schedule.totalShares, 0) / totalVestingEvents)
       : 0;
 
     // Generate events within the forecast period
