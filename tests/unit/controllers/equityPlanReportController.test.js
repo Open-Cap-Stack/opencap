@@ -2,6 +2,21 @@
  * EquityPlanReport Controller Unit Tests
  * Issue #110: Implement Equity Plan Reports
  * TDD Red Phase: Tests written before implementation
+ *
+ * Issue #1696: every report fixture in this file used to be `{ _id: 'report123' }`
+ * — a row shape `databaseAdapter.create` cannot produce, since its unwrap is
+ * `{ ...row_data, row_id }` and a ZeroDB row has no `_id`. That is a large part
+ * of why all 30 tests here passed while all four generators answered 500 in
+ * production. Repointed to `row_id`, same value, so no assertion changed.
+ *
+ * Repointing alone does NOT detect the bug: the service is mocked wholesale
+ * here, so `findByIdAndUpdate`'s real falsy-id precondition never runs. It only
+ * stops this file from ASSERTING an impossible shape. The actual detection
+ * lives in tests/unit/controllers/equityPlanReportRowId.test.js, which fakes
+ * only zerodbService's transport and leaves the adapter real.
+ *
+ * `req.user._id` below is deliberately left alone — that is a JWT payload, not
+ * a ZeroDB row, and it is a different question from this one.
  */
 process.env.SKIP_DB_SETUP = 'true';
 
@@ -62,7 +77,7 @@ describe('EquityPlanReport Controller', () => {
       };
 
       const mockCreatedReport = {
-        _id: 'report123',
+        row_id: 'report123',
         // Issue #1034/#970: the record needs a tenant to be ownable.
         companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
@@ -198,7 +213,7 @@ describe('EquityPlanReport Controller', () => {
     it('should return a report by ID', async () => {
       req.params = { id: 'report123' };
       const mockReport = {
-        _id: 'report123',
+        row_id: 'report123',
         // Issue #1034/#970: the record needs a tenant to be ownable.
         companyId: 'COMP-001',
         reportId: 'RPT-001',
@@ -242,9 +257,9 @@ describe('EquityPlanReport Controller', () => {
       // deleted and inspected the result afterwards, so a cross-tenant delete
       // had already landed before anything was checked.
       equityPlanReportService.getReportById.mockResolvedValue({
-        _id: 'report123', companyId: 'COMP-001', reportId: 'RPT-001'
+        row_id: 'report123', companyId: 'COMP-001', reportId: 'RPT-001'
       });
-      equityPlanReportService.deleteReport.mockResolvedValue({ _id: 'report123' });
+      equityPlanReportService.deleteReport.mockResolvedValue({ row_id: 'report123' });
 
       await equityPlanReportController.deleteReport(req, res);
 
@@ -270,7 +285,7 @@ describe('EquityPlanReport Controller', () => {
       // The ownership lookup must succeed for the delete — and its error — to
       // be reached at all (#1034 authorizes before deleting).
       equityPlanReportService.getReportById.mockResolvedValue({
-        _id: 'report123', companyId: 'COMP-001'
+        row_id: 'report123', companyId: 'COMP-001'
       });
       equityPlanReportService.deleteReport.mockRejectedValue(new Error('Service error'));
 
@@ -292,7 +307,7 @@ describe('EquityPlanReport Controller', () => {
       };
 
       const mockCreatedReport = {
-        _id: 'report123',
+        row_id: 'report123',
         // Issue #1034/#970: the record needs a tenant to be ownable.
         companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
@@ -355,7 +370,7 @@ describe('EquityPlanReport Controller', () => {
       };
 
       const mockCreatedReport = {
-        _id: 'report123',
+        row_id: 'report123',
         // Issue #1034/#970: the record needs a tenant to be ownable.
         companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
@@ -406,7 +421,7 @@ describe('EquityPlanReport Controller', () => {
       };
 
       const mockCreatedReport = {
-        _id: 'report123',
+        row_id: 'report123',
         // Issue #1034/#970: the record needs a tenant to be ownable.
         companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
@@ -452,7 +467,7 @@ describe('EquityPlanReport Controller', () => {
       };
 
       const mockCreatedReport = {
-        _id: 'report123',
+        row_id: 'report123',
         // Issue #1034/#970: the record needs a tenant to be ownable.
         companyId: 'COMP-001',
         reportId: 'RPT-TEST-001',
@@ -494,7 +509,7 @@ describe('EquityPlanReport Controller', () => {
       req.query = { format: 'csv' };
 
       const mockReport = {
-        _id: 'report123',
+        row_id: 'report123',
         // Issue #1034/#970: the record needs a tenant to be ownable.
         companyId: 'COMP-001',
         reportId: 'RPT-001',
@@ -522,7 +537,7 @@ describe('EquityPlanReport Controller', () => {
       req.query = {};
 
       const mockReport = {
-        _id: 'report123',
+        row_id: 'report123',
         companyId: 'COMP-001',
         status: 'completed',
         generatedData: {}
@@ -552,7 +567,7 @@ describe('EquityPlanReport Controller', () => {
       req.query = { format: 'csv' };
 
       const mockReport = {
-        _id: 'report123',
+        row_id: 'report123',
         companyId: 'COMP-001',
         status: 'pending',
         generatedData: null
@@ -571,7 +586,7 @@ describe('EquityPlanReport Controller', () => {
       req.query = { format: 'invalid' };
 
       const mockReport = {
-        _id: 'report123',
+        row_id: 'report123',
         companyId: 'COMP-001',
         status: 'completed',
         generatedData: {}

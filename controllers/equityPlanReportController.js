@@ -38,6 +38,66 @@ const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLo
  * @returns {string|null}
  */
 const scopedCompanyId = (req) => resolveTargetCompanyId(req);
+
+/**
+ * Issue #1696: the write key for a report record the adapter just created.
+ *
+ * The four generators read `reportRecord._id`. `databaseAdapter.create` unwraps
+ * to `{ ...row_data, row_id }` (databaseAdapter.js:204) — there is no `_id` on a
+ * ZeroDB row — so the value was always `undefined`, `findByIdAndUpdate`'s #818
+ * falsy-id guard threw, and all four generators answered 500. Same family as
+ * #1618/#1629/#1642/#1650/#1657/#1661, found by sweeping the Reports surface
+ * after `services/` had been swept and `controllers/` had not.
+ *
+ * ORDERING, which is the part that is easy to get subtly wrong (#1666).
+ * `row_id` comes FIRST, deliberately, even though `EquityPlanReport` is now in
+ * `databaseAdapter._businessIdField` and a `reportId` would therefore resolve.
+ * Two reasons, and they outlive the map entry:
+ *
+ *   1. `row_id` is the internal key — `_resolveById` matches it on its second
+ *      probe with no table scan for a business id and no substring risk. A
+ *      `RPT-…` costs two extra probes and leans on an exact-match post-filter.
+ *   2. If anyone later removes the map entry (or this file is copied for a
+ *      model that never had one), a business-id-first resolver degrades to
+ *      `null` — and since #1452 that is the "matched nothing" answer, so the
+ *      loud throw this issue was found by becomes a silent no-op. That is the
+ *      #1007 trap. `row_id`-first cannot degrade that way: the row we are
+ *      resolving is the one `create` just returned, so its `row_id` is present
+ *      by construction.
+ *
+ * `_id` is kept last rather than dropped, for rows that predate ZeroDB or
+ * arrive from the sync path.
+ *
+ * @param {Object} row - a row as returned by databaseAdapter
+ * @returns {string|undefined} the id to write through, or undefined if the row
+ *   carries none — in which case the caller must NOT write, since an undefined
+ *   id reaching a ZeroDB filter serialises away and matches every row (#1033).
+ */
+const reportWriteKey = (row) => row?.row_id || row?.reportId || row?._id;
+
+/**
+ * Issue #1696: record a generation failure on the report row.
+ *
+ * `updateReportStatus` has always supported `'failed'` with an `errorMessage`
+ * and nothing has ever called it that way, so a generator that failed left a
+ * row at `pending` — indistinguishable from one still in flight, and
+ * permanently un-exportable with no stated reason.
+ *
+ * Deliberately swallows its OWN error and rethrows nothing: if the bookkeeping
+ * write also fails, the caller must still hear the original generation error,
+ * not the bookkeeping one. Reporting the second error in place of the first is
+ * how this whole family stayed invisible for so long.
+ */
+const markReportFailed = async (reportRecord, error) => {
+  const key = reportWriteKey(reportRecord);
+  if (!key) return;
+  try {
+    await equityPlanReportService.updateReportStatus(key, 'failed', error?.message);
+  } catch (bookkeepingError) {
+    console.error('Failed to record equity plan report failure:', bookkeepingError.message);
+  }
+};
+
 // Valid report types
 const VALID_REPORT_TYPES = ['option_pool_summary', 'grant_status', 'vesting_schedule', 'dilution_analysis'];
 
@@ -213,12 +273,21 @@ exports.generateOptionPoolSummary = async (req, res) => {
       parameters: options
     });
 
-    // Generate report data
-    const generatedData = await equityPlanReportService.generateOptionPoolSummary(companyId, options);
+    // Issue #1696: generate inside its own try, so a failure marks the row
+    // `failed` rather than abandoning it at `pending` — the record is already
+    // written by this point, and `updateReportStatus` is the ONLY transition
+    // out of `pending`.
+    let generatedData;
+    try {
+      generatedData = await equityPlanReportService.generateOptionPoolSummary(companyId, options);
+    } catch (generationError) {
+      await markReportFailed(reportRecord, generationError);
+      throw generationError;
+    }
 
-    // Update report with generated data
+    // Issue #1696: `reportRecord._id` here. Always undefined — see reportWriteKey.
     const updatedReport = await equityPlanReportService.updateReportStatus(
-      reportRecord._id,
+      reportWriteKey(reportRecord),
       'completed'
     );
 
@@ -258,13 +327,18 @@ exports.generateGrantStatusReport = async (req, res) => {
       parameters: { grantTypes }
     });
 
-    // Generate report data
+    // Issue #1696: see generateOptionPoolSummary.
     const options = { startDate, endDate, grantTypes };
-    const generatedData = await equityPlanReportService.generateGrantStatusReport(companyId, options);
+    let generatedData;
+    try {
+      generatedData = await equityPlanReportService.generateGrantStatusReport(companyId, options);
+    } catch (generationError) {
+      await markReportFailed(reportRecord, generationError);
+      throw generationError;
+    }
 
-    // Update report with generated data
     const updatedReport = await equityPlanReportService.updateReportStatus(
-      reportRecord._id,
+      reportWriteKey(reportRecord),
       'completed'
     );
 
@@ -302,13 +376,18 @@ exports.generateVestingScheduleReport = async (req, res) => {
       parameters: { forecastMonths }
     });
 
-    // Generate report data
+    // Issue #1696: see generateOptionPoolSummary.
     const options = { forecastMonths };
-    const generatedData = await equityPlanReportService.generateVestingScheduleReport(companyId, options);
+    let generatedData;
+    try {
+      generatedData = await equityPlanReportService.generateVestingScheduleReport(companyId, options);
+    } catch (generationError) {
+      await markReportFailed(reportRecord, generationError);
+      throw generationError;
+    }
 
-    // Update report with generated data
     const updatedReport = await equityPlanReportService.updateReportStatus(
-      reportRecord._id,
+      reportWriteKey(reportRecord),
       'completed'
     );
 
@@ -346,12 +425,17 @@ exports.generateDilutionAnalysis = async (req, res) => {
       parameters: options
     });
 
-    // Generate report data
-    const generatedData = await equityPlanReportService.generateDilutionAnalysis(companyId, options);
+    // Issue #1696: see generateOptionPoolSummary.
+    let generatedData;
+    try {
+      generatedData = await equityPlanReportService.generateDilutionAnalysis(companyId, options);
+    } catch (generationError) {
+      await markReportFailed(reportRecord, generationError);
+      throw generationError;
+    }
 
-    // Update report with generated data
     const updatedReport = await equityPlanReportService.updateReportStatus(
-      reportRecord._id,
+      reportWriteKey(reportRecord),
       'completed'
     );
 

@@ -314,6 +314,19 @@ class DatabaseAdapter {
       // that happen to share the field name.
       DocumentTemplate: 'templateId',
       DocumentVersion: 'versionId',
+      // #1696: the same fixed-list gap again, a model further on.
+      // `equityPlanReportService.createReport` mints
+      // `RPT-XXXXXXXX-XXXXXXXX`, returns it to the client as the record's
+      // identifier, and `exportReport` already uses it as the download
+      // filename — but `GET /:id`, `DELETE /:id` and `GET /:id/export` all
+      // resolve through `findById`, which without this entry 404'd on the very
+      // id the API advertises. Reproduced, not inferred.
+      //
+      // The field name collides with nothing here: ReportTemplate (TPL-) and
+      // DocumentTemplate (TMPL-) share `templateId`; this is a separate model
+      // with its own field, and `_modelToTableName` resolves it to
+      // `equity_plan_reports`.
+      EquityPlanReport: 'reportId',
     };
     return map[modelName] || null;
   }
