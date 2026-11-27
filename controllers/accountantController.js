@@ -806,14 +806,50 @@ exports.createReviewPaymentIntent = async (req, res) => {
     }
 
     // Find the assigned accountant's Stripe Connect account for split payments
+    //
+    // Issue #1912: this read `accountant.stripeAccountId`, a field that is
+    // NEVER written to a User row anywhere in the repo. The field that IS
+    // written is `stripeConnectAccountId`, written 240 lines up in this same
+    // file:
+    //
+    //   :573  await User.updateOne(fk, { $set: { stripeConnectAccountId: stripeAccountId, ... } });
+    //
+    // Four reads in this controller spell it correctly and this one did not:
+    //
+    //   :462  if (accountant?.stripeConnectAccountId)            releaseToCompany
+    //   :467  destination: accountant.stripeConnectAccountId
+    //   :562  let stripeAccountId = user.stripeConnectAccountId
+    //   :599  const stripeAccountId = user.stripeConnectAccountId
+    //
+    // The last two are why the mistake looked right: they read the row
+    // correctly and assign it to a LOCAL VARIABLE named `stripeAccountId`.
+    // Here the local variable's name was read back off the row.
+    //
+    // CONSEQUENCE: `connectedAccountId` stayed null, so
+    // `stripeService.createPaymentIntent` never set
+    // `transfer_data.destination` (services/stripeService.js:204-206), and the
+    // entire 409A review charge settled to the platform account. The
+    // accountant who performed the review was paid nothing through this path.
+    //
+    // Silent in three layers, which is why monitoring could not see it: the
+    // presence check below makes an absent field indistinguishable from "has
+    // not onboarded to Connect yet" (a real state this is right to tolerate),
+    // the catch swallows anything else, and the endpoint returns 200 with a
+    // valid clientSecret either way. The payment worked — it went to the wrong
+    // place. Same shape as #1748's silent no-ops, applied to money.
+    //
+    // The presence check and the catch are both KEPT deliberately: an
+    // accountant who has not onboarded must still be able to take the
+    // customer's payment, and a queue read failure must not block it. Only the
+    // field name changes.
     let connectedAccountId = null;
     try {
       const queueItems = await AccountantQueue.find({ valuationId });
       const assignedItem = queueItems.find(q => q.assignedAccountantId);
       if (assignedItem) {
         const accountant = await User.findOne({ userId: assignedItem.assignedAccountantId });
-        if (accountant?.stripeAccountId) {
-          connectedAccountId = accountant.stripeAccountId;
+        if (accountant?.stripeConnectAccountId) {
+          connectedAccountId = accountant.stripeConnectAccountId;
         }
       }
     } catch { /* proceed without connected account */ }
