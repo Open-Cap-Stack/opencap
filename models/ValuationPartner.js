@@ -239,25 +239,41 @@ const ValuationPartner = {
         return baseModel.deleteMany.call(baseModel, query);
     },
 
-    /** #1658 / #1654: a count cannot be post-filtered, so count the guarded read. */
-    async countDocuments(query) {
-        return (await ValuationPartner.find(query)).length;
-    },
-
     /**
+     * Count through the GUARDED read, never past it.
+     *
      * Issue #1636 follow-up: this model declared no countDocuments at all, so
      * it inherited baseModel's unguarded one through the spread and returned 2
      * on a mixed table where the guarded `find` above correctly returns 1.
      *
-     * No caller reads it today — I grepped. Added anyway for the same reason
-     * the read guards were added to this side of the table while it was already
-     * behaving correctly: the asymmetry is the trap. A guarded `find` next to an
-     * unguarded count is exactly the shape that produced the 409A pagination
-     * mismatch, and leaving one of the pair unguarded invites the next caller
-     * to pick the wrong one.
+     * No caller reads it today — grepped. Added anyway for the same reason the
+     * read guards were added to this side of the table while it was already
+     * behaving correctly: the asymmetry is the trap. A guarded `find` next to
+     * an unguarded count is exactly the shape that produced the 409A
+     * pagination mismatch, and leaving one of the pair unguarded invites the
+     * next caller to pick the wrong one.
+     *
+     * Issue #1658 / #1654: a count cannot be post-filtered, so it must be
+     * derived from the guarded read rather than from a separate count call.
+     *
+     * Issue #1707: #1658 and #1636 each added a `countDocuments` to this same
+     * object literal, independently and minutes apart. Object-literal
+     * semantics meant the second silently won and #1658's was dead code — no
+     * error, no warning, no test failure. The two bodies were functionally
+     * equivalent, so nothing broke; merged here into the single definition
+     * both intended, keeping BOTH rationales because a later reader needs both
+     * to know why the count may not be delegated to `baseModel`.
+     *
+     * `ValuationPartner.find` rather than `this.find`: identical when called
+     * as a method, but `this` is wrong the moment the method is detached
+     * (destructured off the export, passed as a callback), and an unbound
+     * `this.find` would silently reach baseModel's UNGUARDED find — the exact
+     * failure this method exists to prevent. The explicit reference cannot
+     * come unbound. See tests/security/duplicateObjectKeys.test.js for the
+     * ratchet that stops a third copy being added.
      */
     async countDocuments(query) {
-        return (await this.find(query)).length;
+        return (await ValuationPartner.find(query)).length;
     },
 
     /**

@@ -801,8 +801,15 @@ class DatabaseAdapter {
       'Valuation': 'valuations',
       'AuditLog': 'audit_logs',
       'ComplianceEvent': 'compliance_events',
-      'DocumentFolder': 'document_folders',
-      'DocumentAccessLog': 'document_access_logs',
+      // Issue #1707: 'DocumentFolder' and 'DocumentAccessLog' were declared
+      // HERE as well as below among the other Document* models. Both copies
+      // mapped to the same table, so the shadowing changed nothing — but this
+      // is `_modelToTableName`, which is #1023's subject ("resolves 74 models
+      // to the wrong table"). A duplicate key here is a worse trap than in a
+      // model file: anyone correcting one entry for a table rename gets no
+      // error, no warning and no test failure, and a 50% chance of editing the
+      // dead copy — a silent wrong-table read, the #1023/#1026 family.
+      // The surviving pair sits beside the other Document* models.
       'UserSettings': 'user_settings',
       'EventAuditLog': 'event_audit_log',
       'Task': 'tasks',
