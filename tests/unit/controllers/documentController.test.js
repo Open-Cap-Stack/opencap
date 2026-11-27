@@ -618,7 +618,15 @@ describe('Document Controller - ZeroDB Migration', () => {
 
       await documentController.getDocumentAnalytics(mockReq, mockRes);
 
-      expect(vectorService.getDocumentAnalytics).toHaveBeenCalledWith('doc-123');
+      // Issue #2056: this asserted `toHaveBeenCalledWith('doc-123')` — a bare
+      // document id, which the service read as a vector NAMESPACE. The test
+      // was pinning the defect in place, so it had to be rewritten rather
+      // than just extended. The id is now the subject document and the tenant
+      // is derived from the document row via resourceCompanyId.
+      expect(vectorService.getDocumentAnalytics).toHaveBeenCalledWith({
+        documentId: 'doc-123',
+        companyId: 'company-123'
+      });
       expect(mockStatus).toHaveBeenCalledWith(200);
       expect(mockJson).toHaveBeenCalledWith(expect.objectContaining({
         document: expect.objectContaining({
@@ -628,6 +636,48 @@ describe('Document Controller - ZeroDB Migration', () => {
         }),
         analytics: mockAnalytics
       }));
+    });
+
+    it('#2056: derives the tenant from ownerCompany when that is the spelling on the row', async () => {
+      // This controller writes document tenancy as `companyId` on the
+      // create/generate paths and as `ownerCompany` on the upload path. Reading
+      // only `companyId` would send companyId: undefined for every uploaded
+      // document, and the service fails closed — converting #2056's wrong
+      // answer into a 500 for a whole class of real documents.
+      // A super_admin is the one caller who legitimately crosses companies, so
+      // it is the only fixture where the row's tenant and the JWT's tenant
+      // genuinely differ. That difference is what makes this test non-vacuous:
+      // with the caller and the document in the SAME company, reading
+      // `document.companyId` (undefined) and falling back to
+      // `req.user.companyId` yields the right answer by accident, and the
+      // assertion cannot tell the two implementations apart.
+      mockReq.params = { id: 'doc-upload' };
+      mockReq.user = { userId: 'user-123', role: 'super_admin', companyId: 'company-123' };
+
+      // Tenancy is carried ONLY as `ownerCompany` — no `companyId` key at all,
+      // which is the real shape of a document written by the upload path.
+      const uploadedDocument = {
+        id: 'doc-upload',
+        title: 'Uploaded Document',
+        category: 'Legal',
+        ownerCompany: 'company-999',
+        accessLevel: 'public'
+      };
+
+      zerodbService.queryTable = jest.fn().mockResolvedValue({ rows: [uploadedDocument] });
+      vectorService.getDocumentAnalytics = jest.fn().mockResolvedValue({ total_documents: 3 });
+
+      await documentController.getDocumentAnalytics(mockReq, mockRes);
+
+      // company-999, the document's own tenant — because that is the namespace
+      // its vector was written to (#1982). Reading `document.companyId` alone
+      // would fall back to the JWT's company-123 and read a DIFFERENT tenant's
+      // vectors: wrong data rather than no data.
+      expect(vectorService.getDocumentAnalytics).toHaveBeenCalledWith({
+        documentId: 'doc-upload',
+        companyId: 'company-999'
+      });
+      expect(mockStatus).toHaveBeenCalledWith(200);
     });
 
     it('should return 404 if document not found', async () => {

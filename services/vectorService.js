@@ -559,21 +559,71 @@ class VectorService {
   }
   
   /**
-   * Get document analytics
-   * @param {string} namespace - Namespace to analyze
-   * @returns {Object} Analytics data
+   * Get document analytics for one tenant's indexed corpus.
+   *
+   * #2056: this took a NAMESPACE, and `documentController` called it with a
+   * document id — so `doc-abc123` became the namespace, no writer had ever
+   * populated it, and every document reported a confident all-zero analytics
+   * object beside its correct title and category. It did not throw; it
+   * answered 200 with structurally empty data, the #1873/#1902 shape where a
+   * real empty corpus and a misrouted read are indistinguishable.
+   *
+   * The parameter is now the TENANT plus an optional subject document, and the
+   * namespace is derived here via `tenantNamespace` — the same direction
+   * #2023 took for `findSimilarDocuments` in this file. Three reasons it is
+   * derived rather than accepted:
+   *
+   *   1. #1982 moved document vectors to `tenantNamespace(documentNamespace,
+   *      companyId)`. Fixing only the call shape would have left a read of the
+   *      bare `documents` namespace the writer abandoned — turning a wrong
+   *      answer into a differently wrong answer.
+   *   2. A caller that can name the namespace can name another tenant's.
+   *      Deriving it from a server-resolved companyId makes cross-tenant reads
+   *      structurally impossible rather than filter-dependent (#1596).
+   *   3. `tenantNamespace` THROWS without a companyId. That is deliberate and
+   *      is the fail-closed choice #1982 and #2023 both made: for an analytics
+   *      read, a shared-namespace fallback is the one outcome worse than an
+   *      error, because nobody can see it happened.
+   *
+   * The route is `GET /documents/:id/analytics`, so the answer has to be about
+   * that document. `documentId` is matched against `vector_metadata.document_id`
+   * — the key #2023 already uses to locate a single document's embedding — and
+   * reported in a `document` block. The corpus aggregate is kept alongside it
+   * for context, and `indexed: false` for an unindexed document stays a
+   * distinct claim from a corpus of zero.
+   *
+   * @param {Object} options - Options
+   * @param {string|Object} options.companyId - REQUIRED tenant key; the
+   *   `company_id` spelling is accepted too (#1982 defect 3)
+   * @param {string} [options.documentId] - Subject document; when given, the
+   *   result carries a per-document `document` block
+   * @returns {Promise<Object>} Analytics data
    */
-  async getDocumentAnalytics(namespace = this.documentNamespace) {
+  async getDocumentAnalytics(options = {}) {
     try {
-      const vectors = await zerodbService.listVectors(namespace, 0, 1000);
-      
+      // A bare string was the pre-#2056 call (`getDocumentAnalytics(id)`).
+      // It is NOT reinterpreted as a companyId — that would silently turn a
+      // document id into a tenant key and read a namespace belonging to
+      // nothing. Leaving it as an unusable value makes `tenantNamespace`
+      // throw on the missing companyId below: an immediate, named error
+      // instead of something that looks like it worked (#2023's reasoning).
+      const opts = (options && typeof options === 'object') ? options : {};
+
+      const documentId = opts.documentId;
+
+      // Throws without a companyId. See the docblock: no shared-namespace
+      // fallback.
+      const namespace = tenantNamespace(this.documentNamespace, opts);
+
+      const vectors = (await zerodbService.listVectors(namespace, 0, 1000)) || [];
+
       const analytics = {
         total_documents: vectors.length,
         document_types: {},
         indexed_over_time: {},
         average_embedding_dimension: 0
       };
-      
+
       vectors.forEach(vector => {
         // Count by type
         const type = vector.vector_metadata?.type || 'unknown';
@@ -588,7 +638,33 @@ class VectorService {
           analytics.average_embedding_dimension = vector.vector_embedding.length;
         }
       });
-      
+
+      // The route is `/documents/:id/analytics`, so when a subject document is
+      // named the answer has to say something about THAT document. Located by
+      // `vector_metadata.document_id`, the same key findSimilarDocuments uses.
+      //
+      // `indexed: false` is deliberately a separate claim from
+      // `total_documents: 0`. Collapsing those two was the whole harm in
+      // #2056: a caller could not tell "this document has no embedding" from
+      // "this company has no documents".
+      if (documentId !== undefined && documentId !== null && documentId !== '') {
+        const own = vectors.find(
+          v => v.vector_metadata?.document_id === documentId
+        );
+
+        analytics.document = own
+          ? {
+            document_id: documentId,
+            indexed: true,
+            type: own.vector_metadata?.type || 'unknown',
+            indexed_at: own.created_at,
+            embedding_dimension: Array.isArray(own.vector_embedding)
+              ? own.vector_embedding.length
+              : 0
+          }
+          : { document_id: documentId, indexed: false };
+      }
+
       return analytics;
     } catch (error) {
       console.error('Error getting document analytics:', error);

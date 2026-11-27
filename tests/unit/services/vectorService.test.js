@@ -552,6 +552,13 @@ describe('VectorService', () => {
   // ---------------------------------------------------------------------------
   // getDocumentAnalytics
   // ---------------------------------------------------------------------------
+  // #2056 changed this signature from a NAMESPACE to a tenant + optional
+  // subject document, because the controller was passing a document id into
+  // the namespace slot. These tests all called it with a bare namespace, and
+  // one of them ('uses documentNamespace as default namespace') asserted the
+  // pre-#1982 shared-namespace read as if it were correct behaviour — it was
+  // guarding the bug. Rewritten against the real signature; the fail-closed
+  // and per-document contracts live in documentAnalyticsNamespace.test.js.
   describe('getDocumentAnalytics', () => {
     it('returns analytics with total_documents count', async () => {
       zerodbService.listVectors.mockResolvedValue([
@@ -567,19 +574,19 @@ describe('VectorService', () => {
         }
       ]);
 
-      const analytics = await vectorService.getDocumentAnalytics('documents');
+      const analytics = await vectorService.getDocumentAnalytics({ companyId: 'comp-1' });
 
       expect(analytics.total_documents).toBe(2);
       expect(analytics.document_types['financial_report']).toBe(1);
       expect(analytics.document_types['compliance_document']).toBe(1);
     });
 
-    it('uses documentNamespace as default namespace', async () => {
+    it('derives the namespace from the tenant, not from a caller-named namespace', async () => {
       zerodbService.listVectors.mockResolvedValue([]);
 
-      await vectorService.getDocumentAnalytics();
+      await vectorService.getDocumentAnalytics({ companyId: 'comp-1' });
 
-      expect(zerodbService.listVectors).toHaveBeenCalledWith('documents', 0, 1000);
+      expect(zerodbService.listVectors).toHaveBeenCalledWith('documents:comp-1', 0, 1000);
     });
 
     it('tracks indexed_over_time by date', async () => {
@@ -587,7 +594,7 @@ describe('VectorService', () => {
         { vector_metadata: {}, created_at: '2024-01-01T00:00:00Z', vector_embedding: [] }
       ]);
 
-      const analytics = await vectorService.getDocumentAnalytics('documents');
+      const analytics = await vectorService.getDocumentAnalytics({ companyId: 'comp-1' });
 
       expect(analytics.indexed_over_time['2024-01-01']).toBe(1);
     });
@@ -597,7 +604,7 @@ describe('VectorService', () => {
         { vector_metadata: {}, created_at: '2024-01-01T00:00:00Z', vector_embedding: [] }
       ]);
 
-      const analytics = await vectorService.getDocumentAnalytics('documents');
+      const analytics = await vectorService.getDocumentAnalytics({ companyId: 'comp-1' });
 
       expect(analytics.document_types['unknown']).toBe(1);
     });
@@ -605,7 +612,13 @@ describe('VectorService', () => {
     it('rethrows errors from listVectors', async () => {
       zerodbService.listVectors.mockRejectedValue(new Error('List error'));
 
-      await expect(vectorService.getDocumentAnalytics()).rejects.toThrow('List error');
+      // A companyId is supplied deliberately: without one this would now throw
+      // the missing-tenant error BEFORE reaching listVectors, and would pass
+      // while testing nothing about the rethrow.
+      await expect(
+        vectorService.getDocumentAnalytics({ companyId: 'comp-1' })
+      ).rejects.toThrow('List error');
+      expect(zerodbService.listVectors).toHaveBeenCalled();
     });
   });
 

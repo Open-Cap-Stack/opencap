@@ -893,8 +893,30 @@ exports.getDocumentAnalytics = async (req, res) => {
             return errorResponse(res, 403, 'Access denied');
         }
 
-        // Get analytics from vector service
-        const analytics = await vectorService.getDocumentAnalytics(id);
+        // Issue #2056: this passed `id` into a parameter that was a vector
+        // NAMESPACE, so the document id became the namespace. No writer ever
+        // populates a namespace named after a document, so every document
+        // reported total_documents: 0 — a confident all-zero analytics object
+        // sitting right beside the correct title and category below, which is
+        // what made it read as equally authoritative (#1873/#1902).
+        //
+        // The tenant comes from the document whose access was just checked
+        // above, exactly as #2023 does for findSimilarDocuments in this same
+        // controller. That keeps it server-derived rather than caller-supplied
+        // (#1596), and the document's own tenant is by definition the
+        // namespace its vector was written to (#1982) — any other source
+        // could only disagree with where the data actually is.
+        //
+        // resourceCompanyId, not `document.companyId`: this controller writes
+        // document tenancy as `companyId` on the create/generate paths and as
+        // `ownerCompany` on the upload path (see getGeneralAnalytics below),
+        // and reading one spelling would fail closed on documents written by
+        // the other — turning #2056's wrong answer into a 500 for a subset of
+        // real documents.
+        const analytics = await vectorService.getDocumentAnalytics({
+            documentId: id,
+            companyId: resourceCompanyId(document) ?? req.user?.companyId
+        });
 
         res.status(200).json({
             document: {
