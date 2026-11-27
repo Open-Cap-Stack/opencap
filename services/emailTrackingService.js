@@ -28,6 +28,58 @@ class EmailTrackingService {
   }
 
   /**
+   * Issue #1650: the id an EmailTracking row is addressed by.
+   *
+   * Eight sites in this file read `._id` on rows from
+   * `databaseAdapter.find`/`findOne`/`create`. ZeroDB rows never carry `_id` —
+   * the adapter's unwrap attaches only `row_id` (#1178) — so each was
+   * `undefined`, and `findByIdAndUpdate`/`findByIdAndDelete` reject a falsy id
+   * by design (#818's guard).
+   *
+   * Net effect: every open, click and bounce event failed to record. The table
+   * collected rows at send time and never advanced their status, so
+   * open/click analytics were permanently empty. Nothing surfaced it, because
+   * `recordOpen` is driven by a tracking-pixel request whose response is a 1x1
+   * image either way.
+   *
+   * `trackingId` is the declared business id (models/EmailTracking.js) and the
+   * one `_resolveById` can look up; `row_id` is the fallback.
+   *
+   * @param {Object} record - an EmailTracking row
+   * @returns {string|null} the addressable id, or null when none is present
+   */
+  _trackingKey(record) {
+    return record?.trackingId
+      ?? record?.row_id
+      ?? record?._id
+      ?? record?.id
+      ?? null;
+  }
+
+  /**
+   * Issue #1650: the id an EmailSuppression row is addressed by.
+   *
+   * SEPARATE from _trackingKey, deliberately. There is no
+   * models/EmailSuppression.js — this table is written ad hoc by this service
+   * as `{ email, ... }` with no business id at all, so `row_id` is the ONLY
+   * addressable key. Reusing the tracking resolver would try `trackingId`
+   * first, which these rows never carry; and if one ever gained an unrelated
+   * `trackingId` field it would then be addressed by it.
+   *
+   * Keeping them apart also records the asymmetry for whoever eventually gives
+   * this table a model: the resolver is where that change lands.
+   *
+   * @param {Object} suppression - an EmailSuppression row
+   * @returns {string|null} the addressable id, or null when none is present
+   */
+  _suppressionKey(suppression) {
+    return suppression?.row_id
+      ?? suppression?._id
+      ?? suppression?.id
+      ?? null;
+  }
+
+  /**
    * Create a new email tracking record
    * @param {Object} emailData - Email data
    * @returns {Object} Created tracking record
@@ -162,7 +214,7 @@ class EmailTrackingService {
 
     return await databaseAdapter.findByIdAndUpdate(
       this.MODEL_NAME,
-      record._id,
+      this._trackingKey(record),
       update,
       { new: true }
     );
@@ -214,7 +266,7 @@ class EmailTrackingService {
 
     return await databaseAdapter.findByIdAndUpdate(
       this.MODEL_NAME,
-      record._id,
+      this._trackingKey(record),
       update,
       { new: true }
     );
@@ -267,7 +319,7 @@ class EmailTrackingService {
 
     return await databaseAdapter.findByIdAndUpdate(
       this.MODEL_NAME,
-      record._id,
+      this._trackingKey(record),
       update,
       { new: true }
     );
@@ -297,7 +349,7 @@ class EmailTrackingService {
         break;
       case 'open':
       case 'opened':
-        await this.recordOpen(record.trackingId || record._id, {
+        await this.recordOpen(this._trackingKey(record), {
           timestamp: payload.timestamp ? new Date(payload.timestamp * 1000) : new Date(),
           ipAddress: payload.ip,
           userAgent: payload.userAgent
@@ -305,7 +357,7 @@ class EmailTrackingService {
         return { processed: true, event: 'open' };
       case 'click':
       case 'clicked':
-        await this.recordClick(record.trackingId || record._id, {
+        await this.recordClick(this._trackingKey(record), {
           url: payload.url,
           timestamp: payload.timestamp ? new Date(payload.timestamp * 1000) : new Date(),
           ipAddress: payload.ip,
@@ -389,7 +441,7 @@ class EmailTrackingService {
 
       return await databaseAdapter.findByIdAndUpdate(
         this.SUPPRESSION_MODEL,
-        suppression._id,
+        this._suppressionKey(suppression),
         update,
         { new: true }
       );
@@ -420,7 +472,7 @@ class EmailTrackingService {
     if (existing) {
       return await databaseAdapter.findByIdAndUpdate(
         this.SUPPRESSION_MODEL,
-        existing._id,
+        this._suppressionKey(existing),
         {
           suppressed: true,
           suppressedAt: new Date(),
@@ -464,7 +516,7 @@ class EmailTrackingService {
       return null;
     }
 
-    await databaseAdapter.findByIdAndDelete(this.SUPPRESSION_MODEL, suppression._id);
+    await databaseAdapter.findByIdAndDelete(this.SUPPRESSION_MODEL, this._suppressionKey(suppression));
     return { removed: true, email };
   }
 
