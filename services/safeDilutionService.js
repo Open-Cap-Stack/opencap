@@ -8,6 +8,11 @@
 
 const DilutionCalculation = require('../models/DilutionCalculation');
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1779: ZeroDB returns numeric fields as STRINGS for real rows (#1220
+// measured this on live data), and `+` on strings CONCATENATES while `<`/`>`
+// compare LEXICOGRAPHICALLY. This service had both failure modes. Shared util
+// rather than a fourth private copy — utils/numericField.js records why.
+const { numericField } = require('../utils/numericField');
 
 class SAFEDilutionService {
   /**
@@ -128,7 +133,10 @@ class SAFEDilutionService {
 
     const results = {
       safes: safeResults,
-      totalSAFEAmount: safes.reduce((sum, s) => sum + s.amount, 0),
+      // #1779: was `sum + s.amount`. On string rows that concatenated —
+      // "250000" + "500000" -> "0250000500000" — so a company's total SAFE
+      // investment was reported as a digit salad rather than a sum.
+      totalSAFEAmount: safes.reduce((sum, s) => sum + numericField(s && s.amount), 0),
       totalSAFEShares,
       existingShares,
       postConversionShares,
@@ -229,7 +237,20 @@ class SAFEDilutionService {
       status: { $in: ['funded', 'active'] }
     });
 
-    const totalSAFEAmount = safes.reduce((sum, safe) => sum + (safe.investmentAmount || 0), 0);
+    // #1779: was `sum + (safe.investmentAmount || 0)`. The `|| 0` guards
+    // ABSENCE but not TYPE, so a truthy string passed straight through and
+    // concatenated. This is the worst of the four sites because it reads rows
+    // DIRECTLY from `databaseAdapter` above with no normalizer anywhere in
+    // between, and it is on a live route
+    // (GET /api/v1/dilution/safe-summary/:companyId). Measured:
+    //
+    //     amounts "250000", "500000", "100000"
+    //       uncoerced: 0250000500000100000
+    //       coerced  : 850000
+    const totalSAFEAmount = safes.reduce(
+      (sum, safe) => sum + numericField(safe && safe.investmentAmount),
+      0
+    );
     const safesWithCap = safes.filter(s => s.valuationCap).length;
     const safesWithDiscount = safes.filter(s => s.discountRate).length;
 
@@ -258,12 +279,48 @@ class SAFEDilutionService {
     let bestValuationCap = Infinity;
     let bestDiscountRate = 0;
 
-    for (const safe of safes) {
-      if (safe.valuationCap && safe.valuationCap < bestValuationCap) {
-        bestValuationCap = safe.valuationCap;
+    for (const safe of safes || []) {
+      // Issue #1779: both comparisons were made on the RAW field, and string
+      // operands compare LEXICOGRAPHICALLY:
+      //
+      //     '9000000' < '10000000'  ->  false   (9M < 10M is true)
+      //     '20' > '9'              ->  false   (20 > 9  is true)
+      //
+      // Verified against this function with two SAFEs ($10M cap / 9% discount
+      // and $9M cap / 20% discount):
+      //
+      //     numbers -> { valuationCap: 9000000,    discountRate: 20 }
+      //     strings -> { valuationCap: "10000000", discountRate: "9" }
+      //
+      // So on real rows MFN returned the HIGHER cap and the LOWER discount —
+      // in both cases the WORSE term. An MFN clause is a contractual promise
+      // that an early investor receives the best terms granted to any later
+      // investor, and this computed the opposite while still returning
+      // `mfnTriggered: true`, so the answer looked authoritative.
+      //
+      // The bias is systematic rather than random: longer numeric strings sort
+      // after shorter ones regardless of magnitude, so a larger cap written
+      // with more digits reliably loses the `<` test. The failure direction
+      // therefore favours the company over the investor the clause protects.
+      //
+      // COERCED ONCE PER SAFE, not inside each condition, because
+      // `bestValuationCap` is RETURNED directly — fixing only the comparison
+      // would still leak the string `"10000000"` into the response, which is
+      // exactly what the repro above shows. The compared value and the stored
+      // value have to be the same value or they can disagree.
+      //
+      // `undefined` rather than 0 as the fallback keeps the existing
+      // "absent means skip" behaviour: a SAFE with no cap must not be read as
+      // a cap of 0, which would win every `<` comparison and report a $0 MFN
+      // cap for a company whose SAFEs simply have no caps.
+      const valuationCap = numericField(safe && safe.valuationCap, undefined);
+      const discountRate = numericField(safe && safe.discountRate, undefined);
+
+      if (valuationCap && valuationCap < bestValuationCap) {
+        bestValuationCap = valuationCap;
       }
-      if (safe.discountRate && safe.discountRate > bestDiscountRate) {
-        bestDiscountRate = safe.discountRate;
+      if (discountRate && discountRate > bestDiscountRate) {
+        bestDiscountRate = discountRate;
       }
     }
 
