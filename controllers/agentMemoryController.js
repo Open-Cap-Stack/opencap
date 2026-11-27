@@ -326,7 +326,27 @@ const updateMemory = async (req, res) => {
     if (!content && !metadata) return res.status(400).json({ error: 'At least content or metadata must be provided' });
     const updates = {};
     if (content) updates.content = content;
-    if (metadata) updates.metadata = metadata;
+    // Issue #1627: `metadata` went into the write verbatim, and
+    // agentMemoryService.updateMemoryMetadata merges it over the stored
+    // `memory_metadata` — which is exactly where getMemoryById reads
+    // `company_id` from (agentMemoryService.js:340). So a caller acting on
+    // their OWN memory, with the ownership check passing honestly, could
+    // rewrite that field and MOVE the memory into another tenant's corpus.
+    // Self-legitimising like #1207: afterwards every scope check agrees the
+    // mover owns it and the rightful owner is refused.
+    //
+    // The strip has to be applied to the INNER object, not the request body.
+    // stripTenancyFields is depth-1 only, so stripping `req.body` is a
+    // complete no-op for a nested payload — measured. That is the same root
+    // cause as #1596 (file tenancy at metadata.metadata.companyId), whose fix
+    // was endpoint-local and did not change the primitive. This follows
+    // documentAuditController.js:550, which already does it the right way.
+    //
+    // `company_id` (snake_case) is the spelling that actually retenants, since
+    // the read path keys on it; it is in COMPANY_ID_ALIASES, so the shared
+    // helper covers it once pointed at the right object. Passing req.user
+    // keeps a platform caller able to move a memory deliberately.
+    if (metadata) updates.metadata = stripTenancyFields(metadata, req.user);
     const scope = scopeFor(req);
     if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
     const result = await agentMemoryService.updateMemory(memoryId, updates, scope);

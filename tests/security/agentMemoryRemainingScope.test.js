@@ -482,3 +482,94 @@ describe('#1040 anti-vacuity — the victim fixture is really reachable', () => 
     expect(found.companyId).toBe(VICTIM);
   });
 });
+
+/**
+ * Issue #1627: the #1040 mutator cases above all probe a caller reaching
+ * ANOTHER tenant's memory, which is correctly refused. None of them probes the
+ * case that was actually open: a caller acting on their OWN memory — so the
+ * ownership check passes honestly — while naming another company in the
+ * payload.
+ *
+ * `updateMemory` read `metadata` straight off the body with no strip, and
+ * `agentMemoryService.updateMemoryMetadata` merges it over the stored
+ * `memory_metadata` — which is exactly where `getMemoryById` reads
+ * `company_id` from. So the memory MOVED to the named company, and from then
+ * on every scope check agreed the mover owned it and the rightful owner was
+ * refused. Self-legitimising, like #1207.
+ *
+ * Two things these assert that a status-code test cannot:
+ *
+ *  1. The WRITTEN metadata, not the response. The broken handler returned 200
+ *     with a success body — the #1550 lesson, where the failure is
+ *     success-shaped.
+ *  2. The `company_id` SPELLING. Only snake_case retenants, because the read
+ *     path keys on `company_id`; writing `companyId` merely adds an ignored
+ *     sibling. A fix that stripped only the camelCase alias would do nothing,
+ *     and a test that only probed camelCase would pass against the bug.
+ */
+describe('#1627 updateMemory cannot retenant the caller\'s own memory', () => {
+  /** The metadata actually handed to the store. */
+  const writtenMetadata = () => {
+    expect(zerodbService.storeMemory).toHaveBeenCalled();
+    // storeMemory(namespace, id, role, content, metadata)
+    return zerodbService.storeMemory.mock.calls[0][4];
+  };
+
+  it('ignores a nested snake_case company_id (the live spelling)', async () => {
+    const { req, res } = build(admin, {
+      params: { memoryId: MEM_OWN },
+      body: { metadata: { company_id: VICTIM } },
+    });
+
+    await controller.updateMemory(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(writtenMetadata().company_id).toBe(OWN);
+  });
+
+  it('ignores a nested camelCase companyId too', async () => {
+    const { req, res } = build(admin, {
+      params: { memoryId: MEM_OWN },
+      body: { metadata: { companyId: VICTIM } },
+    });
+
+    await controller.updateMemory(req, res);
+
+    expect(res.statusCode).toBe(200);
+    const written = writtenMetadata();
+    expect(written.company_id).toBe(OWN);
+    expect(written.companyId).toBeUndefined();
+  });
+
+  it('preserves company_id on a benign partial metadata update', async () => {
+    const { req, res } = build(admin, {
+      params: { memoryId: MEM_OWN },
+      body: { metadata: { note: 'just a note' } },
+    });
+
+    await controller.updateMemory(req, res);
+
+    expect(res.statusCode).toBe(200);
+    const written = writtenMetadata();
+    expect(written.company_id).toBe(OWN);
+    expect(written.note).toBe('just a note');
+  });
+
+  it('a platform caller may still move a memory deliberately', async () => {
+    const { req, res } = build(platform, {
+      params: { memoryId: MEM_OWN },
+      body: { metadata: { company_id: VICTIM } },
+    });
+
+    await controller.updateMemory(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(writtenMetadata().company_id).toBe(VICTIM);
+  });
+
+  // Anti-vacuity: prove the fixture's own company really is distinguishable
+  // from the one the payload names, so an assertion on OWN is meaningful.
+  it('anti-vacuity: OWN and VICTIM are different companies', () => {
+    expect(OWN).not.toBe(VICTIM);
+  });
+});
