@@ -118,6 +118,19 @@ const repoRoot = path.resolve(__dirname, '..', '..');
  *     camelCase group, so every aggregate is structurally 0 and topPerformers
  *     is storage order. Filed and owned by #1913 (SPV theme).
  *
+ *     RESOLVED by #1913. All five reads are gone from controllers/SPV.js, so
+ *     this group no longer appears in the live population (15 -> 10). The two
+ *     that had a defensible counterpart now read it: committed and invested
+ *     capital are summed from LP rows' `committedAmount`/`wiredAmount`, the
+ *     source #1388 already made authoritative for a single SPV's totalRaised.
+ *     The other three were DROPPED rather than remapped and are reported as
+ *     explicit nulls with a reason — `TotalAssets` has no counterpart, and
+ *     `valuation` on the model is `enum:['capped','uncapped']`, a term
+ *     structure rather than a mark, so pointing `CurrentValuation` at it would
+ *     have been the most plausible-looking wrong change available. `ReturnRate`
+ *     needs a cost basis that is not modelled. Per #1873: a structurally-zero
+ *     column is worse than an absent one, because it is believed.
+ *
  *     MY ORIGINAL ENTRY HERE SAID "probably legitimate — #1189 drift, stored
  *     but never declared", citing tests/security/spvAnalyticsNumericFields
  *     .test.js whose fixtures carry `TotalAssets: '1000000'`. That was wrong,
@@ -144,7 +157,9 @@ const repoRoot = path.resolve(__dirname, '..', '..');
  *     file. The scan now returns nothing for a model with no schema file,
  *     because "I cannot tell" must not be reported as "this is a bug".
  */
-const EXPECTED_FINDINGS = 15;
+// 15 -> 10 (#1913): the five SPV.js reads above are fixed. Measured from this
+// scanner's own output after the fix, not decremented by hand.
+const EXPECTED_FINDINGS = 10;
 
 /** The two known instances, at the revisions where they were still live. */
 const CONTROLS = [

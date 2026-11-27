@@ -557,6 +557,88 @@ async function withComputedTotals(spv) {
 }
 
 /**
+ * Issue #1913: committed and wired capital across a set of SPVs, from LP rows.
+ *
+ * The portfolio analytics equivalent of `withComputedTotals` above, and it
+ * follows the same three rules deliberately rather than reinventing them:
+ *
+ *  - the same `COMMITTED_LP_STATUSES` definition of what counts as raised
+ *    (#1388), so one SPV's detail page and the portfolio dashboard cannot
+ *    disagree about the same number;
+ *  - the same exact-match guard on `spvId`, because ZeroDB substring-matches
+ *    JSON string fields on reads (#979), so a filter for `SPV-1` returns rows
+ *    for `SPV-12`. Without it a short id absorbs a longer id's capital;
+ *  - the same NaN discipline: a non-numeric or absent amount contributes
+ *    nothing, because one bad row must not turn a portfolio total into "NaN"
+ *    on a sponsor's dashboard.
+ *
+ * A FAILED LP LOOKUP CONTRIBUTES 0 FOR THAT SPV AND IS REPORTED, not silently
+ * swallowed. `withComputedTotals` falls back to the stored `totalRaised` for a
+ * single SPV, which is right there — a human-entered number is at least
+ * attributable. That is not available per-SPV here without N extra reads, so
+ * `failedSpvIds` names them instead. A confident portfolio total that quietly
+ * omits an SPV whose LP read failed is the #1080 shape this repo keeps hitting.
+ *
+ * Reads are issued concurrently: this runs over every SPV in a company and
+ * sequential round-trips are what made #1752's scan take 56 seconds.
+ *
+ * @param {Array<Object>} spvs - SPV rows whose tenancy has ALREADY been checked
+ * @returns {Promise<{committed: number, wired: number,
+ *   perSpv: Object<string, {committed: number, wired: number}>,
+ *   failedSpvIds: string[]}>}
+ */
+async function sumLpAmountsAcrossSPVs(spvs) {
+  const rows = Array.isArray(spvs) ? spvs : [];
+  const perSpv = {};
+  const failedSpvIds = [];
+
+  const results = await Promise.all(rows.map(async (spv) => {
+    const spvId = String(spv?.SPVID || spv?.spvId || '');
+    if (!spvId) return { spvId, committed: 0, wired: 0, failed: false };
+
+    let lps;
+    try {
+      lps = await SPVInvestor.findBySPV(spvId, {});
+    } catch (err) {
+      console.error(`[SPV #1913] LP rollup failed for ${spvId}:`, err.message);
+      return { spvId, committed: 0, wired: 0, failed: true };
+    }
+
+    // #979: the spvId filter is not a guarantee; compare exactly.
+    const mine = (Array.isArray(lps) ? lps : []).filter(
+      (lp) => String(lp?.spvId ?? '') === spvId
+    );
+    const counted = mine.filter((lp) =>
+      COMMITTED_LP_STATUSES.includes(String(lp?.status ?? '').toLowerCase())
+    );
+
+    const finite = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+    return {
+      spvId,
+      committed: counted.reduce((sum, lp) => sum + finite(lp?.committedAmount), 0),
+      // Wired is summed over ALL of this SPV's LP rows, not only the
+      // 'committed'/'wired' statuses: money that actually arrived is received
+      // regardless of the row's current status label, and excluding it would
+      // understate cash in hand.
+      wired: mine.reduce((sum, lp) => sum + finite(lp?.wiredAmount), 0),
+      failed: false
+    };
+  }));
+
+  let committed = 0;
+  let wired = 0;
+  for (const r of results) {
+    if (r.failed) failedSpvIds.push(r.spvId);
+    if (r.spvId) perSpv[r.spvId] = { committed: r.committed, wired: r.wired };
+    committed += r.committed;
+    wired += r.wired;
+  }
+
+  return { committed, wired, perSpv, failedSpvIds };
+}
+
+/**
  * Get all SPVs
  * @route GET /api/spvs
  * @returns {Object} JSON response with array of SPVs or error message
@@ -1380,42 +1462,165 @@ exports.getSPVAnalytics = async (req, res) => {
      * than assumed, and pinned by test. Rewriting correct code to look more
      * correct is how a cleanup introduces a regression.
      */
-    const totalAssets = spvs.reduce((sum, spv) => sum + numericField(spv.TotalAssets), 0);
-    const totalCommitted = spvs.reduce((sum, spv) => sum + numericField(spv.CommittedCapital), 0);
-    const totalInvested = spvs.reduce((sum, spv) => sum + numericField(spv.InvestedCapital), 0);
-    const totalValuation = spvs.reduce((sum, spv) => sum + numericField(spv.CurrentValuation), 0);
+    /**
+     * Issue #1913: the field NAMES above were never written by anything.
+     *
+     * #1805's coercion (the note above) is correct and is kept. It was simply
+     * coercing fields that do not exist: `TotalAssets`, `CommittedCapital`,
+     * `InvestedCapital`, `CurrentValuation`, `ReturnRate` and `SPVType` appear
+     * on no `models/SPV.js` declaration and have NO writer anywhere in
+     * `controllers/`, `services/`, `models/`, `utils/`, `middleware/`, `jobs/`
+     * or `scripts/` — verified for both write shapes (`Field:` in an object
+     * literal and `.Field =`), with the two apparent hits being substring
+     * matches on unrelated names (`returnOnInvestedCapital` on
+     * FinancialMetrics, `getCurrentValuation` in the 409A controller).
+     *
+     * `models/SPV.js` carries a deliberately mixed-case schema — `SPVID`,
+     * `Name`, `Status`, `ParentCompanyID` in PascalCase from the original
+     * model, and everything added since in camelCase (`spvType`, `totalRaised`,
+     * `lpCount`, `roundSize`, `allocation`, `gpCommitmentAmount`, …). These six
+     * reads used PascalCase names for fields that live in the camelCase group,
+     * which is the one place the convention does not hold.
+     *
+     * WHY A `numericField()` WRAPPER MADE THIS LOOK SWEPT. Four of the six
+     * reads were already coerced, which is exactly the marker a reader checking
+     * for the #1784/#1811 family would look for and accept. That family is
+     * about a field's TYPE; this is about its NAME, and no numeric sweep,
+     * id-spelling sweep (#1661) or scoping sweep can see it. Measured
+     * consequence on rows using only declared names:
+     *
+     *   totalAssets/totalCommitted/totalInvested/totalValuation  all 0
+     *   averageReturn                                            0
+     *   performanceByType                                        {"Other": 0}
+     *   topPerformers                                            storage order
+     *
+     * ## MAPPING: only where the semantics are unambiguous
+     *
+     * Four PascalCase names, but the model does not have four counterparts, and
+     * inventing one would reproduce #1875's `fullyDilutedShares` mistake — the
+     * honest answer to "no counterpart" is not to derive one in the
+     * presentation layer. #1873 established the rest of the rule: a column that
+     * is structurally always zero is worse than an absent one, because it is
+     * believed.
+     *
+     *   CommittedCapital -> `totalRaised`. Sound: #1388 established that an
+     *       SPV's raise is the sum of its LP rows' `committedAmount` for
+     *       statuses ['committed','wired'], and `withComputedTotals` already
+     *       computes exactly that. Both LP amount fields are really written
+     *       (SPVInvestor.js:928/967, SPVWire.js:454/465).
+     *   InvestedCapital  -> `wiredAmount` across LP rows. Money actually
+     *       received, which is the distinction from committed and is the only
+     *       reading of "invested" the data supports.
+     *   TotalAssets      -> DROPPED. No counterpart. `allocation` is this
+     *       SPV's allocation in a round and `roundSize` is the whole round —
+     *       neither is "assets under management", and summing either as if it
+     *       were would be a confident wrong number rather than a missing one.
+     *   CurrentValuation -> DROPPED. The trap here is that `valuation` EXISTS
+     *       on the model and is NOT money: it is
+     *       `{type:'string', enum:['capped','uncapped']}` (models/SPV.js:129),
+     *       a term structure. `valuationCap` is a cap on a convertible's
+     *       conversion price, not a current mark. Mapping to either would have
+     *       been the most plausible-looking and most wrong change available.
+     *   ReturnRate       -> DROPPED. No stored counterpart of any kind. A
+     *       return needs a current mark against a cost basis; neither exists
+     *       here, and choosing a basis is a product decision.
+     *
+     * The dropped aggregates are reported as `null` with a machine-readable
+     * `unavailableMetrics` list, not omitted and not 0 — a consumer must be
+     * able to tell "we do not compute this" from "this is zero". Adding backing
+     * fields to `models/SPV.js` is a schema change with a migration behind it
+     * and is deliberately out of scope.
+     */
+    const lpTotals = await sumLpAmountsAcrossSPVs(spvs);
 
-    // Calculate average return
-    const returns = spvs.filter(spv => spv.ReturnRate !== undefined).map(spv => spv.ReturnRate);
-    const averageReturn = returns.length > 0
-      ? returns.reduce((sum, r) => sum + numericField(r), 0) / returns.length
-      : 0;
+    const totalCommitted = lpTotals.committed;
+    const totalInvested = lpTotals.wired;
 
-    // Get top performers (sort by return rate, take top 5).
-    // Subtraction coerces; see the note above on why this is left as-is.
-    const topPerformers = [...spvs]
-      .sort((a, b) => (b.ReturnRate || 0) - (a.ReturnRate || 0))
+    // No backing field exists for either of these; see the mapping above.
+    const totalAssets = null;
+    const totalValuation = null;
+    const averageReturn = null;
+
+    /**
+     * Issue #1913: ranked by CAPITAL RAISED, and the key is renamed to say so.
+     *
+     * This was `.sort((a, b) => (b.ReturnRate || 0) - (a.ReturnRate || 0))`.
+     * Because `ReturnRate` is never written, every comparison was `0 - 0`, so
+     * the sort was a NO-OP and this returned the first five SPVs in storage
+     * order — labelled as top performers. Proven rather than argued: reversing
+     * the input reverses the output, which a working sort would not do.
+     *
+     * That is the worst of the six. The other five produce zeros, which at
+     * least look empty; this returns real SPV rows in a meaningless order
+     * presented as a ranking, which a reader has no way to distrust.
+     *
+     * #1805's note on this sort is PRESERVED above and remains correct: string
+     * subtraction coerces, so a string rate would have sorted fine. That is a
+     * statement about TYPE and is orthogonal to the name defect — the values
+     * being compared never existed. Kept rather than deleted, because deleting
+     * a correct comment because an adjacent bug was found is how the next
+     * person loses that knowledge.
+     *
+     * Renamed `topPerformers` -> `topByCapitalRaised`. "Performance" without a
+     * return rate is a claim the data cannot support, and #1873's lesson is
+     * that a confidently-labelled wrong answer is worse than an absent one. The
+     * old key is also returned, as `null`, so a client reading it gets an
+     * explicit absence rather than a silently-missing field.
+     */
+    const topByCapitalRaised = [...spvs]
+      .map((spv) => ({
+        ...spv,
+        committedCapital: lpTotals.perSpv[String(spv.SPVID || spv.spvId)]?.committed ?? 0
+      }))
+      .sort((a, b) => b.committedCapital - a.committedCapital)
       .slice(0, 5);
 
-    // Performance by type
-    const performanceByType = {};
-    spvs.forEach(spv => {
-      const type = spv.SPVType || 'Other';
-      if (!performanceByType[type]) {
-        performanceByType[type] = 0;
+    /**
+     * Issue #1913: grouped on `spvType`, the declared name, and reporting
+     * CAPITAL RAISED per type rather than a return rate that is never stored.
+     *
+     * `spv.SPVType` was undefined for every row, so `|| 'Other'` collapsed the
+     * whole portfolio into a single `{"Other": 0}` bucket — a breakdown with
+     * one unnamed group and no value in it.
+     */
+    const capitalByType = {};
+    spvs.forEach((spv) => {
+      const type = spv.spvType || 'unspecified';
+      if (!capitalByType[type]) {
+        capitalByType[type] = 0;
       }
-      performanceByType[type] += numericField(spv.ReturnRate);
+      capitalByType[type] += lpTotals.perSpv[String(spv.SPVID || spv.spvId)]?.committed ?? 0;
     });
 
     res.status(200).json({
       totalSPVs,
-      totalAssets,
       totalCommitted,
       totalInvested,
+      capitalByType,
+      topByCapitalRaised,
+
+      // Issue #1913: named rather than swallowed. An SPV whose LP read failed
+      // contributes 0, so a silent omission would understate the portfolio
+      // total while still looking authoritative — the #1080 shape.
+      totalsPartial: lpTotals.failedSpvIds.length > 0,
+      failedSpvIds: lpTotals.failedSpvIds,
+
+      // Issue #1913: explicit nulls, never 0, for metrics this data cannot
+      // support — a consumer must be able to tell "not computed" from "zero".
+      totalAssets,
       totalValuation,
       averageReturn,
-      topPerformers,
-      performanceByType
+      // Machine-readable, so a client can hide a tile rather than render "0".
+      unavailableMetrics: ['totalAssets', 'totalValuation', 'averageReturn'],
+      unavailableReason: 'No stored counterpart: SPV records carry no asset '
+        + 'total, current mark, or return rate. A return requires a current '
+        + 'valuation and a cost basis, neither of which is modelled.',
+
+      // Issue #1913: retired, but returned as an explicit null rather than
+      // dropped, so a client still reading it sees an absence instead of
+      // undefined. Replaced by topByCapitalRaised / capitalByType.
+      topPerformers: null,
+      performanceByType: null
     });
   } catch (error) {
     res.status(500).json({
