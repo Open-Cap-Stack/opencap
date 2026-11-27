@@ -143,6 +143,48 @@ Three related traps, all hit for real during this session:
   shared checkout outside this project, is immediately visible to every other
   agent on the machine, and will never appear in your branch or PR.
 
+### 5b. If your tools start failing for no reason, check the disk FIRST (issue #1966)
+
+The build host hit 210Mi free of 460Gi and **every** agent's `Bash` began
+failing — each tool call must write an output file. The diagnostic is therefore
+unavailable exactly when you need it, and it does not present as a disk error:
+
+```
+ENOSPC: no space left on device, open '/private/tmp/claude-501/.../tasks/<id>.output'
+```
+
+…on an unrelated command, then on every command after it. The worse variant
+reads as a benign startup race and is the same exhaustion:
+
+```
+<bash output unavailable: output file ... could not be read (ENOENT).
+ This usually means another Claude Code process ... deleted it during startup cleanup.>
+```
+
+```bash
+bash scripts/disk-preflight.sh                    # one command, run it before you need it
+bash scripts/reap-merged-worktrees.sh             # DRY RUN: what is safe to reap
+bash scripts/reap-merged-worktrees.sh --apply     # actually reap it
+```
+
+Two things that are not obvious, both measured on #1966:
+
+- **Do not trust `git status` while the disk is full.** It transiently reported
+  ~40 tracked files as deleted that were not. Committing that reading is a
+  large spurious deletion, and per #1251 it looks to its owner like a
+  regression in their own diff. Re-check after recovering, before committing.
+- **Do not delete something huge.** On APFS `df` under-reports until a snapshot
+  releases, so clearing ~550M of `go-build`/`pip` cache took the host from
+  210Mi to **32Gi** free. Clear a few hundred MB of cache, re-check `df`, and
+  you are probably already done — you do not need to delete 30G of anyone's
+  work.
+
+Never `rm -rf` a worktree you do not own; `reap-merged-worktrees.sh` refuses
+anything dirty, detached, mid-rebase, unmerged, or touched in the last 2 hours.
+That last condition is the load-bearing one: a worktree an agent just created
+is byte-identical in git state to one whose work is fully merged, so
+"merged and clean" alone would delete a live agent.
+
 ### 6. Check the MERGED HISTORY before claiming an issue, and again before the PR (issue #1838)
 
 A "starting work on #NNN" comment cannot prevent duplicate work. Measured on
