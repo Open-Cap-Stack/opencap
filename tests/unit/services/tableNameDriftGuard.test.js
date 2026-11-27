@@ -211,7 +211,31 @@ const declaredTables = () => {
   const out = new Map();
   for (const file of fs.readdirSync(MODELS_DIR)) {
     if (!file.endsWith('.js')) continue;
-    const src = fs.readFileSync(path.join(MODELS_DIR, file), 'utf8');
+    const raw = fs.readFileSync(path.join(MODELS_DIR, file), 'utf8');
+
+    /**
+     * Issue #1590: strip COMMENTS before scanning.
+     *
+     * This matched the first `createModel('...')`-shaped string anywhere in
+     * the file, comments included. `models/BoardResolution.js:34` discusses
+     * this very guard and writes `createModel('…')` with a horizontal-ellipsis
+     * placeholder — so the scanner read the ellipsis as the declared table and
+     * reported `board_resolution != …`, a mismatch that does not exist. The
+     * model and the adapter agree; the guard was wrong.
+     *
+     * That made the suite RED on clean main, which is the worst state for a
+     * drift guard: it trains everyone to skip the file, so the next REAL drift
+     * lands in a suite nobody reads. The same trap bit a source-level
+     * assertion in #1306, where a fix's own doc comment quoted the broken line
+     * it had replaced.
+     *
+     * Block comments are replaced with equivalent newlines rather than removed
+     * outright, so any future line-number reporting stays accurate.
+     */
+    const src = raw
+      .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+
     const matches = [...src.matchAll(/createModel\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
     if (matches.length === 0) continue;
     out.set(file.replace(/\.js$/, ''), matches[0]);
@@ -290,6 +314,37 @@ describe('#1023 — model table names must agree with databaseAdapter', () => {
     // 77 when this guard was written; 76 after #1302 fixed Investor while it
     // was in review. Each decrement should correspond to a landed migration.
     expect(drifted).toHaveLength(76);
+  });
+
+  it('#1590: the scanner reads declarations, not comments', () => {
+    /**
+     * The regression test for #1590, which made this suite RED on clean main.
+     *
+     * `models/BoardResolution.js:34` discusses this very guard and writes
+     * `createModel('…')` with a horizontal-ellipsis placeholder. The scanner
+     * matched that comment first and reported `board_resolution != …` — a
+     * mismatch that does not exist, since the model and the adapter agree.
+     *
+     * Asserted on BoardResolution specifically because it is the one file
+     * where comment-stripping changes the answer today (verified by running
+     * the extraction with and without stripping across all of models/: exactly
+     * one file differed). A generic "no scanned name is an ellipsis" check
+     * would pass for the wrong reason the moment that comment is reworded.
+     */
+    expect(declared.get('BoardResolution')).toBe('board_resolution');
+    expect(adapter._modelToTableName('BoardResolution')).toBe('board_resolution');
+  });
+
+  it('#1590: no scanned table name looks like prose', () => {
+    // A second, broader net: a table name is snake_case identifier-ish. If the
+    // scanner ever picks up commentary again — from any model — this fails
+    // before it can be mistaken for real drift.
+    for (const [model, table] of declared) {
+      expect(table).toMatch(/^[a-z0-9_]+$/);
+      expect(table.length).toBeGreaterThan(1);
+      // Guard the specific failure shape: a placeholder rather than a name.
+      expect(model && table).not.toMatch(/[…\u2026]/);
+    }
   });
 
   it('names the credential split explicitly, since it is the urgent one', () => {
