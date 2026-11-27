@@ -347,4 +347,9 @@ module.exports = {
   parseDocumentByType,
   detectDocumentType,
   parseAndQueueForReview,
+  // Issue #2050: exported so the coupling between what this module emits and
+  // what PendingExtraction's enum admits is CHECKABLE. It was unexported, so
+  // no test could assert the two vocabularies agreed — and they did not:
+  // `boardConsent` and `generic` were emitted but never declared.
+  DOC_TYPE_TO_RECORD_TYPE,
 };

@@ -17,6 +17,10 @@ const ShareClass = require('../models/ShareClass');
 const EquityGrant = require('../models/EquityGrant');
 const SAFE = require('../models/SAFE');
 const { isCompanyScopeSatisfied } = require('../middleware/companyScope');
+const {
+  NON_COMMITTING_RECORD_TYPES,
+  normaliseExtractedData,
+} = require('../services/extractionVocabulary');
 
 /**
  * Issue #1048: this controller had NO company-ownership check anywhere — a grep
@@ -256,11 +260,24 @@ exports.approveExtraction = async (req, res) => {
       }
     );
 
+    // Issue #2050: say so when approval wrote no cap-table row. A board
+    // consent or generic document is reviewable but has no record to create,
+    // and reporting a bare `committedRecord: null` under `status: 'approved'`
+    // would read as a failed write rather than an intended one — the
+    // confident-silence shape of #1873/#1902.
     return res.status(200).json({
       extractionId,
       status: 'approved',
       recordType: extraction.recordType,
       committedRecord,
+      ...(committedRecord === null
+        ? {
+          committed: false,
+          message:
+              `A ${extraction.recordType} extraction is reviewable but creates no `
+              + 'cap-table record; the review has been recorded.',
+        }
+        : { committed: true }),
     });
   } catch (err) {
     console.error('approveExtraction error:', err.message);
@@ -355,14 +372,47 @@ exports.listExtractions = async (req, res) => {
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 /**
- * Commit an extracted record to its target model
- * @param {string} recordType - stakeholder | shareClass | equityGrant | safe
- * @param {Object} data - Extracted data
+ * Commit an extracted record to its target model.
+ *
+ * Issue #2050: this spread the parsed payload straight into `Model.create`,
+ * and the parser's field names and units are not the models'. So:
+ *
+ *   - an approved option grant resolved `numberOfShares` to 0 (the parser says
+ *     `sharesGranted`) and `EquityGrant.create` threw `Number of shares must
+ *     be positive` — approval failed with an opaque error;
+ *   - an approved SAFE stored `discountRate` as the percentage 20 against a
+ *     field declared `{ min: 0, max: 1 }`, and `SAFEConversion:444` reads it
+ *     as a fraction — `seriesPrice * (1 - 20)` is a NEGATIVE conversion price.
+ *     Nothing rejected it, because schema enforcement is opt-in and SAFE does
+ *     not opt in, so this one persisted silently;
+ *   - `boardConsent` and `generic` fell through to `default:` and threw.
+ *
+ * `normaliseExtractedData` owns the name and unit translation in one place
+ * (see services/extractionVocabulary.js for why a table beats renaming the
+ * prompt fields). It is defensive: a payload already using the models' own
+ * names passes through untouched, which matters because this function is
+ * shared with `extractRecords`, the non-Clerky path that emits model
+ * spellings directly.
+ *
+ * @param {string} recordType - stakeholder | shareClass | equityGrant | safe |
+ *   boardConsent | generic
+ * @param {Object} rawData - Extracted data, in the producer's own vocabulary
  * @param {string} companyId - Company ID
  * @param {string} userId - User performing the approval
- * @returns {Object} Created record
+ * @returns {Object|null} Created record, or null for a non-committing type
  */
-async function commitRecord(recordType, data, companyId, userId) {
+async function commitRecord(recordType, rawData, companyId, userId) {
+  // A board consent or a generic document is a DOCUMENT, not a cap-table
+  // record: there is no row to create from it. Returning null is the honest
+  // answer; the alternative considered was inventing a Stakeholder or
+  // ShareClass to satisfy the switch, which would write fabricated cap-table
+  // data from a document that asserts none.
+  if (NON_COMMITTING_RECORD_TYPES.includes(recordType)) {
+    return null;
+  }
+
+  const data = normaliseExtractedData(recordType, rawData);
+
   switch (recordType) {
     case 'stakeholder':
       return Stakeholder.create({
