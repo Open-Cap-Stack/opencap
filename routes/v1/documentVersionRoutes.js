@@ -12,8 +12,30 @@ const multer = require('multer');
 const { documentFileFilter } = require('../../middleware/documentUploadFilter');
 const documentVersionController = require('../../controllers/documentVersionController');
 
-// Apply authentication middleware to all routes
-router.use(authenticateToken);
+/**
+ * Issue #1563: PATH-SCOPED, not a bare `router.use(authenticateToken)`.
+ *
+ * This router mounts at the bare '/api/v1' prefix, because its routes already
+ * declare full sub-paths of their own ('/document-versions/:versionId' AND
+ * '/documents/:documentId/versions'). An unscoped `router.use(authenticateToken)`
+ * therefore runs for EVERY /api/v1/* request that reaches this layer — not just
+ * this router's own routes — and 401s paths that belong to routers mounted
+ * later and to endpoints app.js deliberately exempts.
+ *
+ * That is exactly what happened: mounting this router under #1474 took
+ * POST /api/v1/service-providers/accept-invite from working to a hard 401,
+ * breaking the entire service-provider onboarding flow in production. The
+ * endpoint is declared public in its own router and listed in all three of
+ * app.js's skipPaths arrays; none of that matters once an earlier layer
+ * authenticates unconditionally.
+ *
+ * Scoping to the two prefixes this router actually owns is the convention
+ * every sibling bare-mounted router already follows — exerciseRoutes,
+ * vestingScheduleRoutes and digitalSignatureRoutes each carry the same note,
+ * digitalSignatureRoutes' dating from #976. #1474 missed it.
+ */
+router.use('/document-versions', authenticateToken);
+router.use('/documents', authenticateToken);
 
 // Configure multer for file uploads (memory storage)
 // Issue #1195: this config had no fileFilter at all. These routes are not

@@ -936,7 +936,7 @@ app.delete('/api/v1/connect/mercury/disconnect', require('./middleware/authMiddl
 //              and enforceCompanyScope would refuse the request even once
 //              authentication stood down.
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/service-providers/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
@@ -969,7 +969,7 @@ app.use('/api/v1', (req, res, next) => {
 //
 // Boundary pinned in tests/security/verifyCompanyAccessCoverage.test.js.
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/service-providers/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
@@ -977,7 +977,7 @@ app.use('/api/v1', (req, res, next) => {
 });
 
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
+  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/service-providers/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
   if (skipPaths.some(p => req.path.startsWith(p))) {
     return next();
   }
