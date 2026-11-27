@@ -25,6 +25,92 @@ const { rowKey } = require('../utils/rowKey');
 // opposite directions. Shared coercion (#1779/#1784) rather than a local copy.
 const { numericField } = require('../utils/numericField');
 
+/**
+ * Issue #1999: read a financial input, or report that it is unavailable.
+ *
+ * Returns `null` when the field is absent, and a finite number otherwise. A
+ * genuine `0` returns 0 — a debt-free company is a real reading and the
+ * healthiest possible leverage answer, so it must never be confused with "no
+ * data".
+ *
+ * The destructuring defaults this replaces (`const { totalDebt = 0 } = data`)
+ * are the same confident zero as `data.totalDebt || 0`, just written in a form
+ * #1906's member-expression detector could not see until #1992 widened it.
+ * Here they were worse than cosmetic: the default WAS the value on every real
+ * row, because `models/financialReport.js` declares none of these names.
+ *
+ * Not a bare `numericField(x, 0)`, for the #1809/#1779 reason: its fallback is
+ * 0 and `Number(null)`/`Number('')`/`Number('   ')` are all a finite 0, so
+ * absence would become a measured zero — which on leverage reads as "no debt"
+ * and is precisely the false all-clear being fixed.
+ *
+ * @param {*} value - a stored field that is supposed to hold a number
+ * @returns {number|null} a finite number, or null when unavailable
+ */
+const availableNumber = (value) => {
+  const absent = value === undefined
+    || value === null
+    || (typeof value === 'string' && value.trim() === '');
+  if (absent) return null;
+  // ZeroDB returns numerics as STRINGS for real rows (#1220) and the declared
+  // `type: 'number'` is never enforced (#1189), so the string form is normal.
+  // An array/object/boolean is refused by shape: `Number([])` and
+  // `Number(false)` are both a finite 0.
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  return numericField(value, null);
+};
+
+/**
+ * Issue #1999: resolve a named set of inputs, reporting which are missing.
+ *
+ * @param {Object} data - the financial row
+ * @param {string[]} names - the field names this metric needs
+ * @returns {{values: Object, missing: string[]}}
+ */
+const resolveInputs = (data, names) => {
+  const values = {};
+  const missing = [];
+  for (const name of names) {
+    const value = availableNumber(data ? data[name] : undefined);
+    values[name] = value;
+    if (value === null) missing.push(name);
+  }
+  return { values, missing };
+};
+
+/**
+ * Issue #1999: the shape every unavailable component returns.
+ *
+ * `score: null` is what keeps an unmeasured component out of the weighted
+ * headline — see `calculateRiskScore`. `assessment: 'unavailable'` is the
+ * string a caller branches on, and the reason/field list is what makes it
+ * actionable rather than merely absent.
+ *
+ * Mirrors #1975's `runwayMonths: null` + `runwayUnavailableReason` exactly, so
+ * the two financial-reporting surfaces answer "I cannot measure this" the same
+ * way.
+ */
+const unavailableComponent = (missing, figures, reason) => ({
+  score: null,
+  assessment: 'unavailable',
+  ...figures,
+  unavailableFields: missing,
+  unavailableReason: reason
+});
+
+// Where these figures would have to come from. `models/BalanceSheet.js` and
+// `models/CashFlowStatement.js` declare them, but both are ORPHANED — not in
+// databaseAdapter's registry, required by no controller/service/route, and
+// written by nothing (outside `models/` they appear only in tests). So this is
+// not "the wrong model is being read": no row anywhere holds these numbers,
+// which is why the fix reports unavailable rather than deriving, the decision
+// #1999 asked for.
+const NO_BALANCE_SHEET = 'no balance sheet is recorded for this company; FinancialReport is an '
+  + 'income statement and declares no asset, liability or debt field';
+const NO_CASH_FLOW = 'no cash flow statement is recorded for this company; FinancialReport '
+  + 'declares no operating cash flow field';
+const NO_REVENUE = 'the financial report records no revenue figure to compute a margin against';
+
 class RiskAssessmentService {
   constructor() {
     // Risk thresholds
@@ -92,17 +178,49 @@ class RiskAssessmentService {
       volatility: 0.10
     };
 
-    const overallScore = Math.round(
-      liquidityRisk.score * weights.liquidity +
-      leverageRisk.score * weights.leverage +
-      profitabilityRisk.score * weights.profitability +
-      cashFlowRisk.score * weights.cashFlow +
-      volatilityRisk.score * weights.volatility
-    );
+    /**
+     * Issue #1999: average over the weights that were actually MEASURED.
+     *
+     * The old expression multiplied every component's score by its weight
+     * unconditionally. Because liquidity, leverage and cash flow were
+     * structurally constant (80, 0 and 30), they contributed a fixed
+     * 80*0.25 + 0*0.25 + 30*0.20 = 26 points to every company's headline —
+     * 51% of a measured distressed company's score and 79% of a healthy one's.
+     * Both therefore landed on 'medium': a company with a -100% net margin and
+     * one with +80% were reported at the same risk level.
+     *
+     * Re-normalising over the measured weight is what makes the remaining
+     * components say what they mean. Dropping an unavailable component without
+     * re-normalising would be just as wrong in the other direction — a
+     * profitability score of 100 would become an overall 20 and read 'low'.
+     */
+    const contributions = [
+      ['liquidity', liquidityRisk, weights.liquidity],
+      ['leverage', leverageRisk, weights.leverage],
+      ['profitability', profitabilityRisk, weights.profitability],
+      ['cashFlow', cashFlowRisk, weights.cashFlow],
+      ['volatility', volatilityRisk, weights.volatility]
+    ];
+
+    const measured = contributions.filter(([, c]) => typeof c.score === 'number');
+    const unavailableComponents = contributions
+      .filter(([, c]) => typeof c.score !== 'number')
+      .map(([name]) => name);
+    const measuredWeight = measured.reduce((sum, [, , w]) => sum + w, 0);
+
+    // Nothing measurable at all: say so rather than publishing a confident
+    // number assembled entirely from defaults.
+    const overallScore = measuredWeight > 0
+      ? Math.round(
+        measured.reduce((sum, [, c, w]) => sum + c.score * w, 0) / measuredWeight
+      )
+      : null;
 
     // Determine risk level
     let riskLevel;
-    if (overallScore < 30) {
+    if (overallScore === null) {
+      riskLevel = 'unavailable';
+    } else if (overallScore < 30) {
       riskLevel = 'low';
     } else if (overallScore < 70) {
       riskLevel = 'medium';
@@ -122,6 +240,11 @@ class RiskAssessmentService {
         volatilityRisk
       },
       weights,
+      // Issue #1999: a score cannot be interpreted without knowing how much of
+      // the intended weight it actually covers. `measuredWeight: 0.3` means
+      // 70% of the model could not be evaluated for this company.
+      unavailableComponents,
+      measuredWeight,
       calculatedAt: new Date()
     };
   }
@@ -442,7 +565,47 @@ class RiskAssessmentService {
    * @returns {Object} Liquidity risk assessment
    */
   _calculateLiquidityRisk(data) {
-    const { currentAssets = 0, currentLiabilities = 1, inventory = 0 } = data;
+    /**
+     * Issue #1999: was
+     *   const { currentAssets = 0, currentLiabilities = 1, inventory = 0 } = data;
+     *
+     * `models/financialReport.js` declares none of those three, so every real
+     * row took all three defaults: `currentRatio = 0 / 1 = 0` and
+     * `quickRatio = 0`. Both are below every `high` threshold, so the ladder
+     * added 40 + 40 and this reported **score 80, 'high' — a false ALARM on
+     * every company in the system**, solvent or not. #1999 reported leverage
+     * as the total blind spot and did not catch that liquidity is flat too, at
+     * the opposite end.
+     *
+     * `inventory` is deliberately NOT required: the quick ratio is defined as
+     * current assets minus inventory, and a company with no inventory is the
+     * normal case for the software companies this product serves. Absent
+     * inventory means the quick ratio equals the current ratio, which is a
+     * correct reading rather than a missing one.
+     */
+    const { values, missing } = resolveInputs(data, ['currentAssets', 'currentLiabilities']);
+    if (missing.length > 0) {
+      return unavailableComponent(
+        missing,
+        { currentRatio: null, quickRatio: null },
+        NO_BALANCE_SHEET
+      );
+    }
+
+    const { currentAssets, currentLiabilities } = values;
+    const inventory = availableNumber(data.inventory) ?? 0;
+
+    // A zero-liability company has no liquidity risk by definition; dividing
+    // by it would report Infinity as a ratio.
+    if (currentLiabilities === 0) {
+      return {
+        score: 0,
+        currentRatio: null,
+        quickRatio: null,
+        assessment: 'low',
+        note: 'no current liabilities recorded, so there is no short-term obligation to cover'
+      };
+    }
 
     const currentRatio = currentAssets / currentLiabilities;
     const quickRatio = (currentAssets - inventory) / currentLiabilities;
@@ -482,10 +645,57 @@ class RiskAssessmentService {
    * @returns {Object} Leverage risk assessment
    */
   _calculateLeverageRisk(data) {
-    const { totalDebt = 0, totalEquity = 1, interestExpense = 0, operatingIncome = 0 } = data;
+    /**
+     * Issue #1999, the instance the issue measured: was
+     *   const { totalDebt = 0, totalEquity = 1, interestExpense = 0,
+     *           operatingIncome = 0 } = data;
+     *
+     * None of the four is declared on `models/financialReport.js`, so
+     * `debtToEquity` was always `0 / 1 = 0` — below every threshold, adding
+     * nothing — and `interestExpense > 0` could never pass, so
+     * `interestCoverage` was always the `999` sentinel, which is above every
+     * threshold and also adds nothing. **Score 0, 'low', for every company
+     * regardless of actual indebtedness: a false ALL-CLEAR.** $9M of
+     * liabilities against $1M of assets assessed identically to a debt-free
+     * company.
+     *
+     * The 999 sentinel also leaked into the response as a reported financial
+     * figure; an unmeasurable coverage ratio is now `null`.
+     */
+    const { values, missing } = resolveInputs(data, ['totalDebt', 'totalEquity']);
+    if (missing.length > 0) {
+      return unavailableComponent(
+        missing,
+        { debtToEquity: null, interestCoverage: null },
+        NO_BALANCE_SHEET
+      );
+    }
+
+    const { totalDebt, totalEquity } = values;
+    const interestExpense = availableNumber(data.interestExpense);
+    const operatingIncome = availableNumber(data.operatingIncome);
+
+    // Negative or zero equity is a real and severe condition (liabilities
+    // exceed assets), not a missing figure — but the ratio is undefined, so it
+    // is reported as the maximum risk rather than as a number.
+    if (totalEquity <= 0) {
+      return {
+        score: 100,
+        debtToEquity: null,
+        interestCoverage: null,
+        assessment: 'high',
+        note: 'equity is zero or negative, so debt-to-equity is undefined; '
+          + 'liabilities equal or exceed assets'
+      };
+    }
 
     const debtToEquity = totalDebt / totalEquity;
-    const interestCoverage = interestExpense > 0 ? operatingIncome / interestExpense : 999;
+    // Only a measured interest expense can produce a coverage ratio. Absent,
+    // it stays null rather than becoming the old 999 sentinel, and the
+    // coverage ladder below is skipped instead of silently scoring 0.
+    const interestCoverage = (interestExpense !== null && interestExpense > 0 && operatingIncome !== null)
+      ? operatingIncome / interestExpense
+      : null;
 
     let score = 0;
     const thresholds = this.riskThresholds.leverage;
@@ -499,13 +709,20 @@ class RiskAssessmentService {
       score += 10;
     }
 
-    // Interest coverage scoring (higher is better, so invert)
-    if (interestCoverage < thresholds.interestCoverage.high) {
-      score += 40;
-    } else if (interestCoverage < thresholds.interestCoverage.medium) {
-      score += 25;
-    } else if (interestCoverage < thresholds.interestCoverage.low) {
-      score += 10;
+    // Interest coverage scoring (higher is better, so invert).
+    //
+    // Issue #1999: gated on AVAILABILITY before value. `null < 1.5` is `true`
+    // in JavaScript, so an ungated ladder would score an unmeasurable coverage
+    // ratio as the WORST possible — turning the old false all-clear into a
+    // false alarm, which is the same class of bug pointing the other way.
+    if (interestCoverage !== null) {
+      if (interestCoverage < thresholds.interestCoverage.high) {
+        score += 40;
+      } else if (interestCoverage < thresholds.interestCoverage.medium) {
+        score += 25;
+      } else if (interestCoverage < thresholds.interestCoverage.low) {
+        score += 10;
+      }
     }
 
     return {
@@ -522,7 +739,34 @@ class RiskAssessmentService {
    * @returns {Object} Profitability risk assessment
    */
   _calculateProfitabilityRisk(data) {
-    const { netIncome = 0, totalRevenue = 1 } = data;
+    /**
+     * Issue #1999: this is the one component that always WORKED, because
+     * `netIncome` and `totalRevenue` are both declared on
+     * `models/financialReport.js`. Left functionally unchanged on that path.
+     *
+     * The one defect here was the `totalRevenue = 1` default: a report with no
+     * revenue figure got `netMargin = netIncome * 100`, so the fixture
+     * `netIncome: -500000` produced a margin of **-50,000,000%** and a
+     * confident 'high'. That is a fabricated measurement rather than a missing
+     * one, so it now reports unavailable.
+     */
+    const { values, missing } = resolveInputs(data, ['netIncome', 'totalRevenue']);
+    if (missing.length > 0) {
+      return unavailableComponent(missing, { netMargin: null }, NO_REVENUE);
+    }
+
+    const { netIncome, totalRevenue } = values;
+
+    // Zero revenue is a real reading (a pre-revenue company), but a margin
+    // against it is undefined rather than infinite.
+    if (totalRevenue === 0) {
+      return {
+        score: netIncome < 0 ? 100 : 50,
+        netMargin: null,
+        assessment: netIncome < 0 ? 'high' : 'medium',
+        note: 'no revenue recorded, so net margin is undefined; scored on whether the company is loss-making'
+      };
+    }
 
     const netMargin = (netIncome / totalRevenue) * 100;
 
@@ -558,27 +802,67 @@ class RiskAssessmentService {
    * @returns {Object} Cash flow risk assessment
    */
   _calculateCashFlowRisk(data) {
-    const { operatingCashFlow = 0, totalDebt = 0, netIncome = 1 } = data;
+    /**
+     * Issue #1999: was
+     *   const { operatingCashFlow = 0, totalDebt = 0, netIncome = 1 } = data;
+     *
+     * `operatingCashFlow` and `totalDebt` are both undeclared, so every real
+     * row had `operatingCashFlow = 0`: not negative, so the first ladder added
+     * nothing; `totalDebt > 0` false, so `cashFlowToDebt` was the `999`
+     * sentinel. `cashFlowQuality` was `0 / netIncome = 0`, which DID fire the
+     * `< 0.5` rung for 30 points — the partial rather than total blind spot
+     * #1999 correctly distinguished from leverage. Constant **30, 'medium'**
+     * for every company.
+     *
+     * `operatingCashFlow` is the metric's subject, so without it there is no
+     * assessment. `totalDebt` is needed only for the `cashFlowToDebt` ratio,
+     * so its absence degrades that one figure to `null` instead of sinking the
+     * whole component — the asymmetry #1999 warned against conflating.
+     */
+    const operatingCashFlow = availableNumber(data ? data.operatingCashFlow : undefined);
+    if (operatingCashFlow === null) {
+      return unavailableComponent(
+        ['operatingCashFlow'],
+        { cashFlowToDebt: null, cashFlowQuality: null, operatingCashFlow: null },
+        NO_CASH_FLOW
+      );
+    }
 
-    const cashFlowToDebt = totalDebt > 0 ? operatingCashFlow / totalDebt : 999;
-    const cashFlowQuality = netIncome !== 0 ? operatingCashFlow / netIncome : 1;
+    const totalDebt = availableNumber(data.totalDebt);
+    const netIncome = availableNumber(data.netIncome);
+
+    // Each ratio is reported only when BOTH its operands are measured. The
+    // old 999/1 sentinels were unmeasured values presented as figures.
+    const cashFlowToDebt = (totalDebt !== null && totalDebt > 0)
+      ? operatingCashFlow / totalDebt
+      : null;
+    const cashFlowQuality = (netIncome !== null && netIncome !== 0)
+      ? operatingCashFlow / netIncome
+      : null;
 
     let score = 0;
 
-    // Negative operating cash flow is high risk
+    // Negative operating cash flow is high risk, and needs no debt figure to
+    // say so — this rung stays fully available.
     if (operatingCashFlow < 0) {
       score += 50;
-    } else if (cashFlowToDebt < 0.2) {
-      score += 35;
-    } else if (cashFlowToDebt < 0.4) {
-      score += 20;
+    } else if (cashFlowToDebt !== null) {
+      // Issue #1999: gated on availability. `null < 0.2` is `true`, so an
+      // ungated ladder would score an unmeasurable ratio as near-worst.
+      if (cashFlowToDebt < 0.2) {
+        score += 35;
+      } else if (cashFlowToDebt < 0.4) {
+        score += 20;
+      }
     }
 
     // Cash flow quality (operating cash flow vs net income)
-    if (cashFlowQuality < 0.5) {
-      score += 30;
-    } else if (cashFlowQuality < 0.8) {
-      score += 15;
+    if (cashFlowQuality !== null) {
+      if (cashFlowQuality < 0.5) {
+        score += 30;
+      } else if (cashFlowQuality < 0.8) {
+        score += 15;
+      }
     }
 
     return {
@@ -597,10 +881,30 @@ class RiskAssessmentService {
    */
   _calculateVolatilityRisk(historicalData) {
     if (!historicalData || historicalData.length < 3) {
+      /**
+       * Issue #1999: was `score: 0` beside `assessment: 'insufficient_data'`.
+       *
+       * The string said "I don't know" while the number said "lowest possible
+       * risk", and only the number reached the weighted headline — the same
+       * confident zero as the destructuring defaults above, just spelled with
+       * an honest label next to it. A new company with two reports had 10% of
+       * its risk score asserting stability it had never demonstrated.
+       *
+       * Measured consequence: it was this 0 that pulled a company with a
+       * -100% net margin from 'high' down to 'medium' once the three
+       * structurally-constant components were removed from the average.
+       *
+       * `score: null` keeps it out of the average entirely, which is what
+       * `insufficient_data` meant all along. The label is preserved rather
+       * than folded into 'unavailable' because it is more specific: the inputs
+       * exist, there are just not yet enough periods of them.
+       */
       return {
-        score: 0,
+        score: null,
         volatility: null,
-        assessment: 'insufficient_data'
+        assessment: 'insufficient_data',
+        unavailableReason: 'at least 3 historical financial reports are needed to measure volatility; '
+          + `found ${historicalData ? historicalData.length : 0}`
       };
     }
 

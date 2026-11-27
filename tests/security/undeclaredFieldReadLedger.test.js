@@ -279,7 +279,43 @@ const repoRoot = path.resolve(__dirname, '..', '..');
 //       NOT FILED OR FIXED HERE: this ledger's job is to make it visible, and
 //       the fix is a financial-domain change (decide the real source for debt
 //       and operating cash flow) belonging to whoever owns that model.
-const EXPECTED_FINDINGS = 5;
+//
+//       FILED AS #1999 AND NOW FIXED — all three entries are gone, which is why
+//       EXPECTED_FINDINGS drops 5 -> 2. The financial-domain question this
+//       entry deferred was answered with evidence rather than a judgement call:
+//
+//         - `models/BalanceSheet.js` and `models/CashFlowStatement.js` DO
+//           declare these figures (totalLiabilities, totalEquity,
+//           currentAssets.inventory, currentLiabilities.shortTermDebt,
+//           nonCurrentLiabilities.longTermDebt, netCashFromOperating).
+//         - Both models are ORPHANED: absent from databaseAdapter's registry,
+//           required by no controller/service/route, written by nothing. Outside
+//           `models/` they appear only in tests.
+//
+//       So derivation (the #1975 route, burnRate = totalExpenses - totalRevenue)
+//       was NOT available: no row anywhere in the system holds debt or operating
+//       cash flow, and an income statement does not contain a balance sheet.
+//       Hence the #1975 report-unavailable route — `score: null`,
+//       `assessment: 'unavailable'`, plus the named reason and field list.
+//
+//       THE WIDENING ALSO UNDER-REPORTED THE BLAST RADIUS, worth recording
+//       because it bears on how much a ledger count can be trusted as a
+//       severity signal (#1911). The three entries above are real, but the same
+//       file had FIVE more undeclared reads this detector never flagged —
+//       `currentAssets`, `currentLiabilities`, `inventory`, `interestExpense`,
+//       `operatingIncome` — because the suppressor documented above hides a
+//       cross-model read. Measured, `_calculateLiquidityRisk` was therefore
+//       flat too, and at the OPPOSITE end: score 80 / 'high' for every company,
+//       a false ALARM, where leverage was a false ALL-CLEAR. Eight of the
+//       eleven names the five calculators destructure are undeclared; only
+//       netIncome, totalRevenue and totalExpenses exist.
+//
+//       And a sixth confident zero sat outside this family entirely:
+//       `_calculateVolatilityRisk` returned `score: 0` beside
+//       `assessment: 'insufficient_data'` — the label said "I don't know" while
+//       the number said "lowest possible risk", and only the number reached the
+//       weighted headline.
+const EXPECTED_FINDINGS = 2;
 
 /** The two known instances, at the revisions where they were still live. */
 const CONTROLS = [
@@ -606,10 +642,21 @@ describe('#1906 undeclared-field reads that silently become zero', () => {
    * fails this test and forces the ledger entry to be revisited, instead of the
    * entry outliving the bug the way #1911's Finding 2 describes.
    *
-   * This asserts CURRENT WRONG BEHAVIOUR. That is deliberate and is why the
-   * message says so: it is a characterisation test, not an endorsement.
+   * IT WAS A CHARACTERISATION TEST AND IT HAS NOW DONE ITS JOB. #1999 fixed
+   * the underlying defect, this test went red exactly as designed, and it is
+   * converted here into the regression test for the fix rather than deleted —
+   * deleting it would discard the measurement that justified the ledger entry.
+   *
+   * The pre-fix figures it used to pin, kept for the record:
+   *
+   *   leverage : {score: 0,  debtToEquity: 0, interestCoverage: 999, assessment: 'low'}
+   *   cashflow : {score: 30, cashFlowToDebt: 999, cashFlowQuality: 0, assessment: 'medium'}
+   *
+   * The deeper behavioural assertions live in
+   * tests/security/riskAssessmentUndeclaredFields.test.js; this keeps the
+   * ledger's own claim honest at the point where the claim is made.
    */
-  it('records the measured consequence of the riskAssessmentService entry', () => {
+  it('records that the riskAssessmentService entry is FIXED, not merely renamed', () => {
     const svc = require('../../services/riskAssessmentService');
     const service = svc.default || svc;
 
@@ -626,17 +673,23 @@ describe('#1906 undeclared-field reads that silently become zero', () => {
 
     const leverage = service._calculateLeverageRisk(distressed);
 
-    // $9M of liabilities against $1M of assets is assessed 'low' risk, with a
-    // score of 0, because `totalDebt` and `totalEquity` are absent.
-    expect(leverage.debtToEquity).toBe(0);
-    expect(leverage.score).toBe(0);
-    expect(leverage.assessment).toBe('low');
-    // The 999 sentinel, reached because `interestExpense > 0` can never pass —
-    // so the interest-coverage ladder is unreachable too.
-    expect(leverage.interestCoverage).toBe(999);
+    // No longer a false ALL-CLEAR. $9M of liabilities against $1M of assets is
+    // no longer assessed 'low' — it is reported as unmeasurable, which is the
+    // truth: `totalDebt` and `totalEquity` are declared on no model that is
+    // ever written (BalanceSheet is orphaned), so there is nothing to read.
+    expect(leverage.score).toBeNull();
+    expect(leverage.assessment).toBe('unavailable');
+    expect(leverage.debtToEquity).toBeNull();
+    // The 999 sentinel no longer leaks out as a reported financial figure.
+    expect(leverage.interestCoverage).toBeNull();
+    // And the reason is actionable rather than just absent.
+    expect(leverage.unavailableFields).toEqual(
+      expect.arrayContaining(['totalDebt', 'totalEquity'])
+    );
 
-    // A SOLVENT company scores identically, which is the real proof the output
-    // carries no information: the two are indistinguishable.
+    // A SOLVENT company still compares equal — but now because both honestly
+    // report "not measurable" rather than because both were fabricated. The
+    // difference that matters is that neither claims to be a measurement.
     const healthy = service._calculateLeverageRisk({
       totalRevenue: 50000000,
       netIncome: 12000000,
@@ -645,13 +698,32 @@ describe('#1906 undeclared-field reads that silently become zero', () => {
     });
     expect(healthy).toEqual(leverage);
 
-    // Cash flow is NOT the same shape — the ledger says so because this was
-    // measured. `cashFlowQuality` = 0 / netIncome does fire a ladder, so the
-    // score is not a constant floor; `cashFlowToDebt` is still the sentinel.
+    // The metric is not dead: supply the real figures and it assesses them.
+    // This is what separates "reports unavailable" from "stopped working".
+    const measured = service._calculateLeverageRisk({
+      ...distressed,
+      totalDebt: 9000000,
+      totalEquity: 1000000,
+    });
+    expect(measured.debtToEquity).toBe(9);
+    expect(measured.score).toBe(40);
+    // 'medium' rather than 'high' here, and deliberately so: only the
+    // debt-to-equity ladder fired (40 points), because no `interestExpense`
+    // was supplied so the interest-coverage ladder is skipped rather than
+    // scored. A partially measured component scores on what it measured — it
+    // does not borrow the missing half, in either direction. Supplying the
+    // coverage inputs too takes it to 'high'; that case is asserted in
+    // tests/security/riskAssessmentUndeclaredFields.test.js.
+    expect(measured.assessment).toBe('medium');
+    expect(measured.interestCoverage).toBeNull();
+
+    // Cash flow was the PARTIAL blind spot (score 30, not a constant floor),
+    // and it is fixed on the same shape.
     const cashflow = service._calculateCashFlowRisk(distressed);
-    expect(cashflow.operatingCashFlow).toBe(0);
-    expect(cashflow.cashFlowToDebt).toBe(999);
-    expect(cashflow.score).not.toBe(0);
+    expect(cashflow.operatingCashFlow).toBeNull();
+    expect(cashflow.cashFlowToDebt).toBeNull();
+    expect(cashflow.score).toBeNull();
+    expect(cashflow.assessment).toBe('unavailable');
   });
 
   /**

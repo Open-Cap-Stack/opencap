@@ -124,7 +124,22 @@ describe('Risk Assessment Service', () => {
         totalRevenue: 500000,
         netIncome: -50000,
         operatingCashFlow: -30000,
-        interestExpense: 80000
+        interestExpense: 80000,
+        // Issue #1999: `operatingIncome` added. It was always needed to reach
+        // 'high' here and the fixture never supplied it — pre-fix,
+        // `const { operatingIncome = 0 } = data` fabricated a zero, so
+        // `interestCoverage` was 0/80000 = 0, below every threshold, adding
+        // 40 points to leverage (10 after weighting) and tipping a real 61
+        // over the 70 line.
+        //
+        // So this assertion was passing BECAUSE of the bug: its 'high' rating
+        // rested on the company having exactly zero operating income, which
+        // the fixture never stated. Now that an absent figure reports
+        // unavailable instead of being invented, the input has to be real.
+        // -$60k of operating income against $80k of interest is a coverage of
+        // -0.75 — genuinely uncovered debt, which is the condition this case
+        // was always describing.
+        operatingIncome: -60000
       });
 
       databaseAdapter.find = jest.fn().mockResolvedValue([
