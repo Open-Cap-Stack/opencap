@@ -80,13 +80,89 @@ function layout(body, title) {
 
 // ─── Core send (graceful skip when no key) ────────────────────────────────────
 
+/**
+ * Summarises a nodemailer rejection into one log/error line.
+ *
+ * `rejectedErrors` carries the per-recipient SMTP reply when the transport
+ * provides one (Resend does); plain SMTP transports may only populate
+ * `rejected`. Handle both so the message is useful either way.
+ */
+function describeRejection(info) {
+  const detail = (info.rejectedErrors || [])
+    .map((e) => {
+      const who = e?.recipient || 'recipient';
+      const reply = e?.response || e?.message || `code ${e?.responseCode}`;
+      return `${who}: ${reply}`;
+    })
+    .join('; ');
+  return detail || `rejected: ${(info.rejected || []).join(', ')}`;
+}
+
+/**
+ * Issue #1900: this swallowed total delivery failure and reported success.
+ *
+ * `transporter.sendMail` does NOT reject when the SMTP server accepts the
+ * envelope but refuses the recipients — that is a RESOLVED promise carrying
+ * `{ accepted: [], rejected: [addr], rejectedErrors: [...] }`. nodemailer only
+ * rejects when the whole transaction fails (connection refused, EAUTH on a bad
+ * key, and so on). This function awaited `sendMail` and then discarded the
+ * result entirely, so an all-recipients-rejected send logged `[Email] Sent …`
+ * and resolved — indistinguishable from a delivered message.
+ *
+ * What that cost, end to end: registerUser gates account activation on this
+ * send and already has the right fallback — `catch` → activate the account so
+ * the signup is never stranded (#514, #851), and report
+ * `verificationStatus: 'send_failed'` so the open gate is attributable (#1488).
+ * That fallback is correct and it could simply never fire, because nothing ever
+ * threw. Registration answered `verificationEmailSent: true,
+ * verificationStatus: 'sent'` while delivering nothing, leaving the account
+ * `pending` forever: login returns 401 EMAIL_NOT_VERIFIED, and the only way to
+ * clear that is the email that never arrives. Reproduced against production on
+ * 2026-11-26 — 7 accounts across two receivable domains, every response
+ * `"sent"`, zero mail delivered.
+ *
+ * Note #1488's own post-mortem already described this exact SMTP reply —
+ * Resend refusing an address with `550 Invalid 'to' field` — and concluded the
+ * fallback "worked correctly" and only the response wording needed fixing. It
+ * did not: a 550 arrives inside a RESOLVED sendMail, so the fallback was not
+ * running at all. The diagnosis was right about the SMTP reply and wrong about
+ * who saw it.
+ *
+ * Treat zero accepted recipients as a failure and throw, which is the signal
+ * every caller in this file was already written to expect. A PARTIAL rejection
+ * (some accepted, some not) is logged but not thrown: the message did go out,
+ * and callers like sendAccountantQueueNotification fan out per address, so
+ * failing the whole call would misreport the recipients that succeeded.
+ *
+ * Why the existing unit suite never caught this: its nodemailer mock resolves
+ * `{ messageId: 'mock-id' }`, a shape with no `accepted`/`rejected` at all. The
+ * `accepted.length` check below is written to tolerate that absence (an
+ * undefined `accepted` is not a rejection), so those tests still pass, and the
+ * new suite asserts the real shapes nodemailer actually returns.
+ */
 async function send(to, subject, html) {
   if (!process.env.EMAIL_PASS && !process.env.RESEND_API_KEY) {
     console.warn(`[Email] No RESEND_API_KEY set — skipping: ${subject} to ${to}`);
     return;
   }
   const transporter = getTransporter();
-  await transporter.sendMail({ from: FROM, to, subject, html });
+  const info = await transporter.sendMail({ from: FROM, to, subject, html });
+
+  const rejected = (info && info.rejected) || [];
+  if (rejected.length > 0) {
+    // `accepted` is absent on transports (and mocks) that do not report it;
+    // only an explicitly EMPTY accepted list proves nothing was delivered.
+    const accepted = (info && info.accepted) || [];
+    if (accepted.length === 0) {
+      throw new Error(
+        `Email delivery refused for "${subject}" to ${to} — ${describeRejection(info)}`
+      );
+    }
+    console.error(
+      `[Email] Partially delivered "${subject}": accepted ${accepted.join(', ')}; ${describeRejection(info)}`
+    );
+  }
+
   console.log(`[Email] Sent "${subject}" to ${to}`);
 }
 
@@ -677,4 +753,12 @@ module.exports = {
   // Exported for tests and for callers that need to format a figure the same
   // way the templates do.
   _spvInternals: { formatMoney, SPV_STATUS_COPY },
+  // Issue #1900: services/valuation409AEmailService.js had a byte-for-byte copy
+  // of the old `send` — same discarded result, same silent delivery failure.
+  // It delegates here rather than carrying a second copy of the fix, because a
+  // duplicated send helper is exactly how the two drifted in the first place.
+  // Its own `layout` stays local: that template's header says "409A Valuation
+  // Platform", so the templates are genuinely different even though the
+  // transport is not.
+  _send: send,
 };

@@ -5,21 +5,18 @@
  * All emails are plain HTML, no external dependencies beyond nodemailer (already installed).
  */
 
-const nodemailer = require('nodemailer');
+// Issue #1900: this module used to build its OWN nodemailer transport and
+// carry a byte-for-byte copy of emailService's `send`, including the bug —
+// `await transporter.sendMail(...)` with the result discarded, so a message
+// whose recipients were all refused (a RESOLVED promise carrying
+// `{ accepted: [], rejected: [addr] }`) logged "[Email] Sent" and returned
+// normally. Two copies of a send helper is how the originals drifted, so the
+// transport and the rejection check now live in exactly one place. The 409A
+// templates below keep their own `layout` — that header reads "409A Valuation
+// Platform", so the templates really do differ even though the transport does
+// not.
+const { _send: send } = require('./emailService');
 
-function getTransporter() {
-  return nodemailer.createTransport({
-    host: process.env.EMAIL_HOST || 'smtp.resend.com',
-    port: parseInt(process.env.EMAIL_PORT || '465'),
-    secure: parseInt(process.env.EMAIL_PORT || '465') === 465,
-    auth: {
-      user: process.env.EMAIL_USER || 'resend',
-      pass: process.env.EMAIL_PASS || process.env.RESEND_API_KEY,
-    },
-  });
-}
-
-const FROM = process.env.EMAIL_FROM || 'noreply@opencapstack.com';
 const APP_URL = process.env.FRONTEND_URL || 'https://opencapstack.com';
 
 function layout(body, title) {
@@ -48,16 +45,6 @@ function layout(body, title) {
 </div>
 </body>
 </html>`;
-}
-
-async function send(to, subject, html) {
-  if (!process.env.EMAIL_PASS && !process.env.RESEND_API_KEY) {
-    console.warn(`[Email] No EMAIL_PASS or RESEND_API_KEY set — skipping email to ${to}: ${subject}`);
-    return;
-  }
-  const transporter = getTransporter();
-  await transporter.sendMail({ from: FROM, to, subject, html });
-  console.log(`[Email] Sent "${subject}" to ${to}`);
 }
 
 // ─── 1. Payment Confirmed — AI is starting ────────────────────────────────────
