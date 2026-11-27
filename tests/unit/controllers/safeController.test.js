@@ -178,7 +178,23 @@ describe('SAFE Controller', () => {
       const updatedSafe = { ...safe, status: 'funded' };
       SAFE.transitionTo.mockResolvedValue(updatedSafe);
       await ctrl.markFunded(req, res);
-      expect(SAFE.transitionTo).toHaveBeenCalledWith('s1', 'funded', req.user._id, 'Wire received', expect.any(Object));
+      // Issue #2091: this used to assert
+      //   ('s1', 'funded', userId, 'Wire received', expect.any(Object))
+      // which passed whether the payload sat in slot 5, slot 6, or was absent
+      // entirely — and never named `fundedAmount` at all. That is why the
+      // suite stayed 29/29 green against a route that discarded both fields.
+      //
+      // Both trailing slots are now pinned explicitly, because the defect WAS
+      // the slot: `metadata` (arg 5) is embedded only in the statusHistory
+      // entry, while `extraFields` (arg 6) is what becomes row fields.
+      expect(SAFE.transitionTo).toHaveBeenCalledWith(
+        's1',
+        'funded',
+        req.user._id,
+        'Wire received',
+        {},
+        { fundedAmount: 100000 }
+      );
     });
     it('should reject wrong status', async () => {
       req.params.safeId = 's1';

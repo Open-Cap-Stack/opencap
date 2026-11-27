@@ -873,10 +873,92 @@ exports.markFunded = async (req, res) => {
       });
     }
 
-    const updatedSafe = await SAFE.transitionTo(writeKeyFor(safe, safeId), 'funded', req.user._id, notes || 'Investment received', {
-      fundedAmount: fundedAmount || safe.investmentAmount,
-      fundedDate: fundedDate || new Date()
-    });
+    // Issue #2091: this payload was passed as `transitionTo`'s FIFTH argument
+    // (`metadata`) rather than its sixth (`extraFields`). The two go to
+    // different places (models/SAFE.js): `metadata` is embedded in the appended
+    // `statusHistory` entry, while only `extraFields` becomes row fields. So
+    // `fundedAmount` and `fundedDate` were accepted from the body,
+    // acknowledged with a 200, and stored nowhere readable — a grep for either
+    // name across controllers/, services/, models/ and routes/ returned only
+    // these three lines, because no reader can exist for a field that has
+    // never been written.
+    //
+    // A SLIP, not a design choice: the sibling call site gets it right and
+    // says so — `controllers/mercuryController.js:539-545` passes `{}` for
+    // metadata and `{ fundingVerification }` for extraFields. This was the
+    // only payload-carrying caller using the wrong slot.
+    //
+    // ON THE `||` FALLBACKS, kept in spirit but not in spelling. While the
+    // payload was discarded they were inert; now they persist. Falling back to
+    // the committed `investmentAmount` is right for the common case where the
+    // full amount arrives and the caller sends no figure. But `||` is a
+    // TRUTHINESS test, so a deliberate `fundedAmount: 0` — a wire that failed,
+    // or a placeholder — would have silently recorded the FULL commitment as
+    // received. That is the worst direction for a money field to fail in, so
+    // the test is presence, not truthiness (#1565).
+    //
+    // A NON-NUMERIC amount is REFUSED rather than coerced. This is a write to
+    // a funding record, and `Number('')` and `Number(null)` are both 0
+    // (#1973), so coercing would persist a confident $0 received against a
+    // real commitment. `utils/numericField` is explicitly not for this — its
+    // own docblock calls itself a read-side adaptation, "not a substitute for
+    // rejecting bad input". Read side coerces; write side refuses.
+    let resolvedFundedAmount;
+    if (fundedAmount === undefined || fundedAmount === null || fundedAmount === '') {
+      resolvedFundedAmount = safe.investmentAmount;
+    } else if (typeof fundedAmount === 'number' && Number.isFinite(fundedAmount)) {
+      resolvedFundedAmount = fundedAmount;
+    } else if (typeof fundedAmount === 'string' && fundedAmount.trim() !== ''
+               && Number.isFinite(Number(fundedAmount.trim()))) {
+      // A form legitimately posts "25000"; stored coerced, so the row does not
+      // carry a string in a declared-numeric money field (#1220/#1772).
+      resolvedFundedAmount = Number(fundedAmount.trim());
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: 'fundedAmount must be a number'
+      });
+    }
+
+    if (resolvedFundedAmount < 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'fundedAmount cannot be negative'
+      });
+    }
+
+    // Issue #2091: an explicit `fundedDate` now also sets `fundedAt`, which is
+    // what `services/ocfExportService.js` reads as the OCF transaction date.
+    // The slot fix ALONE would have stored `fundedDate` on the row and still
+    // exported the CONFIRMATION date, leaving a backdated or late-confirmed
+    // wire misdated in the filing — so this half is load-bearing, not tidying.
+    // `transitionTo` now respects a caller-supplied timestamp instead of
+    // clobbering it.
+    //
+    // With no date supplied, `fundedAt` is left to `transitionTo`'s auto-stamp
+    // rather than set here, so the model stays the single place that decides
+    // what "now" means for a transition.
+    const extraFields = { fundedAmount: resolvedFundedAmount };
+    if (fundedDate !== undefined && fundedDate !== null && fundedDate !== '') {
+      const parsed = new Date(fundedDate);
+      if (Number.isNaN(parsed.getTime())) {
+        return res.status(400).json({
+          success: false,
+          error: 'fundedDate is not a valid date'
+        });
+      }
+      extraFields.fundedDate = parsed.toISOString();
+      extraFields.fundedAt = parsed.toISOString();
+    }
+
+    const updatedSafe = await SAFE.transitionTo(
+      writeKeyFor(safe, safeId),
+      'funded',
+      req.user._id,
+      notes || 'Investment received',
+      {},
+      extraFields
+    );
 
     res.json({
       success: true,

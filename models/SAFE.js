@@ -38,9 +38,35 @@ const schema = {
         index: true
     },
 
+    // Issue #2091: the amount ACTUALLY received, as distinct from
+    // `investmentAmount` (line 25), which is the amount COMMITTED. The two
+    // differ whenever a wire arrives short, in tranches, or with fees netted
+    // out, and before this issue there was nowhere to record the difference —
+    // `POST /safes/:id/fund` accepted `fundedAmount` in its body and stored it
+    // in the `statusHistory` audit blob instead of on the row, so no reader
+    // existed anywhere in the repo (0 hits outside the one controller).
+    //
+    // Declared rather than written as an undeclared field, because
+    // `_applySchemaValidation` only LOGS violations and never strips them: an
+    // undeclared write persists silently, which is the #1942/#1999 shape where
+    // a field nothing declares is read back as a confident zero.
+    //
+    // NOT `required`, and that is the point of having both fields: a SAFE is
+    // legitimately funded with no separate figure recorded, in which case the
+    // committed amount stands. `getTotalFundedAmount` still sums
+    // `investmentAmount` — see the note there for why changing that is an
+    // owner's call and not part of this fix.
+    fundedAmount: { type: 'number', min: 0 },
+
     // Timeline dates
     sentAt: { type: 'date' },
     signedAt: { type: 'date' },
+    // Issue #2091: `fundedDate` is the caller-supplied SETTLEMENT date;
+    // `fundedAt` is when the transition was recorded. They are the same thing
+    // only when a wire is confirmed the day it lands. Both are kept so a
+    // backdated confirmation does not lose the audit fact of when it was
+    // entered.
+    fundedDate: { type: 'date' },
     fundedAt: { type: 'date' },
     conversionAt: { type: 'date' },
     cancelledAt: { type: 'date' },
@@ -286,8 +312,38 @@ const SAFE = {
                     cancelled: 'cancelledAt'
                 };
 
-                if (timestampMap[newStatus]) {
-                    updateData[timestampMap[newStatus]] = new Date().toISOString();
+                // Issue #2091: the auto-stamp must not clobber a timestamp the
+                // CALLER supplied. `...extraFields` is spread above, so writing
+                // this unconditionally overwrote anything a caller put in the
+                // same slot — which made backdating structurally impossible
+                // even for a caller that passed the field correctly.
+                //
+                // That is the second half of #2091 and it is easy to miss,
+                // because the first half (the wrong argument slot in
+                // `markFunded`) hides it: while the payload went to `metadata`
+                // it never reached `extraFields`, so nothing was ever there to
+                // be clobbered. Fixing only the slot would have moved
+                // `fundedDate` onto the row and still stamped `fundedAt` to
+                // now, and `services/ocfExportService.js:245` reads
+                // `safe.fundedAt` as the OCF transaction date — so a wire
+                // confirmed late would still export on the confirmation date
+                // rather than the settlement date.
+                //
+                // PRESENCE, not truthiness. `Object.prototype.hasOwnProperty`
+                // rather than `if (!updateData[field])`, because the latter
+                // would re-stamp over any falsy value a caller deliberately
+                // set, and `null` is how a caller says "clear this". The
+                // truthiness-vs-presence distinction #1565 records on this
+                // codebase's other derived fields.
+                //
+                // Default behaviour is UNCHANGED for every existing caller:
+                // none of them passes a timestamp field in `extraFields`
+                // (verified across the four `transitionTo` call sites), so the
+                // auto-stamp still fires exactly as before. This widens what a
+                // caller MAY do; it does not alter what they currently get.
+                const timestampField = timestampMap[newStatus];
+                if (timestampField && !Object.prototype.hasOwnProperty.call(updateData, timestampField)) {
+                    updateData[timestampField] = new Date().toISOString();
                 }
 
                 return updateData;
@@ -466,6 +522,34 @@ const SAFE = {
      * Get total funded amount for a company
      * @param {string} companyId - Company ID
      * @returns {number} Total funded amount
+     */
+    /**
+     * Issue #2091, DELIBERATELY NOT CHANGED — flagged on the issue as an
+     * owner's call rather than silently corrected.
+     *
+     * This sums `investmentAmount`, the amount COMMITTED, and serves the
+     * `totalFunded` figure on `GET /safes/company/:companyId/summary`. Now
+     * that #2091 makes `fundedAmount` real, summing that instead would be
+     * more literally correct: a SAFE funded at $25,000 against a $50,000
+     * commitment currently counts as $50,000 funded.
+     *
+     * Three reasons it is not changed here:
+     *
+     *   1. It would move a figure already on a shipped endpoint, with no
+     *      migration and no announcement. Customers reconciling against last
+     *      month's number would see it change for reasons invisible to them.
+     *   2. Every row written before #2091 has NO `fundedAmount` — the field
+     *      could not be stored. So the change needs a fallback
+     *      (`fundedAmount ?? investmentAmount`), and that fallback makes the
+     *      figure a mix of two meanings whose proportions depend on when each
+     *      row was written. Worth doing deliberately, not as a side effect.
+     *   3. Which number the summary SHOULD show is a product question.
+     *      "Total funded" plausibly means committed-and-closed rather than
+     *      cash-received, and this endpoint may be feeding either reading.
+     *
+     * Recorded here rather than left only on the issue so the next reader of
+     * this method finds the reasoning at the point of use. The `|| 0` is left
+     * as-is for the same reason: it belongs to whatever decision replaces this.
      */
     async getTotalFundedAmount(companyId) {
         const safes = await this.find({ companyId, status: 'funded' });
