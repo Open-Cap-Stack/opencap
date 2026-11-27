@@ -657,16 +657,50 @@ exports.fireManualTrigger = async (req, res) => {
     // Log execution
     await triggerEngine.logTriggerExecution(trigger, message, recipients, 'success');
 
-    // Update trigger stats
-    await databaseAdapter.findByIdAndUpdate(
-      'MessageTrigger',
-      trigger._id,
-      {
-        lastFiredAt: new Date(),
-        $inc: { fireCount: 1 }
-      },
-      { new: true }
-    );
+    // Update trigger stats.
+    //
+    // Issue #1657: this passed `trigger._id`, which is ALWAYS undefined.
+    // `trigger` comes from resolveOwnedTrigger → databaseAdapter.findById, and
+    // the adapter's unwrap attaches only `row_id`, never `_id` (#1178). So
+    // `findByIdAndUpdate` hit the #818 falsy-id guard and threw — AFTER the
+    // message had already dispatched and the success execution log had already
+    // been written.
+    //
+    // The caller therefore got a 500 for a trigger that genuinely fired. That
+    // is the worst ordering in this bug family (#1618, #1629, #1642, #1650):
+    // the response actively misreports what happened, and a client that
+    // retries on the 500 sends the message a second time.
+    //
+    // `triggerId` is the business id — models/MessageTrigger.js declares it,
+    // the response below already returns it, and databaseAdapter._resolveById
+    // can look it up. `row_id` is the fallback for a row written before the
+    // business id existed.
+    //
+    // Wrapped so a stats failure can no longer rewrite the outcome of a send.
+    // Bookkeeping here is derived data; it is not worth telling a caller their
+    // message failed when it did not. The failure is logged instead — the same
+    // choice the webhook delivery path makes (#1642).
+    const triggerKey = trigger.triggerId ?? trigger.row_id ?? trigger._id ?? null;
+    if (triggerKey) {
+      try {
+        await databaseAdapter.findByIdAndUpdate(
+          'MessageTrigger',
+          triggerKey,
+          {
+            lastFiredAt: new Date(),
+            $inc: { fireCount: 1 }
+          },
+          { new: true }
+        );
+      } catch (statsError) {
+        console.error(
+          `[messageTrigger] fired ${triggerKey} but could not update its stats:`,
+          statsError.message
+        );
+      }
+    } else {
+      console.error('[messageTrigger] fired a trigger with no resolvable id; stats not updated');
+    }
 
     res.status(200).json({
       message: 'Trigger fired successfully',
