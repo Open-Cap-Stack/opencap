@@ -66,9 +66,31 @@ const logger = require('../../utils/logger');
  * larger single read costs more memory on every fallback for no benefit.
  *
  * MAX_SCAN_PAGES bounds the total work so a pathological table cannot spin
- * forever — 50 pages is 10,000 rows, comfortably past every table in this
- * deployment. Reaching it logs at ERROR and is reported as INCONCLUSIVE rather
- * than as a confirmed absence, because a silent null is the #1222 bug itself.
+ * forever — 50 pages is 10,000 rows.
+ *
+ * Issue #1752 corrected two claims that used to sit here.
+ *
+ * (1) "comfortably past every table in this deployment" was FALSE in
+ * production. `stakeholders` reaches the bound, measured live: a `findOne` for
+ * a self-registered investor walks all 10,000 rows, takes 20-35 seconds, and
+ * always runs to the bound because that investor has no stakeholder row by
+ * construction. Clients time out at ~30s, which the edge records as 499 — and
+ * those 499s were misread as the "residual 500" of #1609 for hours, because no
+ * 500 was ever actually emitted.
+ *
+ * (2) "is reported as INCONCLUSIVE rather than as a confirmed absence" was
+ * aspirational. It was LOGGED as inconclusive and RETURNED as `null`, which is
+ * byte-identical to a confirmed absence. The distinction reached no caller.
+ *
+ * It now does, opt-in via `options.throwOnInconclusiveScan` — see
+ * `_scanPagesFor`. The default return is unchanged, because ~505 `findOne`
+ * and ~186 `findById` call sites inherit it.
+ *
+ * The LATENCY in (1) is not fixed here and is not fixable here: a `findOne`
+ * that cannot use an index needs a real index on the queried keys or a
+ * different access path, which is a ZeroDB-side capability question (#1736).
+ * Raising MAX_SCAN_PAGES would make it worse, and #1222's own reasoning
+ * applies — any fixed cap is the same bug with a larger number.
  */
 const ZERODB_SCAN_PAGE_SIZE = 200;
 const ZERODB_MAX_SCAN_PAGES = 50;
@@ -580,6 +602,13 @@ class ZeroDBModel {
         const pageSize = ZERODB_SCAN_PAGE_SIZE;
         let skip = 0;
 
+        // Issue #1752: cleared per scan. A sticky flag would report every
+        // later conclusive scan as inconclusive — a guard that fires forever
+        // after one bad read is as useless as one that never fires, and it
+        // would be the more damaging of the two here because it fails closed
+        // on healthy lookups.
+        this.lastScanWasInconclusive = false;
+
         for (let page = 0; page < ZERODB_MAX_SCAN_PAGES; page += 1) {
             // Strip the caller's own limit/skip: those bound the RESULT the
             // caller wanted, not the scan needed to find it.
@@ -632,6 +661,61 @@ class ZeroDBModel {
             `after ${ZERODB_MAX_SCAN_PAGES * pageSize} rows${describe ? ` seeking ${describe}` : ''}; ` +
             'result is INCONCLUSIVE, not a confirmed absence.'
         );
+
+        /**
+         * Issue #1752: make the inconclusive outcome REACHABLE by the caller,
+         * not merely logged.
+         *
+         * THE DEFECT. The log line above, and the MAX_SCAN_PAGES docblock,
+         * both said the result "is reported as INCONCLUSIVE rather than as a
+         * confirmed absence". It was not reported — it was logged, and a bare
+         * `null` was returned, byte-identical to a confirmed absence. The only
+         * consumer of the distinction was a human reading Railway logs, which
+         * is how #1752 came to be diagnosed only after someone had log access
+         * that two earlier investigators did not.
+         *
+         * A sentence promising a guarantee the code does not provide is the
+         * #1659/#1687 shape: that contract was cited by eleven closed issues
+         * before it was corrected. So this is fixed rather than reworded.
+         *
+         * WHY NOT CHANGE THE RETURN TYPE. There are ~505 `findOne` and ~186
+         * `findById` call sites, and ~122 models inherit these methods. A
+         * breaking signature change to the most-called read in the codebase,
+         * to serve the handful of callers that actually need the distinction,
+         * would convert a silent-wrong-answer bug into a repo-wide outage —
+         * the #1007 trade in the wrong direction.
+         *
+         * So the default stays exactly as it was (`null`, every existing
+         * caller unaffected) and the distinction is OPT-IN:
+         *
+         *   - `options.throwOnInconclusiveScan: true` raises an error with
+         *     `code = 'SCAN_INCONCLUSIVE'`, for a caller making a SECURITY or
+         *     UNIQUENESS decision, where "I could not tell" must never be
+         *     silently read as "absent".
+         *   - every other caller keeps the null and the ERROR log.
+         *
+         * `lastScanWasInconclusive` is also set so a caller that cannot use an
+         * exception (a batch loop that must continue) can still check. It is
+         * deliberately NOT the primary mechanism: it is per-model mutable
+         * state and therefore unsafe under concurrency, which is exactly the
+         * class of bug this repo has spent the night on. The flag is a
+         * diagnostic; the option is the contract.
+         */
+        this.lastScanWasInconclusive = true;
+
+        if (options.throwOnInconclusiveScan === true) {
+            const error = new Error(
+                `Scan of ${this.tableName} was inconclusive after `
+                + `${ZERODB_MAX_SCAN_PAGES * pageSize} rows`
+                + `${describe ? ` seeking ${describe}` : ''}; `
+                + 'absence could not be confirmed.'
+            );
+            error.code = 'SCAN_INCONCLUSIVE';
+            error.tableName = this.tableName;
+            error.rowsScanned = ZERODB_MAX_SCAN_PAGES * pageSize;
+            throw error;
+        }
+
         return null;
     }
 

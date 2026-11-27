@@ -75,13 +75,39 @@ async function assertInvestorInCompany(investorId, companyId, options = {}) {
     throw new Error('companyId is required');
   }
 
-  const investor = await Investor.findOne({ investorId });
+  /**
+   * Issue #1752: an INCONCLUSIVE lookup must not be read as an absence here.
+   *
+   * This read falls through to the client-side scan (ZeroDB cannot filter
+   * inside `row_data`), and on `stakeholders` that scan reaches #1222's
+   * 10,000-row bound in production — measured, 20-35s per call. Before this
+   * change the bound returned a bare `null`, which landed on the
+   * `if (!investor) return;` below and allowed the caller through: a fail-open
+   * on the branch that defends a COMPANY-SIDE caller certifying somebody
+   * else's investor.
+   *
+   * That was harmless in practice only because #1619's `selfOnly` relaxation
+   * above returns before reaching here on the self-certify path. The guard was
+   * therefore correct by coincidence of a sibling fix rather than by
+   * construction — the #1550 shape: a guard that cannot distinguish "absent"
+   * from "I could not tell" is not a guard.
+   *
+   * `throwOnInconclusiveScan` makes the unconfirmable case raise rather than
+   * resolve, so this fails closed. The self-certify path never reaches it.
+   */
+  const investor = await Investor.findOne(
+    { investorId },
+    { throwOnInconclusiveScan: true }
+  );
 
   // An investor record that does not exist yet is allowed through: KYC is
   // legitimately submitted for prospective investors before an Investor row
   // exists, and the companyId then comes from the caller's own JWT (the
   // controller no longer honours a client-supplied one). Blocking this would
   // break first-time self-certification.
+  //
+  // Issue #1752: this now means a CONFIRMED absence. An unconfirmable one
+  // threw above instead of arriving here as a null.
   if (!investor) {
     return;
   }
