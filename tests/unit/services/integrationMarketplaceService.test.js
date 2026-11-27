@@ -21,7 +21,18 @@ const databaseAdapter = require('../../../services/databaseAdapter');
 
 describe('IntegrationMarketplaceService', () => {
   beforeEach(() => {
-    jest.clearAllMocks();
+    // #1736: `clearAllMocks` clears CALL HISTORY but neither implementations
+    // nor the `mockResolvedValueOnce` QUEUE. Both leaked across tests in this
+    // file: `findById.mockResolvedValue(mockIntegration)` set in the first
+    // describe answered every later test, and an unconsumed `Once` value from
+    // the uninstall success case won over the next test's
+    // `findOne.mockResolvedValue(null)`.
+    //
+    // That is why this file could install with `'int1'` (a row id) and
+    // uninstall with `'INT-001'` (a business key) — two different ids — and
+    // still pass: the leaked mocks answered whatever filter arrived. Reset
+    // properly so a wrong id shows up as a miss.
+    jest.resetAllMocks();
   });
 
   describe('installIntegration', () => {
@@ -98,9 +109,12 @@ describe('IntegrationMarketplaceService', () => {
         installCount: 5
       };
 
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockInstallation)
-        .mockResolvedValueOnce(mockIntegration);
+      // #1736: the catalog row now comes from `findById` — which resolves
+      // EITHER id form — instead of a second raw-param `findOne` that missed
+      // whenever the caller passed a row id, silently skipping the installCount
+      // decrement. One round-trip fewer, and correct for both id forms.
+      databaseAdapter.findById.mockResolvedValue(mockIntegration);
+      databaseAdapter.findOne.mockResolvedValue(mockInstallation);
       databaseAdapter.findByIdAndDelete.mockResolvedValue(mockInstallation);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue({ ...mockIntegration, installCount: 4 });
 
@@ -111,11 +125,16 @@ describe('IntegrationMarketplaceService', () => {
     });
 
     it('should return null if not installed', async () => {
+      // #1736: the catalog row MUST resolve here, so this asserts "the
+      // integration exists but this company has not installed it" rather than
+      // passing for the unrelated reason that the catalog lookup missed.
+      databaseAdapter.findById.mockResolvedValue({ row_id: 'row-int1', integrationId: 'INT-001' });
       databaseAdapter.findOne.mockResolvedValue(null);
 
       const result = await integrationMarketplaceService.uninstallIntegration('INT-001', 'company123');
 
       expect(result).toBeNull();
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
   });
 
@@ -136,9 +155,10 @@ describe('IntegrationMarketplaceService', () => {
         }
       };
 
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockInstallation)
-        .mockResolvedValueOnce(mockIntegration);
+      // #1736: catalog row via `findById` (resolves either id form), not a
+      // second raw-param `findOne`.
+      databaseAdapter.findById.mockResolvedValue(mockIntegration);
+      databaseAdapter.findOne.mockResolvedValue(mockInstallation);
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockInstallation);
 
       const result = await integrationMarketplaceService.testConnection('INT-001', 'company123');
@@ -148,11 +168,15 @@ describe('IntegrationMarketplaceService', () => {
     });
 
     it('should return null if installation not found', async () => {
+      // #1736: catalog resolves, installation does not — see the uninstall
+      // counterpart above for why `findById` must be stubbed here.
+      databaseAdapter.findById.mockResolvedValue({ row_id: 'row-int1', integrationId: 'INT-001' });
       databaseAdapter.findOne.mockResolvedValue(null);
 
       const result = await integrationMarketplaceService.testConnection('INT-001', 'company123');
 
       expect(result).toBeNull();
+      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
     });
   });
 

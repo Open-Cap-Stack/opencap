@@ -420,12 +420,30 @@ describe('Business-id resolution guard (#964)', () => {
     function modelsMintingBusinessIds() {
       const byModel = new Map();
 
-      // (1) models/ — `data.someId = ` + a template literal with any prefix.
+      // (1) models/ — `data.someId = ` + a prefixed string with any quoting.
+      //
+      // #1736: a THIRD blind spot, found the same way as the first two — by a
+      // model falling through it rather than by inspection. The pattern
+      // required a TEMPLATE LITERAL (a backtick), so
+      // `models/IntegrationMarketplaceItem.js:97`:
+      //
+      //     data.integrationId = 'INT-' + Date.now() + '-' + …
+      //
+      // was skipped, because it concatenates single-quoted strings instead.
+      // Whether an id is built with `${}` or with `+` has nothing to do with
+      // whether it needs resolving — the same irrelevance as the prefix casing
+      // that was blind spot 1. The quote character is now any of ` ' ".
+      //
+      // That model was the ONLY instance repo-wide at the time of widening
+      // (verified: `grep -rn "data\.[a-zA-Z]*I[dD] = '" models/` returns one
+      // line), so this widening is cheap and does not flood the ledger. The
+      // `[A-Za-z]` after the quote is kept: it requires a PREFIX, which is
+      // what distinguishes a minted business id from `data.companyId = x`.
       const modelsDir = path.join(repoRoot, 'models');
       for (const file of fs.readdirSync(modelsDir)) {
         if (!file.endsWith('.js')) continue;
         const src = fs.readFileSync(path.join(modelsDir, file), 'utf8');
-        const m = src.match(/data\.([a-zA-Z]+I[dD]) = `[A-Za-z]/);
+        const m = src.match(/data\.([a-zA-Z]+I[dD]) = ['"`][A-Za-z]/);
         if (m) byModel.set(path.basename(file, '.js'), m[1]);
       }
 
@@ -487,6 +505,32 @@ describe('Business-id resolution guard (#964)', () => {
     });
 
     /**
+     * #1736: pins blind spot 3 (concatenation-minted ids) as CLOSED.
+     *
+     * `DocumentTemplate` above pins the template-literal form. This pins the
+     * quoted-concatenation form, which is a DIFFERENT branch of the alternation
+     * — narrowing the regex back to backticks only makes this fail while the
+     * assertion above still passes, so the two together prove both forms are
+     * covered rather than one standing in for the other.
+     *
+     * Verified by positive control before shipping, which is the only way to
+     * know a detector widening works: with `IntegrationMarketplaceItem` removed
+     * from `_businessIdField`, the WIDENED scan names it in the uncovered list
+     * (the ratchet below goes red), while the pre-widening backtick-only scan
+     * stays green at 49/49. The widening is therefore what makes this class
+     * visible, not incidental.
+     */
+    it('sees an id minted by string concatenation, not only a template literal', () => {
+      const minting = modelsMintingBusinessIds();
+      const hit = minting.find((m) => m.model === 'IntegrationMarketplaceItem');
+
+      // models/IntegrationMarketplaceItem.js:97 —
+      //   data.integrationId = 'INT-' + Date.now() + '-' + …
+      expect(hit).toBeDefined();
+      expect(hit.field).toBe('integrationId');
+    });
+
+    /**
      * Issue #1748: a RATCHET with an explicit ledger, not a blanket assertion.
      *
      * Widening the detector (see modelsMintingBusinessIds) took this from 0
@@ -516,7 +560,17 @@ describe('Business-id resolution guard (#964)', () => {
      *   is unmounted or no row is ever created, so nothing is broken today.
      *     ScheduledTrigger       — service-internal, no route
      *     TransferRequest        — controller in KNOWN_UNREFERENCED_CONTROLLERS
-     *     InstalledIntegration   — reached via findOne in practice
+     *     InstalledIntegration   — reached via findOne in practice, and as of
+     *                              #1736 that is true BY CONSTRUCTION: all five
+     *                              handlers resolve through the service's
+     *                              `findInstallation` (findOne + companyId) or
+     *                              `rowKey(installation)`, never a raw param in
+     *                              a findById*. Deliberately NOT mapped: its
+     *                              `integrationId` is a FOREIGN key to
+     *                              IntegrationMarketplaceItem, so a map entry
+     *                              would make findById return an arbitrary
+     *                              tenant's installation row — the
+     *                              WebhookDelivery child-by-parent hazard.
      *
      *   GENUINE, NEEDS SEPARATE TRIAGE — live route, id from req.params.
      *     Investor        — investorController:178/265

@@ -66,6 +66,15 @@ jest.mock('../../services/integrationMarketplaceService', () => ({
   uninstallIntegration: jest.fn(),
   updateConfiguration: jest.fn(),
   testConnection: jest.fn(),
+  // #1736: `getConfiguration` now resolves the installation through the shared
+  // service resolver instead of reading the adapter with the raw URL param, so
+  // an integration installed by the catalog row id can have its config read
+  // back. Stubbed in the beforeEach in a way that still HONOURS companyId —
+  // the point of this suite is that a wrong company yields the WRONG COMPANY'S
+  // ROW, not an error. Left unstubbed, the destructure threw and the handler
+  // 500'd, which made this file's disclosure assertion pass VACUOUSLY against
+  // an error body.
+  findInstallation: jest.fn(),
 }));
 
 const databaseAdapter = require('../../services/databaseAdapter');
@@ -115,6 +124,16 @@ beforeEach(() => {
   databaseAdapter.findOne.mockImplementation(async (_table, filter = {}) =>
     ROWS.find((r) => !filter.companyId || r.companyId === filter.companyId) || null);
   databaseAdapter.findById.mockResolvedValue({ integrationId: 'quickbooks', name: 'QuickBooks' });
+  // #1736: honours companyId exactly as the adapter mocks above do, so a
+  // handler that resolves with the wrong company receives the VICTIM's row and
+  // the disclosure assertion can actually fail. The `companyId` it is called
+  // with is the decisive value, so the tests assert on THIS mock's arguments
+  // rather than the adapter's.
+  service.findInstallation.mockImplementation(async (_id, companyId) => ({
+    installation: ROWS.find((r) => r.companyId === companyId) || null,
+    integration: { integrationId: 'quickbooks', name: 'QuickBooks' },
+    key: 'quickbooks',
+  }));
   service.installIntegration.mockResolvedValue({ ok: true });
   service.uninstallIntegration.mockResolvedValue({ ok: true });
   service.updateConfiguration.mockResolvedValue({ ok: true });
@@ -141,10 +160,14 @@ describe('Issue #1176 — reads cannot name another company', () => {
       params: { id: 'quickbooks' }, query: { companyId: VICTIM },
     });
 
-    expect(databaseAdapter.findOne).toHaveBeenCalledWith(
-      'InstalledIntegration',
-      expect.objectContaining({ companyId: OWN })
-    );
+    // #1736: the decisive value is now the companyId handed to the shared
+    // resolver, which puts it in the filter unconditionally. Asserted on the
+    // resolver's arguments rather than the adapter's, because the handler no
+    // longer touches the adapter directly.
+    expect(service.findInstallation).toHaveBeenCalledWith('quickbooks', OWN);
+    // Not vacuous: the resolver mock honours companyId, so had OWN not been
+    // the value passed, this body would contain the victim's row.
+    expect(res.statusCode).toBe(200);
     expect(JSON.stringify(res.body)).not.toContain('VICTIM_ACCOUNT');
   });
 

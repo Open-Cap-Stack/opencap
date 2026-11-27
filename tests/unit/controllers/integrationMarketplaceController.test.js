@@ -24,7 +24,12 @@ jest.mock('../../../services/integrationMarketplaceService', () => ({
   testConnection: jest.fn(),
   getCategories: jest.fn(),
   getIntegrationDetails: jest.fn(),
-  validateConfiguration: jest.fn()
+  validateConfiguration: jest.fn(),
+  // #1736: getConfiguration resolves the installation through the shared
+  // service resolver, so an integration installed by the catalog row id can
+  // have its config read back. It previously read the adapter with the raw URL
+  // param, which missed the row — whose integrationId is the business key.
+  findInstallation: jest.fn()
 }));
 
 const httpMocks = require('node-mocks-http');
@@ -353,13 +358,22 @@ describe('IntegrationMarketplaceController', () => {
       req.params = { id: 'int1' };
       req.query = { companyId: 'company123' };
 
-      databaseAdapter.findOne.mockResolvedValue(mockInstalledIntegration);
+      // #1736: `int1` is a CATALOG ROW ID, and the installation row is stamped
+      // with the business key `INT-001`. The old assertion here expected the
+      // filter to be `{ integrationId: 'int1' }` — i.e. it encoded the defect:
+      // against a store that matches exactly, that filter finds nothing and
+      // this handler 404s on an integration that is installed.
+      integrationMarketplaceService.findInstallation.mockResolvedValue({
+        installation: mockInstalledIntegration,
+        integration: { integrationId: 'INT-001' },
+        key: 'INT-001',
+      });
 
       await integrationMarketplaceController.getConfiguration(req, res, next);
 
-      expect(databaseAdapter.findOne).toHaveBeenCalledWith(
-        'InstalledIntegration',
-        { integrationId: 'int1', companyId: 'company123' }
+      expect(integrationMarketplaceService.findInstallation).toHaveBeenCalledWith(
+        'int1',
+        'company123'
       );
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res._getData()).data.configuration).toBeDefined();
@@ -369,20 +383,35 @@ describe('IntegrationMarketplaceController', () => {
       req.params = { id: 'int1' };
       req.query = { companyId: 'company123' };
 
-      databaseAdapter.findOne.mockResolvedValue(mockInstalledIntegration);
+      integrationMarketplaceService.findInstallation.mockResolvedValue({
+        installation: mockInstalledIntegration,
+        integration: { integrationId: 'INT-001' },
+        key: 'INT-001',
+      });
 
       await integrationMarketplaceController.getConfiguration(req, res, next);
 
+      // #1736: assert the status FIRST. Without it this test passes vacuously
+      // on any error path — a 500 body has no `data.configuration.apiKey`, so
+      // `not.toBe('sk_test_123')` is trivially true and the masking is never
+      // actually exercised.
+      expect(res.statusCode).toBe(200);
       const responseData = JSON.parse(res._getData());
       // API keys should be masked
       expect(responseData.data.configuration.apiKey).not.toBe('sk_test_123');
+      // `'***' + value.slice(-4)` — the last FOUR characters of 'sk_test_123'.
+      expect(responseData.data.configuration.apiKey).toBe('***_123');
     });
 
     it('should return 404 when integration not installed', async () => {
       req.params = { id: 'int1' };
       req.query = { companyId: 'company123' };
 
-      databaseAdapter.findOne.mockResolvedValue(null);
+      integrationMarketplaceService.findInstallation.mockResolvedValue({
+        installation: null,
+        integration: { integrationId: 'INT-001' },
+        key: 'INT-001',
+      });
 
       await integrationMarketplaceController.getConfiguration(req, res, next);
 

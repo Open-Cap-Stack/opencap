@@ -280,12 +280,18 @@ async function getConfiguration(req, res, next) {
       return res.status(400).json({ success: false, message: 'companyId is required' });
     }
     
-    const installation = await databaseAdapter.findOne('InstalledIntegration', { integrationId: id, companyId });
-    
+    // Issue #1736: resolve EITHER id form through the shared service resolver,
+    // the same one uninstall/updateConfiguration/testConnection now use. This
+    // handler read the adapter directly with the raw param, so an integration
+    // installed by the catalog row id could not have its config read back —
+    // and since the response masks secrets, this was the one surface where a
+    // tenant could confirm which credential it had actually stored.
+    const { installation } = await integrationMarketplaceService.findInstallation(id, companyId);
+
     if (!installation) {
       return res.status(404).json({ success: false, message: 'Integration not installed' });
     }
-    
+
     // Mask sensitive configuration values
     const maskedConfig = {};
     const config = installation.configuration instanceof Map 

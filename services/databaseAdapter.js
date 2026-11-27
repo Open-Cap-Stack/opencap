@@ -419,6 +419,34 @@ class DatabaseAdapter {
       // (`scheduled_triggers`) and is deliberately NOT mapped, because all five
       // of its write sites already pass `rowKey(scheduled)`.
       MessageTrigger: 'triggerId',
+      // #1736 item 11: seventh recurrence of this fixed-list gap.
+      //
+      // `models/IntegrationMarketplaceItem.create` mints `INT-<ts>-<rand>`,
+      // declares it `unique: true`, exposes `findByIntegrationId`, and the
+      // marketplace listing returns the field to clients as the record's
+      // identifier. `POST /:id/install` then feeds that id to `findById` —
+      // which without this entry tried `_id` (absent in production per #1661),
+      // then `row_id` (a different value), then the business-id leg (unmapped,
+      // so `null`). Installing by the id the API advertises therefore failed
+      // with `NOT_FOUND`, for every caller and every role.
+      //
+      // The field name collides with nothing here: `InstalledIntegration`
+      // carries `integrationId` too, but as a FOREIGN key to this table, and it
+      // is deliberately NOT mapped — mapping a child by its parent's id is the
+      // `WebhookDelivery` hazard recorded above, and would let
+      // `findById('InstalledIntegration', 'INT-…')` return an arbitrary
+      // tenant's installation row. `InstalledIntegration` has no raw-param
+      // `findById*` site to fix anyway: all five of its handlers resolve
+      // through `findInstallation`/`rowKey` as of #1736.
+      //
+      // This entry alone does NOT close #1736. It fixes the `_resolveById`
+      // direction only; the four post-install handlers read in FILTER position
+      // via `findOne({ integrationId })`, which bypasses this map entirely
+      // (`findOne` at :253 passes its query straight through). That read/write
+      // asymmetry is the one #1748 documented for `ScheduledReport`. The filter
+      // half is fixed in integrationMarketplaceService's `findInstallation`, and
+      // both halves are load-bearing — each has a test that fails without it.
+      IntegrationMarketplaceItem: 'integrationId',
       // NOT ADDED, deliberately: `Invoice`. Its only two sites pass
       // `billingRowKey(existing)` — an already-resolved row key, not a raw
       // `INV-` — so there is no call site a map entry would fix. This is the
