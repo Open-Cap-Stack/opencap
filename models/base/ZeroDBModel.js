@@ -133,6 +133,106 @@ class ZeroDBModel {
         this.tableName = tableName;
         this.schema = schema;
         this._initialized = false;
+        // Issue #1675: no row-type guard by default. See setRowTypeGuard.
+        this._rowTypeGuard = null;
+    }
+
+    /**
+     * Issue #1675: register this model's row-type predicate, so the WRITE
+     * seams refuse a row the model's own reads would refuse.
+     *
+     * ## The bug this closes
+     *
+     * The shared-physical-table series (#1398 `securities`, #1613
+     * `financial_reports`, #1626 `stakeholders`, #1636 items 1-3
+     * `audit_logs`/`valuations`/`companies`) added row-type predicates to each
+     * model's `find`/`findOne`/`findById`. Those are READ guards only. The four
+     * write seams below resolve their target row through `this.findOne` /
+     * `this.find`, and `this` is the base INSTANCE — whereas a model's guarded
+     * read is an own property of the plain object literal the model EXPORTS
+     * (`{ ...baseModel, … }`). Two different objects, so a write never saw the
+     * guard:
+     *
+     *     Migration.findOne.name    -> 'findOne'          (guarded, on the literal)
+     *     Migration.deleteOne.name  -> 'bound deleteOne'  (bound to the instance)
+     *
+     * Reproduced: `Migration.deleteByName('001-initial')` issued
+     * `deleteRowById('companies', <company row_id>)` — deleting a COMPANY row —
+     * while `Migration.findByName('001-initial')` correctly returned null for
+     * the same key. Its filter is `{ name, _type: 'migration' }` and the `_type`
+     * term is inert (ZeroDB cannot filter inside `row_data`, documented at
+     * `_scanPagesFor`), so a Company row carrying a colliding `name` matched.
+     *
+     * A NOTE ON THE MECHANISM, because the obvious reading is wrong and cost a
+     * retraction while filing #1675: `createModel`'s pre-binding (below) is NOT
+     * by itself the cause. `bind` fixes the receiver, but `this.findOne` is
+     * still a dynamic property lookup, so patching `findOne` on the *instance*
+     * IS observed here. Unbinding would therefore fix nothing. The gap is
+     * specifically that each model installs its guard on the exported literal.
+     *
+     * ## Why OPT-IN, defaulting to current behaviour
+     *
+     * Deliberate, not timid. ~122 models share this class, and a write guard
+     * destroys AVAILABILITY where a read guard merely hides rows: a caller
+     * whose legitimate update silently stops landing is worse than the bug
+     * being fixed. A model that registers nothing behaves exactly as before.
+     *
+     * ## Why the predicate is per-model and reuses the READ predicate
+     *
+     * So the two sides cannot drift apart, and because the correct predicate
+     * genuinely differs per table. `Company` keys on `companyId` presence;
+     * `ValuationPartner` must NOT, because it deliberately stores
+     * `companyId: null` for global partners, and such a predicate would
+     * silently stop every global-partner write from landing. Same family, two
+     * tables, opposite answers — #1398's own warning against applying this
+     * pattern blindly.
+     *
+     * @param {Function|null} predicate - (row) => boolean. A row the predicate
+     *   rejects is treated as not found by the four write seams. Pass null to
+     *   clear. A non-function is ignored, leaving the model unguarded, so a bad
+     *   registration cannot itself become an availability outage.
+     */
+    setRowTypeGuard(predicate) {
+        if (predicate === null || predicate === undefined) {
+            this._rowTypeGuard = null;
+            return;
+        }
+        if (typeof predicate !== 'function') {
+            logger.warn('[ZeroDBModel] setRowTypeGuard ignored a non-function predicate', {
+                table: this.tableName,
+                received: typeof predicate
+            });
+            return;
+        }
+        this._rowTypeGuard = predicate;
+    }
+
+    /**
+     * Issue #1675: may a write target this row?
+     *
+     * True when no guard is registered, which is the documented default.
+     *
+     * A guard that THROWS fails CLOSED — the row is treated as foreign. That
+     * asymmetry is deliberate and is the opposite of the read side: refusing a
+     * write that might be wrong is recoverable, performing one that is wrong is
+     * not, and `deleteMany` is unbounded by construction. The throw is logged
+     * rather than propagated, so a broken predicate cannot surface as a 500 on
+     * an unrelated endpoint.
+     *
+     * @param {Object} row - a row already read back from the table
+     * @returns {boolean} whether a write may target it
+     */
+    _rowTypeAllows(row) {
+        if (!this._rowTypeGuard) return true;
+        try {
+            return Boolean(this._rowTypeGuard(row));
+        } catch (error) {
+            logger.error('[ZeroDBModel] row-type guard threw; refusing the write', {
+                table: this.tableName,
+                error: error.message
+            });
+            return false;
+        }
     }
 
     /**
@@ -513,10 +613,26 @@ class ZeroDBModel {
     async findOne(query = {}, options = {}) {
         await this._ensureInitialized();
 
-        // First try server-side filter
-        const results = await this.find(query, { ...options, limit: 1 });
+        // First try server-side filter.
+        //
+        // Issue #1675: when a row-type guard is registered, a foreign row must
+        // be SKIPPED rather than returned — and the limit cannot stay at 1, or
+        // a single foreign row sorting first would hide a genuine row behind
+        // it. That is not hypothetical: it is what the mixed-batch test caught
+        // in this fix's own first revision, where `deleteOne` found the foreign
+        // row, correctly refused to write it, and so deleted nothing at all.
+        // An availability regression introduced BY the guard is the one outcome
+        // worse than the bug being fixed.
+        //
+        // With no guard registered (the default for ~122 models) the behaviour
+        // and the limit are exactly as before.
+        const probeLimit = this._rowTypeGuard ? ZERODB_SCAN_PAGE_SIZE : 1;
+        const results = await this.find(query, { ...options, limit: probeLimit });
         if (results && results.length > 0) {
-            return results[0];
+            const match = this._rowTypeGuard
+                ? results.find((row) => this._rowTypeAllows(row))
+                : results[0];
+            if (match) return match;
         }
 
         // T2-1: Fallback with warning - client-side filtering for ZeroDB inconsistencies
@@ -567,7 +683,10 @@ class ZeroDBModel {
 
         // First find the document using client-side fallback if needed
         const doc = await this.findOne(query);
-        if (!doc) {
+        // Issue #1675: a row this model's own reads would refuse must not be
+        // writable here. `this.findOne` is the BASE read, not the guarded
+        // wrapper the model exports, so the check has to happen on the result.
+        if (!doc || !this._rowTypeAllows(doc)) {
             return {
                 acknowledged: true,
                 modifiedCount: 0,
@@ -800,7 +919,12 @@ class ZeroDBModel {
         await this._ensureInitialized();
 
         // Find ALL matching documents
-        const docs = await this.find(query);
+        // Issue #1675: filtered to rows this model actually owns. Unbounded by
+        // construction, so this is the seam where a missing guard is worst.
+        // Filtered per-row rather than refused wholesale: a mixed batch must
+        // still write its legitimate rows, or the guard becomes an outage on
+        // any table that happens to hold a foreign row.
+        const docs = (await this.find(query) || []).filter((d) => this._rowTypeAllows(d));
         if (!docs || docs.length === 0) {
             return {
                 acknowledged: true,
@@ -883,7 +1007,10 @@ class ZeroDBModel {
 
         // First find the document to get its row_id for reliable deletion
         const doc = await this.findOne(query);
-        if (!doc) {
+        // Issue #1675: this is the seam the reported destructive case went
+        // through — `Migration.deleteByName` deleting a Company row whose
+        // `name` collided. See setRowTypeGuard.
+        if (!doc || !this._rowTypeAllows(doc)) {
             return {
                 acknowledged: true,
                 deletedCount: 0
@@ -917,7 +1044,9 @@ class ZeroDBModel {
         await this._ensureInitialized();
 
         // Find ALL matching documents
-        const docs = await this.find(query);
+        // Issue #1675: see updateMany above — filtered per row, not refused
+        // wholesale, for the same availability reason.
+        const docs = (await this.find(query) || []).filter((d) => this._rowTypeAllows(d));
         if (!docs || docs.length === 0) {
             return {
                 acknowledged: true,

@@ -58,6 +58,23 @@ const isInvestmentTrackerRow = (row) => Boolean(row && typeof row === 'object' &
 const onlyInvestmentTrackerRows = (rows) => (Array.isArray(rows) ? rows.filter(isInvestmentTrackerRow) : []);
 
 /**
+ * Issue #1675: register the SAME predicate on the base instance, so the write
+ * seams (`updateOne`/`updateMany`/`deleteOne`/`deleteMany`) refuse a row these
+ * reads would refuse.
+ *
+ * Needed because a guard installed on the exported object literal below is
+ * invisible to those seams: they resolve their target via `this.findOne` /
+ * `this.find` on the base INSTANCE, which is a different object. This model's
+ * `updateByTrackId/deleteByTrackId` was the reproduced case in #1675 — its write filters are
+ * `{ TrackID }` plus a `_type` term that does nothing, so a Company row
+ * with a colliding key matched and was written.
+ *
+ * Reusing `isInvestmentTrackerRow` rather than writing a second predicate is the point:
+ * the read and write sides cannot then drift apart.
+ */
+baseModel.setRowTypeGuard(isInvestmentTrackerRow);
+
+/**
  * Validate investment tracker data
  * @param {Object} data - Investment tracker data to validate
  * @returns {Object} Validation result with isValid and errors

@@ -52,6 +52,23 @@ const isIntegrationModuleRow = (row) => Boolean(row && typeof row === 'object' &
 const onlyIntegrationModuleRows = (rows) => (Array.isArray(rows) ? rows.filter(isIntegrationModuleRow) : []);
 
 /**
+ * Issue #1675: register the SAME predicate on the base instance, so the write
+ * seams (`updateOne`/`updateMany`/`deleteOne`/`deleteMany`) refuse a row these
+ * reads would refuse.
+ *
+ * Needed because a guard installed on the exported object literal below is
+ * invisible to those seams: they resolve their target via `this.findOne` /
+ * `this.find` on the base INSTANCE, which is a different object. This model's
+ * `updateByIntegrationId/deleteByIntegrationId` was the reproduced case in #1675 — its write filters are
+ * `{ IntegrationID }` plus a `_type` term that does nothing, so a Company row
+ * with a colliding key matched and was written.
+ *
+ * Reusing `isIntegrationModuleRow` rather than writing a second predicate is the point:
+ * the read and write sides cannot then drift apart.
+ */
+baseModel.setRowTypeGuard(isIntegrationModuleRow);
+
+/**
  * Validate integration data
  * @param {Object} data - Integration data to validate
  * @returns {Object} Validation result with isValid and errors

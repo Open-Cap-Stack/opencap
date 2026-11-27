@@ -65,6 +65,23 @@ const isMigrationRow = (row) => Boolean(row && typeof row === 'object' && !row.c
 const onlyMigrationRows = (rows) => (Array.isArray(rows) ? rows.filter(isMigrationRow) : []);
 
 /**
+ * Issue #1675: register the SAME predicate on the base instance, so the write
+ * seams (`updateOne`/`updateMany`/`deleteOne`/`deleteMany`) refuse a row these
+ * reads would refuse.
+ *
+ * Needed because a guard installed on the exported object literal below is
+ * invisible to those seams: they resolve their target via `this.findOne` /
+ * `this.find` on the base INSTANCE, which is a different object. This model's
+ * `deleteByName` was the reproduced case in #1675 — its write filters are
+ * `{ name }` plus a `_type` term that does nothing, so a Company row
+ * with a colliding key matched and was written.
+ *
+ * Reusing `isMigrationRow` rather than writing a second predicate is the point:
+ * the read and write sides cannot then drift apart.
+ */
+baseModel.setRowTypeGuard(isMigrationRow);
+
+/**
  * Validate migration data
  * @param {Object} data - Migration data to validate
  * @returns {Object} Validation result with isValid and errors
