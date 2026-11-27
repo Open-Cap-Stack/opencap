@@ -551,6 +551,59 @@ class ReportSchedulingService {
         fileSize: artifact.fileSize,
       });
       await ReportSchedulingService.markRecipients(execution, executionKey, 'sent');
+
+      // Issue #1964 item 2: reset the failure counter on success.
+      //
+      // `failureCount` only ever INCREASED. The catch below writes
+      // `numericField(schedule.failureCount) + 1`, and nothing anywhere wrote
+      // it back down on a successful run — so "consecutive failures" was a
+      // misnomer and the counter was cumulative-forever.
+      //
+      // `models/ScheduledReport.updateLastRun` (`:161`) does reset it, but it
+      // has ZERO callers: the schedule advance above is this service's own
+      // inline `findByIdAndUpdate`, and that inline write omits the reset. So
+      // the model has the correct behaviour in a method nobody calls, and the
+      // service reimplements the half of it that does not reset.
+      //
+      // WHY THIS IS SEPARATE FROM WIRING THE BREAKER, and must land first.
+      //
+      // `ScheduledReport.recordFailure` is the only code that checks
+      // MAX_CONSECUTIVE_FAILURES and takes a schedule out of rotation, and it
+      // also has zero callers — so no schedule is disabled on failure however
+      // many times it fails. That is #1964's headline, and it is deliberately
+      // NOT fixed here, because wiring it today would be a guaranteed outage
+      // rather than a safety valve:
+      //
+      //   `generateReportArtifact` is a named-throw seam (#1944) — no generator
+      //   exists for ANY of the eight ScheduledReport.REPORT_TYPES. So every
+      //   active schedule fails on every tick, and a live breaker would
+      //   deactivate EVERY scheduled report in the system on its third tick.
+      //   Not an unknown number of unhealthy ones — all of them.
+      //
+      // And a reset cannot rescue that, because there are no successes to reset
+      // on. The ordering is therefore: reset (here) -> a real generator ->
+      // the breaker, with MAX_CONSECUTIVE_FAILURES re-validated at that point
+      // rather than inherited, since 3 was chosen for a breaker that never ran.
+      //
+      // So this write is unreachable TODAY. It is worth landing anyway: at the
+      // moment the breaker is wired, the absence of a reset stops being
+      // harmless and becomes the outage, and the precondition is then already
+      // in place and tested rather than remembered.
+      //
+      // Placed AFTER the artifact, not alongside the schedule advance above.
+      // Resetting before generation would clear the counter for a run that
+      // then fails, making the breaker permanently unreachable rather than
+      // merely cumulative — worse than not resetting at all.
+      //
+      // `lastError` is cleared with it: a row reading
+      // `failureCount: 0, lastError: 'not implemented'` invites exactly the
+      // wrong conclusion in an incident, that the latest run failed.
+      await databaseAdapter.findByIdAndUpdate(
+        'ScheduledReport',
+        scheduleId,
+        { failureCount: 0, lastError: null },
+        { new: true }
+      );
     } catch (error) {
       await ReportSchedulingService.updateExecutionStatus(executionKey, {
         status: 'failed',
