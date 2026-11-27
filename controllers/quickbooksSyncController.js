@@ -21,8 +21,6 @@
 
 const quickbooksSyncService = require('../services/quickbooksSyncService');
 const quickbooksService = require('../services/quickbooksService');
-// Issue #1682: the matching engine, which had no production caller at all.
-const capitalReconciliationService = require('../services/capitalReconciliationService');
 const { errorResponse } = require('../middleware/errorResponse');
 const { resolveTargetCompanyId } = require('../middleware/companyScope');
 
@@ -70,55 +68,36 @@ exports.syncNow = async (req, res) => {
       since,
     });
 
-    // Issue #1682: run the matching engine on the transactions just stored.
+    // MATCHING (#1682) IS THE SERVICE'S JOB, NOT THIS HANDLER'S — see #1694.
     //
-    // THIS CALL DID NOT EXIST. `capitalReconciliationService.reconcileCompany`
-    // is the only code path that creates `CapitalReconciliation` rows, and it
-    // had ZERO production callers — 26 invocations, all in tests/. #763 (sync)
-    // and #764 (matching) were each built correctly and never connected, and no
-    // child issue owned the join.
+    // `summary.matching` is already populated by syncTransactions, which runs
+    // #764's matching engine on the transactions it just stored. This handler
+    // deliberately does NOT call `capitalReconciliationService.reconcileCompany`
+    // itself; it only forwards what the service reports.
     //
-    // The consequence was five of #759's MVP criteria silently dead: after a
-    // sync, `GET /capital-reconciliation` returned `[]`, so nothing was ever
-    // suggested (4), there was nothing to confirm/reject (5) or link (6), and
-    // the summary's `openCapTotal` stayed 0 so `difference` reported 100%
-    // unreconciled (7, 8). That last part is why it survived — a well-formed
-    // payload saying "everything is a discrepancy" reads as a DATA problem,
-    // not as a missing function call.
+    // History, because the shape of this is easy to "helpfully" undo. #1682
+    // (the engine had zero production callers, leaving five of #759's MVP
+    // criteria silently dead) was fixed independently by two agents inside 40
+    // seconds, and BOTH merged: #1690 wired this handler, #1691 wired the
+    // service. The result ran the matcher twice per request and, because this
+    // handler spread its own result last, discarded the service's. #1694 is
+    // that cleanup. Neither PR's tests could see it — #1690's mocked the sync
+    // service wholesale, #1691's never went through the handler — so
+    // tests/security/quickbooksSyncMatcherRunsOnce.test.js mocks neither seam
+    // and asserts the call count end-to-end.
     //
-    // WHY HERE AND NOT INSIDE syncTransactions: the sync service keeps one
-    // responsibility, and a matcher failure cannot then be mistaken for a sync
-    // failure or roll back a sync that genuinely succeeded.
+    // WHY THE SERVICE WON. This file's own header: "an ownership or scoping
+    // rule that lives only in a controller is absent from every other caller
+    // of the same service." `manualSync` is already a second caller and a
+    // scheduled path is a stated future phase; a handler-level join would
+    // leave both unmatched, which is exactly how #1682 happened.
     //
-    // Re-running after every sync is what the engine was written for — its own
-    // idempotence block says exactly that, skips any transaction that already
-    // has a row, and therefore never reverts a RECONCILED or IGNORED human
-    // verdict (#766) back to a suggestion. Asserted in
-    // tests/security/quickbooksSyncTriggersMatching.test.js against the real
-    // engine rather than trusted, because this change is what makes those
-    // properties load-bearing: before it, nothing re-ran the engine, so a
-    // regression in either would have been invisible.
-    let matching;
-    try {
-      matching = {
-        ok: true,
-        ...(await capitalReconciliationService.reconcileCompany(companyId)),
-      };
-    } catch (matchError) {
-      // The transactions are durably stored and the sync genuinely succeeded,
-      // so failing the request would trade a silent-no-op bug for an
-      // availability bug on a path that just did real work (#1007's shape).
-      //
-      // But it is NOT swallowed: a matcher failing invisibly after every sync
-      // is this same bug one layer down, and the caller must be able to tell
-      // "nothing matched" from "matching never ran".
-      console.error(
-        `QuickBooks sync succeeded but reconciliation failed for company ${companyId}: ${matchError.message}`
-      );
-      matching = { ok: false, error: matchError.message };
-    }
-
-    return res.status(200).json({ success: true, data: { ...summary, matching } });
+    // #1690's argument for this layer was that a matcher failure must not be
+    // mistaken for a sync failure. That property is NOT lost: the service
+    // reports the outcome as `summary.matching = { ok: false, error }` and
+    // never throws, so a failed match still returns 200 with the sync summary
+    // intact. Pinned by test rather than trusted.
+    return res.status(200).json({ success: true, data: summary });
   } catch (error) {
     // The service has already recorded `status: error` and lastSyncError on
     // the connection, which is what the UI's "Sync failed" state reads. The

@@ -356,6 +356,16 @@ async function syncTransactions(companyId, options = {}) {
   // wiring the controller would leave both unmatched — which is how this seam
   // went missing in the first place.
   //
+  // THIS IS THE SOLE PRODUCTION CALLER (#1694). For a short window it was not:
+  // #1682 was fixed twice independently and both PRs merged, so #1690 also
+  // called the matcher in quickbooksSyncController.syncNow and overwrote the
+  // `summary.matching` computed here with its own second run's. #1694 removed
+  // that one and kept this one. `syncNow` now only forwards `summary.matching`.
+  // tests/security/quickbooksSyncMatcherRunsOnce.test.js holds the count at
+  // one end-to-end and greps the production tree for a second caller — add a
+  // join anywhere else and it fails, which is the decision point both #1682
+  // (nobody owned it) and #1694 (two people owned it) went missing in.
+  //
   // SAFE TO RE-RUN. reconcileCompany skips any transaction that already has a
   // row (capitalReconciliationService.js:278-282) precisely so a repeat run
   // cannot multiply the review queue or revert a RECONCILED/IGNORED human
