@@ -99,15 +99,55 @@ jest.mock('../../models/User', () => {
       // looked like a new user and "should prevent email enumeration during
       // registration" got 201 instead of 400 — a failure the mock itself
       // caused. Delegate email lookups to the real model so that check runs
-      // against the in-memory store, which does track created users
-      // (verified: a genuine second registration returns
-      // 400 "User already exists" and only one row is written).
+      // against the in-memory store, which does track created users.
+      //
+      // Issue #1895: this delegation is correct and was NOT sufficient on its
+      // own, and the claim that used to sit here — "(verified: a genuine
+      // second registration returns 400 and only one row is written)" — was
+      // not true of this file as written. It is corrected rather than deleted
+      // because a comment asserting a behaviour the code does not have is what
+      // cost the next reader an hour.
+      //
+      // `actual.findOne` really is the real model method, but it calls
+      // `zerodbService.queryTable` underneath — and without the `jest.unmock`
+      // added below, that was still tests/setup.js's global mock, whose
+      // `queryTable` is `mockResolvedValue([])` (setup.js:95) and whose
+      // `insertRow` (setup.js:83) echoes the row back with no backing store.
+      // So the read came back empty no matter what had just been written, and
+      // the delegation was defeated one layer down. #1192's fix was right at
+      // the layer it touched and never reached the layer beneath it.
       if (query.email) return actual.findOne(query);
 
       return null;
     }),
   };
 });
+
+// Issue #1895 — THIS UNMOCK IS LOAD-BEARING. Do not remove it.
+//
+// tests/setup.js globally mocks `services/zerodbService`, so without this line
+// the require below returns the MOCK and the two assignments after it set inert
+// properties on a plain object. Measured, under the project config:
+//
+//   has _localStore?        false     <- the real constructor sets this._localStore = {}
+//   queryTable is jest fn?  true
+//   rows read back after a SUCCESSFUL insertRow:  []
+//
+// The visible consequence was a security test reporting a vulnerability that
+// does not exist: "should prevent email enumeration during registration" saw
+// 201 on a duplicate email and failed, implying duplicate accounts and email
+// enumeration were possible. `controllers/authController.js` rejects duplicates
+// correctly — only this suite's view of it was wrong, and someone nearly filed
+// a CRITICAL issue off the false failure. One line takes the suite from
+// 1 failed / 50 passed to 51 passed.
+//
+// VERIFY WITH THE PROJECT CONFIG, NEVER BARE JEST:
+//   NODE_ENV=test npx jest --config config/jest.config.js tests/security/owasp-top-10.test.js
+// Bare `npx jest` does not load config/jest.config.js and therefore never
+// applies tests/setup.js at all (trap 2 in that file), so it cannot observe
+// this class of bug — green from the bare command is not evidence. That exact
+// mistake shipped #1512's instance 4.
+jest.unmock('../../services/zerodbService');
 
 // Force zerodbService onto its in-memory store. It already flips to this mode
 // when the remote API is UNREACHABLE, but not when the API is reachable and

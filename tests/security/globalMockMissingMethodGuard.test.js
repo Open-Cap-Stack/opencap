@@ -208,14 +208,34 @@ describe('#1512 no test calls a method the global mock lacks', () => {
   });
 });
 
-describe('#1512 the two files this issue names are fixed', () => {
+describe('#1512 every named instance of the blind spot stays fixed', () => {
   it.each([
     'tests/security/localFallbackIsNotEvidence.test.js',
     'tests/security/authBaseUrlNormalization.test.js',
     // Instance 5, NOT listed on #1512 — found by the derived detector above
     // once it was broadened from method calls to property access. It was
     // failing 4 of 8; now 8 of 8.
-    'tests/security/exerciseLedgerLostUpdate.test.js'
+    'tests/security/exerciseLedgerLostUpdate.test.js',
+    // Instance 9 (#1895), and the detector above CANNOT find it — pinned here
+    // precisely because that mechanism does not generalise to this shape.
+    //
+    // That file assigns `useLocalFallback` and `projectId`, both of which
+    // exist perfectly well on a plain mock object, so nothing is "missing"
+    // from the surface diff. The defect is behavioural statelessness:
+    // setup.js's `insertRow` (:83) echoes the row back with no backing store
+    // and `queryTable` (:95) is `mockResolvedValue([])`, so the
+    // duplicate-email read came back empty no matter what had just been
+    // written.
+    //
+    // Its symptom was the worst of the nine: not a TypeError, but a SECURITY
+    // TEST FAILING on a real category — "should prevent email enumeration
+    // during registration" saw 201 on a duplicate email, implying duplicate
+    // accounts and enumeration were possible. They are not; authController
+    // rejects duplicates correctly, and someone nearly filed a CRITICAL off
+    // the false failure. One `jest.unmock` took the suite from
+    // 1 failed / 50 passed to 51 passed, with the other 50 tests' names and
+    // statuses unchanged.
+    'tests/security/owasp-top-10.test.js'
   ])('%s opts out of the global mock', (rel) => {
     const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
     expect(src).toMatch(/jest\.unmock\(\s*['"]\.\.\/\.\.\/services\/zerodbService['"]\s*\)/);
@@ -228,7 +248,11 @@ describe('#1512 the two files this issue names are fixed', () => {
     // the same false-green run.
     for (const rel of [
       'tests/security/localFallbackIsNotEvidence.test.js',
-      'tests/security/authBaseUrlNormalization.test.js'
+      'tests/security/authBaseUrlNormalization.test.js',
+      // #1895: same reason, and the one where it mattered most — a bare-jest
+      // run of owasp-top-10 cannot observe the bug at all, so a green from
+      // that command would have "confirmed" the suite was fine.
+      'tests/security/owasp-top-10.test.js'
     ]) {
       const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
       expect(src).toMatch(/--config config\/jest\.config\.js/);
