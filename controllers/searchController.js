@@ -23,6 +23,68 @@ const Communication = require('../models/Communication');
 const SemanticSearchService = require('../services/semanticSearchService');
 
 const { resolveTargetCompanyId } = require('../middleware/companyScope');
+// Issue #1773: these handlers built their response bodies from a bare `._id`
+// read off rows, and a ZeroDB row has no `_id`. `JSON.stringify` DELETES an
+// undefined-valued key, so each result shipped with no `id` property at all —
+// a search hit the client could not open, over a healthy 200.
+const { rowKey } = require('../utils/rowKey');
+
+/**
+ * Issue #1773: THE ID A SEARCH HIT MUST EXPOSE IS THE ONE ITS OWN BY-ID
+ * ENDPOINT ACCEPTS — which is NOT the same key for every entity here.
+ *
+ * `utils/rowKey` is `row_id`-first, which is right when the id is going to
+ * `databaseAdapter.findById` (it resolves `_id` → `row_id` → the business-id
+ * map). But only ONE of these seven entities routes through that: the other six
+ * use `ZeroDBModel.findById` (which tries `_id` ONLY — it never tries `row_id`
+ * and never consults `_businessIdField`) or a hand-rolled `zerodbService`
+ * filter on a specific field. And NONE of these seven models is in
+ * `databaseAdapter._businessIdField`.
+ *
+ * So a uniform `rowKey(row)` would hand back ids that 404 on five of the seven
+ * detail endpoints — swapping an absent id for a present-but-dead one, which is
+ * harder to diagnose, not easier. Each resolver below is therefore keyed to
+ * what its endpoint actually resolves, verified by reading each handler:
+ *
+ *   Stakeholder     stakeholderController.js:233-235  findById(_id) then
+ *                   findOne({stakeholderId}) — so stakeholderId is the
+ *                   dependable one, since `_id` is absent on any row not
+ *                   created through ZeroDBModel.create.
+ *   Document        documentController.js:516,530     the stored `id` field,
+ *                   then `row_id`. NOT `documentId` — createDocument writes
+ *                   `id`/`_id` and no `documentId` at all, so the Document
+ *                   MODEL's documentId is not present on API-created rows.
+ *   Task            taskController.js:48              `_id` only. No business
+ *                   id exists on this model, so `_id` is the only option.
+ *   Company         Company.js:363                    `{_id: id}` against
+ *                   row_data, plus a separate /by-company-id/:companyId route.
+ *                   createCompany inserts raw (no ZeroDBModel.create), so
+ *                   row_data has no `_id` and companyId is the dependable key.
+ *   ShareClass      shareClassController.js:66,73     shareClassId first (exact
+ *                   -matched per #1202), then _id, then row_id. Most permissive.
+ *   Valuation409A   valuation409AController.js:206    `findOne({valuationId})`
+ *                   ONLY. Zero fallback — an `_id` here 404s every time.
+ *   Communication   communicationRoutes.js:55         `findOne({communicationId})`
+ *                   ONLY. Same.
+ *
+ * `rowKey` is still used where its generic keys are the accepted ones, so the
+ * shared resolver's `??`-not-`||` falsy handling (#1234) is not re-implemented.
+ * Where a business id must come FIRST, that is spelled out rather than
+ * expressed through rowKey, because rowKey's ordering is deliberate and
+ * inverting it per call site would be worse than not using it.
+ *
+ * Tracked on #1773. The by-id endpoints' own inconsistencies (Stakeholder GET
+ * rejects row_id while DELETE accepts it; Company's list emits an `_id` its
+ * detail filter cannot match) are NOT fixed here — that is a separate API
+ * contract question, and this change picks the key that works today.
+ */
+const stakeholderResultId = (s) => s?.stakeholderId ?? rowKey(s);
+const documentResultId = (d) => d?.id ?? d?.row_id ?? d?._id;
+const taskResultId = (t) => t?._id ?? rowKey(t);
+const companyResultId = (c) => c?.companyId ?? rowKey(c);
+const shareClassResultId = (sc) => sc?.shareClassId ?? rowKey(sc);
+const valuationResultId = (v) => v?.valuationId ?? rowKey(v);
+const communicationResultId = (m) => m?.communicationId ?? rowKey(m);
 /**
  * Configuration constants
  */
@@ -198,7 +260,7 @@ const searchStakeholders = async (query, limit, companyId) => {
       .sort((a, b) => b.relevance - a.relevance)
       .slice(0, limit)
       .map(s => ({
-        id: s._id,
+        id: stakeholderResultId(s),
         name: s.name,
         email: s.email,
         role: s.role,
@@ -236,7 +298,12 @@ const searchDocuments = async (query, page, pageSize, companyId) => {
     const result = await SemanticSearchService.search(query, searchOptions);
 
     return result.results.map(doc => ({
-      id: doc.documentId || doc._id,
+      // Issue #1773: this site was already defensive, but preferred
+      // `documentId` — the ONE key findDocumentById cannot resolve
+      // (documentController.js:516,530 accept the stored `id` or `row_id`, and
+      // createDocument writes no documentId at all). So it handed out a
+      // present-but-dead id. Reordered to the keys the endpoint accepts.
+      id: documentResultId(doc),
       name: doc.name,
       title: doc.title || doc.name,
       type: doc.category || doc.type,
@@ -274,7 +341,7 @@ const searchTasks = async (query, limit, companyId) => {
       .sort((a, b) => b.relevance - a.relevance)
       .slice(0, limit)
       .map(t => ({
-        id: t._id,
+        id: taskResultId(t),
         title: t.title,
         description: t.description,
         status: t.status,
@@ -315,7 +382,7 @@ const searchCompanies = async (query, limit, companyId) => {
       .sort((a, b) => b.relevance - a.relevance)
       .slice(0, limit)
       .map(c => ({
-        id: c._id,
+        id: companyResultId(c),
         name: c.CompanyName,
         type: c.CompanyType,
         relevance: parseFloat(c.relevance.toFixed(2)),
@@ -354,7 +421,7 @@ const searchShareClasses = async (query, limit, companyId) => {
       .sort((a, b) => b.relevance - a.relevance)
       .slice(0, limit)
       .map(sc => ({
-        id: sc._id,
+        id: shareClassResultId(sc),
         name: sc.name,
         description: sc.description,
         relevance: parseFloat(sc.relevance.toFixed(2)),
@@ -400,7 +467,7 @@ const searchValuations = async (query, limit, companyId) => {
       .sort((a, b) => b.relevance - a.relevance)
       .slice(0, limit)
       .map(v => ({
-        id: v._id,
+        id: valuationResultId(v),
         valuationId: v.valuationId,
         firm: v.valuationFirm?.name,
         status: v.status,
@@ -442,7 +509,7 @@ const searchMessages = async (query, limit, companyId) => {
       .sort((a, b) => b.relevance - a.relevance)
       .slice(0, limit)
       .map(m => ({
-        id: m._id,
+        id: communicationResultId(m),
         content: m.Content?.substring(0, 100), // Truncate for preview
         sender: m.Sender,
         recipient: m.Recipient,
@@ -706,25 +773,25 @@ const getSearchSuggestions = async (req, res) => {
         text: s.name,
         type: 'stakeholder',
         entityType: 'stakeholder',
-        id: s._id
+        id: stakeholderResultId(s)
       })),
       ...companies.map(c => ({
         text: c.CompanyName,
         type: 'company',
         entityType: 'company',
-        id: c._id
+        id: companyResultId(c)
       })),
       ...tasks.map(t => ({
         text: t.title,
         type: 'task',
         entityType: 'task',
-        id: t._id
+        id: taskResultId(t)
       })),
       ...documents.map(d => ({
         text: d.name,
         type: 'document',
         entityType: 'document',
-        id: d._id
+        id: documentResultId(d)
       }))
     ].slice(0, limit);
 

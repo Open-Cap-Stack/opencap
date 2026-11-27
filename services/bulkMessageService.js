@@ -361,7 +361,14 @@ async function processScheduledMessages() {
       await sendBulkMessage(message);
       results.succeeded++;
     } catch (error) {
-      console.error(`Failed to process scheduled message ${message._id}:`, error);
+      // Issue #1773: `message._id` is undefined on a ZeroDB row, so this logged
+      // "Failed to process scheduled message undefined:" — destroying the only
+      // diagnostic that says WHICH message failed. A leftover from #1661's
+      // sweep: the findByIdAndUpdate calls immediately above and below were
+      // both converted to rowKey() and this line between them was missed,
+      // because that sweep's ratchet matches only the by-id-writer spelling
+      // (the blind spot #1706 is triaging).
+      console.error(`Failed to process scheduled message ${rowKey(message)}:`, error);
       await databaseAdapter.findByIdAndUpdate('BulkMessage', rowKey(message), {
         status: 'failed',
         errorMessage: error.message
