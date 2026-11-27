@@ -397,3 +397,152 @@ describe('#1609 the real app serves the KYC self-service routes', () => {
     expect([401, 403]).toContain(res.status);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #1609, second round: two defects the LIVE verification found, which no
+// amount of unit testing would have surfaced because both need a real
+// self-registered investor (one with no Investor row) to exist.
+// ---------------------------------------------------------------------------
+
+describe('#1609 the denormalized Investor write must not fail the certification', () => {
+  const Investor = require('../../models/Investor');
+  const KYCVerification = require('../../models/KYCVerification');
+  const KYCAuditLog = require('../../models/KYCAuditLog');
+
+  beforeEach(() => {
+    jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => ({ ...d }));
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([]);
+    jest.spyOn(KYCAuditLog, 'create').mockResolvedValue({});
+    jest.spyOn(Investor, 'findOne').mockResolvedValue(null);
+  });
+
+  it('succeeds when the investor has NO Investor row', async () => {
+    /**
+     * THE LIVE FAILURE. A self-registered investor has no Investor row — that
+     * record is created when a company adds them to a cap table — so this
+     * denormalization write had nothing to update and threw. Unreachable
+     * before the gate fix; the first real self-certification in production hit
+     * it immediately, as a bare 500 with the verification ALREADY WRITTEN.
+     */
+    jest.spyOn(Investor, 'updateByInvestorId').mockRejectedValue(
+      Object.assign(new Error('Request failed with status code 401'), { isAxiosError: true }),
+    );
+
+    const result = await kycService.submitSelfCertification(
+      'INV-NOROW', null, SELF_CERT_BODY, { selfOnly: true },
+    );
+
+    expect(result.status).toBe('approved');
+    expect(result.verificationId).toMatch(/^kyc_/);
+  });
+
+  it('still performs the update when the row DOES exist', async () => {
+    // Best-effort must not mean skipped — a cap-table badge reads these fields.
+    const spy = jest.spyOn(Investor, 'updateByInvestorId').mockResolvedValue({});
+
+    await kycService.submitSelfCertification('INV-HASROW', 'COMP-A', SELF_CERT_BODY, { selfOnly: false });
+
+    expect(spy).toHaveBeenCalledWith('INV-HASROW', expect.objectContaining({
+      accreditedInvestor: true,
+      accreditationMethod: 'income',
+    }));
+  });
+
+  it('the verification is written BEFORE the best-effort update', async () => {
+    /**
+     * Ordering is why the bug was damaging rather than merely noisy: a throw
+     * after the create left an approved verification persisted while the
+     * caller was told it failed, so the caller retried and minted another.
+     * Eleven duplicates accumulated that way in production.
+     */
+    const order = [];
+    KYCVerification.create.mockImplementation(async (d) => { order.push('create'); return { ...d }; });
+    jest.spyOn(Investor, 'updateByInvestorId').mockImplementation(async () => { order.push('denorm'); });
+
+    await kycService.submitSelfCertification('INV-ORDER', null, SELF_CERT_BODY, { selfOnly: true });
+
+    expect(order).toEqual(['create', 'denorm']);
+  });
+});
+
+describe('#1609 self-certification is idempotent', () => {
+  const Investor = require('../../models/Investor');
+  const KYCVerification = require('../../models/KYCVerification');
+  const KYCAuditLog = require('../../models/KYCAuditLog');
+
+  const liveRecord = (over = {}) => ({
+    verificationId: 'kyc_existing',
+    investorId: 'INV-DUP',
+    companyId: null,
+    verificationType: 'self_certification',
+    status: 'approved',
+    expiresAt: new Date(Date.now() + 86400000).toISOString(),
+    ...over,
+  });
+
+  beforeEach(() => {
+    jest.spyOn(KYCAuditLog, 'create').mockResolvedValue({});
+    jest.spyOn(Investor, 'findOne').mockResolvedValue(null);
+    jest.spyOn(Investor, 'updateByInvestorId').mockResolvedValue({});
+  });
+
+  it('a second call returns the existing record instead of minting another', async () => {
+    /**
+     * These records authorise money movement via `requireAccreditation`, and
+     * `checkAccreditationStatus` resolves conflicts by taking the LATEST — so
+     * a stack of duplicates means a later rejection or expiry can be masked by
+     * whichever row sorts last.
+     */
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([liveRecord()]);
+    const create = jest.spyOn(KYCVerification, 'create').mockResolvedValue({});
+
+    const result = await kycService.submitSelfCertification(
+      'INV-DUP', null, SELF_CERT_BODY, { selfOnly: true },
+    );
+
+    expect(result.verificationId).toBe('kyc_existing');
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('an EXPIRED record is not reused — re-certifying writes a fresh one', async () => {
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([
+      liveRecord({ expiresAt: new Date(Date.now() - 86400000).toISOString() }),
+    ]);
+    const create = jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => ({ ...d }));
+
+    const result = await kycService.submitSelfCertification(
+      'INV-DUP', null, SELF_CERT_BODY, { selfOnly: true },
+    );
+
+    expect(create).toHaveBeenCalled();
+    expect(result.verificationId).not.toBe('kyc_existing');
+  });
+
+  it('a REJECTED record is not reused either', async () => {
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([liveRecord({ status: 'rejected' })]);
+    const create = jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => ({ ...d }));
+
+    await kycService.submitSelfCertification('INV-DUP', null, SELF_CERT_BODY, { selfOnly: true });
+    expect(create).toHaveBeenCalled();
+  });
+
+  it('another investor record is never reused, even on a substring-similar id (#979)', async () => {
+    // ZeroDB substring-matches, so the filter alone would let 'INV-DUP' be
+    // satisfied by a row for 'INV-DUP-2'.
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([liveRecord({ investorId: 'INV-DUP-2' })]);
+    const create = jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => ({ ...d }));
+
+    await kycService.submitSelfCertification('INV-DUP', null, SELF_CERT_BODY, { selfOnly: true });
+    expect(create).toHaveBeenCalled();
+  });
+
+  it('a record from a DIFFERENT company is not reused', async () => {
+    // A certification under one company must not satisfy a request scoped to
+    // another — the claim #879's docblock makes about reads.
+    jest.spyOn(KYCVerification, 'find').mockResolvedValue([liveRecord({ companyId: 'COMP-OTHER' })]);
+    const create = jest.spyOn(KYCVerification, 'create').mockImplementation(async (d) => ({ ...d }));
+
+    await kycService.submitSelfCertification('INV-DUP', 'COMP-MINE', SELF_CERT_BODY, { selfOnly: false });
+    expect(create).toHaveBeenCalled();
+  });
+});

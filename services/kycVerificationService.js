@@ -364,6 +364,39 @@ async function submitSelfCertification(investorId, companyId, certData, options 
   }
 
   const now = new Date();
+
+  /**
+   * Issue #1609: do not mint a SECOND live accreditation.
+   *
+   * This was an unconditional create, so every call produced another
+   * auto-approved record. Harmless-looking until the write after it failed and
+   * the caller retried: I observed ELEVEN duplicate approved verifications for
+   * one investor in production that way.
+   *
+   * It matters beyond tidiness because these records authorise money movement
+   * via `requireAccreditation`, and `checkAccreditationStatus` resolves
+   * conflicts by taking the LATEST — so a stack of duplicates means a later
+   * rejection or expiry can be masked by whichever row sorts last. One live
+   * record per investor is the invariant that keeps that unambiguous.
+   *
+   * Returns the existing record rather than erroring: re-certifying is not a
+   * caller mistake, and a 400 on a button pressed twice is worse than
+   * idempotency. An EXPIRED or rejected record is deliberately NOT reused —
+   * that is a genuine re-certification and must write a fresh one.
+   */
+  const existing = await KYCVerification.find({ investorId, verificationType: 'self_certification' });
+  const liveSelfCert = (Array.isArray(existing) ? existing : []).find((r) => {
+    // #979: ZeroDB substring-matches string fields, so equality is asserted.
+    if (String(r?.investorId ?? '') !== String(investorId)) return false;
+    if (String(r?.companyId ?? '') !== String(companyId ?? '')) return false;
+    if (r?.status !== 'approved') return false;
+    if (!r?.expiresAt) return false;
+    return new Date(r.expiresAt) > now;
+  });
+  if (liveSelfCert) {
+    return liveSelfCert;
+  }
+
   const expiresAt = new Date(now.getTime() + ACCREDITATION_VALIDITY_DAYS * 24 * 60 * 60 * 1000);
 
   const verificationData = {
@@ -386,14 +419,47 @@ async function submitSelfCertification(investorId, companyId, certData, options 
 
   const verification = await KYCVerification.create(verificationData);
 
-  // Update denormalized fields on the Investor record
-  await Investor.updateByInvestorId(investorId, {
-    accreditedInvestor: true,
-    accreditationMethod: certData.investorType,
-    accreditationVerifiedDate: now.toISOString(),
-    accreditationExpiryDate: expiresAt.toISOString(),
-    kycVerificationId: verification.verificationId
-  });
+  /**
+   * Update the DENORMALIZED copy on the Investor row — best-effort.
+   *
+   * Issue #1609 (found live, after the gate fix): a self-registered investor
+   * has NO Investor row (that record is created when a company adds them to a
+   * cap table), so this write has nothing to update. It was unreachable before
+   * because the company requirement rejected those callers earlier, and the
+   * first real self-certification in production hit it immediately: a bare 500
+   * with the verification row ALREADY WRITTEN.
+   *
+   * Two things make it fatal rather than a no-op:
+   *   - it runs AFTER `KYCVerification.create`, so a throw leaves an approved
+   *     verification persisted while the caller is told the request failed —
+   *     the caller then retries and mints another. I observed 11 duplicate
+   *     auto-approved records this way.
+   *   - the failure surfaces as an AxiosError, which carries `isAxiosError`,
+   *     so it bypasses this service's own error handling.
+   *
+   * KYCVerification is the authority — `checkAccreditationStatus` derives
+   * accreditation from it (#879), not from these fields, which exist only so a
+   * cap-table view can show a badge without a second query. So a missing
+   * Investor row must NOT fail the certification: the authoritative record is
+   * already written and the investor IS accredited.
+   *
+   * Logged rather than swallowed silently, because a failure here on an
+   * investor who DOES have a row is a real inconsistency worth seeing.
+   */
+  try {
+    await Investor.updateByInvestorId(investorId, {
+      accreditedInvestor: true,
+      accreditationMethod: certData.investorType,
+      accreditationVerifiedDate: now.toISOString(),
+      accreditationExpiryDate: expiresAt.toISOString(),
+      kycVerificationId: verification.verificationId
+    });
+  } catch (err) {
+    console.warn(
+      `[kyc #1609] denormalized Investor update skipped for ${investorId}: ${err.message}. `
+      + `KYCVerification ${verification.verificationId} is authoritative and was written.`
+    );
+  }
 
   await KYCAuditLog.create({
     investorId,
