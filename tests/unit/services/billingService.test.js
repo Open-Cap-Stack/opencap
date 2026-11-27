@@ -576,6 +576,94 @@ describe('BillingService', () => {
       await expect(BillingService.downgradePlan('company-123', 'PLAN-PRO'))
         .rejects.toThrow('Cannot downgrade to a more expensive plan');
     });
+
+    /* ---------------------------------------------------------------- *
+     * Issue #1941 — the downgrade guard compared two STORED prices
+     *
+     * #1947 fixed the reported getPaymentHistory accumulation; this is the
+     * same data reality one method over. Both operands of
+     * `newPlan.price >= currentPlan.price` are read off ZeroDB
+     * SubscriptionPlan rows, so both can be strings, and JS compares them
+     * character by character. It failed BOTH ways on real money.
+     *
+     * NOTE ON THE TWO CASES ABOVE: their fixtures (99 / 25) would pass even
+     * as strings, because "25" < "99" agrees with numeric truth at equal
+     * digit length. Every value below is chosen so digit length DISAGREES
+     * with magnitude — the only way to see this bug.
+     * ---------------------------------------------------------------- */
+    describe('#1941 the downgrade guard compares prices numerically', () => {
+      const subscription = {
+        _id: 'sub-id-123',
+        subscriptionId: 'SUB-12345678',
+        companyId: 'company-123',
+        planId: 'PLAN-A',
+        status: 'active',
+        currentPeriodEnd: new Date('2026-02-15')
+      };
+
+      /**
+       * Queue the three findOne reads downgradePlan makes, in order.
+       *
+       * `expectWrite` is deliberate rather than always-on: an unconsumed
+       * mockResolvedValueOnce SURVIVES jest.clearAllMocks() (which resets
+       * calls, not the once-queue), so queueing a write that a refusing test
+       * never reaches leaks it into whichever later test calls
+       * findByIdAndUpdate next — it broke the "Invoice status transitions"
+       * cases below until I queued only what each test consumes.
+       */
+      function givenPlans(currentPrice, newPrice, expectWrite = false) {
+        databaseAdapter.findOne
+          .mockResolvedValueOnce(subscription)
+          .mockResolvedValueOnce({ planId: 'PLAN-A', price: currentPrice })
+          .mockResolvedValueOnce({ planId: 'PLAN-B', price: newPrice, isActive: true });
+        if (expectWrite) {
+          databaseAdapter.findByIdAndUpdate.mockResolvedValueOnce({
+            ...subscription,
+            metadata: { scheduledDowngrade: 'PLAN-B' }
+          });
+        }
+      }
+
+      it('REFUSES a $199 "downgrade" from $99 when both prices are strings', async () => {
+        // `"19900" >= "9900"` is FALSE ('1' < '9'), so the guard let a real
+        // UPGRADE through the downgrade path — which skips proration and
+        // schedules at period end, i.e. the customer gets the more expensive
+        // plan without paying the difference.
+        givenPlans('9900', '19900');
+
+        await expect(BillingService.downgradePlan('company-123', 'PLAN-B'))
+          .rejects.toThrow('Cannot downgrade to a more expensive plan');
+      });
+
+      it('ALLOWS a genuine $10 -> $5 downgrade when both prices are strings', async () => {
+        // `"500" >= "1000"` is TRUE ('5' > '1'), so a legitimate downgrade was
+        // refused — with a message claiming the cheaper plan was more
+        // expensive, which is the opposite of true.
+        givenPlans('1000', '500', true);
+
+        const result = await BillingService.downgradePlan('company-123', 'PLAN-B');
+        expect(result.success).toBe(true);
+        expect(result.scheduledDowngrade).toBe(true);
+      });
+
+      it('refuses an equal-priced "downgrade"', async () => {
+        givenPlans('9900', '9900');
+        await expect(BillingService.downgradePlan('company-123', 'PLAN-B'))
+          .rejects.toThrow('Cannot downgrade to a more expensive plan');
+      });
+
+      it('still works when prices arrive as real numbers', async () => {
+        givenPlans(9900, 2500, true);
+        const result = await BillingService.downgradePlan('company-123', 'PLAN-B');
+        expect(result.success).toBe(true);
+      });
+
+      it('handles a mixed string/number pair', async () => {
+        givenPlans('9900', 2500, true);
+        const result = await BillingService.downgradePlan('company-123', 'PLAN-B');
+        expect(result.success).toBe(true);
+      });
+    });
   });
 
   describe('Invoice status transitions', () => {

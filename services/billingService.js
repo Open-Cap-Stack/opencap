@@ -836,7 +836,12 @@ class BillingService {
       const now = new Date();
       const periodEnd = new Date(subscription.currentPeriodEnd);
       const daysRemaining = Math.max(0, Math.ceil((periodEnd - now) / (1000 * 60 * 60 * 24)));
-      const dailyDiff = (newPlan.price - currentPlan.price) / 30;
+      // Issue #1941: coerced for consistency, though this line was already
+      // CORRECT — `-` and `/` coerce their operands, and `+` is the only
+      // arithmetic operator that concatenates instead. Noted rather than left
+      // bare because "the money math beside the broken money math happens to
+      // be fine" is the asymmetry that makes this family hard to review.
+      const dailyDiff = (numericField(newPlan.price) - numericField(currentPlan.price)) / 30;
       prorationAmount = Math.max(0, dailyDiff * daysRemaining);
     }
 
@@ -903,8 +908,24 @@ class BillingService {
       throw new Error('Plan is not active');
     }
 
-    // Validate it's actually a downgrade
-    if (newPlan.price >= currentPlan.price) {
+    // Validate it's actually a downgrade.
+    //
+    // Issue #1941, the half #1947 did not reach: both operands are `price`
+    // read off a ZeroDB SubscriptionPlan row, so both can be strings, and JS
+    // then compares them character by character:
+    //
+    //   new "19900" cur  "9900" -> false  (truth: true)  a real UPGRADE allowed
+    //   new   "500" cur "1000"  -> true   (truth: false) a real downgrade refused
+    //
+    // So it failed both ways on real money: the first case puts a $199 plan
+    // through the downgrade path, which skips proration and schedules at
+    // period end, so the customer gets the upgrade without paying the
+    // difference; the second refuses a legitimate $10 -> $5 downgrade with a
+    // message asserting the cheaper plan costs more.
+    //
+    // Same two-stored-operands shape as #1892's ScheduledTrigger finding:
+    // coerce both sides, never just one.
+    if (numericField(newPlan.price) >= numericField(currentPlan.price)) {
       throw new Error('Cannot downgrade to a more expensive plan');
     }
 
