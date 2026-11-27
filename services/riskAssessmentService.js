@@ -14,6 +14,10 @@ const databaseAdapter = require('./databaseAdapter');
 // the deny-on-indeterminate decision apply here identically — a fourth local
 // copy of this comparison is exactly the drift #984 documented.
 const { isServiceScopeSatisfied, PLATFORM_SCOPE } = require('../middleware/companyScope');
+// Issue #1705: adapter-returned rows carry `row_id`, not `_id`, so the
+// duplicate-alert sweep must resolve each sibling's id through the shared
+// helper rather than a local chain (#1661).
+const { rowKey } = require('../utils/rowKey');
 
 class RiskAssessmentService {
   constructor() {
@@ -310,19 +314,83 @@ class RiskAssessmentService {
       throw new Error('Alert not found');
     }
 
+    const resolvedFields = {
+      status: 'resolved',
+      resolvedAt: new Date(),
+      resolvedBy: resolution.resolvedBy,
+      resolutionNotes: resolution.notes
+    };
+
     const updatedAlert = await databaseAdapter.findByIdAndUpdate(
       'RiskAlert',
       alertId,
-      {
-        status: 'resolved',
-        resolvedAt: new Date(),
-        resolvedBy: resolution.resolvedBy,
-        resolutionNotes: resolution.notes
-      }
+      resolvedFields
     );
 
     if (!updatedAlert) {
       throw new Error('Alert not found');
+    }
+
+    // Issue #1705: createAlert is check-then-act, so two concurrent calls can
+    // both create an "only one of these" alert. That race is NOT prevented
+    // here and this comment must not be read as claiming it is: ZeroDB has no
+    // unique constraint to catch (ZeroDBModel.createWithUniquenessCheck is
+    // itself findOne-then-create, models/base/ZeroDBModel.js:469-481) and no
+    // compare-and-swap to guard a create-vs-create window (#1659/#1687). A
+    // guard that merely narrowed the window, described as if it closed it, is
+    // the overclaim #1687 had to go back and correct.
+    //
+    // What IS fixed is the consequence, which needs no concurrency to hit and
+    // which a create-side guard could not repair anyway, because duplicate
+    // rows are already in the table from races that have already happened.
+    //
+    // Measured against the real service before this change:
+    //
+    //   concurrent createAlert x2  -> 2 ACTIVE 'runway' alerts, NEITHER
+    //                                 reported as a duplicate
+    //   resolve ONE of them        -> 1 still active: the risk the operator
+    //                                 just handled still reads as unhandled
+    //   createAlert again          -> duplicate: true — the survivor now MASKS
+    //                                 the condition, so no fresh alert can be
+    //                                 raised for it either
+    //
+    // That is a stuck state, not a cosmetic one: the operator cannot clear the
+    // condition through the single alert the UI shows them, and the system
+    // cannot re-alert on it. Resolving the whole active SET restores the
+    // one-active-alert-per-type invariant the controller's own 409 already
+    // implies, however many duplicates exist and whatever created them.
+    //
+    // SCOPE IS LOAD-BEARING because this is now a write over a SET. It is
+    // confined to the resolved alert's own company and type, and takes the
+    // company from the row that already passed the #1011 ownership check
+    // above rather than from the caller's parameter — so a PLATFORM_SCOPE
+    // caller sweeps that alert's company, not every company. Tests pin all
+    // three: other tenants, other types, and already-resolved rows (whose
+    // original resolver and notes must survive, or the audit trail is
+    // corrupted).
+    const siblingScope = {
+      companyId: existing.companyId,
+      type: existing.type,
+      status: 'active'
+    };
+
+    if (siblingScope.companyId && siblingScope.type) {
+      try {
+        const siblings = await databaseAdapter.find('RiskAlert', siblingScope, {});
+        for (const sibling of siblings || []) {
+          const siblingId = rowKey(sibling, ['alertId']);
+          if (!siblingId || siblingId === alertId) continue;
+          // eslint-disable-next-line no-await-in-loop
+          await databaseAdapter.findByIdAndUpdate('RiskAlert', siblingId, resolvedFields);
+        }
+      } catch (sweepErr) {
+        // The addressed alert is already resolved and that write has landed.
+        // Failing the request now would tell the caller their resolve did not
+        // happen when it did, and a retry would be a no-op on the row they
+        // named — so this converges on the next resolve instead of turning a
+        // partial success into a reported failure.
+        console.error('[RiskAssessment] #1705 duplicate-alert convergence failed:', sweepErr.message);
+      }
     }
 
     return updatedAlert;
