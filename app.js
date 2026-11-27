@@ -561,11 +561,42 @@ function generateOAuthState(userId, provider) {
  * Exact equality, not a substring or prefix test: a real user id of
  * `anonymous-donor-14` is a legitimate subject and must not be refused.
  *
+ * ISSUE #1668 — three near-anonymous subjects still got through, because the
+ * comparison was against a bare, untrimmed, case-sensitive string:
+ *
+ *     "ANONYMOUS" -> 302     " anonymous " -> 302     "   " -> 302
+ *
+ * These did NOT 500 like the exact-string case this function was written for.
+ * They SUCCEEDED and minted a usable state, so the live outcome was
+ * `oauthStates.set('   ', ...)` — a state bound to a subject that is not a
+ * user, which is materially what the note above objects to: a state bound to
+ * 'anonymous' is a state bound to everybody, and `'   '` is that same state one
+ * trim away.
+ *
+ * Worth the two lines because 'anonymous' was never typed deliberately — it was
+ * the pre-#1529 DEFAULT, arriving from cached bundles and bookmarked links. The
+ * same sources produce it with incidental whitespace from URL construction or a
+ * copied line, and casing varies across hand-edited QA URLs, so the variants
+ * are as likely as the exact form that was worth fixing.
+ *
+ * TRIM, THEN COMPARE EXACTLY — and not "strip all whitespace": an id is opaque,
+ * so `'first last'` stays legitimate and only empty-after-trim is a
+ * non-subject. Still not a prefix test, either: `anonymous-donor-14`,
+ * `user-anonymous-2` and `anon` must all keep working.
+ *
+ * A NON-STRING SUBJECT IS REFUSED OUTRIGHT, because `?userId=a&userId=b`
+ * arrives as an ARRAY — which is not a subject, and must not reach
+ * `oauthStates` as a key.
+ *
+ * All of the above is pinned in tests/security/oauthSubjectNearAnonymous.test.js.
+ *
  * @param {*} userId - the candidate subject, as it arrived from the request
  * @returns {boolean} true when generateOAuthState would refuse it
  */
 function isUnusableOAuthSubject(userId) {
-  return !userId || userId === 'anonymous';
+  if (typeof userId !== 'string') return true;
+  const trimmed = userId.trim();
+  return trimmed.length === 0 || trimmed.toLowerCase() === 'anonymous';
 }
 
 // Issue #1529: the provider is now part of the state and is CHECKED, so a
@@ -1473,3 +1504,9 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 module.exports = app;
+// Issue #1668: exported so the refusal boundary can be asserted in ONE readable
+// place rather than inferred from ~40 HTTP cases across three endpoints.
+// Attached to the app export rather than replacing it, since `require('app')`
+// must keep returning the Express app for every suite that drives it with
+// supertest.
+module.exports.isUnusableOAuthSubject = isUnusableOAuthSubject;
