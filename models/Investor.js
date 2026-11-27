@@ -145,6 +145,32 @@ function validateInvestor(data) {
     };
 }
 
+/**
+ * Issue #1626: the mirror of models/Stakeholder.js's guard.
+ *
+ * This model already names `_type: 'investor'` in every read, which looks
+ * sufficient and is not: ZeroDB cannot filter inside `row_data` (documented at
+ * `ZeroDBModel._scanPagesFor`) and `_type` lives there, so the term is accepted
+ * and then ignored. Reads of the shared `stakeholders` table therefore came
+ * back containing Stakeholder rows, which have no `investorId`.
+ *
+ * Verified before changing anything: `_type: 'investor'` has been stamped since
+ * the ZeroDB migration (`68644e3b`, the commit that made these rows
+ * ZeroDB-native), so there is NO window of legacy investor rows lacking it.
+ * The `_type` term is kept in the queries for exactly that reason — it is
+ * correct, and becomes effective for free if ZeroDB ever gains `row_data`
+ * filtering — and the client-side predicate below is what actually enforces it
+ * today.
+ *
+ * Keyed on `investorId` presence rather than on `_type`, to match
+ * `Stakeholder.isStakeholderRow` and for the same reason: `investorId` is
+ * `required: true` here and is never written by `Stakeholder`.
+ */
+const isInvestorRow = (row) => Boolean(row && typeof row === 'object' && row.investorId);
+
+/** Keep only genuine investor rows from a read of the shared table. */
+const onlyInvestors = (rows) => (Array.isArray(rows) ? rows.filter(isInvestorRow) : []);
+
 const Investor = {
     ...baseModel,
     tableName: 'stakeholders',
@@ -222,7 +248,8 @@ const Investor = {
      * @returns {Object|null} Investor or null
      */
     async findByInvestorId(investorId) {
-        return baseModel.findOne({ investorId, _type: 'investor' });
+        const found = await baseModel.findOne({ investorId, _type: 'investor' });
+        return isInvestorRow(found) ? found : null;
     },
 
     /**
@@ -231,7 +258,7 @@ const Investor = {
      * @returns {Array} Investors for the company
      */
     async findByCompany(companyId) {
-        return baseModel.find({ companyId, _type: 'investor' });
+        return onlyInvestors(await baseModel.find({ companyId, _type: 'investor' }));
     },
 
     /**
@@ -240,7 +267,7 @@ const Investor = {
      * @returns {Array} Accredited investors
      */
     async findAccredited(companyId) {
-        const investors = await baseModel.find({ companyId, _type: 'investor' });
+        const investors = onlyInvestors(await baseModel.find({ companyId, _type: 'investor' }));
         return investors.filter(inv => inv.accreditedInvestor === true);
     },
 
@@ -250,7 +277,7 @@ const Investor = {
      * @returns {Array} Investors with board seats
      */
     async findBoardMembers(companyId) {
-        const investors = await baseModel.find({ companyId, _type: 'investor' });
+        const investors = onlyInvestors(await baseModel.find({ companyId, _type: 'investor' }));
         return investors.filter(inv => inv.boardSeat === true);
     },
 
@@ -279,7 +306,7 @@ const Investor = {
      */
     async findByFundraisingRound(roundId, options = {}) {
         // Check both legacy field and investments array
-        const allInvestors = await baseModel.find({ _type: 'investor' }, options);
+        const allInvestors = onlyInvestors(await baseModel.find({ _type: 'investor' }, options));
         return allInvestors.filter(inv =>
             inv.relatedFundraisingRound === roundId ||
             (inv.investments && inv.investments.some(i => i.roundId === roundId))
@@ -431,7 +458,7 @@ const Investor = {
      * @returns {Array} Investors
      */
     async find(query = {}, options = {}) {
-        return baseModel.find({ ...query, _type: 'investor' }, options);
+        return onlyInvestors(await baseModel.find({ ...query, _type: 'investor' }, options));
     },
 
     /**
@@ -441,7 +468,8 @@ const Investor = {
      * @returns {Object|null} Investor or null
      */
     async findOne(query = {}, options = {}) {
-        return baseModel.findOne({ ...query, _type: 'investor' }, options);
+        const found = await baseModel.findOne({ ...query, _type: 'investor' }, options);
+        return isInvestorRow(found) ? found : null;
     },
 
     /**
@@ -459,7 +487,7 @@ const Investor = {
      * @returns {Array} Matching investors
      */
     async search(searchText) {
-        const results = await baseModel.find({ _type: 'investor' });
+        const results = onlyInvestors(await baseModel.find({ _type: 'investor' }));
         const lowerSearch = searchText.toLowerCase();
         return results.filter(inv =>
             inv.name?.toLowerCase().includes(lowerSearch) ||

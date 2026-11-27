@@ -100,6 +100,58 @@ const stakeholderSchema = {
 // Create the base model
 const baseModel = createModel('stakeholders', stakeholderSchema);
 
+/**
+ * Issue #1626: TWO models share the one physical `stakeholders` table.
+ *
+ *   models/Stakeholder.js   stakeholderId   (this file)
+ *   models/Investor.js      investorId      stamps + filters `_type: 'investor'`
+ *
+ * `Investor` stamps a `_type` discriminator on create and names it in every
+ * read; this file had no notion of it. So a `{ companyId }` filter here matched
+ * every investor row the company had, and `findByCompany` returned investors as
+ * if they were stakeholders — into the cap-table stakeholder list
+ * (`stakeholderController:167,172`), the **OCF export**
+ * (`ocfExportService:332`), search and analytics. OCF is a cap-table
+ * interchange format other systems consume, so foreign row types there are not
+ * cosmetic.
+ *
+ * Within-tenant: the `companyId` filter still worked, so this was never a
+ * cross-company leak. It is a row-TYPE correctness bug. Same conclusion #1398
+ * reached for the `securities` table, which is the 1st instance of this pattern
+ * (see also #1613 `financial_reports`, #1026, #1033).
+ *
+ * FILTERED CLIENT-SIDE, deliberately, exactly as #1398 does: ZeroDB cannot
+ * filter inside `row_data` (documented at `ZeroDBModel._scanPagesFor`), and
+ * every field here lives in `row_data`. So naming `_type` in the query object
+ * would NOT actually exclude anything — which is why `Investor`'s own
+ * server-side `_type` filter does not protect this table either, and why
+ * `Investor`'s reads are post-filtered in the same way (see models/Investor.js).
+ *
+ * Keyed on the PRESENCE of `stakeholderId` rather than on a `_type` value, for
+ * #1398's three reasons, each re-verified for this table:
+ *
+ *   1. It needs NO migration, so existing production rows are correct
+ *      immediately. This is load-bearing, not a preference: `create` below has
+ *      never written `_type`, so a `_type === 'stakeholder'` predicate would
+ *      match *nothing* and empty every cap table in the product. #1550 is the
+ *      lesson about a guard that silently fails open on legacy rows; failing
+ *      closed on all of them is worse.
+ *   2. `stakeholderId` is `required: true` in this schema and is auto-generated
+ *      in `create`, so every genuine row has one.
+ *   3. `Investor` never writes `stakeholderId` — verified, 0 occurrences in
+ *      that file.
+ *
+ * If a `_type` backfill ever lands, this predicate is the single place to
+ * tighten. Not done here for #1398's stated reason: inferring an existing row's
+ * type means reading its key field, and row counts out of `zerodbService`
+ * cannot be trusted while #1082's swallowed-404 marker and #1409's expired
+ * credential are open.
+ */
+const isStakeholderRow = (row) => Boolean(row && typeof row === 'object' && row.stakeholderId);
+
+/** Keep only genuine stakeholder rows from a read of the shared table. */
+const onlyStakeholders = (rows) => (Array.isArray(rows) ? rows.filter(isStakeholderRow) : []);
+
 // Extended Stakeholder model with business logic
 const Stakeholder = {
     ...baseModel,
@@ -178,7 +230,11 @@ const Stakeholder = {
      * @returns {Object|null} Stakeholder or null
      */
     async findByStakeholderId(stakeholderId) {
-        return baseModel.findOne.call(baseModel, { stakeholderId });
+        // #1626: an investorId could be passed here; isStakeholderRow rejects a
+        // row that is not a stakeholder rather than handing it to a caller that
+        // would then mutate it through the stakeholder endpoints.
+        const found = await baseModel.findOne.call(baseModel, { stakeholderId });
+        return isStakeholderRow(found) ? found : null;
     },
 
     /**
@@ -187,7 +243,9 @@ const Stakeholder = {
      * @returns {Array} Stakeholders for the company
      */
     async findByCompany(companyId) {
-        return baseModel.find.call(baseModel, { companyId });
+        // #1626: excludes Investor rows in this shared table. See
+        // isStakeholderRow above.
+        return onlyStakeholders(await baseModel.find.call(baseModel, { companyId }));
     },
 
     /**
@@ -196,7 +254,7 @@ const Stakeholder = {
      * @returns {Array} Stakeholders in project
      */
     async findByProject(projectId) {
-        return baseModel.find.call(baseModel, { projectId });
+        return onlyStakeholders(await baseModel.find.call(baseModel, { projectId }));
     },
 
     /**
@@ -210,7 +268,7 @@ const Stakeholder = {
         if (companyId) {
             query.companyId = companyId;
         }
-        return baseModel.find.call(baseModel, query);
+        return onlyStakeholders(await baseModel.find.call(baseModel, query));
     },
 
     /**
@@ -219,7 +277,7 @@ const Stakeholder = {
      * @returns {Array} Active stakeholders
      */
     async findActiveByCompany(companyId) {
-        const stakeholders = await baseModel.find.call(baseModel, { companyId });
+        const stakeholders = onlyStakeholders(await baseModel.find.call(baseModel, { companyId }));
         return stakeholders.filter(s => s.status === 'active');
     },
 
@@ -229,7 +287,7 @@ const Stakeholder = {
      * @returns {Array} Stakeholders with special status
      */
     async findInsidersAndAffiliates(companyId) {
-        const stakeholders = await baseModel.find.call(baseModel, { companyId });
+        const stakeholders = onlyStakeholders(await baseModel.find.call(baseModel, { companyId }));
         return stakeholders.filter(s => s.insiderStatus || s.affiliateStatus);
     },
 
@@ -239,7 +297,7 @@ const Stakeholder = {
      * @returns {Array} Accredited stakeholders
      */
     async findAccreditedInvestors(companyId) {
-        const stakeholders = await baseModel.find.call(baseModel, { companyId });
+        const stakeholders = onlyStakeholders(await baseModel.find.call(baseModel, { companyId }));
         return stakeholders.filter(s => s.accreditedInvestor && s.role === 'investor');
     },
 
@@ -515,9 +573,32 @@ const Stakeholder = {
     },
 
     // Expose base model methods
-    find: baseModel.find.bind(baseModel),
-    findOne: baseModel.findOne.bind(baseModel),
-    findById: baseModel.findById.bind(baseModel),
+    //
+    // #1626: the three READ methods are wrapped, not bound straight through.
+    //
+    // This block is the authoritative definition — it sits AFTER the named
+    // finders and after `...baseModel`, so anything defined earlier in this
+    // object literal is silently overwritten here. An override placed above
+    // would look correct, pass review, and do nothing. Noting it because it is
+    // exactly how a guard ends up failing open (cf. #1550).
+    //
+    // These generic reads are what callers actually use: the cap-table list
+    // (`stakeholderController:167,172`), `searchController:184,678`,
+    // `advancedAnalyticsService:50,289,726`, `similarityService:463`. Guarding
+    // only the named finders would have left the most user-visible path
+    // leaking.
+    find: async (query = {}, options = {}) =>
+        onlyStakeholders(await baseModel.find.call(baseModel, query, options)),
+    findOne: async (query = {}, options = {}) => {
+        const found = await baseModel.findOne.call(baseModel, query, options);
+        return isStakeholderRow(found) ? found : null;
+    },
+    findById: async (id, options = {}) => {
+        // An investorId passed as an id must not resolve to a mutable
+        // "stakeholder" here.
+        const found = await baseModel.findById.call(baseModel, id, options);
+        return isStakeholderRow(found) ? found : null;
+    },
     updateOne: baseModel.updateOne.bind(baseModel),
     updateMany: baseModel.updateMany.bind(baseModel),
     findOneAndUpdate: baseModel.findOneAndUpdate.bind(baseModel),
