@@ -28,7 +28,10 @@ const router = express.Router();
 
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
-const { getMyInvestorDocuments } = require('../../controllers/investorDocumentsController');
+const {
+  getMyInvestorDocuments,
+  downloadMyInvestorDocument
+} = require('../../controllers/investorDocumentsController');
 
 const INVESTOR_SELF_SERVICE_ROLES = [
   'investor',
@@ -49,5 +52,37 @@ router.use(authenticateToken);
  * @access Private (investor primarily; staff may preview their own)
  */
 router.get('/documents', hasRole(INVESTOR_SELF_SERVICE_ROLES), getMyInvestorDocuments);
+
+/**
+ * @route GET /api/v1/investors/me/documents/:docId/download
+ * @desc The bytes behind a row the listing above returned.
+ * @access Private (same roles as the listing; entitlement re-derived per request)
+ *
+ * ISSUE #1725 — WHY THIS ROUTE EXISTS. The listing handed every document a
+ * `downloadUrl` pointing at `/api/v1/documents/:id/download`, whose hasRole
+ * gate excludes `investor`. So the feature's own audience got a 403 from the
+ * only action the page offered. This is the missing sibling, and it mirrors
+ * the SPV side, which already had the pair:
+ * `GET /spv/:id/documents/:docId/download` sits beside its list behind
+ * `requireLPMembership` (routes/v1/spvRoutes.js:322).
+ *
+ * The alternative — add `investor` to `/documents/:id/download` — was the
+ * wrong fix and is worth recording as such. That handler scopes through
+ * `resolveTargetCompanyId`, so it would not honour the stakeholder entitlement
+ * this controller computes, and an investor may have no companyId at all
+ * (#851). It is the same mistake #896's original suggestion made for the list
+ * route, one route over.
+ *
+ * Deliberately NOT given a narrower role list than the listing: a row a caller
+ * may see in the list is a row they may open, and two different allowlists for
+ * one entitlement is how they drift apart. The real control is in the handler,
+ * which re-derives the caller's stakeholder companies rather than trusting
+ * that the id came from a narrowed list.
+ */
+router.get(
+  '/documents/:docId/download',
+  hasRole(INVESTOR_SELF_SERVICE_ROLES),
+  downloadMyInvestorDocument
+);
 
 module.exports = router;
