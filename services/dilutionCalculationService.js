@@ -11,6 +11,43 @@
  */
 
 const WaterfallAnalysisService = require('./waterfallAnalysisService');
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Issue #1859: coerce every figure that reaches arithmetic in this file.
+ *
+ * ZeroDB returns schema-declared numeric fields as STRINGS for real rows
+ * (#1220, measured against live production data) and the base model enforces
+ * neither type nor `required` (#1189). `+` on strings CONCATENATES, and
+ * nothing throws — so `'10000000' + '2000000'` is `"100000002000000"`, a $12M
+ * post-money reported as $100 trillion.
+ *
+ * WHY THE COERCION IS HERE AND NOT IN THE LEDGER'S REACH
+ *
+ * #1811's AST ledger cannot see this family, and says so in its own header:
+ * it excludes "arithmetic that is not accumulation (a bare `a + b` in a
+ * return)" and "a stored value reaching an accumulator through a local
+ * variable … needs dataflow, not shape". Both apply at once here. Confirmed
+ * against the AST rather than assumed — the operands at the sites that hold
+ * the money are bare Identifiers:
+ *
+ *   :96   calculatedPreMoneyValuation + amount     Identifier + Identifier
+ *   :489  preMoney + newInvestment                 Identifier + Identifier
+ *   :63   existingShares + newSharesFromFinancing  Identifier + Identifier
+ *
+ * They are locals destructured out of a stored row or a request body a frame
+ * or two earlier. A shape detector keys on `row.field`; widening its matcher
+ * never reaches an identifier, which is why the ledger ran green at
+ * EXPECTED=137 with every valuation in this file wrong. So the fix is at the
+ * boundary — coerce on the way in, once per entry point — and the guard for it
+ * is behavioural (`tests/security/dilutionNumericCoercion.test.js`), because
+ * only running the code can show the arithmetic is right.
+ *
+ * `numericField` from utils, NOT a local helper. #1772 wrote a private
+ * `_shareCount` for waterfallAnalysisService and #1779 had to rediscover the
+ * same rule one service later; #1784 made utils/numericField the single
+ * definition precisely so this file does not become the fourth copy.
+ */
 
 class DilutionCalculationService {
     /**
@@ -29,29 +66,49 @@ class DilutionCalculationService {
             throw new Error('Financing terms are required');
         }
 
-        if (financing.pricePerShare !== undefined && financing.pricePerShare <= 0) {
+        const {
+            optionPoolExpansion = false,
+            optionPoolPreOrPost = 'post',
+            investors = []
+        } = financing;
+
+        // Issue #1859: coerce every numeric term ONCE, here, so no expression
+        // below can concatenate. `preMoneyValuation` and `pricePerShare` keep
+        // their absent-vs-zero distinction — the `||` on the post-money line
+        // and the `> 0` guard on newSharesFromFinancing both depend on it.
+        // That is the case #1779 nearly got wrong by letting a default
+        // parameter turn an explicit `undefined` into 0: a SAFE with no cap
+        // became a $0 cap, which wins every comparison.
+        const amount = numericField(financing.amount, 0);
+        const pricePerShare = numericField(financing.pricePerShare, undefined);
+        const optionPoolTargetPercentage = numericField(financing.optionPoolTargetPercentage, 0);
+        const preMoneyValuation = numericField(financing.preMoneyValuation, undefined);
+
+        // Validation runs on the COERCED values, after the coercion above.
+        //
+        // Issue #1859: it used to run on the raw ones, and a comparison against
+        // a non-numeric string is `false` for BOTH `<=` and `>=` — so
+        // `'abc' <= 0` is false and `'abc' >= 100` is false, and garbage passed
+        // both guards to become NaN downstream. Same false-negative class as
+        // the concatenation itself: the operator did not throw, it just stopped
+        // meaning anything. Checking `!== undefined` against the coerced value
+        // keeps "not supplied" distinguishable from "supplied as rubbish",
+        // which now lands on the explicit isFinite check.
+        if (financing.pricePerShare !== undefined
+            && (pricePerShare === undefined || pricePerShare <= 0)) {
             throw new Error('Price per share must be positive');
         }
 
-        if (financing.optionPoolTargetPercentage !== undefined && financing.optionPoolTargetPercentage >= 100) {
+        if (financing.optionPoolTargetPercentage !== undefined
+            && optionPoolTargetPercentage >= 100) {
             throw new Error('Option pool target percentage must be less than 100');
         }
-
-        const {
-            amount = 0,
-            pricePerShare,
-            optionPoolExpansion = false,
-            optionPoolTargetPercentage = 0,
-            optionPoolPreOrPost = 'post',
-            investors = [],
-            preMoneyValuation
-        } = financing;
 
         // Step 1: Calculate new shares from financing
         const newSharesFromFinancing = pricePerShare > 0 ? Math.round(amount / pricePerShare) : 0;
 
         // Step 2: Handle option pool expansion
-        let optionPoolShares = baseCapTable.optionPool?.total || 0;
+        let optionPoolShares = numericField(baseCapTable.optionPool?.total, 0);
         let optionPoolExpansionShares = 0;
 
         if (optionPoolExpansion && optionPoolTargetPercentage > 0) {
@@ -59,7 +116,12 @@ class DilutionCalculationService {
                 // Pre-money option pool: creates dilution before investment
                 // Solve: targetPct/100 = poolTotal / (existingShares + poolTotal + newShares)
                 // => poolTotal = (existingShares + newShares) * targetPct / (100 - targetPct)
-                const existingShares = baseCapTable.totalShares || 0;
+                // #1859: `||` guards absence, not type — `'8000000' || 0` is
+                // the string, and this sum feeds a PERCENTAGE numerator, so
+                // concatenating here produced a plausible-looking integer that
+                // was wrong by orders of magnitude. Measured pre-fix:
+                // "08888889066667" for an 8,000,000-share base.
+                const existingShares = numericField(baseCapTable.totalShares, 0);
                 const sharesExcludingPool = existingShares + newSharesFromFinancing;
                 const targetPoolTotal = Math.ceil((sharesExcludingPool * optionPoolTargetPercentage) / (100 - optionPoolTargetPercentage));
                 optionPoolExpansionShares = Math.max(0, targetPoolTotal - optionPoolShares);
@@ -70,7 +132,7 @@ class DilutionCalculationService {
         }
 
         // Step 3: Calculate total shares after financing (before post-money option pool)
-        const baseShares = baseCapTable.totalShares || 0;
+        const baseShares = numericField(baseCapTable.totalShares, 0);
         let totalSharesBeforePostPool = baseShares + optionPoolExpansionShares + newSharesFromFinancing;
 
         // Step 4: Handle post-money option pool
@@ -327,8 +389,21 @@ class DilutionCalculationService {
 
             return {
                 name: scenario.name || 'Unnamed Scenario',
-                postMoneyValuation: capTable.postMoneyValuation || 0,
-                averageDilution: dilution.averageDilution || 0,
+                // Issue #1859: THE confirmed-live path. `compareScenarios`
+                // reads these rows out of ZeroDB via `DilutionScenario
+                // .findByScenarioId`, so per #1220 the schema-declared numeric
+                // fields really are strings here, and `|| 0` does not coerce —
+                // `'12000000' || 0` is the string.
+                //
+                // Coercing at THIS boundary rather than at each `reduce` below
+                // is deliberate: the reduces take a bare callback parameter
+                // (`sum + v`), which #1811's ledger cannot see and has an
+                // explicit passing test for ("does NOT flag accumulation of a
+                // bare identifier"). Fixing it at the reduce would be invisible
+                // to every guard in the repo; fixing it here makes the whole
+                // summary numeric by construction.
+                postMoneyValuation: numericField(capTable.postMoneyValuation, 0),
+                averageDilution: numericField(dilution.averageDilution, 0),
                 founderOwnership: this._calculateFounderOwnership(capTable.stakeholders || []),
                 investorOwnership: this._calculateInvestorOwnership(capTable.stakeholders || []),
                 optionPoolPercentage: capTable.optionPool?.percentageOfCapitalization || 0
@@ -463,7 +538,27 @@ class DilutionCalculationService {
      * Calculate dilution for a funding round (controller-facing API)
      * Bridges the controller's flat params to calculateProFormaCapTable
      */
-    static calculateFundingRound({ companyId, preMoney, newInvestment, existingShares, sharePrice, stakeholders = [], shareClasses = [] }) {
+    static calculateFundingRound(params) {
+        const { companyId, stakeholders = [], shareClasses = [] } = params;
+
+        // Issue #1859: the single widest entry point in the family — reached
+        // from dilutionController.calculate, dilutionController
+        // .calculateMultiRound and scenarioFundraiseController, all three of
+        // which pass req.body figures through with no numeric validation at
+        // all (their only check is `< 0`, and `'10000000' < 0` is false).
+        //
+        // Coerced here, once, rather than at each arithmetic site: that is what
+        // makes `postMoney` below safe without a reader having to notice that
+        // `+` is the only operator that concatenates while `/`, `*` and `-`
+        // all coerce. Measured pre-fix on $10M pre / $2M raise / 8M shares:
+        //
+        //   postMoney  "100000002000000"      ($100 trillion, not $12M)
+        //   newShares  799999993600000        (800 trillion shares, not 1.6M)
+        const preMoney = numericField(params.preMoney, 0);
+        const newInvestment = numericField(params.newInvestment, 0);
+        const existingShares = numericField(params.existingShares, 0);
+        const sharePrice = numericField(params.sharePrice, undefined);
+
         const defaultShareClasses = [
             { shareClassId: 'common', name: 'Common', shares: existingShares, sharesAuthorized: existingShares, sharesIssued: existingShares, pricePerShare: sharePrice, preferenceType: 'common' }
         ];

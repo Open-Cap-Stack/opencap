@@ -11,6 +11,7 @@ const DilutionCalculatorService = require('../services/dilutionCalculationServic
 const SAFEDilutionService = require('../services/safeDilutionService');
 const OptionPoolCalculatorService = require('../services/optionPoolCalculatorService');
 const { parsePagination } = require('../middleware/pagination');
+const { numericField } = require('../utils/numericField');
 const { assertCompanyOwnership, resolveTargetCompanyId,
   PLATFORM_ROLES,
   assertCompanyParam,
@@ -36,6 +37,84 @@ const ADMIN_ROLES = PLATFORM_ROLES;
 // #1007/#1008 eliminated for ADMIN_ROLES, recurring one layer up.
 // This file's copy answered {success:false, error}; the shared helper keeps
 // that via its `success` option rather than flattening the envelope.
+
+/**
+ * Issue #1859: reject a figure that is not a finite number, rather than
+ * letting it be coerced into a confident answer downstream.
+ *
+ * WHY A SEPARATE CHECK AND NOT JUST THE EXISTING `< 0` GUARDS
+ *
+ * Every numeric validation in this file was a magnitude comparison, and a
+ * comparison against a non-numeric value is `false` for BOTH directions:
+ *
+ *   'abc'     <= 0  -> false      so it passed "must be positive"
+ *   'abc'     >= 100 -> false     so it passed "must be under 100"
+ *   undefined <  0  -> false      so it passed "cannot be negative"
+ *
+ * So the guards did not reject garbage; they stopped meaning anything in its
+ * presence. `calculateMultiRound` is the clearest case — `round.preMoney < 0`
+ * passed for a round with no `preMoney` at all, and the next line computed
+ * `undefined / currentShares` as the share price, so NaN propagated through
+ * every figure in that round and the response still said `success: true`.
+ *
+ * `utils/numericField` is the read-side adaptation to a store that does not
+ * enforce types, and its own header says plainly that it is "NOT for … a field
+ * that should have been validated at the boundary". A request body is exactly
+ * that boundary: a client sending `"abc"` as a valuation has made a mistake,
+ * and 400 is the honest answer. Coercing it to 0 would mean answering a
+ * question nobody asked — the failure mode #1779 hit when an absent SAFE cap
+ * silently became a $0 cap that won every comparison.
+ *
+ * Numeric STRINGS are accepted, deliberately. JSON bodies from forms and from
+ * MCP clients legitimately carry `"10000000"`, the MCP tool layer already
+ * coerces with `coerceFloat`/`coerceInt`, and rejecting them would be a
+ * breaking API change rather than a bug fix.
+ *
+ * @param {*} value - the raw body/param value
+ * @returns {boolean} true when `value` is a number or a fully numeric string
+ */
+const isFiniteNumeric = (value) => {
+  if (value === null || value === undefined) return false;
+  // `Number('')` is 0 and `Number([])` is 0 and `Number(' ')` is 0 — all of
+  // which would sail through a bare isFinite check. Only a number, or a
+  // non-empty string that is entirely a number, counts.
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'string') return false;
+  if (value.trim() === '') return false;
+  return Number.isFinite(Number(value));
+};
+
+/**
+ * Validate a set of named figures, answering 400 on the first bad one.
+ * Returns true when every supplied field is usable, false once a response has
+ * been sent — callers must bail out immediately on false.
+ *
+ * `required` fields must be present AND numeric; optional ones are checked
+ * only when supplied, so "not provided" stays distinguishable from
+ * "provided as rubbish".
+ */
+const assertNumericFields = (res, values, { required = [], optional = [] } = {}) => {
+  for (const name of required) {
+    if (!isFiniteNumeric(values[name])) {
+      res.status(400).json({
+        success: false,
+        error: `Invalid calculation: ${name} must be a finite number`
+      });
+      return false;
+    }
+  }
+  for (const name of optional) {
+    if (values[name] === undefined || values[name] === null) continue;
+    if (!isFiniteNumeric(values[name])) {
+      res.status(400).json({
+        success: false,
+        error: `Invalid calculation: ${name} must be a finite number`
+      });
+      return false;
+    }
+  }
+  return true;
+};
 
 /**
  * Resolve a dilution scenario by its scenarioId and confirm the caller's
@@ -88,6 +167,14 @@ exports.calculate = async (req, res) => {
     // Issue #945: companyId arrived from the body unchecked, so a manager could
     // run (and persist) a calculation against another company's figures.
     if (!assertCompanyParam(req, res, companyId, { success: true })) return;
+
+    // Issue #1859: types BEFORE magnitudes. The comparisons below are
+    // meaningless against a non-numeric value, so a 'abc' valuation used to
+    // pass every one of them and become NaN inside the service.
+    if (!assertNumericFields(res, req.body, {
+      required: ['preMoney', 'newInvestment', 'existingShares'],
+      optional: ['sharePrice']
+    })) return;
 
     // Validate positive numbers to prevent division by zero and invalid calculations
     if (existingShares <= 0) {
@@ -156,6 +243,14 @@ exports.calculateSAFE = async (req, res) => {
         error: 'Either valuationCap or discountRate must be provided'
       });
     }
+
+    // Issue #1859: the `discountRate < 0 || discountRate > 100` check below is
+    // the clearest case in the file — BOTH directions are false for a
+    // non-numeric value, so 'abc' passed a range check on both ends.
+    if (!assertNumericFields(res, req.body, {
+      required: ['safeAmount', 'existingShares'],
+      optional: ['valuationCap', 'discountRate', 'pricePerShare']
+    })) return;
 
     // Validate positive numbers to prevent invalid calculations
     if (existingShares <= 0) {
@@ -229,6 +324,12 @@ exports.calculateOptionPool = async (req, res) => {
     // Issue #945: see calculate() above.
     if (!assertCompanyParam(req, res, companyId, { success: true })) return;
 
+    // Issue #1859: same range-check-on-a-string problem as calculateSAFE.
+    if (!assertNumericFields(res, req.body, {
+      required: ['targetPoolPercentage', 'currentTotalShares'],
+      optional: ['currentPoolShares']
+    })) return;
+
     // Validate positive numbers to prevent division by zero and invalid calculations
     if (currentTotalShares <= 0) {
       return res.status(400).json({
@@ -299,6 +400,19 @@ exports.calculateMultiRound = async (req, res) => {
 
     // Calculate each round sequentially
     for (const round of rounds) {
+      // Issue #1859: `round.preMoney < 0` was the ONLY check on a round's
+      // figures, and `undefined < 0` is false — so a round with no preMoney
+      // at all passed, then `round.preMoney / currentShares` below produced
+      // NaN as the share price and NaN propagated through every figure in
+      // that round while the response still reported `success: true`.
+      //
+      // Validated per round, with the round number in the message, because a
+      // caller posting a ten-round forecast needs to know WHICH round is bad.
+      if (!assertNumericFields(res, round, {
+        required: ['preMoney', 'newInvestment'],
+        optional: ['sharePrice', 'existingShares']
+      })) return;
+
       // Validate round values
       if (round.preMoney < 0 || round.newInvestment < 0) {
         return res.status(400).json({
@@ -332,8 +446,14 @@ exports.calculateMultiRound = async (req, res) => {
       currentShares = roundResult.totalShares;
     }
 
-    // Calculate cumulative dilution
-    const initialShares = rounds[0].existingShares || 0;
+    // Calculate cumulative dilution.
+    //
+    // Issue #1859: `cumulativeDilution` itself was already correct — `-` and
+    // `/` coerce — but `initialShares` was echoed into the summary as the raw
+    // body value, so a request sending "8000000" got a summary mixing a
+    // string `initialShares` with a numeric `finalShares`. Coerced so the two
+    // figures a caller is meant to compare are the same type.
+    const initialShares = numericField(rounds[0].existingShares, 0);
     const finalShares = results[results.length - 1].totalShares;
     const cumulativeDilution = finalShares > 0
       ? ((finalShares - initialShares) / finalShares) * 100

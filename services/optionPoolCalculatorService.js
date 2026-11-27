@@ -8,6 +8,33 @@
 
 const DilutionCalculation = require('../models/DilutionCalculation');
 const databaseAdapter = require('./databaseAdapter');
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Issue #1859: this file had never been touched since #203 created it, and
+ * carried TEN uncoerced `+` sites on share counts and valuations, plus four
+ * uncoerced `+=` accumulations in `getCompanyOptionPoolSummary`. Counted by
+ * parsing the pre-fix file at saas-backend/main, not estimated.
+ *
+ * The data reality is #1220's (ZeroDB returns schema-declared numeric fields
+ * as strings) plus #1189's (the base model enforces neither type nor
+ * `required`), and `+` is the only arithmetic operator that concatenates
+ * rather than coercing — which is why every figure computed here with `/`,
+ * `*` or `-` was already correct and only the sums were wrong. That is the
+ * camouflage: a response where most numbers are right reads as a response
+ * where all of them are.
+ *
+ * Three of the sites put a concatenation inside a PERCENTAGE numerator
+ * (`actualPoolPercentage`, and `dilution.total` in both branches of
+ * `calculateOptionPoolWithFunding`), which is the worst of the family — the
+ * division afterwards pulls the result back into a plausible-looking range, so
+ * there is no implausible number anywhere for a reader to catch.
+ *
+ * Coerced at each entry point's destructure rather than per expression, and
+ * via the shared `utils/numericField` (#1784) rather than a local helper —
+ * #1772 wrote a private one and #1779 had to rediscover the same rule one
+ * service later.
+ */
 
 class OptionPoolCalculatorService {
   /**
@@ -19,11 +46,14 @@ class OptionPoolCalculatorService {
     const {
       companyId,
       scenarioId,
-      targetPoolPercentage,
-      currentPoolShares = 0,
-      currentTotalShares,
       calculationMethod = 'pre_money' // 'pre_money' or 'post_money'
     } = params;
+
+    // Issue #1859: coerce once, at the boundary. These three are the only
+    // numeric inputs, and every sum below is built from them.
+    const targetPoolPercentage = numericField(params.targetPoolPercentage, 0);
+    const currentPoolShares = numericField(params.currentPoolShares, 0);
+    const currentTotalShares = numericField(params.currentTotalShares, 0);
 
     let newPoolShares;
     let totalSharesAfterExpansion;
@@ -76,13 +106,20 @@ class OptionPoolCalculatorService {
     const {
       companyId,
       scenarioId,
-      preMoney,
-      newInvestment,
-      targetPoolPercentage,
-      currentPoolShares,
-      currentTotalShares,
       expandPreMoney = true
     } = params;
+
+    // Issue #1859: both branches below compute `preMoney + newInvestment` and
+    // a `+ newShares` share total, so coerce every figure once here. Note
+    // `currentPoolShares`/`currentTotalShares` are forwarded to
+    // calculateOptionPoolDilution, which coerces them again — harmless and
+    // deliberate: each entry point owns its own boundary rather than trusting
+    // its caller, which is what stops a new third caller reintroducing this.
+    const preMoney = numericField(params.preMoney, 0);
+    const newInvestment = numericField(params.newInvestment, 0);
+    const targetPoolPercentage = numericField(params.targetPoolPercentage, 0);
+    const currentPoolShares = numericField(params.currentPoolShares, 0);
+    const currentTotalShares = numericField(params.currentTotalShares, 0);
 
     let results;
 
@@ -178,12 +215,19 @@ class OptionPoolCalculatorService {
    * @returns {Object} Option pool capacity analysis
    */
   static async calculatePoolCapacity(params) {
-    const {
-      companyId,
-      currentPoolShares,
-      grantedOptions,
-      vestedOptions
-    } = params;
+    const { companyId } = params;
+
+    // Issue #1859: no `+` here — every expression uses `-`, `/` or `>`, which
+    // all coerce — so this function was already numerically CORRECT. Coerced
+    // anyway, because the three values are echoed back into the response
+    // verbatim and a string `currentPoolShares` in a JSON body is the input a
+    // downstream caller then adds to something.
+    //
+    // Worth stating plainly rather than leaving as a silent edit: this is the
+    // one place in the file I changed without a reproduced defect behind it.
+    const currentPoolShares = numericField(params.currentPoolShares, 0);
+    const grantedOptions = numericField(params.grantedOptions, 0);
+    const vestedOptions = numericField(params.vestedOptions, 0);
 
     const availableForGrant = currentPoolShares - grantedOptions;
     const unvestedOptions = grantedOptions - vestedOptions;
@@ -206,27 +250,31 @@ class OptionPoolCalculatorService {
    * @returns {Array} Per-stakeholder impact
    */
   static calculateStakeholderImpact(params) {
-    const {
-      stakeholders,
-      newPoolShares,
-      currentTotalShares
-    } = params;
+    const { stakeholders } = params;
+
+    // Issue #1859: `currentTotalShares + newPoolShares` is the denominator for
+    // every stakeholder's post-expansion ownership, so concatenating it makes
+    // EVERY row's dilution wrong at once, all of them still inside 0-100%.
+    const newPoolShares = numericField(params.newPoolShares, 0);
+    const currentTotalShares = numericField(params.currentTotalShares, 0);
 
     const totalSharesAfter = currentTotalShares + newPoolShares;
 
     return stakeholders.map(stakeholder => {
+      // A stakeholder's share count is a stored field too (#1220).
+      const shares = numericField(stakeholder.shares, 0);
       const currentOwnership = currentTotalShares > 0
-        ? (stakeholder.shares / currentTotalShares) * 100
+        ? (shares / currentTotalShares) * 100
         : 0;
       const newOwnership = totalSharesAfter > 0
-        ? (stakeholder.shares / totalSharesAfter) * 100
+        ? (shares / totalSharesAfter) * 100
         : 0;
       const dilution = currentOwnership - newOwnership;
 
       return {
         stakeholderId: stakeholder.stakeholderId,
         name: stakeholder.name,
-        currentShares: stakeholder.shares,
+        currentShares: shares,
         currentOwnership,
         newOwnership,
         dilutionPercentage: dilution,
@@ -249,17 +297,43 @@ class OptionPoolCalculatorService {
     let totalVested = 0;
     let totalExercised = 0;
 
+    // Issue #1859: these four sums read rows straight off `databaseAdapter`,
+    // so they are the live case for `GET /api/v1/dilution/option-pool-summary
+    // /:companyId`. They are also the only sites in this file that #1811's
+    // ledger CAN see (it reports `totalGranted += grant.quantity`), which is
+    // worth noting: a ledger finding and a ledger blind spot sat four lines
+    // apart in the same function, and only one of them was visible to any
+    // guard in the repo.
+    //
+    // `|| 0` was already here and does nothing for this bug — it guards
+    // absence, not type, and `'1000000' || 0` is the string. This is the
+    // identical shape as #1811's own headline finding: a 100%-consumed option
+    // pool reported as 50% utilised.
+    //
+    // THIS FUNCTION IS STILL WRONG, and the coercion does not fix it. Three of
+    // these four field names do not exist on an equity grant: the write path
+    // stores `numberOfShares` and `exercisedShares` (models/EquityGrant.js:59
+    // and :73), and there is no `quantity`, `vestedQuantity` or
+    // `exercisedQuantity` anywhere in that schema. So those three reads are
+    // `undefined` for every real grant and the sums are 0 regardless of type.
+    // `plan.sharesReserved` IS correct — verified live against real
+    // `equity_plans` rows on ainative-studio.
+    //
+    // Filed as #1869 rather than fixed here: renaming the fields changes which
+    // data this endpoint reports, which is a behaviour change needing its own
+    // review, not a rider on a coercion fix. Flagged in place so nobody reads
+    // the `numericField` calls above as evidence this function is now right.
     for (const plan of equityPlans) {
-      totalReserved += plan.sharesReserved || 0;
+      totalReserved += numericField(plan.sharesReserved, 0);
     }
 
     for (const grant of equityGrants) {
-      totalGranted += grant.quantity || 0;
+      totalGranted += numericField(grant.quantity, 0);
       if (grant.vestedQuantity) {
-        totalVested += grant.vestedQuantity;
+        totalVested += numericField(grant.vestedQuantity, 0);
       }
       if (grant.exercisedQuantity) {
-        totalExercised += grant.exercisedQuantity;
+        totalExercised += numericField(grant.exercisedQuantity, 0);
       }
     }
 

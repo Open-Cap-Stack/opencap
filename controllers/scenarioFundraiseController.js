@@ -18,6 +18,7 @@ const { v4: uuidv4 } = require('uuid');
 const DilutionCalculatorService = require('../services/dilutionCalculationService');
 const { resolveTargetCompanyId } = require('../middleware/companyScope');
 const SAFEDilutionService = require('../services/safeDilutionService');
+const { numericField } = require('../utils/numericField');
 
 const VALID_INSTRUMENTS = ['priced', 'safe', 'note'];
 
@@ -52,7 +53,15 @@ exports.fundraise = async (req, res) => {
       });
     }
 
-    const effectiveExistingShares = existingShares || stakeholders.reduce((sum, sh) => sum + (sh.sharesOwned || 0), 0) || 1000000;
+    // Issue #1859: this is the third entry point into
+    // DilutionCalculatorService.calculateFundingRound, and the only one whose
+    // share base is SUMMED rather than supplied — `sum + (sh.sharesOwned || 0)`
+    // concatenated every stakeholder's holding into one long string, so the
+    // `|| 1000000` fallback never fired and the whole model ran against a
+    // nonsense share base. `|| 0` guards absence, not type.
+    const effectiveExistingShares = numericField(existingShares, 0)
+      || stakeholders.reduce((sum, sh) => sum + numericField(sh.sharesOwned, 0), 0)
+      || 1000000;
     const sharePrice = preMoney / effectiveExistingShares;
 
     let calculationResult;

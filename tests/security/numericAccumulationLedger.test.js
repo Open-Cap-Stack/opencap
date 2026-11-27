@@ -412,8 +412,68 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * zero should make recording progress part of making progress; the alternative
  * is a guard that silently tolerates its own staleness, which is decorative.
  * Five units of allowance is five regressions that land green.
+ *
+ * 137 -> 136 (#1859): `services/optionPoolCalculatorService.js:257`,
+ * `totalGranted += grant.quantity` in `getCompanyOptionPoolSummary`, now goes
+ * through `numericField`. Re-measured AFTER rebasing onto main rather than on
+ * the base commit, per the warning above — main had moved four commits
+ * (#1852, #1856, #1857, #1858) during the fix, and the mechanism worked:
+ * this test failed on good news and named the exact number.
+ *
+ * WORTH RECORDING, because it bounds what this guard can promise. #1859 made
+ * 26 uncoerced sites safe across the dilution calculator — 22 bare `+`
+ * BinaryExpressions plus 4 `+=` accumulations, counted by parsing the
+ * pre-fix files at saas-backend/main rather than estimated — and exactly ONE
+ * of them moved this counter. The other 25 were invisible here, and not by
+ * oversight: the header's own exclusion list predicted it.
+ *
+ * Of the 4 accumulations, 3 sat in the SAME function as the 1 this guard
+ * reported (`getCompanyOptionPoolSummary`), and the reason it saw only one is
+ * the THIRD blind spot in the list below, not the first two. Measured by
+ * running this file's own detector against the pre-fix source:
+ *
+ *   plan.sharesReserved        filtered out — no models/ schema declares it
+ *   grant.quantity             REPORTED
+ *   grant.vestedQuantity       filtered out — no models/ schema declares it
+ *   grant.exercisedQuantity    filtered out — no models/ schema declares it
+ *
+ * And `grant.quantity` was reported only because `models/Subscription.js:35`
+ * happens to declare an unrelated `quantity: { type: 'number' }` — the exact
+ * name-collision mechanism this file documents for `duration`. So it is a
+ * known-class false positive that happened to land on a real bug.
+ *
+ * Meanwhile `sharesReserved` is a real stored number carrying 1,500,000 shares
+ * in production (verified live on ainative-studio), invisible here because
+ * `models/EquityPlanModel.js` has drifted away from its own table entirely.
+ *
+ * The honest reading: this guard's coverage of that function was accidental in
+ * both directions at once. Filed as #1869, which also found that three of
+ * those four field names do not exist on an equity grant at all — so the sums
+ * were reading `undefined` before they were concatenating anything.
+ *
+ * The three excluded shapes:
+ *
+ *   - "arithmetic that is not accumulation (a bare `a + b` in a return)"
+ *       e.g. `postMoney: preMoney + newInvestment`, which returned the string
+ *       "100000002000000" for a $12M post-money
+ *   - "a stored value reaching an accumulator through a local variable …
+ *      needs dataflow, not shape"
+ *       e.g. `valuations.reduce((sum, v) => sum + v, 0)`, which averaged three
+ *       Series A valuations to 4.0e+21 — and which this file has a PASSING
+ *       test for ("does NOT flag accumulation of a bare identifier")
+ *   - "a field stored but never declared in any models/ schema"
+ *       e.g. `plan.sharesReserved`, a real production number, filtered out as
+ *       not-a-numeric-field because its model drifted from its table
+ *
+ * Confirmed against the AST rather than inferred: the operands at those sites
+ * are bare `Identifier` nodes, so no widening of this detector's matcher
+ * reaches them. That is not a defect to fix here — a shape pass cannot do
+ * dataflow — but it does mean the ratchet's count is a lower bound on this
+ * family's real size, and should not be read as "136 sites left to fix".
+ * #1859's guard for the shapes this one cannot see is behavioural:
+ * `tests/security/dilutionNumericCoercion.test.js`.
  */
-const EXPECTED = 137;
+const EXPECTED = 136;
 
 function currentFindings() {
   const out = [];
