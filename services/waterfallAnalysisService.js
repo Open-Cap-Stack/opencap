@@ -10,6 +10,9 @@
  * - Scenario comparison and visualization
  */
 
+// Issue #1784: the shared numeric coercion, replacing this file's private copy.
+const { numericField } = require('../utils/numericField');
+
 class WaterfallAnalysisService {
   /**
    * Calculate complete waterfall distribution for an exit scenario
@@ -509,13 +512,30 @@ class WaterfallAnalysisService {
    * instead of poisoning the sum. A missing `totalShares` is reachable because
    * #1189 records that the ZeroDB base model never enforces schema `required`.
    *
+   * ISSUE #1784: the rule now lives in `utils/numericField`, and this is a
+   * forwarder rather than a second definition.
+   *
+   * A forwarder rather than deleting the name: there are NINETEEN call sites in
+   * this file, so inlining `numericField(...)` at each is churn with no
+   * additional guarantee — the thing that mattered was having one definition of
+   * the rule, not one spelling at the call site. The name also still carries
+   * domain meaning (a share count specifically) that `numericField` does not.
+   *
+   * Equivalence was MEASURED, not assumed, because #1784 flagged a real
+   * signature difference: `numericField` takes an optional `fallback` while
+   * this does not, and `numericField(x, undefined)` can return `undefined`.
+   * Checked across 30 inputs — undefined, null, '', 'abc', NaN, ±Infinity,
+   * 'Infinity', '1e3', '1e400', '  5  ', '0x10', '1,000', '00123', negatives,
+   * -0, [], [7], {}, booleans, 2**53 — and the two agree on every one. They
+   * must: this delegates with no second argument, so `arguments.length < 2`
+   * and `numericField` returns its own 0.
+   *
    * @param {*} value - a share count from a row, body, or model
    * @returns {number} a finite number, or 0
    * @private
    */
   static _shareCount(value) {
-    const n = Number(value);
-    return Number.isFinite(n) ? n : 0;
+    return numericField(value);
   }
 
   /**
