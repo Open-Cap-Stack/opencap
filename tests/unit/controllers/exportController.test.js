@@ -47,14 +47,28 @@ describe('exportCapTable', () => {
   beforeEach(() => jest.clearAllMocks());
 
   it('returns a CSV file with correct headers and content-disposition', async () => {
+    // Issue #1875: this fixture previously keyed its share classes on `_id`
+    // and gave stakeholders a `shareClassId` of their own. Neither shape is
+    // reachable in production — a ZeroDB row has no `_id` (#1661), and
+    // `models/Stakeholder.js` declares no `shareClassId`. Updated to the real
+    // shapes: ShareClass carries its business id `shareClassId`, and the
+    // stakeholder-to-class relationship lives on SecurityIssuance.
+    //
+    // `sharesHeld` is deliberately LEFT on the stakeholders, so this test keeps
+    // proving the legacy-alias fallback works for a row that genuinely carries
+    // it. Declared-name coverage is in tests/security/exportDeclaredFieldNames.
     databaseAdapter.find
       .mockResolvedValueOnce([
-        { name: 'Alice', email: 'alice@example.com', role: 'founder', type: 'individual', shareClassId: 'sc-1', sharesHeld: 6000 },
-        { name: 'Bob', email: 'bob@example.com', role: 'investor', type: 'entity', shareClassId: 'sc-2', sharesHeld: 4000 },
+        { stakeholderId: 'sh-1', name: 'Alice', email: 'alice@example.com', role: 'founder', type: 'individual', sharesHeld: 6000 },
+        { stakeholderId: 'sh-2', name: 'Bob', email: 'bob@example.com', role: 'investor', type: 'entity', sharesHeld: 4000 },
       ])
       .mockResolvedValueOnce([
-        { _id: 'sc-1', name: 'Common' },
-        { _id: 'sc-2', name: 'Series A' },
+        { row_id: 'row-sc-1', shareClassId: 'sc-1', name: 'Common' },
+        { row_id: 'row-sc-2', shareClassId: 'sc-2', name: 'Series A' },
+      ])
+      .mockResolvedValueOnce([
+        { stakeholderId: 'sh-1', shareClassId: 'sc-1', numberOfShares: 6000 },
+        { stakeholderId: 'sh-2', shareClassId: 'sc-2', numberOfShares: 4000 },
       ]);
 
     const req = mockReq({ query: { format: 'csv' } });

@@ -11,6 +11,77 @@ const { csvCell } = require('../utils/csvSafe');
 // `ownerCompany` on others, and ZeroDB cannot express OR — so scope is applied
 // in JS on the alias-aware value rather than in the filter.
 const { resourceCompanyId } = require('../middleware/companyScope');
+// Issue #1875: share counts are declared `type: 'number'` but ZeroDB returns
+// them as STRINGS (#1784/#1220), so `sum + row.totalGrantedShares` would
+// CONCATENATE rather than add. Every numeric read below goes through this.
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Issue #1875 — the field names a Stakeholder row ACTUALLY carries.
+ *
+ * THE BUG THIS REPLACES
+ *
+ * These exporters read `sharesHeld`, `currentSharesHeld`, `fullyDilutedShares`,
+ * `vestedShares`, `unvestedShares` and `equityValue`. `models/Stakeholder.js`
+ * declares NONE of them — its 41 declared keys carry `totalGrantedShares`,
+ * `totalVestedShares`, `totalUnvestedShares` and `totalEquityValue` instead.
+ *
+ * The aliases are real, but only on an HTTP response: `normalizeForDisplay`
+ * (controllers/stakeholderController.js:47-56) assigns
+ * `sharesHeld`/`sharesOwned`/`shares`/`issuedShares` onto a `{ ...stakeholder }`
+ * COPY for frontend compatibility, and that copy is never persisted —
+ * `Stakeholder.create(data)` at :96 receives the request payload. It is the
+ * only assignment to `sharesHeld` anywhere in controllers/, services/, models/
+ * or utils/.
+ *
+ * These exporters query `databaseAdapter.find('Stakeholder', …)` directly and
+ * never pass rows through that transform, so they never saw any of the names.
+ * Measured, before this change:
+ *
+ *   TRUE totals (declared names): 1000000 shares
+ *   exportCapTable totalShares       = 0
+ *   exportCapTable fullyDilutedTotal = 0
+ *   Alice: shares=0  ownership%=0.00  fd%=0.00
+ *   Bob:   shares=0  ownership%=0.00  fd%=0.00
+ *
+ * Six of /exports/cap-table's eight columns and five of /exports/stakeholders'
+ * ten were structurally zero for every row of every tenant — while `name`,
+ * `email`, `role` and `status` populated correctly, which is what let a zeroed
+ * cap table pass a glance. Same information-loss class as #1533.
+ *
+ * WHY THE LEGACY NAMES ARE STILL READ, SECOND
+ *
+ * Kept as a fallback rather than deleted: an importer or sync path may write a
+ * row carrying the legacy spelling, and a row that really does have
+ * `sharesHeld` must not start exporting 0 because this fix landed. Declared
+ * name first, so the authoritative field always wins.
+ */
+const SHARE_FIELD_ALIASES = {
+  granted: ['totalGrantedShares', 'sharesHeld', 'currentSharesHeld', 'shares'],
+  vested: ['totalVestedShares', 'vestedShares', 'vested'],
+  unvested: ['totalUnvestedShares', 'unvestedShares', 'unvested'],
+  equityValue: ['totalEquityValue', 'equityValue'],
+};
+
+/**
+ * First alias present as a finite number, else 0.
+ *
+ * Deliberately NOT `numericField(a) || numericField(b)`: a legitimately stored
+ * 0 would then fall through to the next alias, and on a cap table "holds zero
+ * shares" and "field absent" are different facts. Presence is decided before
+ * coercion, and coercion uses the explicit-undefined fallback so a
+ * non-numeric value is treated as absent rather than silently becoming 0.
+ */
+function sharesFrom(row, group) {
+  for (const key of SHARE_FIELD_ALIASES[group]) {
+    if (row == null) break;
+    const raw = row[key];
+    if (raw === undefined || raw === null || raw === '') continue;
+    const n = numericField(raw, undefined);
+    if (n !== undefined) return n;
+  }
+  return 0;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -103,45 +174,87 @@ async function exportCapTable(req, res) {
     const companyId = req.user.companyId;
     const format = resolveFormat(req.query);
 
-    // Fetch stakeholders and share classes in parallel. Both filters are
-    // always company-scoped — never fall back to an unfiltered query.
-    const stakeholderQuery = { companyId };
-    const shareClassQuery = { companyId };
-
-    const [stakeholders, shareClasses] = await Promise.all([
-      databaseAdapter.find('Stakeholder', stakeholderQuery),
-      databaseAdapter.find('ShareClass', shareClassQuery),
+    // Fetch stakeholders, share classes and issuances in parallel. Every filter
+    // is company-scoped — never fall back to an unfiltered query.
+    //
+    // Issue #1875: the issuances are the third query, and they are what makes
+    // the Share Class column possible at all. A stakeholder's share class is
+    // NOT a field on the stakeholder — `models/Stakeholder.js` declares neither
+    // `shareClassId` nor `shareClassName`, and Stakeholder is absent from the
+    // ten models that do carry a `shareClassId`. The relationship lives on
+    // `models/SecurityIssuance.js:91-92`, which carries both `shareClassId` and
+    // `stakeholderId`. The previous code joined on `s.shareClassId`, i.e. on
+    // `undefined`, against a map keyed by ZeroDB row id — two identifier spaces
+    // neither of which the other side ever held.
+    const [stakeholders, shareClasses, issuances] = await Promise.all([
+      databaseAdapter.find('Stakeholder', { companyId }),
+      databaseAdapter.find('ShareClass', { companyId }),
+      databaseAdapter.find('SecurityIssuance', { companyId }),
     ]);
 
-    // Build a quick lookup of share class id -> name
+    // Share class id -> display name.
+    //
+    // Keyed on `shareClassId`, the business id (`models/ShareClass.js:17`,
+    // required + unique, minted `sc_${uuid}` at :155-157) — the same identity
+    // `services/ocfExportService.js:101` emits. `row_id` is kept as a second
+    // key so a row whose business id is somehow absent is still resolvable;
+    // `_id` is NOT consulted, because a ZeroDB row never has one (#1661).
     const scMap = {};
     (shareClasses || []).forEach(sc => {
-      const id = sc._id || sc.row_id || sc.id;
-      scMap[id] = sc.name || sc.className || id;
+      const name = sc.name || sc.className || null;
+      if (!name) return;
+      if (sc.shareClassId) scMap[sc.shareClassId] = name;
+      if (sc.row_id) scMap[sc.row_id] = name;
     });
 
-    // Compute total shares for ownership percentages
+    // stakeholder id -> the share class names they actually hold, via issuances.
+    // A stakeholder can hold several classes, so the names are joined rather
+    // than one arbitrarily winning.
+    const classesByStakeholder = new Map();
+    (issuances || []).forEach(iss => {
+      const holder = iss.stakeholderId;
+      const name = iss.shareClassId ? scMap[iss.shareClassId] : null;
+      if (!holder || !name) return;
+      if (!classesByStakeholder.has(holder)) classesByStakeholder.set(holder, new Set());
+      classesByStakeholder.get(holder).add(name);
+    });
+
+    const shareClassFor = (s) => {
+      for (const key of [s.stakeholderId, s.row_id]) {
+        if (!key) continue;
+        const names = classesByStakeholder.get(key);
+        if (names && names.size) return [...names].sort().join('; ');
+      }
+      // A row that carries the reference directly still resolves.
+      return (s.shareClassId && scMap[s.shareClassId]) || s.shareClassName || '';
+    };
+
+    // Ownership denominators. `sharesFrom` reads the declared field name and
+    // coerces, so these are additions rather than string concatenations.
     const totalShares = (stakeholders || []).reduce(
-      (sum, s) => sum + (Number(s.sharesHeld) || Number(s.currentSharesHeld) || 0), 0
+      (sum, s) => sum + sharesFrom(s, 'granted'), 0
     );
 
-    // Compute fully diluted total (includes options, warrants, etc.)
-    const fullyDilutedTotal = (stakeholders || []).reduce(
-      (sum, s) => sum + (Number(s.fullyDilutedShares) || Number(s.sharesHeld) || Number(s.currentSharesHeld) || 0), 0
-    );
+    // Fully diluted. `fullyDilutedShares` is not a declared Stakeholder field
+    // and has no counterpart on the row, so there is nothing to read: the
+    // honest denominator is the granted total, which is what the previous
+    // code's own final fallback already reduced to. Deliberately not derived
+    // from option/warrant pools here — that is a real calculation
+    // (`services/dilutionCalculationService.js`) and inventing a partial one
+    // inside an exporter is how a plausible wrong number gets shipped.
+    const fullyDilutedTotal = totalShares;
 
     const rows = (stakeholders || []).map(s => {
-      const shares = Number(s.sharesHeld) || Number(s.currentSharesHeld) || 0;
-      const fdShares = Number(s.fullyDilutedShares) || shares;
+      const shares = sharesFrom(s, 'granted');
       return {
         stakeholder: s.name || `${s.firstName || ''} ${s.lastName || ''}`.trim() || 'N/A',
         email: s.email || '',
         role: s.role || '',
         type: s.type || s.stakeholderType || '',
-        shareClass: scMap[s.shareClassId] || s.shareClassName || '',
+        shareClass: shareClassFor(s),
         sharesHeld: shares,
         ownershipPct: totalShares > 0 ? ((shares / totalShares) * 100).toFixed(2) : '0.00',
-        fullyDilutedPct: fullyDilutedTotal > 0 ? ((fdShares / fullyDilutedTotal) * 100).toFixed(2) : '0.00',
+        fullyDilutedPct: fullyDilutedTotal > 0 ? ((shares / fullyDilutedTotal) * 100).toFixed(2) : '0.00',
       };
     });
 
@@ -170,14 +283,16 @@ async function exportStakeholders(req, res) {
 
     const stakeholders = await databaseAdapter.find('Stakeholder', { companyId });
 
+    // Issue #1875: reads the declared field names (`totalGrantedShares`,
+    // `totalVestedShares`, `totalUnvestedShares`, `totalEquityValue`) rather
+    // than the response-only aliases, and coerces — ZeroDB returns these
+    // declared-numeric fields as strings, so `sum + x` would concatenate.
     const totalShares = (stakeholders || []).reduce(
-      (sum, s) => sum + (Number(s.sharesHeld) || Number(s.currentSharesHeld) || 0), 0
+      (sum, s) => sum + sharesFrom(s, 'granted'), 0
     );
 
     const rows = (stakeholders || []).map(s => {
-      const shares = Number(s.sharesHeld) || Number(s.currentSharesHeld) || 0;
-      const vested = Number(s.vestedShares) || Number(s.vested) || 0;
-      const unvested = Number(s.unvestedShares) || Number(s.unvested) || 0;
+      const shares = sharesFrom(s, 'granted');
       return {
         name: s.name || `${s.firstName || ''} ${s.lastName || ''}`.trim() || 'N/A',
         email: s.email || '',
@@ -186,9 +301,9 @@ async function exportStakeholders(req, res) {
         status: s.status || '',
         sharesHeld: shares,
         ownershipPct: totalShares > 0 ? ((shares / totalShares) * 100).toFixed(2) : '0.00',
-        vested,
-        unvested,
-        equityValue: Number(s.equityValue) || 0,
+        vested: sharesFrom(s, 'vested'),
+        unvested: sharesFrom(s, 'unvested'),
+        equityValue: sharesFrom(s, 'equityValue'),
       };
     });
 
