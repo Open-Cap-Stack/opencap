@@ -502,12 +502,24 @@ describe('Data Processing Service', () => {
 
         const result = await dataProcessingService.processDataStream(streamName, processor);
 
+        // Issue #1982: this assertion froze the bug in place. indexDocument's
+        // signature is (id, title, content, TYPE, metadata) — passing only
+        // four arguments put the metadata object into the `type` slot, and
+        // `type` selects the vector namespace, so every stream-processed
+        // document silently landed in the generic namespace with an object as
+        // its recorded type. Metadata now occupies its own slot, which is also
+        // where the company key is read from.
         expect(vectorService.indexDocument).toHaveBeenCalledWith(
           'doc1',
           'Test Document',
           'Document content',
+          expect.any(String),
           { type: 'document' }
         );
+
+        // Pin the thing the old shape broke: the namespace-selecting argument
+        // must be a string, never the metadata object.
+        expect(typeof vectorService.indexDocument.mock.calls[0][3]).toBe('string');
       });
     });
   });
@@ -1012,10 +1024,14 @@ describe('Data Processing Service', () => {
 
       await dataProcessingService.processDataStream(streamName, processor);
 
+      // Issue #1982: see the stream-processing test above — the five-argument
+      // shape is the correct one; four arguments put metadata in the
+      // namespace-selecting `type` slot.
       expect(vectorService.indexDocument).toHaveBeenCalledWith(
         'test1',
         'Test Title',
         'Test Content',
+        expect.any(String),
         { type: 'test' }
       );
     });

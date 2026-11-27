@@ -8,6 +8,63 @@
 const zerodbService = require('./zerodbService');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Issue #1982: derive a per-tenant vector namespace.
+ *
+ * Retrieval (`zerodbService.searchVectors`) ranks and truncates to `limit`
+ * server-side and takes NO tenant parameter, so a post-filter cannot restore a
+ * row the LIMIT already dropped. Namespace is the only scoping dimension the
+ * search call actually has, so tenancy has to live there: with one shared
+ * `documents` namespace, a tenant's own documents compete for 100 slots
+ * against every other tenant's corpus and get silently crowded out as the
+ * shared corpus grows.
+ *
+ * Suffixing the base namespace makes that cross-tenant competition
+ * structurally impossible rather than filter-dependent. The companyId is
+ * normalised (and non-conforming characters replaced) because it reaches a
+ * ZeroDB namespace string; the raw value is still stored in metadata, so the
+ * namespace is a routing key, never the authoritative company of a row.
+ *
+ * Exported so the reader derives the identical name from the identical input —
+ * the writer/reader key mismatch is what made this bug invisible, and two
+ * independent spellings would reintroduce it.
+ */
+function tenantNamespace(baseNamespace, companyId) {
+  const resolved = resolveCompanyId(companyId);
+  if (!resolved) {
+    throw new Error(
+      'vectorService: a companyId is required to resolve a vector namespace'
+    );
+  }
+  // Keep the namespace a stable, filesystem-and-URL-safe token.
+  const slug = String(resolved).trim().replace(/[^A-Za-z0-9_-]/g, '_');
+  return `${baseNamespace}:${slug}`;
+}
+
+/**
+ * Accept either spelling of the company key.
+ *
+ * #1982 defect 3 was exactly this: `documentController` supplied `companyId`,
+ * `semanticSearchService` read `company_id`, and the mismatch made the tenant
+ * filter exclude every row. Resolving both spellings in one place is what
+ * stops a third spelling appearing later.
+ */
+function resolveCompanyId(source) {
+  if (source === null || source === undefined) return null;
+  if (typeof source === 'string' || typeof source === 'number') {
+    const s = String(source).trim();
+    return s === '' ? null : s;
+  }
+  if (typeof source !== 'object') return null;
+  for (const key of ['company_id', 'companyId']) {
+    const value = source[key];
+    if (value === null || value === undefined) continue;
+    const s = String(value).trim();
+    if (s !== '') return s;
+  }
+  return null;
+}
+
 class VectorService {
   constructor() {
     this.documentNamespace = 'documents';
@@ -15,7 +72,7 @@ class VectorService {
     this.financialNamespace = 'financial';
     this.userNamespace = 'users';
   }
-  
+
   /**
    * Initialize vector service
    * @param {string} token - JWT token for authentication
@@ -66,44 +123,139 @@ class VectorService {
   }
   
   /**
-   * Index a document with vector embedding
-   * @param {string} documentId - Document identifier
-   * @param {string} title - Document title
-   * @param {string} content - Document content
-   * @param {string} type - Document type (financial_report, compliance_doc, etc.)
-   * @param {Object} metadata - Additional metadata
+   * Index a document with vector embedding.
+   *
+   * Issue #1982 — accepts TWO call shapes, because the repo already had two:
+   *
+   *   indexDocument(documentId, title, content, type, metadata)   // positional
+   *   indexDocument({ id, title, content, category, tags, metadata })  // object
+   *
+   * `documentController.js` (3 sites) used the object form against this
+   * positional signature, so the whole object bound to `documentId` and
+   * `content` was `undefined`. That is not a degraded embedding — it THREW, in
+   * `simpleHash`, on `.length` of undefined, and the controller's
+   * `catch (vectorError) { console.warn(...) }` swallowed the throw. Those
+   * three sites therefore indexed nothing at all, invisibly, which is why
+   * semantic search returned zero results for every tenant.
+   *
+   * Normalising here rather than rewriting the three call sites is deliberate.
+   * `tests/security/bulkAndRawBodyTenancy.test.js` observes the #1190-family
+   * tenancy property through `indexDocument.mock.calls[n][0].title`; making the
+   * controller positional would turn `[0]` into the id, `.title` into
+   * `undefined`, and `expect(titles).not.toContain('theirs')` into a check that
+   * passes because it compares nothing. Keeping the object shape at the call
+   * site keeps that assertion load-bearing (#1635's vacuity lesson).
+   *
+   * @param {string|Object} documentIdOrDoc - Document identifier, or a
+   *   document object ({ id, title, content, category, tags, metadata }).
+   * @param {string} [title] - Document title
+   * @param {string} [content] - Document content
+   * @param {string} [type] - Document type (financial_report, compliance_document, ...)
+   * @param {Object} [metadata] - Additional metadata; must carry a company key
    * @returns {Object} Indexed document details
    */
-  async indexDocument(documentId, title, content, type, metadata = {}) {
+  async indexDocument(documentIdOrDoc, title, content, type, metadata = {}) {
+    let documentId = documentIdOrDoc;
+    let resolvedTitle = title;
+    let resolvedContent = content;
+    let resolvedType = type;
+    let resolvedMetadata = metadata;
+
+    // Object call shape: everything comes from the one argument, and the
+    // trailing positional parameters are all undefined.
+    if (documentIdOrDoc && typeof documentIdOrDoc === 'object') {
+      const doc = documentIdOrDoc;
+      documentId = doc.id ?? doc._id ?? doc.document_id ?? doc.documentId;
+      resolvedTitle = doc.title;
+      resolvedContent = doc.content ?? doc.description;
+      resolvedType = doc.category ?? doc.type;
+      resolvedMetadata = {
+        ...(doc.metadata || {}),
+        ...(doc.tags ? { tags: doc.tags } : {})
+      };
+    }
+
+    // Arity/shape guards. Nothing validated these before, which is how two
+    // callers ended up with two different wrong shapes against one signature.
+    if (documentId === null || documentId === undefined || documentId === '') {
+      throw new Error('vectorService.indexDocument: a document id is required');
+    }
+    if (typeof documentId === 'object') {
+      throw new Error(
+        'vectorService.indexDocument: document id resolved to an object'
+      );
+    }
+    if (typeof resolvedContent !== 'string' || resolvedContent.trim() === '') {
+      // The original failure mode. Surfacing it as a clear error beats dying
+      // inside simpleHash, and beats embedding the string "undefined".
+      throw new Error(
+        `vectorService.indexDocument: content is required to embed document ${documentId}`
+      );
+    }
+    if (resolvedType !== null && resolvedType !== undefined &&
+        typeof resolvedType !== 'string') {
+      // `services/dataProcessing.js` passed a metadata OBJECT into this slot,
+      // and `type` is what selects the namespace — an object is neither
+      // 'compliance_document' nor 'financial_report', so it fell through to
+      // the generic namespace silently. Refusing is the only way that
+      // mis-routing stays visible.
+      throw new Error(
+        'vectorService.indexDocument: type must be a string (it selects the vector namespace)'
+      );
+    }
+
+    // Issue #1982 defect 3: the writer must store the key the reader compares.
+    // `semanticSearchService` reads `metadata.company_id`; no writer set it, so
+    // the tenant filter excluded every row. Resolving both spellings and
+    // storing the canonical one closes the mismatch at its source.
+    const companyId = resolveCompanyId(resolvedMetadata);
+    if (!companyId) {
+      // Refusing an unscoped write is the load-bearing choice. A vector with
+      // no company key is invisible to every tenant AND un-relabellable (its
+      // source content is not recoverable from the vector), so permitting the
+      // write would keep growing a corpus that can only ever be fixed by a
+      // full re-index. Callers already have the company in hand.
+      throw new Error(
+        `vectorService.indexDocument: a companyId is required to index document ${documentId}`
+      );
+    }
+
     try {
       // Generate embedding for document content
-      const embedding = await this.generateEmbedding(content);
-      
-      // Prepare metadata
+      const embedding = await this.generateEmbedding(resolvedContent);
+
+      // Prepare metadata. `company_id` is written AFTER the caller spread so a
+      // caller cannot overwrite the resolved value with a different spelling.
       const vectorMetadata = {
         document_id: documentId,
-        title,
-        type,
+        title: resolvedTitle,
+        type: resolvedType,
         indexed_at: new Date().toISOString(),
-        ...metadata
+        ...resolvedMetadata,
+        company_id: companyId
       };
-      
+
       // Store in appropriate namespace based on type
-      let namespace = this.documentNamespace;
-      if (type === 'compliance_document') {
-        namespace = this.complianceNamespace;
-      } else if (type === 'financial_report') {
-        namespace = this.financialNamespace;
+      let baseNamespace = this.documentNamespace;
+      if (resolvedType === 'compliance_document') {
+        baseNamespace = this.complianceNamespace;
+      } else if (resolvedType === 'financial_report') {
+        baseNamespace = this.financialNamespace;
       }
-      
+
+      // Per-tenant namespace, so retrieval's server-side LIMIT ranks within
+      // one tenant only. See tenantNamespace() above for why the post-filter
+      // alone cannot provide this.
+      const namespace = tenantNamespace(baseNamespace, companyId);
+
       const result = await zerodbService.upsertVector(
         embedding,
         namespace,
         vectorMetadata,
-        content,
+        resolvedContent,
         `document:${documentId}`
       );
-      
+
       console.log(`Document indexed successfully: ${documentId}`);
       return result;
     } catch (error) {
@@ -180,6 +332,32 @@ class VectorService {
   
   /**
    * Find similar documents to a given document
+   *
+   * NOT FIXED HERE, and deliberately so — see the note below. Filed separately
+   * rather than folded into #1982, because it is a distinct defect with its own
+   * reproduction, and #1982's own ordering constraint is about indexing vs
+   * retrieval, not about this endpoint.
+   *
+   * Two independent live defects, reproduced:
+   *
+   *   1. `controllers/documentController.js:798` calls this with an OBJECT
+   *      ({ limit, threshold, excludeIds }) against the positional signature
+   *      below, so the object binds to `limit`.
+   *   2. It returns `{ source_document_id, similar_documents, total_count }`,
+   *      and the controller immediately does `similarDocs.map(...)` on it.
+   *      An object has no `.map`, so `GET /documents/:id/similar` throws
+   *      TypeError on EVERY call — verified by running the real signature
+   *      against the real call-site object.
+   *
+   * Because it already fails before reading anything, #1982's move to
+   * per-tenant namespaces does not change its observable behaviour. It is
+   * worth stating that it reads the BARE `documentNamespace` while the writer
+   * now populates `tenantNamespace(documentNamespace, companyId)`: whoever
+   * fixes the call shape must also scope this read, or it will come back as a
+   * silent empty result instead of a 500. It also has no tenant predicate of
+   * its own — tenancy is currently enforced one level up by
+   * checkDocumentAccess on the reference document (#1007/#1008).
+   *
    * @param {string} documentId - Source document ID
    * @param {number} limit - Maximum results
    * @returns {Object} Similar documents
@@ -346,4 +524,12 @@ class VectorService {
 }
 
 // Export singleton instance
-module.exports = new VectorService();
+const instance = new VectorService();
+
+// Issue #1982: the reader must derive the tenant namespace from the SAME
+// function as the writer. A second, independently written spelling is exactly
+// the writer/reader mismatch that made this bug silent and total.
+instance.tenantNamespace = tenantNamespace;
+instance.resolveCompanyId = resolveCompanyId;
+
+module.exports = instance;

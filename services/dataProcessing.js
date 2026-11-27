@@ -498,12 +498,22 @@ class DataProcessingService {
           });
           
           // Store in vector database if applicable
+          //
+          // Issue #1982: this call passed FOUR positional arguments against a
+          // five-parameter signature, so `processedData.metadata` landed in
+          // the `type` slot — and `type` selects the vector namespace. An
+          // object is neither 'compliance_document' nor 'financial_report', so
+          // every stream-processed document silently fell through to the
+          // generic namespace with an object as its recorded type. The `type`
+          // argument is now supplied explicitly and metadata sits in its own
+          // slot, where the company key can be resolved from it.
           if (processedData.vectorizable) {
             await vectorService.indexDocument(
               processedData.id,
               processedData.title,
               processedData.content,
-              processedData.metadata
+              processedData.type || processedData.category || 'stream_document',
+              processedData.metadata || {}
             );
           }
           

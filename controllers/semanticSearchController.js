@@ -115,13 +115,47 @@ const searchDocuments = async (req, res) => {
       filters: scopedCompanyId
         ? { ...(filters || {}), companyId: scopedCompanyId }
         : { ...(filters || {}) },
+      // Issue #1982: the service now scopes RETRIEVAL by per-tenant namespace,
+      // because the underlying vector search takes no tenant parameter and
+      // truncates to a shared LIMIT before any filter can run. That makes an
+      // unscoped search unexpressible by construction, which is the point —
+      // but it must not turn this platform-tier path into a 500.
+      //
+      // Only a platform caller reaches here with no `scopedCompanyId` (the
+      // guard above returns an empty 200 for everyone else), and for that
+      // caller the absence is intentional. `platformScope` names the companies
+      // to fan out across, so "platform search" is an explicit list rather
+      // than the absence of a constraint — the two were indistinguishable by
+      // the time a post-filter saw them, which is the shape #1041/#1033 warn
+      // about.
+      //
+      // The list comes from the request because there is no namespace- or
+      // company-enumeration call available here, and inventing a companies
+      // table read in this controller is a change this issue does not cover
+      // (#1104 also records unreachable rows in that table). A platform caller
+      // that names no companies gets an empty result, which is what this path
+      // already returns today — verified: nothing is currently indexed at all,
+      // so unscoped platform document search returns 0 on main regardless.
+      platformScope: !scopedCompanyId && isScopeAdmin(req)
+        ? (Array.isArray(req.body?.companyIds) ? req.body.companyIds : [])
+        : undefined,
       userId: req.user?.userId,
       minRelevance: minRelevance || 0,
       highlight: highlight || false,
       includeContent: includeContent || false
     };
 
-    // Perform search
+    // Perform search.
+    //
+    // #1982: a platform caller that named no companies cannot be scoped, and
+    // the service refuses an unscopeable search rather than silently searching
+    // everything. Answer the same empty 200 this path already produces instead
+    // of surfacing that as a 500.
+    if (!scopedCompanyId && searchOptions.platformScope?.length === 0) {
+      res.set('X-Total-Count', '0');
+      return res.status(200).json({ results: [], totalCount: 0, page: 1, pageSize: 0 });
+    }
+
     const results = await SemanticSearchService.search(sanitizedQuery, searchOptions);
 
     // Set response headers

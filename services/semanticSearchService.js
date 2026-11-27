@@ -82,24 +82,95 @@ class SemanticSearchService {
     const filters = options.filters || {};
     const limit = options.limit || CONFIG.MAX_PAGE_SIZE;
     const minRelevance = options.minRelevance || 0;
-    const namespace = filters.namespace || CONFIG.DEFAULT_NAMESPACE;
+    const baseNamespace = filters.namespace || CONFIG.DEFAULT_NAMESPACE;
+
+    // Issue #1982: resolve the scope BEFORE retrieval.
+    //
+    // `zerodbService.searchVectors` has no tenant parameter and posts to a
+    // single app-wide projectId; it ranks and truncates to `limit` (100)
+    // server-side and only then returns. So the old shape — retrieve globally,
+    // then post-filter — could not be made correct by improving the filter: a
+    // tenant's own documents competed for 100 slots against every other
+    // tenant's corpus and were dropped before any filter ran.
+    //
+    // The scope therefore has to be in the retrieval call, and namespace is
+    // the only dimension that call has. Derived from vectorService so the
+    // writer's and reader's namespace spellings cannot drift apart — a
+    // writer/reader key mismatch is precisely what made this bug total.
+    //
+    // PLATFORM TIER. A deny-by-default filter alone would be wrong here, and
+    // the issue thread says why: `semanticSearchController` intentionally
+    // omits `filters.companyId` for a `super_admin` with no resolvable
+    // company, and that unscoped platform search is a real feature, not a
+    // leak. By the time a post-filter ran, "no company because the caller is
+    // platform-tier" and "no company because resolution failed" had collapsed
+    // into the same absent key — indistinguishable, which is the kind of
+    // conditional #1041/#1033 show this repo gets wrong.
+    //
+    // Per-tenant namespaces make the two structurally different: a platform
+    // search is an EXPLICIT fan-out over named namespaces, not the absence of
+    // a constraint. `platformScope` must therefore list the companies to
+    // search — there is no namespace-enumeration API on zerodbService, so a
+    // literal "search everything" is not expressible, and that is deliberate:
+    // an unnamed scope cannot silently become every tenant.
+    const companyId = vectorService.resolveCompanyId(filters.companyId);
+    const platformScope = Array.isArray(options.platformScope)
+      ? options.platformScope
+          .map((c) => vectorService.resolveCompanyId(c))
+          .filter(Boolean)
+      : null;
+
+    if (!companyId && !(platformScope && platformScope.length > 0)) {
+      // Deny by default for everything that is not an explicit platform
+      // fan-out. Previously this was a CONDITIONAL filter
+      // (`if (filters.companyId)`) sitting on top of a comparison that never
+      // matched, so the tenant closure was doubly incidental and would have
+      // become a cross-tenant disclosure the moment either half was fixed
+      // alone. Every non-platform caller already scopes (#834/#1136), which
+      // return an empty 200 when the company cannot be resolved.
+      throw new Error('A companyId is required to perform a semantic search');
+    }
+
+    // One company, or the explicit platform list.
+    const scopeCompanies = companyId ? [companyId] : platformScope;
+    const namespaces = scopeCompanies.map((c) =>
+      vectorService.tenantNamespace(baseNamespace, c)
+    );
 
     try {
       // Generate embedding for the query
       const queryEmbedding = await this.generateQueryEmbedding(query);
 
-      // Perform vector similarity search
-      const searchResults = await zerodbService.searchVectors(
-        queryEmbedding,
-        limit,
-        namespace
+      // Perform vector similarity search, scoped to the resolved namespaces.
+      // Each namespace gets its own `limit`, so one tenant's corpus cannot
+      // crowd another out of a shared budget — the whole point of moving the
+      // scope into retrieval.
+      const perNamespace = await Promise.all(
+        namespaces.map((ns) => zerodbService.searchVectors(queryEmbedding, limit, ns))
       );
+
+      const vectors = perNamespace.flatMap((r) => (r && r.vectors) || []);
+      const searchResults = {
+        vectors,
+        search_time_ms: perNamespace.reduce(
+          (max, r) => Math.max(max, (r && r.search_time_ms) || 0),
+          0
+        )
+      };
 
       // Extract and transform results
       let results = this.transformSearchResults(searchResults.vectors || [], query, options);
 
-      // Apply filters
-      results = this.applyFilters(results, filters);
+      // Apply filters. The companyId post-filter is kept as defence in depth
+      // for a single-tenant search: namespace routing is the primary
+      // constraint, but a row whose stored company_id disagrees with the
+      // namespace it lives in is a corruption to drop, not to serve. For a
+      // platform fan-out there is no single company to compare against, so the
+      // namespaces searched are themselves the constraint.
+      results = this.applyFilters(
+        results,
+        companyId ? { ...filters, companyId } : filters
+      );
 
       // Apply minimum relevance threshold
       if (minRelevance > 0) {
@@ -488,8 +559,20 @@ class SemanticSearchService {
     }
 
     const limit = options.limit || 10;
-    const namespace = options.namespace || CONFIG.DEFAULT_NAMESPACE;
+    const baseNamespace = options.namespace || CONFIG.DEFAULT_NAMESPACE;
     const minSimilarity = options.minSimilarity || 0;
+
+    // Issue #1982: findSimilar reads the same namespace through the same
+    // untenanted searchVectors, so it needs the same scoping. It previously
+    // had NO companyId handling at all before its optional post-filter, which
+    // made it the weaker of the two entry points on the same corpus.
+    const companyId = vectorService.resolveCompanyId(
+      options.companyId ?? options.filters?.companyId
+    );
+    if (!companyId) {
+      throw new Error('A companyId is required to find similar documents');
+    }
+    const namespace = vectorService.tenantNamespace(baseNamespace, companyId);
 
     try {
       // Get source document embedding from ZeroDB
@@ -523,10 +606,13 @@ class SemanticSearchService {
           indexedAt: v.vector_metadata?.indexed_at
         }));
 
-      // Apply filters if specified
-      if (options.filters) {
-        similarDocuments = this.applyFilters(similarDocuments, options.filters);
-      }
+      // Apply filters. The company filter is unconditional now (#1982): it was
+      // previously applied only `if (options.filters)`, so the default call
+      // path had no tenant check of any kind.
+      similarDocuments = this.applyFilters(similarDocuments, {
+        ...(options.filters || {}),
+        companyId
+      });
 
       return {
         sourceDocumentId: documentId,

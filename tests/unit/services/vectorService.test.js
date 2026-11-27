@@ -134,55 +134,79 @@ describe('VectorService', () => {
   // indexDocument
   // ---------------------------------------------------------------------------
   describe('indexDocument', () => {
-    it('calls upsertVector in documents namespace for a generic document', async () => {
-      await vectorService.indexDocument('doc-1', 'My Doc', 'Content here', 'generic', {});
+    // Issue #1982: indexDocument now REQUIRES a company key in metadata, and
+    // routes to a per-tenant namespace derived from it. These tests previously
+    // passed `{}` as metadata and asserted the bare `documents` namespace —
+    // i.e. they encoded the unscoped contract that made semantic search return
+    // zero results for every tenant. Updated to the scoped contract; the
+    // namespace assertions still pin which BASE namespace each type selects,
+    // which is what they were actually guarding.
+    const CO = 'co-1';
+
+    it('calls upsertVector in the tenant documents namespace for a generic document', async () => {
+      await vectorService.indexDocument('doc-1', 'My Doc', 'Content here', 'generic', {
+        companyId: CO
+      });
 
       expect(zerodbService.upsertVector).toHaveBeenCalledWith(
         expect.arrayContaining([expect.any(Number)]),
-        'documents',
-        expect.objectContaining({ document_id: 'doc-1', title: 'My Doc', type: 'generic' }),
+        vectorService.tenantNamespace('documents', CO),
+        expect.objectContaining({
+          document_id: 'doc-1',
+          title: 'My Doc',
+          type: 'generic',
+          company_id: CO
+        }),
         'Content here',
         'document:doc-1'
       );
     });
 
     it('uses complianceNamespace for compliance_document type', async () => {
-      await vectorService.indexDocument('doc-2', 'Compliance Doc', 'Text', 'compliance_document', {});
+      await vectorService.indexDocument('doc-2', 'Compliance Doc', 'Text', 'compliance_document', {
+        companyId: CO
+      });
 
-      expect(zerodbService.upsertVector).toHaveBeenCalledWith(
-        expect.any(Array),
-        'compliance',
-        expect.any(Object),
-        expect.any(String),
-        expect.any(String)
-      );
+      const namespace = zerodbService.upsertVector.mock.calls[0][1];
+      expect(namespace).toBe(vectorService.tenantNamespace('compliance', CO));
+      // Pin that it is the compliance base, not merely "some namespace" — the
+      // type-to-namespace routing is the property under test.
+      expect(namespace.startsWith('compliance')).toBe(true);
     });
 
     it('uses financialNamespace for financial_report type', async () => {
-      await vectorService.indexDocument('doc-3', 'Q4 Report', 'Revenue: 1M', 'financial_report', {});
+      await vectorService.indexDocument('doc-3', 'Q4 Report', 'Revenue: 1M', 'financial_report', {
+        companyId: CO
+      });
 
-      expect(zerodbService.upsertVector).toHaveBeenCalledWith(
-        expect.any(Array),
-        'financial',
-        expect.any(Object),
-        expect.any(String),
-        expect.any(String)
-      );
+      const namespace = zerodbService.upsertVector.mock.calls[0][1];
+      expect(namespace).toBe(vectorService.tenantNamespace('financial', CO));
+      expect(namespace.startsWith('financial')).toBe(true);
+    });
+
+    it('separates two tenants into two namespaces for the same type', async () => {
+      await vectorService.indexDocument('d1', 'T', 'Body', 'generic', { companyId: 'co-a' });
+      await vectorService.indexDocument('d2', 'T', 'Body', 'generic', { companyId: 'co-b' });
+
+      const [nsA, nsB] = zerodbService.upsertVector.mock.calls.map((c) => c[1]);
+      expect(nsA).not.toBe(nsB);
     });
 
     it('includes custom metadata in vector metadata', async () => {
       await vectorService.indexDocument('doc-4', 'Title', 'Body', 'generic', {
-        company_id: 'co-1',
+        company_id: CO,
         year: 2024
       });
 
       const vectorMeta = zerodbService.upsertVector.mock.calls[0][2];
-      expect(vectorMeta.company_id).toBe('co-1');
+      expect(vectorMeta.company_id).toBe(CO);
       expect(vectorMeta.year).toBe(2024);
     });
 
     it('includes indexed_at timestamp in metadata', async () => {
-      await vectorService.indexDocument('doc-5', 'Title', 'Body', 'generic', {});
+      await vectorService.indexDocument('doc-5', 'Title', 'Body', 'generic', {
+        companyId: CO
+      });
 
       const vectorMeta = zerodbService.upsertVector.mock.calls[0][2];
       expect(vectorMeta.indexed_at).toBeDefined();
@@ -192,8 +216,17 @@ describe('VectorService', () => {
       zerodbService.upsertVector.mockRejectedValue(new Error('Upsert failed'));
 
       await expect(
-        vectorService.indexDocument('doc-fail', 'Title', 'Body', 'generic', {})
+        vectorService.indexDocument('doc-fail', 'Title', 'Body', 'generic', {
+          companyId: CO
+        })
       ).rejects.toThrow('Upsert failed');
+    });
+
+    it('refuses an unscoped write rather than creating an un-backfillable row', async () => {
+      await expect(
+        vectorService.indexDocument('doc-x', 'Title', 'Body', 'generic', {})
+      ).rejects.toThrow(/compan/i);
+      expect(zerodbService.upsertVector).not.toHaveBeenCalled();
     });
   });
 
