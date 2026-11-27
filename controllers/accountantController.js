@@ -220,6 +220,38 @@ exports.claimQueueItem = async (req, res) => {
 
     const item = await AccountantQueue.findOne({ queueId });
     if (!item) return res.status(404).json({ success: false, error: 'Queue item not found' });
+
+    // Issue #1997: this handler had NO ownership check, so any company's
+    // `admin` could claim another tenant's 409A review item. The 409 below is
+    // a RACE guard, not an authz guard — it passes for any UNASSIGNED item,
+    // another company's included.
+    //
+    // This is verbatim the gap #1441 fixed at `adminAssignQueueItem` ("this
+    // write had NO ownership check at all, so any company's `admin` could
+    // reassign another tenant's 409A review queue item"). That sweep fixed the
+    // admin-assign path and left this one, which reaches the SAME mutation on
+    // the SAME table through a route that admits plain `admin`. Since
+    // #1007/#1008 `admin` is company-scoped — `PLATFORM_ROLES` is
+    // `{superadmin, super_admin}` — this was a genuine crossing.
+    //
+    // THE SECOND WRITE IS THE ONE THAT MATTERS. Below, the valuation row is
+    // also stamped with `assignedAccountantId`, which redirects which
+    // accountant is attached to another company's 409A — and the review fee
+    // pays out against that assignment (#1912's surface), so the crossing
+    // moved money, not just visibility. The guard goes HERE, before either
+    // write, rather than once per write: #1202 is this repo's case for a
+    // mutation whose only protection sits somewhere above it.
+    //
+    // THE ACCOUNTANT EXCEPTION IS DELIBERATE, and is why this is not a bare
+    // `companyId` equality check. An external accountant is engaged ACROSS
+    // companies — that is the workflow this endpoint exists for — and
+    // typically carries no `companyId` of their own, so a company comparison
+    // would refuse every claim and break the feature. Their scope is
+    // ASSIGNMENT, enforced by the 409 below, exactly as `getQueue` scopes them
+    // by `assignedAccountantId` rather than by company (#1217).
+    const normalizedRole = String(req.user?.role || '').toLowerCase();
+    if (normalizedRole !== 'accountant' && !assertCompanyOwnership(req, res, item)) return;
+
     if (item.assignedAccountantId && item.assignedAccountantId !== userId) {
       return res.status(409).json({ success: false, error: 'This item is already claimed by another accountant' });
     }
@@ -251,8 +283,39 @@ exports.startReview = async (req, res) => {
 
     const item = await AccountantQueue.findOne({ queueId });
     if (!item) return res.status(404).json({ success: false, error: 'Queue item not found' });
-    if (item.assignedAccountantId !== userId && req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, error: 'Not assigned to you' });
+
+    // Issue #1997: the single condition here carried TWO defects, failing in
+    // opposite directions.
+    //
+    //     if (item.assignedAccountantId !== userId && req.user.role !== 'admin')
+    //
+    // 1. NO COMPANY TERM, so the `admin` branch was an unconditional
+    //    cross-tenant bypass: a Company-A `admin` is not the assignee but IS
+    //    an admin, so they advanced Company-B's item to `in_review`.
+    // 2. The bare-string `!== 'admin'` is the inverted comparison #1441's own
+    //    comment names as the defect it fixed elsewhere in this same file, and
+    //    that #1826 found a ~3x-stale ledger for. It REFUSED a genuine
+    //    `super_admin`, whose role is not the string `admin`.
+    //
+    // Replaced rather than supplemented. Keeping the bare comparison alongside
+    // an ownership check would leave defect 2 live and leave the string in a
+    // file that has now been swept for it twice. `isPlatformRole` normalises
+    // casing (#1007), which the bare `!==` could not.
+    //
+    // Order matters: ASSIGNMENT is checked first so the pre-existing "Not
+    // assigned to you" 403 still reaches an accountant who holds no claim,
+    // then tenancy. An accountant is exempt from the company check for the
+    // same reason as in `claimQueueItem` — engaged across companies, no
+    // companyId of their own — but is NOT exempt from the assignment rule.
+    const normalizedRole = String(req.user?.role || '').toLowerCase();
+    if (!isPlatformRole(req.user?.role)) {
+      if (normalizedRole === 'accountant') {
+        if (item.assignedAccountantId !== userId) {
+          return res.status(403).json({ success: false, error: 'Not assigned to you' });
+        }
+      } else if (!assertCompanyOwnership(req, res, item)) {
+        return;
+      }
     }
 
     await AccountantQueue.updateOne({ queueId }, {
@@ -515,9 +578,57 @@ exports.releaseToCompany = async (req, res) => {
 exports.getStats = async (req, res) => {
   try {
     const { userId, role } = req.user;
-    const filter = role === 'accountant' ? { assignedAccountantId: userId } : {};
+    const normalizedRole = String(role || '').toLowerCase();
+    const filter = normalizedRole === 'accountant' ? { assignedAccountantId: userId } : {};
 
-    const all = await AccountantQueue.find(filter);
+    // Issue #1997: the non-accountant branch was a bare `{}` with no company
+    // term, so an `admin` or `founder` received PLATFORM-WIDE counts — how
+    // many 409As are in flight for every tenant on the platform. Its sibling
+    // `getQueue` was given a company scope AND a fail-closed branch in #1217;
+    // this handler received neither, which is #1089's "list-fixed,
+    // by-ID-missed" asymmetry showing up a third time on this same table.
+    //
+    // Same three-way split as `getQueue`, for the same reasons: only
+    // `super_admin` crosses companies (#1007/#1008); an external accountant is
+    // scoped by ASSIGNMENT rather than company, already applied above; every
+    // other role is company-scoped.
+    let scopeCompanyId = null;
+    if (normalizedRole !== 'accountant' && !isPlatformRole(role)) {
+      scopeCompanyId = resolveTargetCompanyId(req);
+      // #970: a scope that cannot be established is DENIED, not treated as a
+      // wildcard. An unscoped admin counting the whole platform is the bug.
+      //
+      // Zeros rather than a 4xx, matching the SHAPE `getQueue` returns for the
+      // same case, so a client cannot tell "no scope" from "no items" by the
+      // keys it gets back and a frontend reading `data.totalInQueue` does not
+      // see `undefined`.
+      if (!scopeCompanyId) {
+        return res.json({
+          success: true,
+          data: {
+            totalInQueue: 0,
+            unassigned: 0,
+            assigned: 0,
+            inReview: 0,
+            completed: 0,
+            byStatus: {}
+          }
+        });
+      }
+      filter.companyId = scopeCompanyId;
+    }
+
+    const queueItems = await AccountantQueue.find(filter);
+
+    // Issue #1997: the company term in the filter above is NOT the boundary.
+    // ZeroDB substring-matches JSON string fields on reads (#979), so a filter
+    // for 'ainative-studio' also returns 'ainative-studio-team' rows — both
+    // are live tenants here. The exact in-memory comparison is what enforces
+    // it, exactly as `getQueue` does after its own filtered read.
+    const all = scopeCompanyId
+      ? (queueItems || []).filter(q => String(q?.companyId ?? '') === String(scopeCompanyId))
+      : (queueItems || []);
+
     const byStatus = {};
     for (const item of all) {
       byStatus[item.status] = (byStatus[item.status] || 0) + 1;

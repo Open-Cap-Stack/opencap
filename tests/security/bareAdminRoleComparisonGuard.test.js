@@ -62,7 +62,17 @@ const { execSync } = require('child_process');
  * occurrences. If it reappears here, that fix regressed.
  */
 const KNOWN_BARE_ADMIN_COMPARISONS = {
-  'controllers/accountantController.js': 5,
+  // Issue #1997: 5 -> 4. `startReview`'s `req.user.role !== 'admin'` is gone,
+  // replaced by `isPlatformRole` plus an ownership check. It was the inverted
+  // form this file is about, and it was doing BOTH jobs wrongly at once: it
+  // refused a genuine `super_admin` (whose role is not the string `admin`) and
+  // admitted any company's `admin` to another tenant's 409A queue item.
+  //
+  // Lowered in the same change that removed it, which is exactly what #1826's
+  // exact-match assertion exists to force. This entry's own drift to 30
+  // against a live 11 is why that assertion was added, so leaving one unit of
+  // slack here would be the same mistake in miniature.
+  'controllers/accountantController.js': 4,
   'controllers/clerkyWebhookController.js': 1,
   'controllers/documentController.js': 2,
   'controllers/subscriptionTierController.js': 1,
