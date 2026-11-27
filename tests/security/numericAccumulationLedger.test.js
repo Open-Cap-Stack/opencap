@@ -846,7 +846,9 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * have written 81 and reintroduced four units of exactly the slack #1968 was
  * filed about.
  */
-const EXPECTED = 77;
+// #2061's fix coerced complianceTrackingService's Rule 701 aggregates (both
+// sites) — re-measured on the combined tree: 77 -> 76.
+const EXPECTED = 76;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -962,7 +964,6 @@ const PER_FILE_CAP = new Map([
   ['models/ValuationMethods.js', 1],
   ['models/Warrant.js', 1],
   ['models/WebhookDelivery.js', 1],
-  ['services/complianceTrackingService.js', 1],
   ['services/documentClassificationService.js', 1],
   ['services/financialAnalyticsService.js', 1],
   ['services/investmentSimilarityService.js', 1],

@@ -13,6 +13,11 @@ const {
   EXEMPTION_TYPES,
   US_STATE_CODES
 } = require('../models/SecurityIssuance');
+// Issue #2061: ZeroDB returns row_data numerics as STRINGS (measured in
+// #1220), and `+=` on a string concatenates. The shared helper rather than a
+// local `Number()` for #1938's reason — a second copy of the coercion drifts
+// from the one everything else uses.
+const { numericField } = require('../utils/numericField');
 
 // State filing requirements database
 const STATE_FILING_REQUIREMENTS = {
@@ -490,7 +495,20 @@ class ComplianceTrackingService {
         return;
       }
 
-      const amount = issuance.totalConsideration || 0;
+      // Issue #2061: was `issuance.totalConsideration || 0`, which reads as a
+      // numeric default and is in fact what let a ZeroDB string through
+      // untouched — two issuances of '500000' and '250000' produced the string
+      // "0500000250000" (the leading 0 is the initialiser, concatenated too).
+      //
+      // This figure is the rolling Rule 701 / Regulation D aggregate offering
+      // amount that `validateRule701Compliance` above compares against the $5M
+      // no-disclosure threshold, so a string here makes that comparison — and
+      // therefore the answer to "is disclosure legally required?" — arbitrary.
+      //
+      // ONE-ARGUMENT `numericField`, deliberately: an absent or unparseable
+      // consideration correctly contributes 0 to an aggregate, and the
+      // single-arg form is unaffected by #1973's nonZeroFallback hazard.
+      const amount = numericField(issuance.totalConsideration);
       total += amount;
 
       if (issuance.status === 'issued') {
@@ -555,7 +573,15 @@ class ComplianceTrackingService {
         stateFilings: issuance.stateFilings || []
       };
 
-      report.summary.totalConsideration += issuance.totalConsideration || 0;
+      // Issue #2061, SECOND site in this file — not in the filing, found by
+      // the `|| 0` ratchet written for the first one. Identical defect,
+      // identical cause, one function below: reproduced as
+      // `totalConsideration: "0500000250000"` for two string issuances of
+      // 500000 and 250000. Also latent (ComplianceTrackingService exposes only
+      // calculateFilingDeadline and getStateFilingRequirements to a caller),
+      // and fixed in the same change because leaving the twin behind is how
+      // this family keeps costing a second discovery (#1917, #1938).
+      report.summary.totalConsideration += numericField(issuance.totalConsideration);
 
       // Count by exemption type
       if (issuance.exemptionType) {
