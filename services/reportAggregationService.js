@@ -9,6 +9,43 @@
 const zeroDbService = require('./zerodbService');
 const queryBuilderService = require('./queryBuilderService');
 
+/**
+ * Issue #1904: bring a ZeroDB read to the shape the aggregation engine reads.
+ *
+ * `zerodbService.queryTable` returns the raw response body —
+ * `{ data: [ { row_id, table_name, row_data: {...} } ], total }` — so every
+ * field value lives one level down, inside `row_data`. The engine below reads
+ * `row[agg.field]` and `row[groupByField]` at the TOP level, which on a
+ * wrapped row is always `undefined`.
+ *
+ * Nothing threw, because `calculateAggregation` drops undefined values before
+ * reducing: `SUM` then reduced an empty array to its `0` seed, `MIN`/`MAX`
+ * returned null, and `GROUP BY` keyed every row on `""`. Measured for two real
+ * ISO grants of 75,000 and 25,000 shares: `totalShares: 0` against a correct
+ * `COUNT: 2`, which is the dangerous part — the row count, the company filter
+ * and the scoping were all right, so the report reads as a fact about a company
+ * with nothing in it rather than as a failure.
+ *
+ * Normalised HERE, at the one seam where rows enter the engine, rather than at
+ * the four read sites (`calculateAggregation`, `performGroupedAggregation`, and
+ * the two `data.length` counts). Fixing the read sites would work today and
+ * leave the next read site to rediscover the same thing — and the two callers
+ * had already drifted apart on exactly this: the scoped branch unwrapped rows
+ * to post-filter them (`r?.row_data || r`) and then handed the still-wrapped
+ * originals onward, while the platform-wide branch did not even reduce the
+ * response to an array, so `performGroupedAggregation`'s `data.map` threw.
+ *
+ * `row_data || r` rather than `row_data` alone: this service is also called
+ * with already-flat rows (every fixture in tests/security/customReportScoping
+ * is shaped that way, and `performInMemoryAggregation` is exported for direct
+ * use), so accepting both shapes is the behaviour, not a convenience. A row
+ * that genuinely has no `row_data` is passed through untouched.
+ */
+function normalizeRows(result) {
+  const rows = Array.isArray(result) ? result : (result?.data || []);
+  return rows.map((r) => (r && typeof r === 'object' && r.row_data ? r.row_data : r));
+}
+
 class ReportAggregationService {
   /**
    * Validate aggregation function
@@ -229,14 +266,16 @@ class ReportAggregationService {
         limit: 10000 // Increase limit for aggregation
       });
 
+      // Issue #1904: unwrap `row_data` before anything else, so the rows this
+      // returns are the shape the aggregation engine reads — and so the
+      // platform-wide branch returns an ARRAY like the scoped one does, rather
+      // than the raw `{ data, total }` response object it used to hand back.
+      const rows = normalizeRows(results);
+
       // ZeroDB substring-matches string fields and does not post-filter reads,
       // so a companyId that prefixes another tenant's would match their rows.
-      if (!companyId) return results;
-      const rows = Array.isArray(results) ? results : (results?.data || []);
-      return rows.filter((r) => {
-        const row = r?.row_data || r;
-        return !row?.companyId || row.companyId === companyId;
-      });
+      if (!companyId) return rows;
+      return rows.filter((row) => !row?.companyId || row.companyId === companyId);
     } catch (error) {
       throw new Error(`Aggregation execution failed: ${error.message}`);
     }
@@ -410,12 +449,16 @@ class ReportAggregationService {
         limit: 10000
       });
 
+      // Issue #1904: normalise first, then post-filter, so both branches feed
+      // the engine flat rows. Previously the scoped branch unwrapped a row only
+      // to decide whether to KEEP it and then passed the wrapped original on
+      // (every aggregation read `undefined`), and the platform-wide branch
+      // passed `fetched` straight through — the whole `{ data, total }` object,
+      // on which `performGroupedAggregation`'s `data.map` throws.
+      const rows = normalizeRows(fetched);
       const rawData = companyId
-        ? (Array.isArray(fetched) ? fetched : (fetched?.data || [])).filter((r) => {
-          const row = r?.row_data || r;
-          return !row?.companyId || row.companyId === companyId;
-        })
-        : fetched;
+        ? rows.filter((row) => !row?.companyId || row.companyId === companyId)
+        : rows;
 
       // Apply aggregations in memory
       const results = this.performInMemoryAggregation(rawData, report);
