@@ -30,6 +30,7 @@ const SPVInvestor = require('../models/SPVInvestor');
 const SPVTimeline = require('../models/SPVTimeline');
 const emailService = require('../services/emailService');
 const { buildPaymentReference } = require('../utils/spvPaymentReference');
+const { guardedMerge, TransitionConflictError } = require('../models/base/guardedTransition');
 
 /**
  * Resolve an SPV by business SPVID or ZeroDB row id.
@@ -348,26 +349,78 @@ exports.confirmWireReceived = async (req, res) => {
 
     // Cumulative, not a replacement. Wires arrive in tranches, and overwriting
     // would silently erase a previously-recorded receipt.
-    const alreadyWired = Number(lpRecord.wiredAmount || 0);
+    //
+    // Issue #1566: this used to read `wiredAmount`, add the tranche, and write
+    // the result back with an unconditional findOneAndUpdate. A plain
+    // read-then-write on a cumulative total — so two fund administrators
+    // confirming separate tranches for the same LP around the same time (an LP
+    // wiring in installments, or two staff working a backlog off different
+    // bank-statement lines) both read the same base and the second write
+    // erased the first. A record of real money received, silently lost.
+    //
+    // No adversary required; the comment above already stated the intent
+    // correctly, but nothing enforced it against a concurrent writer.
+    //
+    // guardedMerge re-reads on conflict and re-runs the merge against the
+    // WINNER's row, so the retry ADDS the tranche rather than replaying a
+    // precomputed total — replaying would overwrite the winner, which is the
+    // same bug with extra steps.
+    //
+    // Depends on #1550: guardedMerge itself used to fail open on a row with no
+    // `__v` (the version check was gated on `doc.__v !== undefined` while
+    // guardedMerge passes `expectedVersion: current.__v`), reporting success
+    // while losing the write. Fixed in 0f827e9a. `spv_investors` is a
+    // createModel table and SPVInvestor.create routes through
+    // baseModel.create, which sets `__v: 0`, so rows created through the model
+    // are genuinely guarded. A row predating the model heals on its first
+    // guarded write, so one first pair of simultaneous confirmations on such a
+    // row can still collide — #1550's documented limit, narrowed from
+    // permanent to once-per-row.
     const committed = Number(lpRecord.committedAmount || 0);
-    const newTotal = alreadyWired + amount;
+    let newTotal = 0;
+    let fullyFunded = false;
+    let updated = null;
 
-    const update = { wiredAmount: newTotal };
+    try {
+      updated = await guardedMerge({
+        model: SPVInvestor,
+        filter: { _id: investorId, spvId: resolvedSpvId },
+        notFoundMessage: 'Investor not found on this SPV',
+        merge: (current) => {
+          // Recomputed from the FRESH row every attempt. This is the whole
+          // point of the retry: on the second pass `current` is the winner's
+          // row, so the tranche lands on top of their total.
+          const freshCommitted = Number(current.committedAmount || 0);
+          newTotal = Number(current.wiredAmount || 0) + amount;
 
-    // Only a fully-funded commitment is 'wired'. A partial receipt leaves the
-    // LP 'committed' with a non-zero wiredAmount, which is what the amountDue
-    // figure on the read endpoint is computed from.
-    const fullyFunded = committed > 0 ? newTotal >= committed : true;
-    if (fullyFunded) {
-      update.status = 'wired';
-      update.wiredAt = req.body?.receivedAt || new Date().toISOString();
+          // Only a fully-funded commitment is 'wired'. A partial receipt
+          // leaves the LP 'committed' with a non-zero wiredAmount, which is
+          // what the amountDue figure on the read endpoint is computed from.
+          //
+          // Derived from the fresh total too, so a lost tranche can no longer
+          // leave an LP who HAS fully funded sitting at 'committed' — or mark
+          // one funded on less money than was actually received.
+          fullyFunded = freshCommitted > 0 ? newTotal >= freshCommitted : true;
+
+          const merged = { wiredAmount: newTotal };
+          if (fullyFunded) {
+            merged.status = 'wired';
+            merged.wiredAt = req.body?.receivedAt || new Date().toISOString();
+          }
+          return merged;
+        },
+      });
+    } catch (err) {
+      if (err instanceof TransitionConflictError) {
+        // The retry budget was exhausted because the row kept changing. Never
+        // swallowed: telling a fund administrator their wire was recorded when
+        // it was not is the failure this whole change exists to prevent.
+        return res.status(409).json({
+          message: 'This LP record is being updated concurrently — please retry',
+        });
+      }
+      throw err;
     }
-
-    const updated = await SPVInvestor.findOneAndUpdate(
-      { _id: investorId, spvId: resolvedSpvId },
-      { $set: update },
-      { new: true }
-    );
 
     if (!updated) {
       return res.status(404).json({ message: 'Failed to record the wire' });

@@ -27,6 +27,12 @@ jest.mock('../../../models/SPVInvestor', () => ({
   find: jest.fn(),
   findOne: jest.fn(),
   findOneAndUpdate: jest.fn(),
+  // Issue #1566: confirmWireReceived now writes through guardedMerge, which
+  // calls model.updateOne under a version guard instead of the unguarded
+  // findOneAndUpdate. Without updateOne in this mock the handler throws and
+  // every case below answers 500 — the mock was incomplete for the new
+  // contract rather than asserting stale behaviour.
+  updateOne: jest.fn(),
   findBySPV: jest.fn(),
   VALID_STATUSES: ['invited', 'applied', 'committed', 'wired', 'declined'],
   validators: {
@@ -292,10 +298,37 @@ describe('getWireInstructions', () => {
 
 // ─── POST /spv/:id/investors/:investorId/confirm-wire ────────────────────────
 
+/**
+ * Issue #1566: confirmWireReceived now writes through `guardedMerge`, which
+ * calls `model.updateOne` under a version guard and then re-reads via
+ * `findOne` — replacing the unguarded `findOneAndUpdate` these cases were
+ * written against. The ASSERTIONS are unchanged in intent; only the method
+ * they inspect moved, so each case below reads the merged payload off
+ * `updateOne` instead.
+ *
+ * `__v` is present on the fixture because guardedMerge's protection depends on
+ * it — a versionless row would exercise #1550's heal-on-first-write path
+ * rather than the guarded one this suite is about.
+ */
+function stubGuardedStore(initial) {
+  let row = { ...initial, __v: initial.__v ?? 0 };
+  SPVInvestor.findOne.mockImplementation(async () => ({ ...row }));
+  SPVInvestor.updateOne.mockImplementation(async (_filter, update) => {
+    row = { ...row, ...(update.$set || update), __v: row.__v + 1 };
+    return { modifiedCount: 1 };
+  });
+  return { peek: () => ({ ...row }) };
+}
+
+/** The payload guardedMerge handed to updateOne. */
+function mergedPayload() {
+  expect(SPVInvestor.updateOne).toHaveBeenCalled();
+  return SPVInvestor.updateOne.mock.calls[0][1].$set;
+}
+
 describe('confirmWireReceived', () => {
   it('records the received amount and moves the LP to wired', async () => {
-    SPVInvestor.findOne.mockResolvedValue(COMMITTED_LP);
-    SPVInvestor.findOneAndUpdate.mockImplementation(async (_f, u) => ({ ...COMMITTED_LP, ...u.$set }));
+    stubGuardedStore(COMMITTED_LP);
     const { req, res } = mockReqRes({
       params: { id: 'spv_1', investorId: 'lp_mine' },
       body: { amount: 50000 },
@@ -305,15 +338,14 @@ describe('confirmWireReceived', () => {
     await controller.confirmWireReceived(req, res);
 
     expect(res.status).toHaveBeenCalledWith(200);
-    const update = SPVInvestor.findOneAndUpdate.mock.calls[0][1].$set;
+    const update = mergedPayload();
     expect(update.wiredAmount).toBe(50000);
     expect(update.status).toBe('wired');
     expect(update.wiredAt).toBeDefined();
   });
 
   it('pins the update to this SPV so an LP id from elsewhere cannot be touched', async () => {
-    SPVInvestor.findOne.mockResolvedValue(COMMITTED_LP);
-    SPVInvestor.findOneAndUpdate.mockResolvedValue(COMMITTED_LP);
+    stubGuardedStore(COMMITTED_LP);
     const { req, res } = mockReqRes({
       params: { id: 'spv_1', investorId: 'lp_mine' },
       body: { amount: 50000 },
@@ -322,15 +354,15 @@ describe('confirmWireReceived', () => {
 
     await controller.confirmWireReceived(req, res);
 
-    expect(SPVInvestor.findOneAndUpdate.mock.calls[0][0]).toEqual({
+    // The #883/#1174 pinning: still both ids, now on the guarded write.
+    expect(SPVInvestor.updateOne.mock.calls[0][0]).toEqual({
       _id: 'lp_mine',
       spvId: 'spv_1',
     });
   });
 
   it('adds to any amount already wired rather than replacing it', async () => {
-    SPVInvestor.findOne.mockResolvedValue({ ...COMMITTED_LP, wiredAmount: 20000 });
-    SPVInvestor.findOneAndUpdate.mockImplementation(async (_f, u) => ({ ...COMMITTED_LP, ...u.$set }));
+    stubGuardedStore({ ...COMMITTED_LP, wiredAmount: 20000 });
     const { req, res } = mockReqRes({
       params: { id: 'spv_1', investorId: 'lp_mine' },
       body: { amount: 30000 },
@@ -339,12 +371,11 @@ describe('confirmWireReceived', () => {
 
     await controller.confirmWireReceived(req, res);
 
-    expect(SPVInvestor.findOneAndUpdate.mock.calls[0][1].$set.wiredAmount).toBe(50000);
+    expect(mergedPayload().wiredAmount).toBe(50000);
   });
 
   it('does not promote the LP to wired when only part of the commitment arrived', async () => {
-    SPVInvestor.findOne.mockResolvedValue(COMMITTED_LP);
-    SPVInvestor.findOneAndUpdate.mockImplementation(async (_f, u) => ({ ...COMMITTED_LP, ...u.$set }));
+    stubGuardedStore(COMMITTED_LP);
     const { req, res } = mockReqRes({
       params: { id: 'spv_1', investorId: 'lp_mine' },
       body: { amount: 20000 },
@@ -353,7 +384,7 @@ describe('confirmWireReceived', () => {
 
     await controller.confirmWireReceived(req, res);
 
-    const update = SPVInvestor.findOneAndUpdate.mock.calls[0][1].$set;
+    const update = mergedPayload();
     expect(update.wiredAmount).toBe(20000);
     // status is left untouched rather than rewritten to its current value —
     // a partial receipt is not a lifecycle transition, and writing the field
@@ -364,8 +395,7 @@ describe('confirmWireReceived', () => {
   });
 
   it('reports a fully funded commitment as having nothing outstanding', async () => {
-    SPVInvestor.findOne.mockResolvedValue(COMMITTED_LP);
-    SPVInvestor.findOneAndUpdate.mockImplementation(async (_f, u) => ({ ...COMMITTED_LP, ...u.$set }));
+    stubGuardedStore(COMMITTED_LP);
     const { req, res } = mockReqRes({
       params: { id: 'spv_1', investorId: 'lp_mine' },
       body: { amount: 50000 },
@@ -387,6 +417,8 @@ describe('confirmWireReceived', () => {
       await controller.confirmWireReceived(req, res);
       expect(res.status).toHaveBeenCalledWith(400);
     }
+    // Issue #1566: the guarded write is updateOne now.
+    expect(SPVInvestor.updateOne).not.toHaveBeenCalled();
     expect(SPVInvestor.findOneAndUpdate).not.toHaveBeenCalled();
   });
 
