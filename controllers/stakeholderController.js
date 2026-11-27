@@ -11,6 +11,11 @@ const { parsePagination } = require('../middleware/pagination');
 const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
 const logger = require('../utils/logger');
 const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
+// Issue #1064 part 2: the delete guard. Imported as a module rather than
+// inlined so the audit that FINDS orphans (#1429) and the guard that PREVENTS
+// them share one definition of what references a stakeholder — if they
+// disagree, the guard permits exactly the orphans the audit then reports.
+const stakeholderReferenceGuard = require('../services/stakeholderReferenceGuard');
 
 // Roles permitted on GET /api/v1/stakeholders (see routes/v1/stakeholderRoutes.js)
 // whose permission set is scoped to their OWN data only, per rbacMiddleware's
@@ -349,6 +354,59 @@ exports.deleteStakeholderById = async (req, res) => {
     }
 
     if (!assertCompanyOwnership(req, res, existing)) return;
+
+    /**
+     * Issue #1064 part 2: refuse the delete while live equity still points at
+     * this person.
+     *
+     * #1064 reports equity grant `GRANT-MQ0ERXAR-4ABE6A70` — 25,000 shares,
+     * active, still vesting — whose `employeeId` resolves to no stakeholder the
+     * cap table can see. This endpoint is how that state is created: it deleted
+     * the row and never looked at what referenced it, so one delete silently
+     * orphaned every grant, vesting schedule, security, exercise request and
+     * tender submission belonging to that person.
+     *
+     * REFUSE, NOT CASCADE. Cascading would delete someone's equity grants
+     * because their contact record was removed — and that is the company's own
+     * issuance history, what a 409A, a waterfall and an OCF export are computed
+     * from. A refusal is visible and reversible; a cascade is neither, and an
+     * operator tidying a duplicate contact would have silently rewritten the
+     * cap table.
+     *
+     * 409 rather than 400: the request is well formed and authorised, and the
+     * obstacle is the state of OTHER records. Retrying after detaching the
+     * equity is the correct next step, which is what 409 tells a client.
+     *
+     * Placed AFTER the ownership check deliberately — the reference list names
+     * real grant ids, so it must not be readable by a caller who has not
+     * already proved they own this record, or the refusal becomes an
+     * enumeration oracle. And before the delete, because afterwards there is
+     * nothing left to refuse.
+     */
+    const refs = await stakeholderReferenceGuard.findReferences(existing);
+    if (refs.blocked) {
+      logger.warn('Stakeholder delete refused: live references remain', {
+        id: req.params.id,
+        row_id: existing.row_id,
+        referenceCount: refs.references.length,
+        unreadable: refs.unreadable,
+      });
+      return res.status(409).json({
+        error: 'Cannot delete this stakeholder while equity records still reference them',
+        code: 'STAKEHOLDER_HAS_REFERENCES',
+        // Named so the operator can act: these are the records to reassign or
+        // remove first. #1064 had to be diagnosed by hand against the live API
+        // because the old audit output named neither the grant nor what it
+        // pointed at; a refusal that does not say what is in the way is a dead
+        // end.
+        references: refs.references,
+        // A read that did not succeed blocks too, and says so. Reporting an
+        // unreadable table as "nothing references this" is the #1082/#1326
+        // mistake, and HERE that mistake deletes data rather than merely
+        // miscounting it.
+        unreadable: refs.unreadable,
+      });
+    }
 
     /**
      * Issue #1142: delete by the RESOLVED row's own keys, not by re-resolving
