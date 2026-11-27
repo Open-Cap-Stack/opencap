@@ -175,6 +175,41 @@ exports.runAnalysis = async (req, res) => {
 
     // Normalize share classes — UI sends { name, shareClassName, preferenceAmount }
     // but the service expects shareClassId, originalInvestment, and preferenceType
+    //
+    // Issue #1518: `liquidationPreference` is a MULTIPLE, so it belongs in
+    // `liquidationMultiple` and NEVER in `originalInvestment`.
+    //
+    // It used to be the last fallback of the `originalInvestment` chain, which
+    // got both halves wrong for a ShareClass-shaped entry: the multiple was
+    // spent as dollars (`waterfallAnalysisService` computes preference as
+    // `investment * liquidationMultiple`, so a 2x preference became a **$2**
+    // investment) AND the real multiple was then discarded, because
+    // `liquidationMultiple` fell back to 1 with nothing else carrying it.
+    //
+    // Measured on $2M raised at $2.00/share with a 2x senior preference against
+    // a $3M exit: the preferred should take the whole $3M (their claim is $4M),
+    // but was paid $600,000 of conversion pro-rata while **$2.4M that is not
+    // theirs went to common**, and the summary reported an effective exit
+    // multiple of 300,000.
+    //
+    // That the field is a multiple is not a judgement call —
+    // `models/ShareClass.js:271` is the authoritative computation and only
+    // type-checks one way:
+    //     preferenceAmount = pricePerShare * liquidationPreference * totalShares
+    // Corroborated by ShareClass.js:43's own doc comment ("Multiple (e.g., 1x,
+    // 2x)"), FundraisingModel's `default: 1`,
+    // PreferredTerms.liquidationPreferenceMultiple, ocfExportService emitting
+    // `liquidation_preference_multiple`, dilutionCalculationService.js:111
+    // assigning it to `liquidationMultiple`, and the MCP
+    // `create_share_class` tool describing it to the model as "Liquidation
+    // preference multiplier (e.g. 1 for 1x)".
+    //
+    // `preferenceAmount` stays in the `originalInvestment` chain: that one IS a
+    // dollar amount, and is what commit 997f1bec added this normalizer for.
+    // When no dollar figure is available at all, 0 is correct — the service
+    // then derives the investment from `totalShares * pricePerShare` itself,
+    // and inventing a $2 basis from a 2x preference is strictly worse than
+    // admitting there is none.
     const normalizedShareClasses = (analysis.shareClasses || []).map((sc, i) => ({
       shareClassId: sc.shareClassId || sc.name || `class-${i}`,
       name: sc.name || sc.shareClassName || `Class ${i + 1}`,
@@ -183,8 +218,10 @@ exports.runAnalysis = async (req, res) => {
       preferenceType: sc.preferenceType || (
         (sc.preferenceAmount > 0 || sc.liquidationPreference > 0) ? 'non_participating' : 'common'
       ),
-      originalInvestment: sc.originalInvestment || sc.preferenceAmount || sc.liquidationPreference || 0,
-      liquidationMultiple: sc.liquidationMultiple || 1,
+      originalInvestment: sc.originalInvestment || sc.preferenceAmount || 0,
+      // An explicit `liquidationMultiple` still wins, so a caller already
+      // speaking the service's own vocabulary is unaffected by this change.
+      liquidationMultiple: sc.liquidationMultiple || sc.liquidationPreference || 1,
       seniorityRank: sc.seniorityRank || (i + 1),
       totalShares: sc.totalShares || sc.shares || 0,
       pricePerShare: sc.pricePerShare || 0,
