@@ -37,7 +37,7 @@ describe('TransferApprovalService', () => {
 
     it('should create a transfer request successfully', async () => {
       const mockCreatedRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         ...validRequestData,
         totalAmount: 10000,
@@ -115,7 +115,7 @@ describe('TransferApprovalService', () => {
   describe('submitForApproval', () => {
     it('should update transfer request status to under_review', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         status: 'pending'
       };
@@ -146,7 +146,7 @@ describe('TransferApprovalService', () => {
 
     it('should throw error if request is not in pending status', async () => {
       databaseAdapter.findOne.mockResolvedValue({
-        _id: 'request123',
+        row_id: 'request123',
         status: 'approved'
       });
 
@@ -166,7 +166,7 @@ describe('TransferApprovalService', () => {
 
     it('should approve transfer request successfully', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         status: 'under_review'
       };
@@ -195,7 +195,7 @@ describe('TransferApprovalService', () => {
 
     it('should update reviewedAt and reviewedBy fields', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         status: 'under_review'
       };
@@ -221,7 +221,7 @@ describe('TransferApprovalService', () => {
 
     it('should throw error if request not in under_review status', async () => {
       databaseAdapter.findOne.mockResolvedValue({
-        _id: 'request123',
+        row_id: 'request123',
         status: 'pending'
       });
 
@@ -242,7 +242,7 @@ describe('TransferApprovalService', () => {
 
     it('should reject transfer request successfully', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         status: 'under_review'
       };
@@ -293,7 +293,7 @@ describe('TransferApprovalService', () => {
 
     it('should request changes successfully', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         status: 'under_review'
       };
@@ -336,7 +336,7 @@ describe('TransferApprovalService', () => {
   describe('executeTransfer', () => {
     it('should execute an approved transfer', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         status: 'approved',
         sellerId: 'seller123',
@@ -367,7 +367,7 @@ describe('TransferApprovalService', () => {
 
     it('should throw error if request not approved', async () => {
       databaseAdapter.findOne.mockResolvedValue({
-        _id: 'request123',
+        row_id: 'request123',
         status: 'under_review'
       });
 
@@ -411,7 +411,7 @@ describe('TransferApprovalService', () => {
      */
     it('refuses to answer rather than reporting a false negative', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         companyId: 'company123',
         shareClassId: 'shareClass123',
@@ -426,7 +426,7 @@ describe('TransferApprovalService', () => {
 
     it('never queries Stakeholder for the undeclared hasRofrRights field', async () => {
       databaseAdapter.findOne.mockResolvedValue({
-        _id: 'request123', requestId: 'TR-001', companyId: 'company123'
+        row_id: 'request123', requestId: 'TR-001', companyId: 'company123'
       });
 
       await TransferApprovalService.checkRofrEligibility('TR-001').catch(() => {});
@@ -497,7 +497,7 @@ describe('TransferApprovalService', () => {
   describe('getTransferRequest', () => {
     it('should return transfer request by requestId', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         status: 'pending'
       };
@@ -555,7 +555,7 @@ describe('TransferApprovalService', () => {
   describe('cancelTransferRequest', () => {
     it('should cancel a pending transfer request', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         status: 'pending'
       };
@@ -578,7 +578,7 @@ describe('TransferApprovalService', () => {
 
     it('should throw error if request cannot be canceled', async () => {
       databaseAdapter.findOne.mockResolvedValue({
-        _id: 'request123',
+        row_id: 'request123',
         status: 'completed'
       });
 
@@ -591,7 +591,7 @@ describe('TransferApprovalService', () => {
   describe('updateRofrStatus', () => {
     it('should update ROFR status successfully', async () => {
       const mockRequest = {
-        _id: 'request123',
+        row_id: 'request123',
         requestId: 'TR-001',
         rofrStatus: 'pending'
       };

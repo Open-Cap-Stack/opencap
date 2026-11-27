@@ -16,6 +16,71 @@ const VALID_ROFR_STATUSES = ['not_applicable', 'pending', 'waived', 'exercised',
 
 class TransferApprovalService {
   /**
+   * Issue #1650: the id a TransferRequest row is addressed by.
+   *
+   * Seven sites in this file read `request._id` on rows that came from
+   * `databaseAdapter.findOne`, and ZeroDB rows never carry `_id` — the
+   * adapter's unwrap attaches only `row_id` (databaseAdapter.js:174 for
+   * `create`, :1065 for `find`):
+   *
+   *     return { ...item.row_data, row_id: item.row_id };
+   *
+   * `create` stores `{ __v: 0, ...data }` and `createTransferRequest` passes
+   * no `_id`, so `transfer_requests` rows have no `_id` at all — ever. Every
+   * one of those seven ids was therefore `undefined`, and
+   * `databaseAdapter.findByIdAndUpdate` throws on a falsy id by design
+   * (databaseAdapter.js:412, the #818 guard — it exists because an undefined
+   * filter value previously meant "match everything" and let one bad caller
+   * update an entire table).
+   *
+   * Net effect: every status transition in the transfer-approval workflow
+   * threw — submit, approve, reject, request-changes, execute, cancel and
+   * ROFR-status. The issue named two sites from reading; all seven share the
+   * shape, confirmed by running them.
+   *
+   * ORDERING DELIBERATELY DIFFERS FROM THE SIBLING FIXES — the part worth
+   * reviewing. #1618/#1629/#1642 resolve the BUSINESS id first
+   * (`webhookId ?? row_id ?? _id`), which is right for those models because
+   * each is registered in `databaseAdapter._businessIdField`, so
+   * `_resolveById` can look the prefixed id up. `TransferRequest` is NOT in
+   * that map (databaseAdapter.js:251-288 — checked, and it is absent).
+   *
+   * So putting `requestId` first here would hand `findByIdAndUpdate` a
+   * `TR-XXXXXXXX` string that it tries as `_id`, then as `row_id`, then gives
+   * up at `_resolveById` for want of a map entry — returning `null` since
+   * #1452. That trades a loud throw for a SILENT no-op, which is strictly
+   * worse and is the #1007 trap: fail-closed is not automatically safe. The
+   * prefixed shape is also exactly the one ZeroDB substring-matches
+   * (databaseAdapter.js:310-312, "TERM-2026-1 would match TERM-2026-12"), so
+   * a near-miss could land on a neighbouring row.
+   *
+   * `row_id` therefore comes first — it is the ZeroDB wrapper column and the
+   * only identifier these rows actually carry. `_id` and `id` follow for a
+   * legacy Mongo-era row, which databaseAdapter.js:853 confirms some tables
+   * still hold ("Those rows carry a real `_id` whose value differs from their
+   * `row_id`"). `requestId` is the last resort rather than omitted: it is
+   * useless for this model today, but it becomes correct the moment
+   * `TransferRequest: 'requestId'` is added to `_businessIdField`, and a
+   * resolver that silently returned null for a row carrying only a business id
+   * would be a fresh instance of this same family.
+   *
+   * Written as one resolver rather than seven inline `row_id ?? _id`
+   * expressions, following the `investorKey`/`webhookKey` precedent (#1302,
+   * #1618, #1642): one definition, so the next correction cannot reach six of
+   * seven sites.
+   *
+   * @param {Object} request - a TransferRequest row
+   * @returns {string|null} the addressable id, or null when none is present
+   */
+  static requestKey(request) {
+    return request?.row_id
+      ?? request?._id
+      ?? request?.id
+      ?? request?.requestId
+      ?? null;
+  }
+
+  /**
    * Create a new transfer request
    * @param {Object} requestData - Transfer request data
    * @returns {Object} Created transfer request
@@ -74,7 +139,7 @@ class TransferApprovalService {
 
     return await databaseAdapter.findByIdAndUpdate(
       'TransferRequest',
-      request._id,
+      TransferApprovalService.requestKey(request),
       { status: 'under_review' },
       { new: true }
     );
@@ -112,7 +177,7 @@ class TransferApprovalService {
     // Update request status
     const updatedRequest = await databaseAdapter.findByIdAndUpdate(
       'TransferRequest',
-      request._id,
+      TransferApprovalService.requestKey(request),
       {
         status: 'approved',
         reviewedAt: new Date(),
@@ -163,7 +228,7 @@ class TransferApprovalService {
     // Update request status
     const updatedRequest = await databaseAdapter.findByIdAndUpdate(
       'TransferRequest',
-      request._id,
+      TransferApprovalService.requestKey(request),
       {
         status: 'rejected',
         rejectionReason,
@@ -216,7 +281,7 @@ class TransferApprovalService {
     // Update request status back to pending for modifications
     const updatedRequest = await databaseAdapter.findByIdAndUpdate(
       'TransferRequest',
-      request._id,
+      TransferApprovalService.requestKey(request),
       {
         status: 'pending',
         reviewedAt: new Date(),
@@ -255,7 +320,7 @@ class TransferApprovalService {
 
     return await databaseAdapter.findByIdAndUpdate(
       'TransferRequest',
-      request._id,
+      TransferApprovalService.requestKey(request),
       {
         status: 'completed',
         completedAt: new Date()
@@ -392,7 +457,7 @@ class TransferApprovalService {
 
     return await databaseAdapter.findByIdAndUpdate(
       'TransferRequest',
-      request._id,
+      TransferApprovalService.requestKey(request),
       {
         status: 'canceled',
         updatedBy: userId
@@ -420,7 +485,7 @@ class TransferApprovalService {
 
     return await databaseAdapter.findByIdAndUpdate(
       'TransferRequest',
-      request._id,
+      TransferApprovalService.requestKey(request),
       { rofrStatus },
       { new: true }
     );
