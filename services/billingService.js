@@ -456,24 +456,83 @@ class BillingService {
           doc.moveDown();
         }
 
+        /**
+         * Issue #2024: every stored amount is coerced before it is formatted.
+         *
+         * `.toFixed(2)` was called straight on `invoice.subtotal`,
+         * `invoice.taxAmount`, `invoice.discountAmount` and `invoice.total`.
+         * models/Invoice.js:54-57 declares all four `type: 'number'`, and
+         * ZeroDB returns declared-numeric fields as STRINGS — a string has no
+         * `.toFixed`, so this threw
+         *
+         *   TypeError: invoice.subtotal.toFixed is not a function
+         *
+         * `generateInvoicePDF` rejected and
+         * GET /api/v1/billing/invoices/:id/download returned 500 for EVERY real
+         * stored invoice. Not a wrong number: a total outage of the billing
+         * document a customer or their accountant needs for bookkeeping.
+         *
+         * The `> 0` guards did NOT contain it. `"0" > 0` is false, so a
+         * string-zero tax merely skipped its line — but `subtotal` and `total`
+         * are unguarded, so the throw was unconditional.
+         *
+         * The two `> 0` guards are coerced as well, and that part is
+         * DEFENSIVE CONSISTENCY RATHER THAN A FIX — stated plainly so nobody
+         * later reads it as load-bearing. `string > 0` coerces in JS, so no
+         * stored value distinguishes the two forms; I checked, across "0",
+         * "0.00", "825", "-100", "", " ", "0.4" and "1e-9", and the guard
+         * agrees with its coerced form on every one. Mutation-testing confirms
+         * it: reverting only the guards leaves all 12 tests green.
+         *
+         * It is still worth doing, because leaving one half of a pair
+         * uncoerced is exactly how the two-sided defects in #1987 and #2001
+         * arose — but it buys consistency here, not a behaviour change, and
+         * the test suite deliberately does not pretend to cover it.
+         *
+         * A NEW SUB-FAMILY of #1811's string-numeric problem, worth naming:
+         * this shape does not produce a plausible wrong number, it THROWS. No
+         * static guard sees it — numericAccumulationLedger's grammar is `+=`
+         * and `reduce(acc + …)`, so a method call on a stored field falls
+         * outside it entirely (not even one of its four documented blind
+         * spots), and undeclaredFieldReadLedger requires a zero-producing
+         * arithmetic or comparison context. Coverage is therefore behavioural,
+         * in tests/security/invoicePdfNumericCoercion.test.js.
+         *
+         * The repo was swept for this shape before scoping the fix: 16 other
+         * `x.y.toFixed(` sites exist and every one operates on a
+         * locally-computed ratio, metric or score rather than a stored row
+         * (financialAnalyticsService ratios, alertService and
+         * zerodbMonitoringService metrics, documentAnalysisService sentiment,
+         * databaseMetricsService rates). Those are genuinely safe and are
+         * deliberately left alone rather than widened into churn.
+         */
+        const money = (v) => numericField(v).toFixed(2);
+
         // Line items
         if (invoice.lineItems && invoice.lineItems.length > 0) {
           doc.text('Items:', { underline: true });
           invoice.lineItems.forEach(item => {
-            doc.text(`${item.description} - Qty: ${item.quantity} x $${item.unitPrice} = $${item.amount}`);
+            // Issue #2024: formatted rather than interpolated raw. These did
+            // not throw (template interpolation stringifies) but they printed
+            // whatever precision the store happened to keep — `$10000` rather
+            // than `$10000.00` — on a document a customer reads.
+            doc.text(
+              `${item.description} - Qty: ${numericField(item.quantity)} `
+              + `x $${money(item.unitPrice)} = $${money(item.amount)}`
+            );
           });
           doc.moveDown();
         }
 
         // Totals
-        doc.text(`Subtotal: $${invoice.subtotal.toFixed(2)}`);
-        if (invoice.taxAmount > 0) {
-          doc.text(`Tax: $${invoice.taxAmount.toFixed(2)}`);
+        doc.text(`Subtotal: $${money(invoice.subtotal)}`);
+        if (numericField(invoice.taxAmount) > 0) {
+          doc.text(`Tax: $${money(invoice.taxAmount)}`);
         }
-        if (invoice.discountAmount > 0) {
-          doc.text(`Discount: -$${invoice.discountAmount.toFixed(2)}`);
+        if (numericField(invoice.discountAmount) > 0) {
+          doc.text(`Discount: -$${money(invoice.discountAmount)}`);
         }
-        doc.fontSize(14).text(`Total: $${invoice.total.toFixed(2)}`, { bold: true });
+        doc.fontSize(14).text(`Total: $${money(invoice.total)}`, { bold: true });
 
         if (invoice.status === 'paid') {
           doc.moveDown();
