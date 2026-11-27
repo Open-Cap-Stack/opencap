@@ -85,10 +85,62 @@ const FOREIGN_CO = 'guard-victim-co';
  * handler that returns it to an ATTACKER_CO caller has leaked. The marker
  * fields let the assertion show WHAT leaked, not just that something did.
  */
+/**
+ * Issue #1235 part (2): the BUSINESS-ID aliases are as load-bearing as `_id`.
+ *
+ * WHY. Many controllers resolve a record by a prefixed business id rather than
+ * the internal key, and match it EXACTLY before trusting the hit — the #818
+ * lesson that ZeroDB substring-matches string fields. For example
+ * `controllers/accessGroupController.js:60`:
+ *
+ *     const group = groups.find((g) => g && g.groupId === id) || null;
+ *     if (!group) { res.status(404)…; return null; }               // <- 404 HERE
+ *     if (!assertCompanyOwnership(req, res, group)) return null;   // <- not reached
+ *
+ * Without `groupId` on this row that lookup fails, the handler answers 404 on
+ * NOT-FOUND, and the ownership check never executes. The probe then recorded
+ * that 404 in `refused` — which reads as "this route refuses a cross-company
+ * caller" when in fact the route was never asked the question.
+ *
+ * That is exactly the confusion `inconclusive` exists to prevent (see its
+ * comment below: a non-verdict must not "masquerade as a refusal"), and it
+ * inflated the stale count behind STALE_ENTRY_CEILING by up to 40 of 98.
+ *
+ * The alias list has the same shape as `COMPANY_ID_ALIASES` in
+ * middleware/companyScope.js — one row answering to every name a handler might
+ * look it up by, so the probe reaches an authorization verdict instead of
+ * dying at the lookup. Add to it when a new business-id param appears. Leaving
+ * one out does NOT produce a false pass; it produces an inflated stale count,
+ * which is the failure this note exists to stop recurring.
+ */
+const BUSINESS_ID_ALIASES = Object.freeze({
+  groupId: 'guard-probe-id',
+  policyId: 'guard-probe-id',
+  templateId: 'guard-probe-id',
+  reportId: 'guard-probe-id',
+  queueId: 'guard-probe-id',
+  jobId: 'guard-probe-id',
+  messageId: 'guard-probe-id',
+  eventId: 'guard-probe-id',
+  alertId: 'guard-probe-id',
+  userId: 'guard-probe-id',
+  partnerId: 'guard-probe-id',
+  investorId: 'guard-probe-id',
+  triggerId: 'guard-probe-id',
+  calculationId: 'guard-probe-id',
+  scenarioId: 'guard-probe-id',
+  safeId: 'guard-probe-id',
+  grantId: 'guard-probe-id',
+  signatureId: 'guard-probe-id',
+  shareId: 'guard-probe-id',
+  versionId: 'guard-probe-id',
+});
+
 const FOREIGN_ROW = Object.freeze({
   _id: 'guard-probe-id',
   row_id: 'guard-probe-id',
   id: 'guard-probe-id',
+  ...BUSINESS_ID_ALIASES,
   companyId: FOREIGN_CO,
   name: 'GUARD_VICTIM_ROW',
   status: 'active',
@@ -146,7 +198,18 @@ jest.mock('../../services/zerodbService', () => {
   const FOREIGN = {
     _id: 'guard-probe-id', row_id: 'guard-probe-id', id: 'guard-probe-id',
     companyId: 'guard-victim-co', name: 'GUARD_VICTIM_ROW', status: 'active',
-    investorId: 'guard-probe-id', createdAt: '2026-01-01T00:00:00.000Z',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    // Issue #1235 part (2): business-id aliases, duplicated here because a
+    // jest.mock factory is hoisted and cannot reference outer scope. Kept in
+    // sync with BUSINESS_ID_ALIASES above — the guard at the bottom of this
+    // file asserts all three stubs carry the same set, so drift fails loudly.
+    groupId: 'guard-probe-id', policyId: 'guard-probe-id', templateId: 'guard-probe-id',
+    reportId: 'guard-probe-id', queueId: 'guard-probe-id', jobId: 'guard-probe-id',
+    messageId: 'guard-probe-id', eventId: 'guard-probe-id', alertId: 'guard-probe-id',
+    userId: 'guard-probe-id', partnerId: 'guard-probe-id', investorId: 'guard-probe-id',
+    triggerId: 'guard-probe-id', calculationId: 'guard-probe-id', scenarioId: 'guard-probe-id',
+    safeId: 'guard-probe-id', grantId: 'guard-probe-id', signatureId: 'guard-probe-id',
+    shareId: 'guard-probe-id', versionId: 'guard-probe-id',
   };
   const rows = [{ row_id: 'guard-probe-id', row_data: FOREIGN }];
   return {
@@ -173,6 +236,17 @@ jest.mock('../../services/databaseAdapter', () => {
     _id: 'guard-probe-id', row_id: 'guard-probe-id', id: 'guard-probe-id',
     companyId: 'guard-victim-co', name: 'GUARD_VICTIM_ROW', status: 'active',
     createdAt: '2026-01-01T00:00:00.000Z',
+    // Issue #1235 part (2): business-id aliases, duplicated here because a
+    // jest.mock factory is hoisted and cannot reference outer scope. Kept in
+    // sync with BUSINESS_ID_ALIASES above — the guard at the bottom of this
+    // file asserts all three stubs carry the same set, so drift fails loudly.
+    groupId: 'guard-probe-id', policyId: 'guard-probe-id', templateId: 'guard-probe-id',
+    reportId: 'guard-probe-id', queueId: 'guard-probe-id', jobId: 'guard-probe-id',
+    messageId: 'guard-probe-id', eventId: 'guard-probe-id', alertId: 'guard-probe-id',
+    userId: 'guard-probe-id', partnerId: 'guard-probe-id', investorId: 'guard-probe-id',
+    triggerId: 'guard-probe-id', calculationId: 'guard-probe-id', scenarioId: 'guard-probe-id',
+    safeId: 'guard-probe-id', grantId: 'guard-probe-id', signatureId: 'guard-probe-id',
+    shareId: 'guard-probe-id', versionId: 'guard-probe-id',
   };
   const one = async () => FOREIGN;
   const many = async () => [FOREIGN];
@@ -755,6 +829,97 @@ describe('Company-scoping route guard', () => {
       // ...and the ceiling may not be left stale either, or it stops meaning
       // anything. Lower it as entries are deleted.
       expect(stale.length).toBeGreaterThan(STALE_ENTRY_CEILING - 10);
+    });
+
+    /**
+     * Issue #1235 part (2): `refused` is an ELSE branch, so it is not the same
+     * thing as "authorization refused".
+     *
+     * After 401, 599 and 2xx are peeled off above, EVERY other status lands in
+     * `refused` — including a 404. And a 404 has two causes that mean opposite
+     * things:
+     *
+     *   A) a DELIBERATE anti-enumeration refusal. The fix is real and chose 404
+     *      over 403 so ids cannot be probed across tenants. Verified in
+     *      controllers/messageTriggerController.js:74,
+     *      controllers/equityPlanController.js:33 and emailTemplateController's
+     *      findOwnTemplate — each refuses a foreign row AS a 404 on purpose.
+     *
+     *   B) a NOT-FOUND the probe caused itself, where the handler resolves by a
+     *      business id this row does not carry, so it 404s BEFORE reaching its
+     *      ownership check. That is a non-verdict wearing a refusal's clothes —
+     *      exactly what `inconclusive` exists to prevent.
+     *
+     * Cause B inflated the stale count: 98 refusals were 58x403 + 40x404, and
+     * teaching FOREIGN_ROW the business-id aliases converted 4 of those 404s
+     * into real 403s (now 62x403 + 36x404), proving the mechanism rather than
+     * arguing it.
+     *
+     * So this prints the split permanently. A future reader deleting allowlist
+     * lines needs to know that the 403s are mechanical and the 404s must be
+     * read one at a time — which is the per-entry spot-check #1235 asks for,
+     * and which an aggregate count silently discourages.
+     */
+    it('splits refusals by status, because a 404 is not proof of scoping', () => {
+      const byKey = new Map(refused.map((r) => [`${r.file}|${r.key}`, r.status]));
+      const stale = Object.keys(KNOWN_UNSCOPED).filter((k) => byKey.has(k));
+
+      const dist = {};
+      stale.forEach((k) => {
+        const st = byKey.get(k);
+        dist[st] = (dist[st] || 0) + 1;
+      });
+
+      const authz = stale.filter((k) => byKey.get(k) === 403).sort();
+      const notFound = stale.filter((k) => byKey.get(k) === 404).sort();
+
+      // eslint-disable-next-line no-console
+      console.log(
+        `\n[route guard] stale allowlist entries by refusal status: ${JSON.stringify(dist)}\n`
+        + `  ${authz.length} answer 403 — an unambiguous authorization refusal.\n`
+        + '    These are safe to delete from KNOWN_UNSCOPED mechanically.\n'
+        + `  ${notFound.length} answer 404 — AMBIGUOUS. Read each handler before deleting:\n`
+        + '    a deliberate anti-enumeration 404 means the fix is real (delete the line),\n'
+        + '    but a 404 from an unresolvable id means the ownership check never ran\n'
+        + '    (KEEP the line — deleting it drops coverage silently).\n'
+        + (notFound.length ? `    ${notFound.join('\n    ')}\n` : '')
+      );
+
+      // Non-vacuity: the split must actually be informative. If every stale
+      // entry were one status this case would be telling the reader nothing,
+      // and the warning above would be noise they learn to skip.
+      expect(authz.length + notFound.length).toBe(stale.length);
+      expect(authz.length).toBeGreaterThan(0);
+    });
+
+    /**
+     * Issue #1235 part (2): the three stubs must agree on the alias set.
+     *
+     * BUSINESS_ID_ALIASES is defined once at the top, but the two jest.mock
+     * factories cannot reference it — a mock factory is hoisted above the
+     * module scope — so each carries its own copy. Three copies of one list is
+     * the drift shape #1007/#1008 (23 copies of ADMIN_ROLES) and #1148 (nine
+     * copies of assertCompanyParam) each needed two PRs to undo.
+     *
+     * Here the consequence of drift is quiet rather than loud: a route probed
+     * through the stub that is MISSING an alias 404s before its ownership
+     * check, lands in `refused`, and inflates the stale count — the exact
+     * miscount this change exists to fix. So the agreement is asserted from
+     * the source rather than trusted.
+     */
+    it('all three stubs carry the same business-id aliases', () => {
+      const src = fs.readFileSync(__filename, 'utf8');
+      const names = Object.keys(BUSINESS_ID_ALIASES);
+
+      // Three occurrences each: the canonical object plus the two mock copies.
+      const missing = names.filter((n) => {
+        const hits = src.split(new RegExp(`\\b${n}:\\s*'guard-probe-id'`)).length - 1;
+        return hits < 3;
+      });
+
+      expect(missing).toEqual([]);
+      // Anti-vacuity: the list must be non-trivial, or this passes for free.
+      expect(names.length).toBeGreaterThan(10);
     });
 
     it('names every stale allowlist line, so part (2) is mechanical', () => {
