@@ -334,6 +334,23 @@ describe('VectorService', () => {
   // ---------------------------------------------------------------------------
   // findSimilarDocuments
   // ---------------------------------------------------------------------------
+  /**
+   * Issue #2023 rewrote these.
+   *
+   * They previously called `findSimilarDocuments(id, 5)` — the POSITIONAL
+   * shape — and asserted the `{ source_document_id, similar_documents,
+   * total_count }` return. Both were correct about the method and wrong about
+   * production: the only caller passed an options OBJECT and immediately
+   * called `.map()` on the result, so the endpoint threw TypeError on EVERY
+   * call while these stayed green.
+   *
+   * That is the blind spot #2023 names — each side of the boundary tested
+   * against its own belief about the other. Rewritten to the real contract
+   * rather than deleted, because the behaviours they cover are still worth
+   * pinning. The end-to-end contract lives in
+   * tests/security/similarDocumentsContract.test.js, which wires the real
+   * controller to the real service and mocks only the transport.
+   */
   describe('findSimilarDocuments', () => {
     it('throws when source document is not found in vector DB', async () => {
       zerodbService.listVectors.mockResolvedValue([
@@ -341,11 +358,21 @@ describe('VectorService', () => {
       ]);
 
       await expect(
-        vectorService.findSimilarDocuments('non-existent-doc', 5)
+        vectorService.findSimilarDocuments('non-existent-doc', { companyId: 'COMP-A', limit: 5 })
       ).rejects.toThrow('not found in vector database');
     });
 
-    it('returns similar documents excluding the source document', async () => {
+    it('requires a companyId, so the read cannot land in the shared namespace', async () => {
+      // #1982 writes to `documents:<companyId>`. Reading the bare `documents`
+      // namespace would return empty for every tenant — a confident wrong
+      // answer rather than an error.
+      await expect(
+        vectorService.findSimilarDocuments('any-doc', { limit: 5 })
+      ).rejects.toThrow(/companyId is required/i);
+      expect(zerodbService.listVectors).not.toHaveBeenCalled();
+    });
+
+    it('returns an ARRAY of { metadata: { id }, score }, excluding the source', async () => {
       const sourceEmbedding = [0.1, 0.2, 0.3];
       zerodbService.listVectors.mockResolvedValue([
         { vector_metadata: { document_id: 'source-doc' }, vector_embedding: sourceEmbedding }
@@ -358,11 +385,39 @@ describe('VectorService', () => {
         ]
       });
 
-      const result = await vectorService.findSimilarDocuments('source-doc', 5);
+      const result = await vectorService.findSimilarDocuments('source-doc', {
+        companyId: 'COMP-A',
+        limit: 5
+      });
 
-      expect(result.source_document_id).toBe('source-doc');
-      expect(result.similar_documents.every(d => d.vector_metadata.document_id !== 'source-doc')).toBe(true);
-      expect(result.similar_documents).toHaveLength(2);
+      expect(Array.isArray(result)).toBe(true);
+      expect(result).toHaveLength(2);
+      expect(result.map(r => r.metadata.id)).toEqual(['similar-doc-1', 'similar-doc-2']);
+      // These fixtures carry `similarity_score`, which is what the rest of the
+      // repo writes (semanticSearchService, calculateComplianceScore) while
+      // documentController reads `.score`. Both must resolve, or the sort is
+      // silently a no-op on real rows — see vectorScore().
+      expect(result[0].score).toBeCloseTo(0.85, 5);
+    });
+
+    it('reads a score under either spelling, so ordering is not a no-op', async () => {
+      zerodbService.listVectors.mockResolvedValue([
+        { vector_metadata: { document_id: 'src' }, vector_embedding: [0.1] }
+      ]);
+      zerodbService.searchVectors.mockResolvedValue({
+        vectors: [
+          { vector_metadata: { document_id: 'low' }, similarity_score: 0.2 },
+          { vector_metadata: { document_id: 'high' }, score: 0.9 }
+        ]
+      });
+
+      const result = await vectorService.findSimilarDocuments('src', { companyId: 'COMP-A' });
+
+      // Highest first, ACROSS the two spellings. If only one were resolved the
+      // other would read 0 and the order would be storage order.
+      expect(result.map(r => r.metadata.id)).toEqual(['high', 'low']);
+      expect(result[0].score).toBeCloseTo(0.9, 5);
+      expect(result[1].score).toBeCloseTo(0.2, 5);
     });
 
     it('limits results to the specified limit', async () => {
@@ -378,9 +433,27 @@ describe('VectorService', () => {
         ]
       });
 
-      const result = await vectorService.findSimilarDocuments('src', 2);
+      const result = await vectorService.findSimilarDocuments('src', {
+        companyId: 'COMP-A',
+        limit: 2
+      });
 
-      expect(result.similar_documents.length).toBeLessThanOrEqual(2);
+      expect(result).toHaveLength(2);
+    });
+
+    it('scopes both the list and the search to the tenant namespace', async () => {
+      zerodbService.listVectors.mockResolvedValue([
+        { vector_metadata: { document_id: 'src' }, vector_embedding: [0.1] }
+      ]);
+      zerodbService.searchVectors.mockResolvedValue({ vectors: [] });
+
+      await vectorService.findSimilarDocuments('src', { companyId: 'COMP-A' });
+
+      expect(zerodbService.listVectors).toHaveBeenCalledWith('documents:COMP-A', 0, 1000);
+      // And the wire limit is a NUMBER — it was the string "[object Object]1".
+      const [, wireLimit, ns] = zerodbService.searchVectors.mock.calls[0];
+      expect(typeof wireLimit).toBe('number');
+      expect(ns).toBe('documents:COMP-A');
     });
   });
 

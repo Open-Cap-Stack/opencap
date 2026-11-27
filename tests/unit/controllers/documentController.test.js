@@ -526,7 +526,21 @@ describe('Document Controller - ZeroDB Migration', () => {
 
       await documentController.findSimilarDocuments(mockReq, mockRes);
 
+      // Issue #2023: `companyId` added. The service now REQUIRES it so the
+      // vector read lands in #1982's per-tenant namespace instead of the bare
+      // one the writer no longer populates — without it the endpoint would
+      // answer a confident empty list rather than erroring.
+      //
+      // Note what this mocked assertion can and cannot prove. It pins the
+      // ARGUMENTS the controller sends. It cannot see the RETURN-shape
+      // disagreement that made this endpoint throw on every call, because the
+      // mock below resolves the array shape the controller WANTS while the
+      // real method returned an object. That gap is the whole of #2023, and it
+      // is covered in tests/security/similarDocumentsContract.test.js by
+      // wiring the real service to the real controller and mocking only the
+      // transport.
       expect(vectorService.findSimilarDocuments).toHaveBeenCalledWith('doc-123', expect.objectContaining({
+        companyId: 'company-123',
         limit: 5,
         threshold: 0.5,
         excludeIds: ['doc-123']

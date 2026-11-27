@@ -65,6 +65,37 @@ function resolveCompanyId(source) {
   return null;
 }
 
+/**
+ * Read a similarity score off a vector row, under either spelling.
+ *
+ * Issue #2023, and this is a FOURTH shape disagreement on the same path, found
+ * by measurement rather than reading: `searchVectors` passes the remote
+ * response straight through, and the rest of this repo reads
+ * `similarity_score` — `vectorService.calculateComplianceScore:506`,
+ * `semanticSearchService:227/596/605` — while `documentController`'s similar-
+ * documents handler reads `.score`. Both spellings are live.
+ *
+ * So a threshold or sort written against only one of them silently sees
+ * `undefined` for every real row: the sort becomes a no-op and the threshold
+ * either drops everything or passes everything. Resolving both in one helper
+ * is the same remedy #1982 applied to the `companyId`/`company_id` split, for
+ * the same reason — two independent spellings is how the original bug became
+ * invisible.
+ *
+ * Returns `null` rather than 0 for a missing score, because "no score" and
+ * "zero similarity" must stay distinguishable at the threshold check.
+ */
+function vectorScore(vector) {
+  if (!vector || typeof vector !== 'object') return null;
+  for (const key of ['score', 'similarity_score', 'similarityScore']) {
+    const raw = vector[key];
+    if (raw === null || raw === undefined || raw === '') continue;
+    const n = Number(raw);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
 class VectorService {
   constructor() {
     this.documentNamespace = 'documents';
@@ -331,67 +362,127 @@ class VectorService {
   }
   
   /**
-   * Find similar documents to a given document
+   * Find documents similar to a given document, within one tenant.
    *
-   * NOT FIXED HERE, and deliberately so — see the note below. Filed separately
-   * rather than folded into #1982, because it is a distinct defect with its own
-   * reproduction, and #1982's own ordering constraint is about indexing vs
-   * retrieval, not about this endpoint.
+   * Issue #2023. `GET /api/v1/documents/:id/similar` threw a TypeError on
+   * EVERY call. Three defects on one path, all reproduced before fixing:
    *
-   * Two independent live defects, reproduced:
+   *   1. OBJECT INTO A POSITIONAL PARAMETER. `documentController` called this
+   *      as `findSimilarDocuments(id, { limit, threshold, excludeIds })`
+   *      against `(documentId, limit = 5)`, so the options object bound to
+   *      `limit`. It then reached arithmetic: `limit + 1` evaluated to the
+   *      STRING `"[object Object]1"`, which went to `searchVectors` as its
+   *      result limit. Measured, and worth stating because the issue did not
+   *      name it — neither the object binding nor the string concatenation
+   *      threw, so the damage was silent right up to the `.map`.
    *
-   *   1. `controllers/documentController.js:798` calls this with an OBJECT
-   *      ({ limit, threshold, excludeIds }) against the positional signature
-   *      below, so the object binds to `limit`.
-   *   2. It returns `{ source_document_id, similar_documents, total_count }`,
-   *      and the controller immediately does `similarDocs.map(...)` on it.
-   *      An object has no `.map`, so `GET /documents/:id/similar` throws
-   *      TypeError on EVERY call — verified by running the real signature
-   *      against the real call-site object.
+   *   2. RETURN SHAPE. It returned
+   *      `{ source_document_id, similar_documents, total_count }` and the
+   *      controller immediately called `.map()` on it. An object has no
+   *      `.map`, which is the TypeError users actually saw.
    *
-   * Because it already fails before reading anything, #1982's move to
-   * per-tenant namespaces does not change its observable behaviour. It is
-   * worth stating that it reads the BARE `documentNamespace` while the writer
-   * now populates `tenantNamespace(documentNamespace, companyId)`: whoever
-   * fixes the call shape must also scope this read, or it will come back as a
-   * silent empty result instead of a 500. It also has no tenant predicate of
-   * its own — tenancy is currently enforced one level up by
-   * checkDocumentAccess on the reference document (#1007/#1008).
+   *   3. FIELD PATH. The controller reads `result.metadata.id` and
+   *      `result.score`, while the elements carry
+   *      `vector_metadata.document_id`. Fixing (2) alone would have produced
+   *      a list of `undefined` ids matching no document — a 200 with an empty
+   *      result, which by #1873/#1902's standard is worse than the 500.
+   *
+   * THE SCOPING IS PART OF THE FIX, NOT AN ADJACENT CLEANUP.
+   *
+   * #1982 moved document vectors to `tenantNamespace(documentNamespace,
+   * companyId)`, and this method read the BARE `documentNamespace`. Repairing
+   * the call shape without scoping the read would have converted a loud 500
+   * into a confident empty answer against a namespace the writer no longer
+   * populates — the exact downgrade the issue warned about. So `companyId` is
+   * now REQUIRED and `tenantNamespace` throws without it rather than falling
+   * back to the shared namespace: fail closed, matching #1982's own choice.
+   *
+   * Tenancy of the SEED document is still established one level up by
+   * `checkDocumentAccess(referenceDoc, req.user)` (#1007/#1008/#1167). This
+   * scoping is the second half — it stops the similarity search itself from
+   * ranking across tenants, which a post-filter cannot do because
+   * `searchVectors` truncates to `limit` server-side (#1982's reasoning).
    *
    * @param {string} documentId - Source document ID
-   * @param {number} limit - Maximum results
-   * @returns {Object} Similar documents
+   * @param {Object|number} options - Options, or a bare limit (legacy)
+   * @param {string|Object} options.companyId - REQUIRED tenant key
+   * @param {number} [options.limit=5] - Maximum results
+   * @param {number} [options.threshold] - Minimum similarity score
+   * @param {string[]} [options.excludeIds] - Document ids to omit
+   * @returns {Promise<Array>} `{ metadata: { id }, score, vector_metadata }`,
+   *   highest score first
    */
-  async findSimilarDocuments(documentId, limit = 5) {
+  async findSimilarDocuments(documentId, options = {}) {
     try {
-      // Get all vectors to find the source document
-      const allVectors = await zerodbService.listVectors(this.documentNamespace, 0, 1000);
-      
-      const sourceDoc = allVectors.find(v => 
+      // Accept a bare number so the pre-#2023 positional call
+      // (`findSimilarDocuments(id, 5)`) is read as a limit rather than
+      // silently becoming a companyId. Every caller in the repo passes an
+      // object; this exists so an old call fails on the MISSING COMPANYID
+      // below — an immediate, named error — instead of being reinterpreted
+      // into something that looks like it worked.
+      const opts = (typeof options === 'number') ? { limit: options } : (options || {});
+
+      const limit = Number.isFinite(Number(opts.limit)) && Number(opts.limit) > 0
+        ? Math.floor(Number(opts.limit))
+        : 5;
+      const threshold = Number.isFinite(Number(opts.threshold))
+        ? Number(opts.threshold)
+        : null;
+      const excludeIds = Array.isArray(opts.excludeIds) ? opts.excludeIds : [];
+
+      // Throws without a companyId. See the docblock: a fallback to the
+      // shared namespace is the one outcome worse than an error here.
+      const namespace = tenantNamespace(this.documentNamespace, opts.companyId);
+
+      // Locate the seed document's embedding within this tenant's namespace.
+      const allVectors = await zerodbService.listVectors(namespace, 0, 1000);
+
+      const sourceDoc = (allVectors || []).find(v =>
         v.vector_metadata?.document_id === documentId
       );
-      
+
       if (!sourceDoc) {
         throw new Error(`Document ${documentId} not found in vector database`);
       }
-      
-      // Search for similar documents using the source document's embedding
+
+      // `+ 1` because the seed is its own nearest neighbour and is filtered
+      // out below; `+ excludeIds.length` so explicitly-omitted documents
+      // cannot consume the caller's quota. `limit` is a validated integer
+      // above, so this is arithmetic rather than string concatenation.
       const results = await zerodbService.searchVectors(
         sourceDoc.vector_embedding,
-        limit + 1, // +1 to exclude the source document
-        this.documentNamespace
+        limit + 1 + excludeIds.length,
+        namespace
       );
-      
-      // Remove the source document from results
-      const similarDocs = (results.vectors || []).filter(v => 
-        v.vector_metadata?.document_id !== documentId
+
+      const omit = new Set([documentId, ...excludeIds]);
+
+      let similarDocs = (results.vectors || []).filter(v =>
+        !omit.has(v.vector_metadata?.document_id)
       );
-      
-      return {
-        source_document_id: documentId,
-        similar_documents: similarDocs.slice(0, limit),
-        total_count: similarDocs.length
-      };
+
+      if (threshold !== null) {
+        // A document with no score is NOT treated as passing. An absent score
+        // is unknown similarity, and admitting it would let the threshold read
+        // as applied while silently passing everything.
+        similarDocs = similarDocs.filter((v) => {
+          const s = vectorScore(v);
+          return s !== null && s >= threshold;
+        });
+      }
+
+      // Defect 3: present the shape the caller reads. `metadata.id` is mapped
+      // from `vector_metadata.document_id` HERE, at the boundary, so the
+      // controller and this method cannot disagree about it again. The raw
+      // `vector_metadata` is passed through for callers that want it.
+      return similarDocs
+        .sort((a, b) => (vectorScore(b) ?? 0) - (vectorScore(a) ?? 0))
+        .slice(0, limit)
+        .map(v => ({
+          metadata: { id: v.vector_metadata?.document_id },
+          score: vectorScore(v) ?? 0,
+          vector_metadata: v.vector_metadata,
+        }));
     } catch (error) {
       console.error('Error finding similar documents:', error);
       throw error;

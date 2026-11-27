@@ -795,13 +795,30 @@ exports.findSimilarDocuments = async (req, res) => {
             return errorResponse(res, 403, 'Access denied to reference document');
         }
 
+        // Issue #2023: this object was being passed to a POSITIONAL `limit`
+        // parameter, so it bound to `limit` and `limit + 1` reached
+        // `searchVectors` as the string "[object Object]1". The service now
+        // takes an options object, and REQUIRES a companyId so the vector read
+        // lands in #1982's per-tenant namespace rather than the bare one the
+        // writer no longer populates.
+        //
+        // The tenant key comes from the REFERENCE DOCUMENT, not from a
+        // client-supplied value. `checkDocumentAccess(referenceDoc, req.user)`
+        // immediately above has already established that this caller may read
+        // this document, so its companyId is an AUTHORISED value rather than
+        // an asserted one (#1167, and #1596's rule that a companyId on a read
+        // should be server-derived). The seed document's tenant is also by
+        // definition the namespace its vector was written to, so any other
+        // source could only disagree with where the data actually is.
         const similarDocs = await vectorService.findSimilarDocuments(id, {
+            companyId: referenceDoc.companyId ?? req.user?.companyId,
             limit: parseInt(limit),
             threshold: parseFloat(threshold),
             excludeIds: [id]
         });
 
-        // Get full document details
+        // Get full document details. `similarDocs` is an ARRAY as of #2023; it
+        // previously returned an object, so this `.map` threw on every call.
         const documentIds = similarDocs.map(result => result.metadata.id);
 
         if (documentIds.length === 0) {
