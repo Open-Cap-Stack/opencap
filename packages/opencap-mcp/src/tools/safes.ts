@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { coerceFloat, coerceBool, coerceInt } from '../schema.js';
 import { confirmField, confirmationRequired, RISK, usd } from '../confirm.js';
 import { type ToolDefinition } from '../types.js';
+import { formatMcpError } from '../errors.js';
 
 /**
  * Issue #1532: the two write tools here are gated.
@@ -160,15 +161,68 @@ export const safeTools: ToolDefinition[] = [
         );
       }
 
-      // If status is provided, use the dedicated status-transition endpoint
+      // Issue #1582: these are TWO writes with no transaction and no rollback,
+      // so each needs its own error handling — otherwise a failure on the
+      // SECOND one propagates as a bare `Tool error: …`, which reads exactly
+      // like "nothing happened" while the status change has already landed on
+      // the backend.
+      //
+      // The concrete case: { status: 'converted', convertedShareClassId,
+      // convertedShares }. If the field PUT is rejected (a share class that
+      // does not exist, say), the SAFE is left `converted` with no conversion
+      // share class and no share count — worse than either a clean success or
+      // a clean failure, and the user who approved "convert this SAFE into
+      // 50,000 shares" was told only that it errored.
+      //
+      // This is NOT a gap in #1532's confirmation gate above, which correctly
+      // refuses before either write. It is about what happens after
+      // confirmation is granted.
+      let statusApplied = false;
+
       if (status) {
-        await client.patch(`/api/v1/safes/${id}/status`, { status, reason });
+        try {
+          await client.patch(`/api/v1/safes/${id}/status`, { status, reason });
+          statusApplied = true;
+        } catch (error) {
+          // First write failed, so nothing was applied. A genuine no-op, and
+          // it must not warn about a partial state it did not create.
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `SAFE ${id} was NOT updated. The status change failed: ${formatMcpError(error)}`,
+              },
+            ],
+            isError: true,
+          };
+        }
       }
 
-      // If there are non-status fields to update, use the generic PUT endpoint
       const hasNonStatusFields = Object.keys(rest).length > 0;
       if (hasNonStatusFields) {
-        await client.put(`/api/v1/safes/${id}`, rest);
+        try {
+          await client.put(`/api/v1/safes/${id}`, rest);
+        } catch (error) {
+          const fields = Object.keys(rest).join(', ');
+          // The half-applied case. Name what DID land, name why the rest did
+          // not, and say what to do — a generic error here is the bug.
+          return {
+            content: [
+              {
+                type: 'text',
+                text: statusApplied
+                  ? `SAFE ${id} is PARTIALLY UPDATED and may need manual review.\n\n`
+                    + `Applied: status was changed to "${status}".\n`
+                    + `NOT applied: ${fields}.\n`
+                    + `Reason: ${formatMcpError(error)}\n\n`
+                    + `Verify the current state with get_safe before retrying, `
+                    + `so the status change is not applied twice.`
+                  : `SAFE ${id} was NOT updated. The field update failed: ${formatMcpError(error)}`,
+              },
+            ],
+            isError: true,
+          };
+        }
       }
 
       // Always re-fetch to return confirmed persisted state
