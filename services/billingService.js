@@ -28,6 +28,57 @@ const statusTransitions = {
   refunded: []
 };
 
+/**
+ * Issue #1629: the id a billing row is addressed by.
+ *
+ * Eleven writes in this file passed `x._id` to `findByIdAndUpdate` on a row
+ * read back through `databaseAdapter` — and `_id` does not exist on such a row.
+ * The adapter's unwrap attaches `row_id`, never `_id` (#1178):
+ *
+ *     return { ...item.row_data, row_id: item.row_id };
+ *
+ * `PaymentMethod` and `Subscription` are both created through
+ * `databaseAdapter.create` (see addPaymentMethod and syncSubscriptionFromStripe
+ * below, and subscriptionService), so these rows genuinely have no `_id` — it
+ * is not a "some rows carry it" situation.
+ *
+ * Every one of those eleven writes therefore THREW, because #818 made
+ * `findByIdAndUpdate` refuse a falsy id after `undefined` reaching the filter
+ * let a single call update every row in a table (the post-filter reads an
+ * undefined value as "match everything"). So #818's guard is the reason this
+ * was a crash rather than silent data destruction; the defect left was the
+ * caller passing the wrong field.
+ *
+ * The reachable failures were ordinary: adding a card when one is already
+ * default, choosing a different default card, and subscription
+ * upgrade/downgrade. The last is the worst, because the Stripe call happens
+ * BEFORE the local write — a throw there leaves Stripe and OpenCap disagreeing
+ * about what the customer is subscribed to.
+ *
+ * WHY A HELPER RATHER THAN ELEVEN EDITS. This file already had the correct
+ * expression at one site (`doc.row_id || doc._id || doc.id || doc.documentId`
+ * in the usage counter) and did not use it anywhere else. One resolver used
+ * once out of twelve is precisely the #984/#1148 drift this codebase keeps
+ * paying for, and it is how eleven copies of a bug accumulate behind a correct
+ * one.
+ *
+ * `row_id` is preferred because it is the real ZeroDB column and the key
+ * `_resolveById` tries first; `_id` is kept for model-created rows (which do
+ * carry it), and the business-id fallbacks mean a caller holding the id the API
+ * handed out still resolves (#964).
+ *
+ * @param {Object} row - a row from databaseAdapter, or a model document
+ * @returns {string|undefined} the id to address it by
+ */
+const billingRowKey = (row) => (
+  row?.row_id
+  ?? row?._id
+  ?? row?.id
+  ?? row?.subscriptionId
+  ?? row?.invoiceId
+  ?? row?.paymentMethodId
+);
+
 class BillingService {
   /**
    * Get current plan for a company
@@ -545,7 +596,7 @@ class BillingService {
 
     const updatedInvoice = await databaseAdapter.findByIdAndUpdate(
       'Invoice',
-      invoice._id,
+      billingRowKey(invoice),
       updates,
       { new: true }
     );
@@ -648,7 +699,7 @@ class BillingService {
     if (isDefault && existingMethods.length > 0) {
       for (const method of existingMethods) {
         if (method.isDefault) {
-          await databaseAdapter.findByIdAndUpdate('PaymentMethod', method._id, {
+          await databaseAdapter.findByIdAndUpdate('PaymentMethod', billingRowKey(method), {
             isDefault: false
           });
         }
@@ -686,7 +737,7 @@ class BillingService {
       throw new Error('Payment method not found');
     }
 
-    await databaseAdapter.findByIdAndUpdate('PaymentMethod', method._id, {
+    await databaseAdapter.findByIdAndUpdate('PaymentMethod', billingRowKey(method), {
       status: 'inactive'
     });
 
@@ -698,7 +749,17 @@ class BillingService {
       });
 
       if (remaining.length > 0) {
-        await databaseAdapter.findByIdAndUpdate('PaymentMethod', remaining[0]._id, {
+        // Issue #1629: 12th site, and the one a simple
+        // `findByIdAndUpdate('Model', x._id` grep misses because the row is an
+        // indexed expression rather than a bare identifier. Worth noting: the
+        // ratchet in tests/security/billingServiceRowKey.test.js matches the
+        // identifier form, so this site is pinned by the behavioural test
+        // instead.
+        //
+        // Removing your default card left the account with NO default,
+        // because this promotion write threw — so the next charge had no
+        // payment method to use.
+        await databaseAdapter.findByIdAndUpdate('PaymentMethod', billingRowKey(remaining[0]), {
           isDefault: true
         });
       }
@@ -775,7 +836,7 @@ class BillingService {
 
     const updatedSubscription = await databaseAdapter.findByIdAndUpdate(
       'Subscription',
-      subscription._id,
+      billingRowKey(subscription),
       {
         planId: newPlanId,
         stripePriceId: newPlan.stripePriceId || null,
@@ -862,7 +923,7 @@ class BillingService {
       });
 
       // Record locally
-      await databaseAdapter.findByIdAndUpdate('Subscription', subscription._id, {
+      await databaseAdapter.findByIdAndUpdate('Subscription', billingRowKey(subscription), {
         metadata: {
           ...(subscription.metadata || {}),
           scheduledDowngrade: newPlanId,
@@ -882,7 +943,7 @@ class BillingService {
     // Fallback: local-only scheduled downgrade
     const updatedSubscription = await databaseAdapter.findByIdAndUpdate(
       'Subscription',
-      subscription._id,
+      billingRowKey(subscription),
       {
         metadata: {
           ...(subscription.metadata || {}),
@@ -1041,7 +1102,7 @@ class BillingService {
       updateData.status = 'canceled';
     }
 
-    await databaseAdapter.findByIdAndUpdate('Subscription', subscription._id, updateData);
+    await databaseAdapter.findByIdAndUpdate('Subscription', billingRowKey(subscription), updateData);
 
     return { success: true, cancelAtPeriodEnd: atPeriodEnd };
   }
@@ -1066,7 +1127,7 @@ class BillingService {
       await stripeService.reactivateSubscription(subscription.stripeSubscriptionId);
     }
 
-    await databaseAdapter.findByIdAndUpdate('Subscription', subscription._id, {
+    await databaseAdapter.findByIdAndUpdate('Subscription', billingRowKey(subscription), {
       cancelAtPeriodEnd: false,
       canceledAt: null,
       cancellationReason: null
@@ -1193,11 +1254,11 @@ class BillingService {
 
     for (const m of allMethods) {
       if (m.isDefault && m.methodId !== methodId) {
-        await databaseAdapter.findByIdAndUpdate('PaymentMethod', m._id, { isDefault: false });
+        await databaseAdapter.findByIdAndUpdate('PaymentMethod', billingRowKey(m), { isDefault: false });
       }
     }
 
-    await databaseAdapter.findByIdAndUpdate('PaymentMethod', method._id, { isDefault: true });
+    await databaseAdapter.findByIdAndUpdate('PaymentMethod', billingRowKey(method), { isDefault: true });
 
     return { success: true };
   }
@@ -1296,7 +1357,7 @@ class BillingService {
     };
 
     if (existing) {
-      await databaseAdapter.findByIdAndUpdate('Subscription', existing._id, subData);
+      await databaseAdapter.findByIdAndUpdate('Subscription', billingRowKey(existing), subData);
     } else {
       await databaseAdapter.create('Subscription', {
         subscriptionId: `sub_${uuidv4()}`,
@@ -1409,7 +1470,7 @@ class BillingService {
     });
 
     if (existing) {
-      await databaseAdapter.findByIdAndUpdate('Subscription', existing._id, {
+      await databaseAdapter.findByIdAndUpdate('Subscription', billingRowKey(existing), {
         status: 'canceled',
         canceledAt: new Date().toISOString()
       });
@@ -1433,7 +1494,7 @@ class BillingService {
     });
 
     if (existing) {
-      await databaseAdapter.findByIdAndUpdate('Invoice', existing._id, {
+      await databaseAdapter.findByIdAndUpdate('Invoice', billingRowKey(existing), {
         status: 'paid',
         paidAt: new Date().toISOString(),
         amountPaid: stripeInvoice.amount_paid / 100,
@@ -1489,7 +1550,7 @@ class BillingService {
     });
 
     if (subscription) {
-      await databaseAdapter.findByIdAndUpdate('Subscription', subscription._id, {
+      await databaseAdapter.findByIdAndUpdate('Subscription', billingRowKey(subscription), {
         status: 'past_due'
       });
     }
