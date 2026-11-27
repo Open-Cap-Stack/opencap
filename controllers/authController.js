@@ -1751,10 +1751,34 @@ const uploadAvatar = async (req, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    await User.findOneAndUpdate(
-      { userId },
+    // Issue #1581: this wrote `{ userId }` — the RAW JWT value — after the
+    // resolve above may have found the user by the `findById` fallback. On that
+    // path `userId` holds an ObjectId, so the filter was
+    // `{ userId: '<an ObjectId>' }`, which matches no row: nothing was written
+    // and the handler still answered 200, echoing back the image it had not
+    // saved. The user saw their new avatar until the next reload, then it was
+    // gone, with no error at any point and nothing in the logs — the read and
+    // the write disagreed about what identifies the record.
+    //
+    // `changePassword`, ~60 lines above, already does exactly this with the
+    // same two-step resolve (`{ userId: user.userId || user._id }`), so the
+    // correct pattern was already in this file; uploadAvatar was the outlier.
+    // Same shape as #1560 in safeController, where one handler was right and
+    // six siblings were not.
+    const updated = await User.findOneAndUpdate(
+      { userId: user.userId || user._id },
       { avatarUrl: avatarData, updatedAt: new Date() }
     );
+
+    // The result was previously discarded, so a write that matched no row still
+    // reported success — the false-200 shape of #905/#1452. Only treated as a
+    // miss when the store actually says so: `findOneAndUpdate` returns the
+    // document (ZeroDBModel: findOne, then updateOne), so a null means nothing
+    // was found to update. By this point the record WAS found and the caller
+    // owns it, so a miss means it vanished between the two reads.
+    if (!updated) {
+      return res.status(404).json({ message: 'User not found' });
+    }
 
     res.status(200).json({ message: 'Avatar updated', avatarUrl: avatarData });
   } catch (error) {
