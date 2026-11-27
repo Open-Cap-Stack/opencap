@@ -1776,11 +1776,51 @@ class ZeroDBService {
       // scalar filter this pass is redundant (the predicate is idempotent).
       // It is KEPT deliberately rather than deleted: this is the method that
       // destroys data, and its correctness should not become contingent on a
-      // read-path helper staying in place. Both now call the same predicate,
-      // so they cannot drift apart the way the four hand-written copies did.
+      // read-path helper staying in place.
+      //
+      // #979 added here: "Both now call the same predicate, so they cannot
+      // drift apart the way the four hand-written copies did." Issue #1846
+      // falsified that, so it is corrected rather than left standing. Calling
+      // the same predicate is not the same as being EQUALLY GUARDED: #1833
+      // added a second predicate to `deleteRows` only, and this path kept
+      // calling one of the two. Sharing a helper prevents the copies drifting;
+      // it does not prevent the CALL SITES drifting, which is what happened.
+      // The symmetry test named below is what actually holds that line.
       if (filter && typeof filter === 'object') {
         const beforeCount = rows.length;
         rows = rows.filter(row => this._rowMatchesFilterExactly(row, filter));
+        // Issue #1846: and then verify the range operators, exactly as
+        // `deleteRows` does.
+        //
+        // #1823/#1833 taught `deleteRows` to do this and did not teach it here,
+        // so that fix left one of the two sibling write paths holed — while the
+        // comment directly above still claimed "both now call the same
+        // predicate, so they cannot drift apart the way the four hand-written
+        // copies did." They had drifted apart, in the direction of `deleteRows`
+        // being the safer one.
+        //
+        // Measured, with the fixed sibling as the control, against a remote
+        // that ignores the operator and returns every row:
+        //
+        //   updateRows -> modified_count 2, wrote ['r-old','r-new']   <- r-new
+        //                                                 is INSIDE the window
+        //   deleteRows -> deleted_count 1, deleted ['r-old']          <- right
+        //
+        // LATENT rather than live: no caller currently passes a range filter to
+        // an update (checked, and probed behaviourally as well, since a filter
+        // held in a variable is invisible to a literal grep — the blind spot
+        // #1676 recorded for itself). But this is the branch
+        // `databaseAdapter.findByIdAndUpdate` lands on rather than the row_id
+        // fast path — see the #1591 note below — so it is the high-traffic one,
+        // and an "archive instead of delete" retention change would create the
+        // first real caller.
+        //
+        // tests/security/writePathRangeFilterSymmetry.test.js asserts the two
+        // paths reach an IDENTICAL row set from a shared case table, so a
+        // future one-sided fix fails regardless of which side is neglected.
+        // That symmetry assertion is the actual fix here; this line is just the
+        // part that makes it pass.
+        rows = rows.filter(row => this._rowMatchesRangeFilters(row, filter));
         if (rows.length !== beforeCount) {
           console.warn(`[ZeroDB] updateRows post-filter: ${beforeCount} -> ${rows.length} rows for table ${tableName}`);
         }
