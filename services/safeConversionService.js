@@ -509,12 +509,41 @@ class SAFEConversionService {
 
       // Sum executed conversions
       if (conversion.status === 'executed') {
-        summary.totalSharesIssued += conversion.sharesIssued;
-        summary.totalInvestmentConverted += conversion.safeTerms.investmentAmount;
+        // Issue #2034: was bare `+= conversion.sharesIssued` and
+        // `+= conversion.safeTerms.investmentAmount`. Both come off a ZeroDB
+        // row as STRINGS (#1220) and `+=` on a string CONCATENATES, so two
+        // conversions of 100,000 and 250,000 shares accumulated to
+        // '0100000250000' — a hundred billion shares — rather than 350,000,
+        // and $250k + $500k to '0250000500000' rather than $750k.
+        //
+        // The identical defect #1786 fixed fourteen lines into this same file,
+        // which documents the family at :121-137. This function was simply
+        // never reached by that sweep.
+        //
+        // Fixed although no caller exists — the only reference outside this
+        // file is a jest mock at
+        // tests/security/safeConversionOwnership.test.js:46, which stubs it and
+        // never calls the real implementation. This file's own standard
+        // applies: a dead function that is silently wrong is worse than no
+        // function, because whoever wires it up reasonably assumes it works.
+        // The same reasoning already covered `calculateMultiSAFEDilution` and
+        // `calculateMFNTerms`.
+        summary.totalSharesIssued += numericField(conversion.sharesIssued);
+        summary.totalInvestmentConverted += numericField(conversion.safeTerms?.investmentAmount);
 
         // Count by method
-        const method = conversion.calculation.methodUsed;
-        summary.byMethod[method] = (summary.byMethod[method] || 0) + 1;
+        //
+        // Issue #2034: `?.` added. This read `conversion.calculation.methodUsed`
+        // and `conversion.safeTerms.investmentAmount` bare, so a conversion row
+        // missing either sub-object threw a TypeError and took down the whole
+        // summary — not a wrong number, no number at all. Neither nested object
+        // is guaranteed present on a stored row (#1189: declared `required` is
+        // never enforced), and this reads the SHARED securities table, so a row
+        // shaped by a sibling model can reach here.
+        const method = conversion.calculation?.methodUsed;
+        if (method !== undefined && method !== null) {
+          summary.byMethod[method] = (summary.byMethod[method] || 0) + 1;
+        }
       }
     }
 

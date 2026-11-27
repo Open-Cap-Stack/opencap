@@ -9,6 +9,11 @@ const { v4: uuidv4 } = require('uuid');
 // Issue #1771 (part 2): tenancy is read through the shared alias-aware helper,
 // not a bare `row.companyId`. See the note on `requireRoundCompany` below.
 const { resourceCompanyId } = require('../middleware/companyScope');
+// Issue #2034: shared coercion (#1779/#1784) rather than a local copy. ZeroDB
+// returns numeric fields as STRINGS for real rows (#1220) and the base model
+// enforces neither declared types nor `required` (#1189), so `|| 0` is not a
+// guard against a string — see `getTotalSharesForRound`.
+const { numericField } = require('../utils/numericField');
 
 // Schema definition (for documentation and validation reference)
 const schema = {
@@ -411,7 +416,31 @@ const SAFEConversion = {
             await this.find({ fundingRoundId, status: 'executed' }),
             companyId
         );
-        return conversions.reduce((total, conv) => total + (conv.sharesIssued || 0), 0);
+        // Issue #2034 (third site, not in that issue's report, and the only
+        // REACHABLE one of the three): was `total + (conv.sharesIssued || 0)`.
+        //
+        // `|| 0` does not coerce. `'100000' || 0` is the STRING '100000', and
+        // ZeroDB returns numeric fields as strings for real rows (#1220), so
+        // this concatenated exactly like the two `+=` sites in
+        // services/safeConversionService.js: 100,000 and 250,000 shares summed
+        // to '0100000250000' — a hundred billion — rather than 350,000.
+        //
+        // That is worse here than in the summary this issue was filed about.
+        // Per :121 above, this is "the one that matters most ... that figure is
+        // **how many shares a funding round issued**", it has real callers, and
+        // the doc two paragraphs up already notes nothing downstream reconciles
+        // it against the share ledger. So it was wrong quietly in a second way
+        // on top of the tenancy leak #1771 fixed.
+        //
+        // tests/security/safeConversionRoundScope.test.js uses NUMERIC
+        // fixtures, which is why its tenancy assertions pass while the string
+        // case — the normal shape for a stored row — was never exercised.
+        //
+        // `numericField`'s default-0 fallback preserves the `|| 0` intent
+        // exactly: an absent sharesIssued contributes nothing to a count.
+        // Decided per-site rather than by habit — in #1809 a 0 fallback on a
+        // strike price would have written a $0 cost basis into a tax ledger.
+        return conversions.reduce((total, conv) => total + numericField(conv.sharesIssued), 0);
     },
 
     /**

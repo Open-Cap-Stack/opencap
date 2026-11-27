@@ -824,7 +824,29 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * routes/v1/advancedAnalyticsRoutes.js:22 exposes to nine roles including
  * `investor`, `employee` and `client`.
  */
-const EXPECTED = 80;
+/**
+ * #2034: 80 -> 77. Three SAFE-conversion accumulations fixed:
+ *
+ *   services/safeConversionService.js:512  summary.totalSharesIssued       +=
+ *   services/safeConversionService.js:513  summary.totalInvestmentConverted +=
+ *   models/SAFEConversion.js:414           total + (conv.sharesIssued || 0)
+ *
+ * The first two were latent (no caller — only a jest mock at
+ * tests/security/safeConversionOwnership.test.js:46 references the function),
+ * fixed on this repo's standing rule that a dead function which is silently
+ * wrong is worse than no function. The third was NOT latent and was not in
+ * #2034's report: `|| 0` does not coerce a string, so it concatenated the
+ * figure that model's own :121 calls "how many shares a funding round issued".
+ *
+ * Pasted from a detector run on the REBASED tree, per the instruction above,
+ * not derived by subtracting from the pre-rebase 84. This branch was written
+ * against 84, then rebased onto a main that other fixes (#2035, #2024 and the
+ * rest of that batch) had already taken to 80; re-running the detector on the
+ * combined tree reported 77. Had I subtracted my own 3 from my own 84 I would
+ * have written 81 and reintroduced four units of exactly the slack #1968 was
+ * filed about.
+ */
+const EXPECTED = 77;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -905,7 +927,14 @@ const PER_FILE_CAP = new Map([
   ['models/Investor.js', 7],
   ['services/advancedAnalyticsService.js', 2],  // #2035: was 6
   ['services/zerodbMonitoringService.js', 5],
-  ['services/safeConversionService.js', 3],
+  // #2034: 3 -> 1. `getCompanyConversionSummary`'s two `+=` sites now coerce.
+  // The ONE remaining finding is `:121 totalShares += calculation.sharesIssued`,
+  // which is a detector limitation rather than a defect: that value is computed
+  // by `SAFEConversion.calculateConversion` via `Math.floor(... / ...)`, and
+  // division coerces where `+` does not. The file documents this asymmetry at
+  // :134-139 as "the whole reason this family hides". Left at 1 rather than
+  // suppressed, so the entry stays visible if that derivation ever changes.
+  ['services/safeConversionService.js', 1],
   ['services/secondaryTransactionService.js', 3],
   ['services/stakeholderReportService.js', 3],
   ['models/EquityGrant.js', 2],
@@ -921,7 +950,11 @@ const PER_FILE_CAP = new Map([
   ['models/FinancialForecast.js', 1],
   ['models/PreferredTerms.js', 1],
   ['models/SAFE.js', 1],
-  ['models/SAFEConversion.js', 1],
+  // #2034: entry REMOVED (was 1). `getTotalSharesForRound:414` was
+  // `total + (conv.sharesIssued || 0)` — `|| 0` does not coerce, so it
+  // concatenated. It now uses `numericField`, and the file has no findings
+  // left. This was the only REACHABLE of #2034's three sites, and per that
+  // model's own :121 the figure is "how many shares a funding round issued".
   ['models/ShareClass.js', 1],
   ['models/SPVasset.js', 1],
   ['models/TaxCalculator.js', 1],
