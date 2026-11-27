@@ -8,6 +8,34 @@
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
 const { csvRow } = require('../utils/csvSafe');
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Issue #1811: every total in this file was accumulated with `+=` over a field
+ * ZeroDB returns as a STRING for real rows (#1220 measured that on live data),
+ * so `+` CONCATENATED instead of adding.
+ *
+ * `|| 0` does not help, and is the reason these sites read as safe: the idiom
+ * guards absence, not type, and `'1000000' || 0` is the string. All fifteen
+ * sites in this file had it.
+ *
+ * MEASURED, not inferred. `generateOptionPoolSummary` for two grants of
+ * 1,000,000 and 4,000,000 against two share classes returned:
+ *
+ *   totalPoolShares        "020000003000000"   should be  5,000,000
+ *   totalAuthorizedShares  "0100000005000000"  should be 15,000,000
+ *   grantedShares          "010000004000000"   should be  5,000,000
+ *   exercisedShares        "000"               should be          0
+ *   availableShares         9999999000000      should be          0
+ *   utilizationRate        "50.00"             should be    "100.00"
+ *
+ * The last two are why this is worse than a visibly broken string.
+ * `availableShares` is `totalPoolShares - totalGrantedShares` and `-` coerces,
+ * laundering the garbage into a clean finite integer. `utilizationRate` is a
+ * division, so it coerces too — and it reported a **plausible 50.00%** for a
+ * company whose option pool is in fact fully consumed. A board reading that
+ * concludes it has room to grant when it has none.
+ */
 
 // Grant types that count as options (ISO, NSO)
 const OPTION_TYPES = ['ISO', 'NSO'];
@@ -48,8 +76,8 @@ class EquityPlanReportService {
     const byShareClass = {};
 
     for (const grant of grants) {
-      totalGrantedShares += grant.numberOfShares || 0;
-      totalExercisedShares += grant.exercisedShares || 0;
+      totalGrantedShares += numericField(grant.numberOfShares);
+      totalExercisedShares += numericField(grant.exercisedShares);
 
       // Group by grant type
       if (!byGrantType[grant.grantType]) {
@@ -59,8 +87,8 @@ class EquityPlanReportService {
           grantCount: 0
         };
       }
-      byGrantType[grant.grantType].totalShares += grant.numberOfShares || 0;
-      byGrantType[grant.grantType].exercisedShares += grant.exercisedShares || 0;
+      byGrantType[grant.grantType].totalShares += numericField(grant.numberOfShares);
+      byGrantType[grant.grantType].exercisedShares += numericField(grant.exercisedShares);
       byGrantType[grant.grantType].grantCount += 1;
 
       // Group by share class if available
@@ -72,8 +100,8 @@ class EquityPlanReportService {
             grantCount: 0
           };
         }
-        byShareClass[grant.shareClassId].totalShares += grant.numberOfShares || 0;
-        byShareClass[grant.shareClassId].exercisedShares += grant.exercisedShares || 0;
+        byShareClass[grant.shareClassId].totalShares += numericField(grant.numberOfShares);
+        byShareClass[grant.shareClassId].exercisedShares += numericField(grant.exercisedShares);
         byShareClass[grant.shareClassId].grantCount += 1;
       }
     }
@@ -82,8 +110,8 @@ class EquityPlanReportService {
     let totalPoolShares = 0;
     let totalAuthorizedShares = 0;
     for (const shareClass of shareClasses) {
-      totalPoolShares += shareClass.dilutedShares || 0;
-      totalAuthorizedShares += shareClass.authorizedShares || 0;
+      totalPoolShares += numericField(shareClass.dilutedShares);
+      totalAuthorizedShares += numericField(shareClass.authorizedShares);
     }
 
     const availableShares = totalPoolShares - totalGrantedShares;
@@ -104,9 +132,9 @@ class EquityPlanReportService {
       byShareClass,
       shareClasses: shareClasses.map(sc => ({
         name: sc.name,
-        authorizedShares: sc.authorizedShares,
-        dilutedShares: sc.dilutedShares,
-        ownershipPercentage: sc.ownershipPercentage
+        authorizedShares: numericField(sc.authorizedShares),
+        dilutedShares: numericField(sc.dilutedShares),
+        ownershipPercentage: numericField(sc.ownershipPercentage)
       }))
     };
   }
@@ -146,8 +174,8 @@ class EquityPlanReportService {
         grantId: grant.grantId,
         employeeId: grant.employeeId,
         grantType: grant.grantType,
-        numberOfShares: grant.numberOfShares,
-        exercisedShares: grant.exercisedShares || 0,
+        numberOfShares: numericField(grant.numberOfShares),
+        exercisedShares: numericField(grant.exercisedShares),
         status: grant.status,
         grantDate: grant.grantDate,
         expirationDate: grant.expirationDate,
@@ -166,8 +194,8 @@ class EquityPlanReportService {
     };
 
     for (const grant of grants) {
-      summary.totalShares += grant.numberOfShares || 0;
-      summary.totalExercised += grant.exercisedShares || 0;
+      summary.totalShares += numericField(grant.numberOfShares);
+      summary.totalExercised += numericField(grant.exercisedShares);
 
       // Count by status
       if (!summary.byStatus[grant.status]) {
@@ -226,9 +254,9 @@ class EquityPlanReportService {
     let totalShares = 0;
 
     for (const schedule of schedules) {
-      totalVested += schedule.vestedShares || 0;
-      totalUnvested += schedule.unvestedShares || 0;
-      totalShares += schedule.totalShares || 0;
+      totalVested += numericField(schedule.vestedShares);
+      totalUnvested += numericField(schedule.unvestedShares);
+      totalShares += numericField(schedule.totalShares);
     }
 
     return {
@@ -238,9 +266,11 @@ class EquityPlanReportService {
       schedules: schedules.map(s => ({
         scheduleId: s.scheduleId,
         stakeholderId: s.stakeholderId,
-        totalShares: s.totalShares,
-        vestedShares: s.vestedShares,
-        unvestedShares: s.unvestedShares,
+        // Issue #1811: echoed raw alongside corrected summary totals, so the
+        // response disagreed with itself about the same share counts.
+        totalShares: numericField(s.totalShares),
+        vestedShares: numericField(s.vestedShares),
+        unvestedShares: numericField(s.unvestedShares),
         vestingStartDate: s.vestingStartDate,
         vestingEndDate: s.vestingEndDate,
         nextVestingDate: s.nextVestingDate,
@@ -279,7 +309,7 @@ class EquityPlanReportService {
     // Calculate issued shares
     let issuedShares = 0;
     for (const shareClass of shareClasses) {
-      issuedShares += shareClass.dilutedShares || 0;
+      issuedShares += numericField(shareClass.dilutedShares);
     }
 
     // Calculate outstanding options and RSUs
@@ -292,7 +322,7 @@ class EquityPlanReportService {
 
       if (OPTION_TYPES.includes(grant.grantType)) {
         outstandingOptions += unvestedShares;
-        exercisedOptions += grant.exercisedShares || 0;
+        exercisedOptions += numericField(grant.exercisedShares);
       } else if (RSU_TYPES.includes(grant.grantType)) {
         outstandingRSUs += unvestedShares;
       }
@@ -309,9 +339,9 @@ class EquityPlanReportService {
     // Build ownership table
     const ownershipTable = shareClasses.map(sc => ({
       name: sc.name,
-      shares: sc.dilutedShares,
+      shares: numericField(sc.dilutedShares),
       percentage: fullyDilutedShares > 0
-        ? ((sc.dilutedShares / fullyDilutedShares) * 100).toFixed(2)
+        ? ((numericField(sc.dilutedShares) / fullyDilutedShares) * 100).toFixed(2)
         : 0
     }));
 

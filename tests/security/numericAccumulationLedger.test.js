@@ -1,0 +1,616 @@
+'use strict';
+
+/**
+ * Issue #1811 — the DETECTION half of the string-concatenation family.
+ *
+ * WHY THIS EXISTS AT ALL
+ *
+ * ZeroDB returns numeric fields as STRINGS for real rows (#1220 measured this
+ * against live production data), the base model does not enforce declared
+ * schema types (#1189), and `+` on strings CONCATENATES. That one fact has now
+ * been rediscovered, independently, in SIX files:
+ *
+ *   #1220  capTableHealthService       the COMPARISON half (lexicographic `<`)
+ *   #1772  waterfallAnalysisService    fullyDilutedShares
+ *   #1779  safeDilutionService         created utils/numericField
+ *   #1784  (consolidation)             one definition of the rule
+ *   #1800  equityGrantService          an employee's own equity summary
+ *   #1811  equityPlanReportService     this issue — fifteen sites, incl. a
+ *                                      100%-consumed option pool reported as
+ *                                      50% utilised
+ *
+ * `utils/numericField` exists and #1784 made it the single definition. That was
+ * the right move and it is NOT sufficient, because the three guards that
+ * existed were all about the rule's DEFINITION or a single file:
+ *
+ *   numericFieldSingleDefinitionGuard   asserts one definition exists
+ *   safeDilutionNumericFields           one file
+ *   waterfallShareCountCoercion         one file
+ *
+ * None of them can see a site where the rule is simply ABSENT, which is what
+ * every one of the six was. A guard against a WRONG helper cannot find a
+ * MISSING one. So the sixth instance was found the same way as the first five —
+ * by someone happening to read the file — and #1706 is still cleaning up the
+ * half of the `_id` family that its ratchet could not see. Same trajectory.
+ *
+ * WHY AN AST PASS AND NOT A LINE REGEX
+ *
+ * #1811's own measurement is the argument: its line-based sweep reported 172,
+ * filtered to 76, and the issue says plainly that the effort goes into the
+ * filter rather than the matcher. That matches the most expensive lesson from
+ * #1707, where a naive regex sweep produced 53 false positives and the filter
+ * kept needing one more special case — because the information needed to
+ * decide is STRUCTURAL and is not on the line:
+ *
+ *   - is this `+=` a loop step (`for (…; …; i += n)`) or an accumulator?
+ *   - is the operand `WEIGHT.AMOUNT_EXACT` (an in-module constant that really
+ *     is a number) or `grant.numberOfShares` (a stored field)?
+ *   - is a coercion present somewhere in the enclosing expression, perhaps
+ *     wrapped onto the next line by a formatter?
+ *   - does `x || 0` coerce? (It does not. It guards absence, not type, and
+ *     `'1000000' || 0` is the string — the idiom that made all six survive.)
+ *
+ * The AST pass answers all four. Running it over services/, controllers/,
+ * models/, jobs/, utils/ and middleware/ found 235 uncoerced accumulations —
+ * MORE than the line pass's 76, not fewer, because it also unwraps `|| 0`,
+ * reads multi-line expressions, and understands `reduce`.
+ *
+ * WHY THE LEDGER IS SCOPED TO SCHEMA-DECLARED NUMERIC FIELDS
+ *
+ * 235 is not a reviewable list, and most of it is not a bug. The findings split
+ * into two clean populations, by field name:
+ *
+ *   STORED      numberOfShares, exercisedShares, dilutedShares,
+ *               authorizedShares, investmentAmount, amountRaised, …
+ *               — declared `type: 'number'` in models/, so they come back
+ *               from ZeroDB and really can be strings.
+ *   IN-PROCESS  duration, executionTimeMs, estimatedHitRatio, waiting,
+ *               confidence, similarity_score, …
+ *               — computed in memory by the same module that sums them, never
+ *               round-tripped through the store, so coercing them is noise.
+ *
+ * `services/performanceOptimizer.js` is the clearest case: thirteen findings,
+ * every one `query.duration` or similar, all in-process metrics. Demanding
+ * coercion there is exactly the ratchet that gets excused on its first run,
+ * which is #1235's failure mode (53 already-fixed routes still excused, and a
+ * revert of any of them passing) and #1650's lesson about establishing whether
+ * instances of a pattern are deliberate before calling the pattern the bug.
+ *
+ * So this guard covers accumulations over fields that models/ declares as
+ * numbers. Derived from the schemas by reading them, NOT from a hand-written
+ * list, so a new numeric field is covered the day it is declared.
+ *
+ * WHAT THIS DOES NOT COVER — said plainly, because #1590 and #1235 are both
+ * cases of a guard believed stronger than it was:
+ *
+ *   - The COMPARISON half (#1220's lexicographic `<`/`>`). Different operator,
+ *     different detector; `>` is also safe whenever one operand is already a
+ *     number, so a naive version would be mostly false positives.
+ *   - A stored value reaching an accumulator through a local variable
+ *     (`const n = row.numberOfShares; total += n;`). Needs dataflow, not shape.
+ *   - A field stored but never declared in any models/ schema.
+ *   - Arithmetic that is not accumulation (a bare `a + b` in a return).
+ *
+ * It is a tripwire for the spelling that caused all six, not a proof of
+ * absence.
+ *
+ * MEASURED PRECISION, AND THE FALSE POSITIVES IT STILL HAS
+ *
+ * Of the 142 findings this guard reports, 13 are known false positives, all of
+ * one kind: a NAME COLLISION between a schema-declared field and an unrelated
+ * in-process value.
+ *
+ *   services/performanceOptimizer.js    8   `query.duration`, `batch.duration`
+ *   services/zerodbMonitoringService.js 5   `query.duration`, `op.duration`
+ *
+ * `duration` really is declared `type: 'number'` — in models/WebhookDelivery.js
+ * and models/ValuationPartner.js — but the `query.duration` these two services
+ * sum is a timing number they computed themselves moments earlier, never
+ * round-tripped through ZeroDB. Same field NAME, different provenance.
+ *
+ * They are left IN rather than excepted, deliberately. Excluding them needs
+ * either a hand-written name exception (which goes stale, #1748) or dataflow
+ * analysis of where each binding came from (which is a much larger change than
+ * this bug family warrants). 13 known-benign entries in a 142-entry ceiling is
+ * a cost worth paying for a guard that walks the tree; a guard that excused
+ * them by name would be the start of the #1235 drift.
+ *
+ * So: ~91% of findings are real. Anyone fixing from this list should expect to
+ * look at `duration` and conclude "in-process, skip" — and that conclusion is
+ * recorded here so each person does not have to re-derive it.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { parse } = require('@babel/parser');
+
+const REPO_ROOT = path.resolve(__dirname, '../..');
+const SCAN_DIRS = ['services', 'controllers', 'models', 'jobs', 'utils', 'middleware'];
+
+/**
+ * Anything that turns a value into a number. `Math` is here because
+ * `Math.floor(x)` / `Math.max(0, x)` coerce; a `Math.*` call in the operand
+ * means the string is already gone.
+ */
+const COERCERS = new Set([
+  'Number', 'parseFloat', 'parseInt', 'numericField',
+  'toNumber', '_toNumber', '_shareCount', 'BigInt', 'Math',
+]);
+
+/** Fields that are numeric by construction whatever the store does. */
+const INTRINSIC_FIELDS = new Set(['length', 'size', 'count']);
+
+/**
+ * Accumulations that are deliberately uncoerced, with the reason. Each entry is
+ * `file:line` plus a justification — a bare file list is what #1748 records
+ * going stale ("the guard built for this family is itself a fixed list"), so
+ * the reason is mandatory and the entry is as narrow as a single line.
+ *
+ * KEEP THIS SHRINKING. An addition needs a reason that survives being read
+ * aloud; "it is probably fine" is not one.
+ */
+const DELIBERATE = new Map([
+  // No entries. The scoping to schema-declared numeric fields turned out to be
+  // precise enough that every remaining finding is a real site, so there is
+  // nothing to excuse yet. Left in place with its contract documented because
+  // the first genuine exception should land here rather than widening the
+  // scope — the in-memory-constant cases #1811 worried about
+  // (capitalReconciliationService's WEIGHT.* and blackScholesService's `for`
+  // steps) are already excluded structurally, not by exception.
+]);
+
+// ---------------------------------------------------------------------------
+// The detector
+// ---------------------------------------------------------------------------
+
+function listFiles() {
+  const out = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      return;
+    }
+    for (const entry of entries) {
+      const p = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+        walk(p);
+      } else if (entry.isFile() && entry.name.endsWith('.js')) {
+        out.push(p);
+      }
+    }
+  };
+  for (const d of SCAN_DIRS) walk(path.join(REPO_ROOT, d));
+  return out.sort();
+}
+
+/** Visit every AST node, passing the ancestor chain. */
+function walkAst(node, visit, ancestors = []) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const n of node) walkAst(n, visit, ancestors);
+    return;
+  }
+  if (typeof node.type !== 'string') return;
+  visit(node, ancestors);
+  const next = ancestors.concat([node]);
+  for (const key of Object.keys(node)) {
+    if (key === 'loc' || key === 'extra'
+        || key === 'leadingComments' || key === 'trailingComments') continue;
+    const value = node[key];
+    if (value && typeof value === 'object') walkAst(value, visit, next);
+  }
+}
+
+/**
+ * Does a coercion appear anywhere inside this expression? Scoped to the whole
+ * subtree deliberately: a coercion split across lines by a formatter reads as
+ * absent to a line-based matcher, which is one of the false-negative classes
+ * the AST pass is here to remove.
+ */
+function containsCoercion(node) {
+  let found = false;
+  walkAst(node, (n) => {
+    if (found) return;
+    if (n.type === 'UnaryExpression' && n.operator === '+') found = true;
+    if (n.type !== 'CallExpression') return;
+    const callee = n.callee;
+    if (callee.type === 'Identifier' && COERCERS.has(callee.name)) found = true;
+    if (callee.type === 'MemberExpression'
+        && callee.object
+        && callee.object.type === 'Identifier'
+        && COERCERS.has(callee.object.name)) found = true;
+  });
+  return found;
+}
+
+/**
+ * `WEIGHT.AMOUNT_EXACT` and friends: a lookup rooted at an ALL_CAPS identifier
+ * is a module constant, not a stored field. This is the structural exclusion
+ * that makes capitalReconciliationService's weights a non-finding rather than a
+ * documented exception.
+ */
+function isConstantLookup(member) {
+  let root = member;
+  while (root.type === 'MemberExpression') root = root.object;
+  return root.type === 'Identifier' && /^[A-Z][A-Z0-9_]*$/.test(root.name);
+}
+
+/** The trailing field name of a member expression, or null. */
+function tailField(member) {
+  if (!member || member.type !== 'MemberExpression') return null;
+  if (member.computed) {
+    return member.property.type === 'StringLiteral' ? member.property.value : null;
+  }
+  return member.property.type === 'Identifier' ? member.property.name : null;
+}
+
+/**
+ * Every uncoerced accumulation in one source file.
+ * @returns {Array<{line:number,target:string,operand:string,field:string,kind:string}>}
+ */
+function findUncoercedAccumulations(source) {
+  const ast = parse(source, {
+    sourceType: 'unambiguous',
+    allowReturnOutsideFunction: true,
+    plugins: ['classProperties', 'objectRestSpread'],
+  });
+
+  const findings = [];
+  const text = (n) => source.slice(n.start, n.end).replace(/\s+/g, ' ');
+
+  const examineOperand = (operand, info) => {
+    if (!operand) return;
+    // `x || 0` and `x ?? 0` do NOT coerce — they guard absence, not type.
+    // Recurse into the left side, which is the value actually being added.
+    if (operand.type === 'LogicalExpression') {
+      examineOperand(operand.left, info);
+      return;
+    }
+    if (operand.type === 'ConditionalExpression') {
+      examineOperand(operand.consequent, info);
+      examineOperand(operand.alternate, info);
+      return;
+    }
+    // Only `+` concatenates. `*`, `/`, `-` and `%` all coerce, so an operand
+    // built with those is already a number.
+    if (operand.type === 'BinaryExpression') {
+      if (operand.operator === '+') {
+        examineOperand(operand.left, info);
+        examineOperand(operand.right, info);
+      }
+      return;
+    }
+    if (operand.type !== 'MemberExpression') return;
+    if (isConstantLookup(operand)) return;
+    const field = tailField(operand);
+    if (!field || INTRINSIC_FIELDS.has(field)) return;
+    if (containsCoercion(operand)) return;
+    findings.push({ ...info, operand: text(operand), field });
+  };
+
+  walkAst(ast, (node, ancestors) => {
+    if (node.type === 'AssignmentExpression' && node.operator === '+=') {
+      // A `for (…; …; i += step)` update is a loop counter, not an accumulator.
+      const parent = ancestors[ancestors.length - 1];
+      if (parent && parent.type === 'ForStatement' && parent.update === node) return;
+      if (containsCoercion(node.right)) return;
+      examineOperand(node.right, {
+        line: node.loc.start.line,
+        target: text(node.left),
+        kind: '+=',
+      });
+      return;
+    }
+
+    // `rows.reduce((sum, r) => sum + r.field, 0)`
+    if (node.type === 'CallExpression'
+        && node.callee.type === 'MemberExpression'
+        && tailField(node.callee) === 'reduce'
+        && node.arguments.length >= 1) {
+      const fn = node.arguments[0];
+      if (!fn) return;
+      if (fn.type !== 'ArrowFunctionExpression' && fn.type !== 'FunctionExpression') return;
+      const accParam = fn.params[0];
+      if (!accParam || accParam.type !== 'Identifier') return;
+      const accName = accParam.name;
+      walkAst(fn.body, (n) => {
+        if (n.type !== 'BinaryExpression' || n.operator !== '+') return;
+        const isAcc = (side) => side.type === 'Identifier' && side.name === accName;
+        if (isAcc(n.left)) {
+          examineOperand(n.right, {
+            line: n.loc.start.line, target: `reduce(${accName})`, kind: 'reduce',
+          });
+        } else if (isAcc(n.right)) {
+          examineOperand(n.left, {
+            line: n.loc.start.line, target: `reduce(${accName})`, kind: 'reduce',
+          });
+        }
+      });
+    }
+  });
+
+  const seen = new Set();
+  return findings.filter((f) => {
+    const key = `${f.line}|${f.target}|${f.operand}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * Field names any models/ schema declares as `type: 'number'`.
+ *
+ * Derived by reading the schemas rather than hand-listed, so a numeric field
+ * added tomorrow is covered without touching this file — the property #1748
+ * records the `_id` guard as lacking, and #1494's route ledger as having lost
+ * within hours.
+ */
+function declaredNumericFields() {
+  const fields = new Set();
+  const modelsDir = path.join(REPO_ROOT, 'models');
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      return;
+    }
+    for (const entry of entries) {
+      const p = path.join(dir, entry.name);
+      if (entry.isDirectory()) { walk(p); continue; }
+      if (!entry.name.endsWith('.js')) continue;
+      let src;
+      try { src = fs.readFileSync(p, 'utf8'); } catch (e) { continue; }
+      for (const m of src.matchAll(/(\w+)\s*:\s*\{[^}]*type\s*:\s*['"]number['"]/g)) {
+        fields.add(m[1]);
+      }
+    }
+  };
+  walk(modelsDir);
+  return fields;
+}
+
+// ---------------------------------------------------------------------------
+// The guard
+// ---------------------------------------------------------------------------
+
+const FILES = listFiles();
+const NUMERIC_FIELDS = declaredNumericFields();
+
+/**
+ * The ceiling the ledger may not exceed, so the list can only SHRINK — the
+ * enforcing form #1235 part (1) established, rather than the tautology it
+ * replaced.
+ *
+ * Set to the count measured against the tree this landed on, with NO headroom.
+ * That matters more than it sounds: I first set it to 150, the count on my base
+ * commit, and by the time I rebased, concurrent work had taken the real figure
+ * to 142. A ceiling eight above the truth would have let eight new sites land
+ * green, which is precisely the slack that made #1235's ratchet meaningless.
+ * So re-measure before changing it, and never round up for comfort.
+ *
+ * Lower it when you fix sites. Raising it needs a reason on the issue.
+ */
+const CEILING = 142;
+
+function currentFindings() {
+  const out = [];
+  const unparseable = [];
+  for (const file of FILES) {
+    let src;
+    try { src = fs.readFileSync(file, 'utf8'); } catch (e) { continue; }
+    let found;
+    try {
+      found = findUncoercedAccumulations(src);
+    } catch (e) {
+      // Reported, never skipped: a silent skip is how a guard quietly stops
+      // covering what it claims to.
+      unparseable.push(`${path.relative(REPO_ROOT, file)}: ${e.message.slice(0, 120)}`);
+      continue;
+    }
+    const rel = path.relative(REPO_ROOT, file);
+    for (const f of found) {
+      if (!NUMERIC_FIELDS.has(f.field)) continue;
+      if (DELIBERATE.has(`${rel}:${f.line}`)) continue;
+      out.push(`${rel}:${f.line} ${f.target} += ${f.operand}`);
+    }
+  }
+  return { out, unparseable };
+}
+
+describe('#1811 the numeric-accumulation ledger', () => {
+  it('scans a real production tree, not an empty list', () => {
+    // Anti-vacuity. Without this the whole suite is green while proving
+    // nothing — the #1494 shape of 272 green tests guarding unloadable code.
+    expect(FILES.length).toBeGreaterThan(400);
+    expect(FILES.some((f) => f.endsWith('services/equityPlanReportService.js'))).toBe(true);
+    expect(FILES.some((f) => f.endsWith('services/equityGrantService.js'))).toBe(true);
+    expect(FILES.some((f) => f.endsWith('models/Stakeholder.js'))).toBe(true);
+  });
+
+  it('reads the numeric field names out of the real schemas', () => {
+    // If this set were empty the guard would report zero findings and look
+    // clean, which is the most likely way for it to fail silently.
+    expect(NUMERIC_FIELDS.size).toBeGreaterThan(100);
+    for (const f of ['numberOfShares', 'exercisedShares', 'authorizedShares']) {
+      expect(NUMERIC_FIELDS.has(f)).toBe(true);
+    }
+  });
+
+  it('parses every file it scans', () => {
+    const { unparseable } = currentFindings();
+    expect(unparseable).toEqual([]);
+  });
+
+  it('the ledger only shrinks', () => {
+    const { out } = currentFindings();
+    // The message carries the whole list, so a failure tells you what to fix
+    // rather than only that a number moved.
+    if (out.length > CEILING) {
+      throw new Error(
+        `${out.length} uncoerced accumulations over schema-declared numeric fields `
+        + `(ceiling ${CEILING}). New sites must use utils/numericField.\n\n`
+        + out.join('\n')
+      );
+    }
+    expect(out.length).toBeLessThanOrEqual(CEILING);
+  });
+
+  it('the files fixed for #1811, #1800, #1772 and #1779 stay fixed', () => {
+    // The ceiling alone would let a fixed file regress as long as something
+    // else was fixed in the same change. These four are pinned at zero.
+    const { out } = currentFindings();
+    const fixed = [
+      'services/equityPlanReportService.js',
+      'services/equityGrantService.js',
+      'services/waterfallAnalysisService.js',
+      'services/safeDilutionService.js',
+    ];
+    for (const file of fixed) {
+      const offenders = out.filter((o) => o.startsWith(`${file}:`));
+      expect(offenders).toEqual([]);
+    }
+  });
+
+  it('every deliberate exception carries a reason', () => {
+    for (const [site, reason] of DELIBERATE.entries()) {
+      expect(site).toMatch(/^[\w/.-]+:\d+$/);
+      expect(typeof reason).toBe('string');
+      expect(reason.length).toBeGreaterThan(30);
+    }
+  });
+
+  it('no deliberate exception names a site that no longer exists', () => {
+    // An exception for a line that has moved or gone is an excuse the guard
+    // can no longer check — the way #1235's ratchet came to excuse 53 routes
+    // that were already fixed.
+    for (const site of DELIBERATE.keys()) {
+      const [rel] = site.split(':');
+      expect(fs.existsSync(path.join(REPO_ROOT, rel))).toBe(true);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The detector's own tests — it is the load-bearing part, so it is tested
+// ---------------------------------------------------------------------------
+
+describe('#1811 the detector itself', () => {
+  const findIn = (src) => findUncoercedAccumulations(src).map((f) => f.operand);
+
+  it('flags a plain uncoerced accumulation', () => {
+    expect(findIn('let t = 0; for (const g of gs) { t += g.numberOfShares; }'))
+      .toEqual(['g.numberOfShares']);
+  });
+
+  it('flags `|| 0`, which guards absence but not type', () => {
+    // The single most important case: this idiom is on every site in all six
+    // files and is why they read as safe.
+    expect(findIn('let t = 0; t += g.numberOfShares || 0;'))
+      .toEqual(['g.numberOfShares']);
+  });
+
+  it('flags `?? 0` for the same reason', () => {
+    expect(findIn('let t = 0; t += g.numberOfShares ?? 0;'))
+      .toEqual(['g.numberOfShares']);
+  });
+
+  it('flags an uncoerced reduce', () => {
+    expect(findIn('const t = gs.reduce((sum, g) => sum + g.numberOfShares, 0);'))
+      .toEqual(['g.numberOfShares']);
+  });
+
+  it('flags a reduce with the accumulator on the right', () => {
+    expect(findIn('const t = gs.reduce((sum, g) => g.numberOfShares + sum, 0);'))
+      .toEqual(['g.numberOfShares']);
+  });
+
+  it('flags a reduce whose operand is wrapped in `|| 0`', () => {
+    expect(findIn('const t = gs.reduce((sum, g) => sum + (g.numberOfShares || 0), 0);'))
+      .toEqual(['g.numberOfShares']);
+  });
+
+  it('does NOT flag Number()', () => {
+    expect(findIn('let t = 0; t += Number(g.numberOfShares);')).toEqual([]);
+  });
+
+  it('does NOT flag numericField()', () => {
+    expect(findIn('let t = 0; t += numericField(g.numberOfShares);')).toEqual([]);
+  });
+
+  it('does NOT flag parseFloat or parseInt', () => {
+    expect(findIn('let t = 0; t += parseFloat(g.x); t += parseInt(g.y, 10);')).toEqual([]);
+  });
+
+  it('does NOT flag a unary plus', () => {
+    expect(findIn('let t = 0; t += +g.numberOfShares;')).toEqual([]);
+  });
+
+  it('does NOT flag a Math.* wrapper', () => {
+    expect(findIn('let t = 0; t += Math.max(0, g.numberOfShares);')).toEqual([]);
+  });
+
+  it('does NOT flag a coercion wrapped across lines', () => {
+    // The false-negative class a line-based matcher cannot see.
+    expect(findIn(`
+      let t = 0;
+      t += numericField(
+        g.numberOfShares
+      );
+    `)).toEqual([]);
+  });
+
+  it('does NOT flag an ALL_CAPS constant lookup', () => {
+    // capitalReconciliationService's WEIGHT.* — in-memory numbers, excluded
+    // structurally rather than by a documented exception.
+    expect(findIn('let s = 0; s += WEIGHT.AMOUNT_EXACT;')).toEqual([]);
+    expect(findIn('let s = 0; s += SCORES.HIGH.value;')).toEqual([]);
+  });
+
+  it('does NOT flag a for-loop step', () => {
+    // blackScholesService's integration steps.
+    expect(findIn('for (let i = 0; i < n; i += opts.step) { x(); }')).toEqual([]);
+  });
+
+  it('does NOT flag an intrinsically numeric field', () => {
+    expect(findIn('let t = 0; t += rows.length; t += m.size; t += r.count;')).toEqual([]);
+  });
+
+  it('does NOT flag an operand built with a coercing operator', () => {
+    // `-`, `*`, `/` all coerce, so the string is already gone. This is the
+    // real case at equityPlanReportService's outstandingOptions, which the
+    // issue's line-based pass over-reported.
+    expect(findIn('let t = 0; t += (g.numberOfShares || 0) - (g.exercisedShares || 0);'))
+      .toEqual([]);
+    expect(findIn('let t = 0; t += g.shares * g.price;')).toEqual([]);
+  });
+
+  it('flags BOTH operands of an uncoerced `+` inside an accumulation', () => {
+    expect(findIn('let t = 0; t += g.vestedShares + g.unvestedShares;'))
+      .toEqual(['g.vestedShares', 'g.unvestedShares']);
+  });
+
+  it('flags a computed member access with a literal key', () => {
+    expect(findIn("let t = 0; t += row['numberOfShares'];"))
+      .toEqual(["row['numberOfShares']"]);
+  });
+
+  it('does NOT flag accumulation of a bare identifier', () => {
+    // `total += n` carries no field name, so there is nothing to look up in
+    // the schema set. Named as a known blind spot in the header rather than
+    // pretended away.
+    expect(findIn('let t = 0; const n = g.numberOfShares; t += n;')).toEqual([]);
+  });
+
+  it('reports the line and target so a finding is actionable', () => {
+    const found = findUncoercedAccumulations('let t = 0;\nt += g.numberOfShares;');
+    expect(found).toHaveLength(1);
+    expect(found[0].line).toBe(2);
+    expect(found[0].target).toBe('t');
+    expect(found[0].field).toBe('numberOfShares');
+  });
+});
