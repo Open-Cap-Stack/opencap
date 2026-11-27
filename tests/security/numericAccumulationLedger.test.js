@@ -850,7 +850,10 @@ const NUMERIC_FIELDS = declaredNumericFields();
 // sites) — re-measured on the combined tree: 77 -> 76.
 // #2074's fix coerced both ownership-percentage accumulations — re-measured
 // on the combined tree: 76 -> 74.
-const EXPECTED = 74;
+// #2096's fix (PR #2098) coerced SPVasset's getTotalValueBySPVID — re-measured
+// on the merged tree: 74 -> 73. (Coordinator re-derive: the sweep-merge of a
+// stranded PR skipped the author-side ledger pass.)
+const EXPECTED = 73;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -959,7 +962,6 @@ const PER_FILE_CAP = new Map([
   // left. This was the only REACHABLE of #2034's three sites, and per that
   // model's own :121 the figure is "how many shares a funding round issued".
   ['models/ShareClass.js', 1],
-  ['models/SPVasset.js', 1],
   ['models/TaxCalculator.js', 1],
   ['models/ValuationDocument.js', 1],
   ['models/ValuationMethods.js', 1],
