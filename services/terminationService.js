@@ -14,6 +14,10 @@ const { appendToLedger } = require('../models/base/appendToLedger');
 // Issue #1437: the exercise-window writes go through the model, which
 // version-asserts them. databaseAdapter has no version support at all.
 const Termination = require('../models/Termination');
+// Issue #1879: the shared coercion (#1784). Needed at the PRODUCER — see the
+// note on calculateVestedShares for why the consumer's existing `Number()`
+// cannot save it.
+const { numericField } = require('../utils/numericField');
 
 const VALID_TERMINATION_TYPES = [
   'voluntary',
@@ -47,9 +51,43 @@ class TerminationService {
     const {
       grantDate,
       terminationDate,
-      totalGrantedShares,
       vestingSchedule
     } = params;
+
+    /**
+     * Issue #1879: coerced ONCE, at the top, so every return path below is a
+     * number — the same remedy #1800 applied to equityGrantService, whose
+     * comment predicted this exact recurrence ("the next caller that writes
+     * `+` reintroduces #1772 a fifth time"). This is that caller.
+     *
+     * Previously `totalGrantedShares` was destructured raw and returned
+     * verbatim on two of the four paths, so this function's RETURN TYPE
+     * depended on where in the vesting timeline the grant was:
+     *
+     *   immediate vesting  -> vestedShares   = "100000"  string
+     *   before cliff       -> unvestedShares = "100000"  string
+     *   partially vested   -> both numbers   (`Math.floor(... * n)` coerces)
+     *   fully vested       -> both numbers
+     *
+     * ZeroDB returns schema-declared numeric fields as strings for real rows
+     * (#1220) and the base model enforces neither type nor `required`
+     * (#1189), so the string case is the normal case, not an edge one.
+     *
+     * WHY HERE AND NOT AT THE CONSUMER. The exercise precondition already
+     * coerces — `newTotal > Number(row.vestedSharesAtTermination)` — and it is
+     * correct code. It cannot help, because by then the PRODUCER has
+     * concatenated: `Number("040000100000")` is 40,000,100,000, so a
+     * 140,000-share employee got a forty-billion-share exercise cap. Coercing
+     * at the consumer of a value that was already corrupted is #1772's lesson
+     * one layer out, and "fixing" that line instead of this one would hide the
+     * bug rather than remove it.
+     *
+     * Fallback 0 rather than `undefined`: this function has no channel for
+     * reporting a bad row, and `undefined` would propagate NaN through every
+     * percentage, date and share figure below it. Same reasoning #1800
+     * recorded for the equivalent decision.
+     */
+    const totalGrantedShares = numericField(params.totalGrantedShares, 0);
 
     const grantDateObj = new Date(grantDate);
     const terminationDateObj = new Date(terminationDate);
@@ -185,9 +223,23 @@ class TerminationService {
         vestingSchedule: grant.vestingSchedule
       });
 
-      totalGrantedShares += grant.totalShares;
-      totalVestedShares += vestingResult.vestedShares;
-      totalUnvestedShares += vestingResult.unvestedShares;
+      /**
+       * Issue #1879: all three were uncoerced `+=` on stored share counts —
+       * the three sites #1811's ledger already listed for this file. Fixing
+       * calculateVestedShares above makes two of them safe by construction,
+       * but `grant.totalShares` on the first line reads a stored field
+       * DIRECTLY, so it still needs coercing here. Both halves are required:
+       * fixing only the producer leaves this line, and fixing only these lines
+       * leaves a function whose return type depends on the vesting timeline.
+       *
+       * Measured pre-fix, two grants of 100,000 and 50,000 terminated
+       * pre-cliff: both totals were the string "010000050000" — ten billion
+       * shares instead of a hundred and fifty thousand.
+       */
+      const grantShares = numericField(grant.totalShares, 0);
+      totalGrantedShares += grantShares;
+      totalVestedShares += numericField(vestingResult.vestedShares, 0);
+      totalUnvestedShares += numericField(vestingResult.unvestedShares, 0);
 
       if (vestingResult.cliffNotMet) {
         anyCliffNotMet = true;
@@ -196,7 +248,9 @@ class TerminationService {
       processedGrants.push({
         grantId: grant.grantId,
         grantDate: grant.grantDate,
-        totalShares: grant.totalShares,
+        // Numeric here too: this breakdown is returned to the client and
+        // re-read by the exercise flow, so a string is not merely cosmetic.
+        totalShares: grantShares,
         vestedShares: vestingResult.vestedShares,
         unvestedShares: vestingResult.unvestedShares,
         exercisePrice: grant.exercisePrice,

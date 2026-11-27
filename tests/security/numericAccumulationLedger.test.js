@@ -413,6 +413,25 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * is a guard that silently tolerates its own staleness, which is decorative.
  * Five units of allowance is five regressions that land green.
  *
+ * 136 -> 133 (#1879): all three `services/terminationService.js` sites —
+ * `totalGrantedShares += grant.totalShares`, `totalVestedShares +=
+ * vestingResult.vestedShares`, `totalUnvestedShares +=
+ * vestingResult.unvestedShares` in `processTermination`.
+ *
+ * These three are the clearest evidence so far that this guard's VALUE is in
+ * what it lists, not in its count. It had reported all three correctly for
+ * hours; what nobody had done was follow the corrupted value downstream.
+ * `vestedSharesAtTermination` is persisted and then becomes the authority on
+ * how many shares a terminated employee may exercise
+ * (`terminationService.js:456`), so a 140,000-share employee was getting a
+ * 40,000,100,000-share cap — `Number("040000100000")`. The precondition there
+ * is correct code and already coerces; it cannot help, because the producer
+ * had already concatenated.
+ *
+ * So a listed-but-unfixed entry here is not necessarily low severity. It is
+ * unassessed severity. Worth saying because a 133-item list invites triage by
+ * guess, and this entry would have looked like a reporting-only defect.
+ *
  * 137 -> 136 (#1859): `services/optionPoolCalculatorService.js:257`,
  * `totalGranted += grant.quantity` in `getCompanyOptionPoolSummary`, now goes
  * through `numericField`. Re-measured AFTER rebasing onto main rather than on
@@ -473,7 +492,7 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * #1859's guard for the shapes this one cannot see is behavioural:
  * `tests/security/dilutionNumericCoercion.test.js`.
  */
-const EXPECTED = 136;
+const EXPECTED = 133;
 
 function currentFindings() {
   const out = [];
