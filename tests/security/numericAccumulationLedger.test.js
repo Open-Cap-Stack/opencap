@@ -848,7 +848,9 @@ const NUMERIC_FIELDS = declaredNumericFields();
  */
 // #2061's fix coerced complianceTrackingService's Rule 701 aggregates (both
 // sites) — re-measured on the combined tree: 77 -> 76.
-const EXPECTED = 76;
+// #2074's fix coerced both ownership-percentage accumulations — re-measured
+// on the combined tree: 76 -> 74.
+const EXPECTED = 74;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -943,7 +945,6 @@ const PER_FILE_CAP = new Map([
   ['models/investmentTrackerModel.js', 2],
   ['models/RiskFactors.js', 2],
   ['models/TriggerHistory.js', 2],
-  ['services/dilutionCalculationService.js', 2],
   ['services/rlhfService.js', 2],
   ['controllers/mercuryController.js', 1],
   ['controllers/transactionController.js', 1],

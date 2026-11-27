@@ -402,11 +402,32 @@ class DilutionCalculationService {
                 // bare identifier"). Fixing it at the reduce would be invisible
                 // to every guard in the repo; fixing it here makes the whole
                 // summary numeric by construction.
+                //
+                // Issue #2074: that last clause was NOT TRUE when written — it
+                // held for the two fields immediately below and for none of the
+                // other three. `founderOwnership` and `investorOwnership` came
+                // back from helpers whose own reduces used `|| 0`, which does
+                // not coerce, and `optionPoolPercentage` used a bare `|| 0`
+                // here. So this comment asserted coverage it did not have,
+                // which is harder to catch than an uncommented gap: the next
+                // reader has an explicit assurance in front of them.
+                //
+                // Now true for all five. The two ownership helpers coerce
+                // inside their own reduces (see the note there for why that
+                // site rather than this one), and
+                // tests/security/dilutionOwnershipCoercion.test.js asserts the
+                // claim field-by-field rather than trusting it, so a field
+                // added here without coercion fails rather than inheriting an
+                // assurance that was never checked.
                 postMoneyValuation: numericField(capTable.postMoneyValuation, 0),
                 averageDilution: numericField(dilution.averageDilution, 0),
                 founderOwnership: this._calculateFounderOwnership(capTable.stakeholders || []),
                 investorOwnership: this._calculateInvestorOwnership(capTable.stakeholders || []),
-                optionPoolPercentage: capTable.optionPool?.percentageOfCapitalization || 0
+                // Issue #2074: reaches no arithmetic today — reported, never
+                // summed — so it is the lowest-severity of the three. Coerced
+                // anyway, rather than left as the one field that can still emit
+                // a string for the next consumer to do arithmetic on.
+                optionPoolPercentage: numericField(capTable.optionPool?.percentageOfCapitalization, 0)
             };
         });
 
@@ -501,7 +522,28 @@ class DilutionCalculationService {
                 const name = (s.name || '').toLowerCase();
                 return name.includes('founder') || name.includes('ceo') || name.includes('co-founder');
             })
-            .reduce((sum, s) => sum + (s.ownershipPercentage || 0), 0);
+            // Issue #2074: was `sum + (s.ownershipPercentage || 0)`. `||` does
+            // not coerce — `'40' || 0` is the STRING '40' — so this
+            // CONCATENATED: stakeholders at 40 and 25 produced '04025' rather
+            // than 65.
+            //
+            // `ownershipPercentage` is declared `type: 'number'` in five models,
+            // and these rows come out of ZeroDB via
+            // `DilutionScenario.findByScenarioId` (:633), so the string form is
+            // the normal case (#1220/#1189) — exactly the provenance #1859's own
+            // comment establishes for this function.
+            //
+            // Coerced INSIDE the reduce rather than at the `compareScenarios`
+            // boundary, a deliberate departure from #1859's stated approach for
+            // this site: these two helpers are reusable, so fixing them here
+            // makes them correct for any future caller, where wrapping the one
+            // call site would leave the next one exposed.
+            //
+            // `numericField`'s default-0 preserves the `|| 0` intent exactly —
+            // an absent share of ownership genuinely is no ownership. Decided
+            // per-site, not by habit: in #1809 a 0 fallback on a strike price
+            // would have written a $0 cost basis into a federal tax ledger.
+            .reduce((sum, s) => sum + numericField(s.ownershipPercentage), 0);
     }
 
     /**
@@ -514,7 +556,10 @@ class DilutionCalculationService {
                 const name = (s.name || '').toLowerCase();
                 return name.includes('investor') || name.includes('vc') || name.includes('fund') || s.investorId;
             })
-            .reduce((sum, s) => sum + (s.ownershipPercentage || 0), 0);
+            // Issue #2074: the sibling of the concatenation fixed in
+            // `_calculateFounderOwnership` above — see that comment for why the
+            // coercion is inside the reduce rather than at the call site.
+            .reduce((sum, s) => sum + numericField(s.ownershipPercentage), 0);
     }
 
     /**
