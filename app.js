@@ -719,22 +719,30 @@ app.get('/api/v1/connect/google/google-drive/callback', async (req, res) => {
     // Issue #1529: moved above the exchange; `stateUserId` is already proven.
     const userId = stateUserId;
     const zerodbService = require('./services/zerodbService');
-    let encAccessToken = tokens.access_token;
-    let encRefreshToken = tokens.refresh_token || null;
-    try {
-      const { encrypt } = require('./utils/tokenEncryption');
-      encAccessToken = encrypt(tokens.access_token);
-      if (tokens.refresh_token) {
-        encRefreshToken = encrypt(tokens.refresh_token);
-      }
-    } catch (e) {
-      console.warn('Token encryption unavailable, storing plaintext:', e.message);
-    }
+    // Issue #1742: encryptTokenForStorageWithStatus is the single place this
+    // encrypt-or-fall-back-to-plaintext decision is made (also used by
+    // mercuryService's refresh path and the gmail/mercury callbacks below),
+    // so the four sites cannot drift on what "failed" means or how loudly it
+    // is reported. `tokenEncrypted` is persisted so a plaintext row — one
+    // written during any window where ENCRYPTION_KEY was absent or wrong —
+    // is findable later instead of indistinguishable from an encrypted one.
+    const { encryptTokenForStorageWithStatus } = require('./utils/oauthTokenStorage');
+    const encAccess = encryptTokenForStorageWithStatus(tokens.access_token);
+    const encRefresh = tokens.refresh_token
+      ? encryptTokenForStorageWithStatus(tokens.refresh_token)
+      : { value: null, encrypted: encAccess.encrypted };
     await zerodbService.insertRow('integrations', {
       userId,
       provider: 'google',
-      accessToken: encAccessToken,
-      refreshToken: encRefreshToken,
+      accessToken: encAccess.value,
+      refreshToken: encRefresh.value,
+      // Both tokens go through the same encrypt call path in the same
+      // request, so they succeed or fail together in practice; still tracked
+      // per-field rather than collapsed to one boolean; a future caller that
+      // encrypts them independently (e.g. a refresh that only rotates one)
+      // must not have to guess which field a single flag described.
+      tokenEncrypted: encAccess.encrypted,
+      refreshTokenEncrypted: encRefresh.encrypted,
       tokenExpiry: tokens.expires_in ? new Date(Date.now() + tokens.expires_in * 1000).toISOString() : null,
       email: userInfo.email,
       scopes: 'drive.readonly,gmail.readonly',
@@ -822,22 +830,21 @@ app.get('/api/v1/connect/google/gmail/callback', async (req, res) => {
     // Issue #1529: moved above the exchange; already proven.
     const userId = stateUserId;
     const zerodbService = require('./services/zerodbService');
-    let encAccessToken = tokens.access_token;
-    let encRefreshToken = tokens.refresh_token || null;
-    try {
-      const { encrypt } = require('./utils/tokenEncryption');
-      encAccessToken = encrypt(tokens.access_token);
-      if (tokens.refresh_token) {
-        encRefreshToken = encrypt(tokens.refresh_token);
-      }
-    } catch (e) {
-      console.warn('Token encryption unavailable, storing plaintext:', e.message);
-    }
+    // Issue #1742: see the google-drive callback above for why this goes
+    // through the shared encryptTokenForStorageWithStatus rather than a local
+    // encrypt/catch, and why tokenEncrypted is persisted.
+    const { encryptTokenForStorageWithStatus } = require('./utils/oauthTokenStorage');
+    const encAccess = encryptTokenForStorageWithStatus(tokens.access_token);
+    const encRefresh = tokens.refresh_token
+      ? encryptTokenForStorageWithStatus(tokens.refresh_token)
+      : { value: null, encrypted: encAccess.encrypted };
     await zerodbService.insertRow('integrations', {
       userId,
       provider: 'gmail',
-      accessToken: encAccessToken,
-      refreshToken: encRefreshToken,
+      accessToken: encAccess.value,
+      refreshToken: encRefresh.value,
+      tokenEncrypted: encAccess.encrypted,
+      refreshTokenEncrypted: encRefresh.encrypted,
       tokenExpiry: tokens.expires_in ? new Date(Date.now() + tokens.expires_in * 1000).toISOString() : null,
       email: userInfo.email,
       scopes: 'gmail.readonly',
@@ -920,22 +927,23 @@ app.get('/api/v1/connect/mercury/callback', async (req, res) => {
     // Issue #1529: moved above the exchange; already proven.
     const userId = stateUserId;
     const zerodbSvc = require('./services/zerodbService');
-    let encAccessToken = tokens.access_token;
-    let encRefreshToken = tokens.refresh_token || null;
-    try {
-      const { encrypt } = require('./utils/tokenEncryption');
-      encAccessToken = encrypt(tokens.access_token);
-      if (tokens.refresh_token) {
-        encRefreshToken = encrypt(tokens.refresh_token);
-      }
-    } catch (e) {
-      console.warn('Token encryption unavailable, storing plaintext:', e.message);
-    }
+    // Issue #1742: same shared helper as the google-drive/gmail callbacks
+    // above — NOT a change to this endpoint's webhook/signature handling
+    // (that is #947/#1062/#1336's unrelated territory, a different
+    // controller entirely). This is only the at-rest encryption of the OAuth
+    // token this user-initiated connect flow just received.
+    const { encryptTokenForStorageWithStatus } = require('./utils/oauthTokenStorage');
+    const encAccess = encryptTokenForStorageWithStatus(tokens.access_token);
+    const encRefresh = tokens.refresh_token
+      ? encryptTokenForStorageWithStatus(tokens.refresh_token)
+      : { value: null, encrypted: encAccess.encrypted };
     await zerodbSvc.insertRow('integrations', {
       userId,
       provider: 'mercury',
-      accessToken: encAccessToken,
-      refreshToken: encRefreshToken,
+      accessToken: encAccess.value,
+      refreshToken: encRefresh.value,
+      tokenEncrypted: encAccess.encrypted,
+      refreshTokenEncrypted: encRefresh.encrypted,
       tokenExpiry: tokens.expires_in ? new Date(Date.now() + tokens.expires_in * 1000).toISOString() : null,
       connectedAt: new Date().toISOString(),
     });
@@ -1541,6 +1549,19 @@ if (process.env.NODE_ENV !== 'test') {
       console.log('ZeroDB cleanup (stateless HTTP API, no persistent connections)');
     },
     'ZeroDB Cleanup'
+  );
+
+  // Issue #1742, option 3: a bad ENCRYPTION_KEY is an availability/startup
+  // error (config/validateEnv.js), but that only guards the moment of boot —
+  // a key that becomes wrong AFTER boot (a bad secrets deploy, a rotation
+  // that updated one of several places it is read from but not all) is
+  // otherwise invisible until an operator notices a plaintext OAuth token
+  // row. This makes it a loud, periodic `console.error` instead.
+  const { startSelfTestSchedule } = require('./utils/encryptionSelfTest');
+  const encryptionSelfTestHandle = startSelfTestSchedule({ intervalMs: 3600000, runImmediately: true });
+  registerCleanupHandler(
+    async () => { encryptionSelfTestHandle.stop(); },
+    'Encryption Self-Test Schedule'
   );
 
   // Setup graceful shutdown after server starts

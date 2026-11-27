@@ -18,7 +18,11 @@ const axios = require('axios');
 const zerodbService = require('./zerodbService');
 // Issue #1715: was a private function here; shared so googleIntegrationService
 // (which had no decryption at all) and any future provider use the same one.
-const { decryptStoredToken } = require('../utils/oauthTokenStorage');
+// Issue #1742: encryptTokenForStorageWithStatus for the same reason on the
+// write side — this file's OWN inline encrypt/catch (immediately below, at
+// the token-refresh write) silently stored plaintext on failure with no log
+// line at all, not even the console.warn app.js's three sites had.
+const { decryptStoredToken, encryptTokenForStorageWithStatus } = require('../utils/oauthTokenStorage');
 
 const MERCURY_API_BASE = 'https://api.mercury.com/api/v1';
 const MERCURY_OAUTH_URL = 'https://api.mercury.com/oauth/token';
@@ -122,22 +126,24 @@ async function _getToken(userId) {
         refresh_token: refreshToken,
     });
 
-    // Encrypt new tokens before storing
-    let newAccessToken = tokens.access_token;
-    let newRefreshToken = tokens.refresh_token || refreshToken;
-    try {
-        const { encrypt } = require('../utils/tokenEncryption');
-        newAccessToken = encrypt(tokens.access_token);
-        newRefreshToken = encrypt(tokens.refresh_token || refreshToken);
-    } catch (e) {
-        // Encryption not configured — store plaintext
-    }
+    // Encrypt new tokens before storing.
+    // Issue #1742: this used to catch the encrypt failure with no log line at
+    // all — not even the console.warn app.js's three OAuth-connect sites had
+    // — so a refresh that silently downgraded to plaintext left zero trace
+    // anywhere. encryptTokenForStorageWithStatus logs loudly (console.error)
+    // and returns whether it actually encrypted, which is now persisted as
+    // tokenEncrypted so the row is findable later rather than
+    // indistinguishable from one that encrypted successfully.
+    const encAccess = encryptTokenForStorageWithStatus(tokens.access_token);
+    const encRefresh = encryptTokenForStorageWithStatus(tokens.refresh_token || refreshToken);
 
     await zerodbService.updateRows('integrations', {
         filter: { userId, provider: 'mercury' },
         update: {
-            accessToken: newAccessToken,
-            refreshToken: newRefreshToken,
+            accessToken: encAccess.value,
+            refreshToken: encRefresh.value,
+            tokenEncrypted: encAccess.encrypted,
+            refreshTokenEncrypted: encRefresh.encrypted,
             tokenExpiry: new Date(
                 Date.now() + (tokens.expires_in || 3600) * 1000
             ).toISOString(),

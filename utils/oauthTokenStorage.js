@@ -66,29 +66,63 @@ function decryptStoredToken(token) {
 
 /**
  * Encrypt an OAuth token for storage, falling back to plaintext when
- * encryption is unavailable.
+ * encryption is unavailable, and reporting WHICH happened.
  *
- * Mirrors the existing write-side behaviour in `app.js` and `mercuryService`
- * rather than inventing a stricter one: a refresh that cannot encrypt must
- * still store a usable token, or the integration breaks on key misconfiguration
- * instead of merely losing at-rest protection.
+ * Issue #1742: before this, the four write sites with this fallback (app.js's
+ * three OAuth callbacks, and mercuryService's token-refresh path) announced a
+ * plaintext fallback with nothing but a `console.warn` — no metric, no error,
+ * no row flag. Nothing downstream could tell an encrypted row from a
+ * plaintext one except by inspecting the value's shape, which is exactly what
+ * `decryptStoredToken` above already has to do on READ. On WRITE, the gap
+ * meant a row written during any window when `ENCRYPTION_KEY` was absent or
+ * wrong stayed plaintext forever, with no way to find such rows afterward — a
+ * prerequisite any #1409/#1023-style cleanup audit could not even start
+ * without.
  *
- * Callers that must NOT silently downgrade should encrypt explicitly and handle
- * the error — `models/AccountingConnection.js` does exactly that.
+ * This still mirrors the existing write-side behaviour in `app.js` and
+ * `mercuryService` rather than inventing a stricter one: a refresh that
+ * cannot encrypt must still store a USABLE token, or the integration breaks on
+ * key misconfiguration instead of merely losing at-rest protection. That
+ * trade is issue #1742's own "option 1" (fail closed) and it is explicitly a
+ * product/availability decision, not something to decide unilaterally here.
+ *
+ * `console.error`, not `console.warn` — the issue's own complaint was that
+ * this downgrade was too quiet to find in logs, and `warn` is exactly that
+ * severity elsewhere in this codebase's logging.
+ *
+ * Callers that must NOT silently downgrade should encrypt explicitly and
+ * handle the error — `models/AccountingConnection.js` does exactly that.
+ *
+ * @param {string|null|undefined} token - the plaintext token
+ * @returns {{ value: string|null|undefined, encrypted: boolean }}
+ *   `value` is what to store; `encrypted` says whether it is ciphertext.
+ *   Callers should persist `encrypted` alongside the token (e.g. as
+ *   `tokenEncrypted` on the row) so a plaintext row is findable later.
+ */
+function encryptTokenForStorageWithStatus(token) {
+  if (!token || typeof token !== 'string') return { value: token, encrypted: false };
+
+  try {
+    const { encrypt } = require('./tokenEncryption');
+    return { value: encrypt(token), encrypted: true };
+  } catch (e) {
+    console.error('Token encryption unavailable, storing plaintext:', e.message);
+    return { value: token, encrypted: false };
+  }
+}
+
+/**
+ * Backward-compatible wrapper: returns just the value, for the one existing
+ * caller (`services/googleIntegrationService.js:101`) that does not yet
+ * persist the `tokenEncrypted` marker. Implemented IN TERMS OF the status
+ * function so the two cannot drift (#984) — there is exactly one place the
+ * encrypt/fallback decision is made.
  *
  * @param {string|null|undefined} token - the plaintext token
  * @returns {string|null|undefined} the value to store
  */
 function encryptTokenForStorage(token) {
-  if (!token || typeof token !== 'string') return token;
-
-  try {
-    const { encrypt } = require('./tokenEncryption');
-    return encrypt(token);
-  } catch (e) {
-    console.warn('Token encryption unavailable, storing plaintext:', e.message);
-    return token;
-  }
+  return encryptTokenForStorageWithStatus(token).value;
 }
 
-module.exports = { decryptStoredToken, encryptTokenForStorage };
+module.exports = { decryptStoredToken, encryptTokenForStorage, encryptTokenForStorageWithStatus };
