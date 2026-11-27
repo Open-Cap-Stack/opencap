@@ -254,11 +254,74 @@ class EquityGrantService {
 
     // Check termination
     if (grant.terminationDate) {
+      /**
+       * Issue #2113: TWO defects at one expression, in the only guard blocking
+       * exercise of a terminated employee's options.
+       *
+       * It read:
+       *
+       *     exerciseDeadline.setDate(
+       *       exerciseDeadline.getDate() + (grant.postTerminationExercisePeriodDays || 90)
+       *     );
+       *
+       * DEFECT 1 — CONCATENATION. The field is declared `{ type: 'number',
+       * default: 90 }` (models/EquityGrant.js:80), but the ZeroDB base model
+       * applies neither declared types nor defaults (#1189) and real rows
+       * return numerics as STRINGS (#1220). `getDate()` is a number, so `+`
+       * concatenated — and `setDate` happily parses the resulting numeric
+       * string as a day-of-month offset:
+       *
+       *   term 2026-03-10, stored '90'   10 + '90' = "1090"
+       *     deadline 2028-11-15   correct 2026-06-08    2.4 years late
+       *   term 2026-03-01, stored '90'    1 + '90' = "190"
+       *     deadline 2033-12-31   correct 2026-05-29    7.8 years late
+       *
+       * The error depended on the DAY OF MONTH of termination, so it is not a
+       * constant offset that would show up in a single worked example.
+       *
+       * DEFECT 2 — `|| 90` IS A TRUTHINESS GUARD. A 0-day window is real: the
+       * templates at the top of this file set it twice (:48, :70). But '0' is
+       * truthy, so it passed the `||` and then concatenated to "100" — leaving
+       * a grant meant to expire AT termination exercisable for 80 more days.
+       *
+       * The two interact: with a genuine NUMBER 90 the old code was correct, so
+       * neither defect is visible to a fixture that uses numbers.
+       *
+       * THIRD SITE of this family, and the one a sweep for the first two could
+       * not match because it uses `setDate` rather than `setMonth` — #2069
+       * (vestingCalculatorService) and #2046 (equityPlanReportService).
+       *
+       * WHY NOT `numericField(x, 90)` ON ITS OWN — the #1973 trap. That helper's
+       * fallback fires only when `Number(value)` is NON-finite, and
+       * `Number(null)`, `Number('')` and `Number([])` are all 0 and finite. So
+       * an absent field would collapse to a 0-day window, closing it at
+       * termination for every grant whose row omits the field. That REFUSES
+       * legitimate exercises — a worse bug than the one being fixed, and the
+       * opposite direction, which is the trap #1973 catalogues.
+       *
+       * And 0 is simultaneously the legitimate stored value, so absence and
+       * zero genuinely have to be DISTINGUISHED rather than conflated. Hence an
+       * explicit presence check before coercion rather than any `||` or
+       * fallback idiom: present-and-numeric is honoured (0 included), and
+       * anything else — absent, null, '', non-numeric text, NaN — takes the
+       * documented 90-day default.
+       */
+      const DEFAULT_POST_TERMINATION_DAYS = 90;
+      const storedDays = grant.postTerminationExercisePeriodDays;
+      const parsedDays = Number(storedDays);
+      const windowDays =
+        storedDays !== undefined
+        && storedDays !== null
+        && storedDays !== ''
+        && Number.isFinite(parsedDays)
+          ? parsedDays
+          : DEFAULT_POST_TERMINATION_DAYS;
+
       const terminationDate = new Date(grant.terminationDate);
       const exerciseDeadline = new Date(terminationDate);
-      exerciseDeadline.setDate(
-        exerciseDeadline.getDate() + (grant.postTerminationExercisePeriodDays || 90)
-      );
+      // Both operands are numbers now, so this is addition rather than
+      // concatenation and `setDate` receives a real day offset.
+      exerciseDeadline.setDate(exerciseDeadline.getDate() + windowDays);
 
       if (exerciseDate > exerciseDeadline) {
         errors.push('Post-termination exercise period has expired');
