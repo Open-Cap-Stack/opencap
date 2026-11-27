@@ -10,6 +10,10 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1829: the shared numeric coercion (#1779/#1784). ZeroDB returns
+// numeric fields as STRINGS for real rows (#1220, measured on live data) and
+// the base model enforces neither declared types nor `required` (#1189).
+const { numericField } = require('../utils/numericField');
 
 // Valid enums
 const VALID_ASSET_TYPES = ['real_estate', 'private_equity', 'venture_capital', 'debt', 'other'];
@@ -285,7 +289,20 @@ const SPVAssetModel = {
      */
     async getTotalValue(spvId) {
         const assets = await this.findActiveAssets(spvId);
-        return assets.reduce((total, asset) => total + (asset.currentValue || 0), 0);
+        // Issue #1829: `+ (x || 0)` does NOT protect against a string —
+        // '500000' is truthy, so it keeps the string and `+` concatenates:
+        // 500k + 250k came back as '0500000250000'. The `|| 0` intent (an
+        // absent value contributes nothing to a sum) is preserved by
+        // numericField's default fallback of 0, which is right for a TOTAL.
+        //
+        // NOTE for anyone comparing the two SPV asset models: this is
+        // SPVAssetModel.js (table `spv_asset_models`, field `spvId`), used by
+        // controllers/SPVNested.js. models/SPVasset.js is a DIFFERENT model
+        // (table `spv_assets`, field `SPVID`) with its own getTotalValueBySPVID.
+        // That near-identical pair has already caused a withdrawn security
+        // escalation (#1622) and two silently-dead test suites (#1793), so
+        // check the import line, not the symbol name.
+        return assets.reduce((total, asset) => total + numericField(asset.currentValue), 0);
     },
 
     /**

@@ -8,6 +8,11 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1829: the shared numeric coercion (#1779/#1784). ZeroDB returns
+// numeric fields as STRINGS for real rows (#1220, measured on live data) and
+// the base model enforces neither declared types nor `required` (#1189), so
+// every sum over a stored numeric field needs it.
+const { numericField } = require('../utils/numericField');
 
 // Valid enums
 const VALID_INVESTOR_TYPES = ['individual', 'institutional', 'accredited', 'qualified'];
@@ -237,7 +242,13 @@ const SPVInvestment = {
      */
     async getTotalInvestment(spvId) {
         const investments = await this.findActiveInvestments(spvId);
-        return investments.reduce((total, inv) => total + (inv.investmentAmount || 0), 0);
+        // Issue #1829: `+ (x || 0)` does NOT protect against a string — '1000000'
+        // is truthy, so it keeps the string and `+` concatenates:
+        // 1M + 4M came back as '010000004000000'. The `|| 0` intent (absent
+        // contributes nothing to a sum) is preserved by numericField's default
+        // fallback of 0, which is correct for a TOTAL — unlike a price or a
+        // limit, where a silent 0 is a wrong answer rather than an empty one.
+        return investments.reduce((total, inv) => total + numericField(inv.investmentAmount), 0);
     },
 
     /**
@@ -247,7 +258,10 @@ const SPVInvestment = {
      */
     async getTotalEquityAllocated(spvId) {
         const investments = await this.findActiveInvestments(spvId);
-        return investments.reduce((total, inv) => total + (inv.equityPercentage || 0), 0);
+        // Issue #1829: see getTotalInvestment. This one feeds
+        // wouldExceedEquityLimit below, so a concatenated total does not merely
+        // display wrong — it inverts a validation guard.
+        return investments.reduce((total, inv) => total + numericField(inv.equityPercentage), 0);
     },
 
     /**
@@ -263,8 +277,9 @@ const SPVInvestment = {
             const typeInvestments = investments.filter(inv => inv.investorType === type);
             breakdown[type] = {
                 count: typeInvestments.length,
-                totalAmount: typeInvestments.reduce((sum, inv) => sum + (inv.investmentAmount || 0), 0),
-                totalEquity: typeInvestments.reduce((sum, inv) => sum + (inv.equityPercentage || 0), 0)
+                // Issue #1829: same concatenation as the two totals above.
+                totalAmount: typeInvestments.reduce((sum, inv) => sum + numericField(inv.investmentAmount), 0),
+                totalEquity: typeInvestments.reduce((sum, inv) => sum + numericField(inv.equityPercentage), 0)
             };
         }
 
@@ -278,8 +293,36 @@ const SPVInvestment = {
      * @returns {boolean} True if would exceed 100%
      */
     async wouldExceedEquityLimit(spvId, newEquityPercentage) {
-        const currentTotal = await this.getTotalEquityAllocated(spvId);
-        return (currentTotal + newEquityPercentage) > 100;
+        // Issue #1829: this guard INVERTED, in both directions, and the
+        // false-negative direction is the dangerous one.
+        //
+        // `getTotalEquityAllocated` returned a concatenated STRING, and the
+        // caller-supplied `newEquityPercentage` can be a string too (a request
+        // body carries `'25'`, not 25), so both sides of the `+` were suspect:
+        //
+        //   FALSE POSITIVE — rejects a legitimate allocation
+        //     one 40% investment, asking about a further 25% (total 65%)
+        //     currentTotal -> '040';  '040' + 25 -> '04025';  4025 > 100 -> TRUE
+        //
+        //   FALSE NEGATIVE — ALLOWS a real over-allocation
+        //     one 0.5% investment, asking about a further 100% (total 100.5%)
+        //     currentTotal -> '00.5'; '00.5' + 100 -> '00.5100'... compares as
+        //     0.5100 > 100 -> FALSE, so the allocation is permitted and the SPV
+        //     ends up past 100%
+        //
+        // The false positive is what users report ("the form is broken"). The
+        // false negative is reported as nothing at all and surfaces later as an
+        // SPV whose equity does not add up — unreconstructable after the fact,
+        // the #1365 shape. Both directions are pinned by test.
+        //
+        // The fallback stays 0 for the stored total (absent allocations
+        // contribute nothing) but the ARGUMENT is coerced with an explicit
+        // fallback of 0 as well, so a non-numeric request value cannot sneak
+        // past as NaN — `NaN > 100` is false, which is the fail-OPEN direction
+        // on a limit check.
+        const currentTotal = numericField(await this.getTotalEquityAllocated(spvId));
+        const requestedEquity = numericField(newEquityPercentage);
+        return (currentTotal + requestedEquity) > 100;
     },
 
     /**
