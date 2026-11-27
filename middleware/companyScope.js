@@ -151,14 +151,136 @@ const resourceCompanyId = (resource) => {
  * @returns {Object} a shallow copy, with tenancy fields removed unless the
  *   caller is a platform role. Non-object payloads are returned unchanged.
  */
-const stripTenancyFields = (payload, user) => {
+const stripTenancyFields = (payload, user, options = {}) => {
   if (!payload || typeof payload !== 'object') return payload;
 
   const safe = { ...payload };
   if (isPlatformRole(user?.role)) return safe;
 
   for (const field of COMPANY_ID_ALIASES) delete safe[field];
+
+  // Issue #1627 (part 2): this strip is DEPTH-1 by contract, and that contract
+  // has now been the cause of two confirmed retenanting holes — #1596 (file
+  // tenancy at `metadata.companyId`) and #1627 (agent-memory tenancy at
+  // `metadata.company_id`). Both fixes were endpoint-local, so the primitive
+  // was never told about either, and nothing in the repo would notice a third.
+  //
+  // The depth is deliberate and is NOT widened here. ~40 call sites pass
+  // `req.body` straight in, and several legitimately carry nested client data
+  // that happens to contain a `companyId` meaning something else (a report
+  // filter naming a company to report ON, a webhook payload echoing a
+  // provider's own field). Recursively deleting those would silently corrupt
+  // real request data on paths that are correct today — a worse failure than
+  // the one being guarded, and the #1007 shape (a fix that converts a
+  // confidentiality bug into an availability bug).
+  //
+  // So instead of widening silently, it reports. A nested alias in a payload
+  // handed to this function means one of two things, and both need a human:
+  //
+  //   1. the nested field IS tenancy (the #1596/#1627 shape) — the caller must
+  //      strip the inner object too, as documentAuditController.js:550 and
+  //      agentMemoryController.js:349 now do; or
+  //   2. the nested field is unrelated data that merely shares a name — fine,
+  //      and the caller should say so by passing { allowNested: true }.
+  //
+  // Loud-but-harmless is the point: no existing caller changes behaviour, and
+  // the next instance surfaces as a warning in a test run instead of as a
+  // security issue found months later by audit.
+  // `allowNested` is how a caller records "checked; that nested companyId is
+  // not this record's tenancy". A comment would drift; an argument the guard
+  // test can read cannot.
+  if (!options.allowNested) warnOnNestedTenancyAlias(safe, 'stripTenancyFields');
+
   return safe;
+};
+
+/**
+ * Issue #1627 (part 2): find tenancy aliases BELOW the top level of a payload.
+ *
+ * Returns dotted paths, e.g. `['metadata.company_id']`, so a caller or a test
+ * can report exactly which key to deal with rather than "something nested".
+ *
+ * Deliberate limits, because an over-eager scanner would be noise:
+ * - the TOP level is skipped; `stripTenancyFields` already handles it, and
+ *   reporting it would fire on every normal call.
+ * - arrays are walked by index, because a batch payload (`items[0].companyId`)
+ *   is exactly the shape `storeMemoriesBatch` handles and worth naming.
+ * - depth is capped. Anything deeper than a few levels is not a tenancy field
+ *   anyone addresses; an unbounded walk on a large body is a cost with no
+ *   corresponding finding.
+ * - a null/undefined/empty alias value is NOT reported. Those cannot retenant
+ *   anything (`resourceCompanyId` skips them explicitly), so flagging them
+ *   would mean warning about a payload that is already harmless.
+ *
+ * @param {*} value - the payload to scan
+ * @param {Object} [options]
+ * @param {number} [options.maxDepth=6] - how far below the top level to look
+ * @returns {string[]} dotted paths of nested aliases carrying a real value
+ */
+const findNestedTenancyAliases = (value, { maxDepth = 6 } = {}) => {
+  const found = [];
+  const seen = new WeakSet();
+
+  const walk = (node, prefix, depth) => {
+    if (depth > maxDepth) return;
+    if (!node || typeof node !== 'object') return;
+    // Cycles: a request body can be constructed with one, and an unguarded
+    // walk would hang the process rather than fail a test.
+    if (seen.has(node)) return;
+    seen.add(node);
+
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => walk(item, `${prefix}[${i}]`, depth + 1));
+      return;
+    }
+
+    for (const [key, val] of Object.entries(node)) {
+      const path = prefix ? `${prefix}.${key}` : key;
+
+      // Only BELOW the top level — prefix is '' only at the root.
+      if (prefix && COMPANY_ID_ALIASES.includes(key)
+        && val !== undefined && val !== null && val !== '') {
+        found.push(path);
+        continue;
+      }
+      if (val && typeof val === 'object') walk(val, path, depth + 1);
+    }
+  };
+
+  walk(value, '', 0);
+  return found;
+};
+
+/**
+ * Issue #1627 (part 2): the reporting half. Warns once per call, naming every
+ * nested alias path found, so the message is actionable from a log line alone.
+ *
+ * A console.warn rather than a throw, on purpose. A throw here would turn any
+ * payload that merely CONTAINS a nested `companyId` into a 500 — including the
+ * legitimate cases in limit (2) above — so a guard meant to prevent a
+ * confidentiality bug would cause an outage instead. The guard test added with
+ * this change is what makes the warning enforceable; the warning is what makes
+ * it discoverable at runtime too.
+ *
+ * @param {*} payload
+ * @param {string} caller - name used in the message
+ * @returns {string[]} the paths found, so callers and tests can assert on them
+ */
+const warnOnNestedTenancyAlias = (payload, caller = 'stripTenancyFields') => {
+  const paths = findNestedTenancyAliases(payload);
+  if (paths.length === 0) return paths;
+
+  console.warn(
+    `[companyScope #1627] ${caller}: payload carries ${paths.length} tenancy `
+    + `alias(es) BELOW the top level — ${paths.join(', ')} — which this strip `
+    + 'does NOT remove (it is depth-1 by contract). If those fields are the '
+    + "record's real tenancy, strip the inner object too (see "
+    + 'documentAuditController.js:550 and agentMemoryController.js:349, the two '
+    + 'paths that do). This exact gap was #1596 and #1627. If they are '
+    + 'unrelated data that merely shares the name, say so with '
+    + 'stripTenancyFields(payload, user, { allowNested: true }).'
+  );
+  return paths;
 };
 
 /**
@@ -640,6 +762,16 @@ module.exports = {
   // covering every alias resourceCompanyId reads.
   stripTenancyFields,
   COMPANY_ID_ALIASES,
+  // Issue #1627 (part 2): the depth-1 contract's guard rails. stripTenancyFields
+  // deliberately does NOT recurse — ~40 callers pass req.body straight in and
+  // some carry nested client data whose `companyId` means something else — so
+  // instead of widening it silently, a nested alias is REPORTED.
+  //
+  // findNestedTenancyAliases is exported for the guard test that enumerates
+  // write paths, and for any handler that wants to decide for itself. It
+  // returns dotted paths, so a finding names the exact key.
+  findNestedTenancyAliases,
+  warnOnNestedTenancyAlias,
   // Issue #1007/#1008: PLATFORM_ROLES is the name that states the property
   // being tested — "may act across companies" — and is super_admin only.
   // ADMIN_ROLES is the same object, kept so the files that defined their own
