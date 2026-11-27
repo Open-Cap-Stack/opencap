@@ -383,6 +383,61 @@ class PaymentService {
     // Calculate refund amount
     const availableForRefund = paymentAmount - alreadyRefunded;
 
+    /**
+     * Issue #1957: refuse a row with nothing available, BEFORE the requested
+     * amount is considered.
+     *
+     * #1939/#1955 stopped new rows from being corrupted. This is the state the
+     * rows corrupted BEFORE that fix are already in, and neither existing
+     * guard reaches it:
+     *
+     *   - the exceeds-available check compares against a NEGATIVE ceiling, so
+     *     `refundAmount > availableForRefund` is false and it passes;
+     *   - the positive-amount check only runs in the `options.amount` branch,
+     *     and here no amount was supplied, so `refundAmount` is assigned
+     *     `availableForRefund` directly and never reaches it.
+     *
+     * In one line: both guards validate the REQUESTED amount; neither
+     * validated that there was anything available to refund.
+     *
+     * Reproduced on a row carrying the exact shape #1939's concatenation
+     * produced — `refundedAmount: '20008000'` against a $10,000 payment:
+     *
+     *   returned    { refundAmount: -19998000, status: 'refunded' }
+     *   persisted   refundedAmount: 10000
+     *   insertRow   table 'refunds', amount: -19998000
+     *
+     * WHAT MADE IT HARD TO SEE. The arithmetic REPAIRS the row —
+     * `20008000 + (-19998000)` is 10000, the correct figure — and sets
+     * `status: 'refunded'`. So `payments` ends up correct and internally
+     * consistent, and the only surviving evidence is a `refunds` row for a
+     * negative amount plus a negative `refundAmount` handed to the caller. A
+     * negative refund is a charge, and whatever consumes `refunds` rows
+     * (reconciliation, reporting, a customer-facing refund history) receives
+     * it as a legitimate record.
+     *
+     * A DISTINCT MESSAGE, not a reuse of 'already been fully refunded'. A
+     * corrupt row and a legitimately exhausted one are different conditions,
+     * and collapsing them is the conflation #1082/#1863 exist to prevent — it
+     * would leave the corrupted population invisible in logs while its size is
+     * unmeasured (#1409 blocks the read). The contract cost is deliberate and
+     * small: this path currently answers 200 with a negative amount, so no
+     * caller can be relying on it.
+     *
+     * `<= 0` rather than `< 0`: a row with exactly nothing left has nothing to
+     * refund either. That case is already caught above for `status:
+     * 'refunded'`, so reaching here with 0 means the status and the figures
+     * disagree — also an inconsistency, and also not something to compute
+     * against.
+     */
+    if (availableForRefund <= 0) {
+      throw new Error(
+        `Payment ${paymentId} has no amount available to refund `
+        + `(refunded ${alreadyRefunded} of ${paymentAmount}); `
+        + 'its refund records are inconsistent'
+      );
+    }
+
     // `|| availableForRefund` is preserved deliberately — see the docblock on
     // the $0 case. What changes is that a SUPPLIED amount must be a usable
     // positive number rather than slipping through as NaN or a negative.
