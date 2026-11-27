@@ -228,8 +228,14 @@ describe('#1852 — addDocument validates documentId against the valuation\'s co
     it('refuses a missing documentId rather than storing undefined', async () => {
       const res = await addDoc(FOUNDER, { type: 'report', name: 'x.pdf' });
 
+      // The refusal is what this test is for, and it is unchanged.
       expect(Valuation409A.addDocument).not.toHaveBeenCalled();
-      expect(res.statusCode).toBe(404);
+      // Issue #1863: was 404 "Document not found", which sent a caller who
+      // named NO document looking for a document. Now names the field,
+      // matching what dataRoomController.addDocument already answers for the
+      // identical field. No allow/deny outcome changed.
+      expect(res.statusCode).toBe(400);
+      expect(res.body.error).toBe('documentId is required');
     });
 
     it('a foreign document is INDISTINGUISHABLE from a nonexistent one', async () => {
@@ -254,8 +260,16 @@ describe('#1852 — addDocument validates documentId against the valuation\'s co
 
       const res = await addDoc(FOUNDER, { documentId: 'DOC-1', type: 'report', name: 'r.pdf' });
 
+      // Fails closed — the assertion this test exists for, unchanged.
       expect(Valuation409A.addDocument).not.toHaveBeenCalled();
-      expect(res.statusCode).toBe(404);
+      // Issue #1863: was 404 "Document not found", which reported a transport
+      // failure as a verdict about the data — the conflation #1082 exists to
+      // prevent ("an empty result here means the request did not reach a
+      // table, NOT that the table is empty"). A caller told "not found"
+      // retries with a DIFFERENT id; one told the lookup failed retries the
+      // SAME request. Still a deny, now with the right reason.
+      expect(res.statusCode).toBe(503);
+      expect(res.body.error).not.toMatch(/not found/i);
     });
   });
 

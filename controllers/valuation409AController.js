@@ -99,32 +99,165 @@ const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
  * 404 with an identical body for "not found" and "another company's", so this
  * is not an oracle for which document ids exist at other companies.
  *
- * @returns {Promise<boolean>} true if allowed; false once a 404 was sent
+ * ## Issue #1863: three responses this used to collapse into that one 404
+ *
+ * All three were already fail-CLOSED — #1863 changed no allow/deny outcome.
+ * What they collapsed was the REASON, and for one of them that is the exact
+ * conflation #1082 exists to prevent.
+ *
+ * 1. **An unreachable `documents` table answered "Document not found".**
+ *    `queryTable` resolves a MARKED empty array for a missing table or a
+ *    transport failure (`zerodbRowUnwrap.markRowsFailed`, non-enumerable so
+ *    `.length` is unchanged), and testing only `if (!document)` cannot see it.
+ *    `assertRealRows`'s own docblock is about this: "An empty result here
+ *    means the request did not reach a table, NOT that the table is empty."
+ *    A caller told "Document not found" retries with a DIFFERENT id; one told
+ *    the lookup failed retries the SAME request. Now 503.
+ *
+ *    THE MARKER IS NOT VISIBLE THROUGH `findOne`. Measured, because it is the
+ *    kind of thing that reads as working: `ZeroDBModel.findOne` returns a row
+ *    or `null`, so the marker — which lives on the ARRAY `find` returns — is
+ *    discarded. `Document.find({id}, {limit:1})` keeps it
+ *    (`queryDidFail(rows) === true`), `Document.findOne({id})` does not
+ *    (`null`). So the probe below is `find`, not `findOne`, and that is
+ *    load-bearing rather than stylistic.
+ *
+ *    THE PROBE RUNS LAST, on the not-found path only, and is `typeof`-guarded.
+ *    Both details were forced by measurement rather than chosen. Hoisting it
+ *    ahead of resolution made it a hard dependency of every suite that loads
+ *    this controller, which broke 16 of #1861's own tests and 1 unit test —
+ *    they mock `models/Document` with `findOne`/`findByDocumentId` only, which
+ *    was entirely reasonable before this. A new diagnostic on ONE handler
+ *    should not oblige unrelated suites to mock a method they never call
+ *    (#1821's lazy-require reasoning, one layer along). So when `find` is
+ *    absent the handler answers the pre-#1863 404: the same deny, without the
+ *    better label. Degrading the diagnostic is acceptable; degrading the deny
+ *    would not be, and a `threw` flag carries the throwing case independently
+ *    so it is never mislabelled either way.
+ *
+ * 2. **A missing `documentId` answered "Document not found"** for a request
+ *    that named no document. Now a 400 naming the field, matching what
+ *    `dataRoomController.addDocument` already answers for the identical
+ *    field. The short-circuit BEFORE any query is preserved exactly: a falsy
+ *    id must never reach a ZeroDB filter, because `{ id: undefined }`
+ *    serialises away and matches every row (#1033) and that was a real
+ *    data-loss incident (#818).
+ *
+ * 3. **Eight `queryTable` calls per refusal** (measured): four sequential
+ *    `findOne`s, each a server-side probe plus a client-side paged scan.
+ *    RECORDED, NOT SOLVED — and this change makes it NINE on the refusal path,
+ *    because the reachability probe is additive. Stating that plainly rather
+ *    than presenting a cost as a saving. The success path is unchanged at its
+ *    previous cost, since the probe runs only when resolution found nothing.
+ *
+ *    Every cheaper shape I measured is a correctness regression. Reusing the
+ *    probe's rows as the `{ id }` lookup silently deletes that spelling from
+ *    the guard (see the measurement in the body). Collapsing all four into one
+ *    unfiltered page reintroduces #1222 — a legitimate document past the first
+ *    page reported absent. Dropping a spelling over-denies one of the two ids
+ *    a client can really hold.
+ *
+ *    The real cost is a `findOne` that cannot use an index reading up to
+ *    10,000 rows to answer one question, which `ZeroDBModel`'s own bounds
+ *    comment calls "genuinely unfixable here" and routes to the ZeroDB-side
+ *    capability question (#1736). It is paid only on the refusal path. So this
+ *    is a note for whoever picks up #1736 — not a reason to trade a correct
+ *    guard for a faster one.
+ *
+ * @returns {Promise<boolean>} true if allowed; false once a response was sent
  */
 const assertDocumentInValuationCompany = async (req, res, documentId, valuation) => {
   // eslint-disable-next-line global-require
   const Document = require('../models/Document');
+  // eslint-disable-next-line global-require
+  const { queryDidFail } = require('../services/zerodbRowUnwrap');
 
   const notFound = () => {
     res.status(404).json({ success: false, error: 'Document not found' });
     return false;
   };
 
-  if (!documentId) return notFound();
+  // Issue #1863 item 2: say which field is missing. Still before any query.
+  if (!documentId) {
+    res.status(400).json({ success: false, error: 'documentId is required' });
+    return false;
+  }
 
-  const tryFind = async (filter) => Promise.resolve(Document.findOne(filter)).catch(() => null);
+  const lookupFailed = () => {
+    res.status(503).json({
+      success: false,
+      error: 'Could not verify the document; please try again'
+    });
+    return false;
+  };
+
+  // Resolution is UNCHANGED from #1861 — same four spellings, same order,
+  // same `findOne`, and a thrown lookup still swallowed to null.
+  //
+  // `findOne` is kept, and the spelling list is not shortened, because
+  // #1861's layered order is what makes the guard accept BOTH ids a client can
+  // really hold (the ZeroDB row_id every read response returns, and the stored
+  // id uuid) — and because `findOne`'s fallback is `_scanPagesFor`, which pages
+  // to ZERODB_MAX_SCAN_PAGES (10,000 rows, concurrently since #1752). Any
+  // single-page `find` substitute reintroduces #1222: a legitimate document
+  // past the first page reported absent. Over-denial is the one outcome worse
+  // than the original gap (#1688's own first revision shipped exactly that).
+  let threw = false;
+  const tryFind = async (filter) => Promise.resolve(Document.findOne(filter))
+    .catch(() => { threw = true; return null; });
 
   const document = await tryFind({ id: documentId })
     || await tryFind({ row_id: documentId })
     || await tryFind({ _id: documentId })
     || (typeof Document.findByDocumentId === 'function'
-      ? await Promise.resolve(Document.findByDocumentId(documentId)).catch(() => null)
+      ? await Promise.resolve(Document.findByDocumentId(documentId))
+        .catch(() => { threw = true; return null; })
       : null);
 
-  // A throwing or empty lookup REFUSES rather than letting the id through:
-  // "could not disprove ownership, so allow" would turn an outage in the
-  // documents table into an unvalidated write on a compliance record.
-  if (!document) return notFound();
+  // A document that cannot be found REFUSES rather than letting the id
+  // through: "could not disprove ownership, so allow" would turn an outage in
+  // the documents table into an unvalidated write on a compliance record.
+  if (!document) {
+    // Issue #1863 item 1: the deny above is right, the REASON was not. Only
+    // now — on the path that was about to answer "Document not found" — ask
+    // whether the table was reachable at all, so an outage is not reported as
+    // a verdict about the data.
+    //
+    // ORDER IS DELIBERATE. This runs LAST, never before resolution:
+    //
+    //  - It costs nothing on the success path, where most requests land.
+    //  - It cannot change an allow into a deny. The resolution above already
+    //    failed; this only relabels that failure.
+    //  - It must NOT be hoisted and reused as the `{ id }` lookup, however
+    //    tempting. Measured, on a single stored row:
+    //        find({ id: 'sid_mine' }, { limit: 1 })  ->  0 rows
+    //        findOne({ id: 'sid_mine' })             ->  FOUND
+    //    ZeroDB cannot filter inside `row_data`, so the server-side filter
+    //    matches nothing and only `findOne`'s client-side scan resolves it.
+    //    Substituting `find` for `findOne` silently deletes that spelling from
+    //    the guard — over-denial dressed as an optimisation, invisible to any
+    //    test that only exercises the `row_id` spelling.
+    //
+    // `find` rather than `findOne` because `find` KEEPS #1082's marker and
+    // `findOne` discards it: the marker lives on the array `find` returns,
+    // while `findOne` returns a row or null. Measured, same input:
+    //     queryDidFail(await Document.find({id:'x'},{limit:1}))  ->  true
+    //     await Document.findOne({id:'x'})                       ->  null
+    //
+    // Guarded on `typeof`, matching the existing `findByDocumentId` call
+    // above: this must not make `find` a hard dependency of every suite that
+    // loads this controller for an unrelated handler. When it is absent the
+    // answer is the pre-#1863 404 — the same deny, just without the better
+    // label. Degrading the DIAGNOSTIC is acceptable; degrading the deny would
+    // not be.
+    if (!threw && typeof Document.find === 'function') {
+      const probe = await Promise.resolve(Document.find({ id: documentId }, { limit: 1 }))
+        .catch(() => null);
+      if (probe === null || queryDidFail(probe)) return lookupFailed();
+    }
+    if (threw) return lookupFailed();
+    return notFound();
+  }
 
   const owner = resourceCompanyId(valuation);
   if (!owner || !isCompanyScopeSatisfied(document, { companyId: owner })) return notFound();
