@@ -67,8 +67,11 @@ describe('EquityPlanReport Service', () => {
       expect(result.totalPoolShares).toBeDefined();
       expect(result.grantedShares).toBeDefined();
       expect(result.availableShares).toBeDefined();
-      expect(result.byShareClass).toBeDefined();
       expect(result.byGrantType).toBeDefined();
+      // Issue #1920: `byShareClass` was asserted here and always passed, because
+      // `toBeDefined()` is satisfied by the permanently-empty `{}` it returned.
+      // The key is removed; grants carry no share class in this schema.
+      expect(result.byShareClass).toBeUndefined();
     });
 
     it('should calculate total granted shares correctly', async () => {

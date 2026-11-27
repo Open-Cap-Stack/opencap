@@ -54,15 +54,20 @@ const COMPANY = 'COMP-1811';
  * against a diluted pool of 5,000,000. That makes availableShares 0 and
  * utilizationRate 100.00 — two values that are unmistakable when wrong, rather
  * than two values that could be confused with a rounding difference.
+ *
+ * Issue #1920: both grants used to carry `shareClassId: 'sc1'`, which no real
+ * grant row has — see the note on the share-class test near the bottom of this
+ * file. Removed so the fixture matches what the three real grant write paths
+ * actually produce.
  */
 const GRANTS = [
   {
-    grantId: 'G-1', grantType: 'ISO', shareClassId: 'sc1', status: 'active',
+    grantId: 'G-1', grantType: 'ISO', status: 'active',
     employeeId: 'e1', numberOfShares: '1000000', exercisedShares: '0',
     strikePrice: '0.50', grantDate: '2024-01-01',
   },
   {
-    grantId: 'G-2', grantType: 'ISO', shareClassId: 'sc1', status: 'active',
+    grantId: 'G-2', grantType: 'ISO', status: 'active',
     employeeId: 'e2', numberOfShares: '4000000', exercisedShares: '0',
     strikePrice: '0.50', grantDate: '2024-01-01',
   },
@@ -155,13 +160,31 @@ describe('#1811 generateOptionPoolSummary sums share counts instead of concatena
     expect(r.byGrantType.ISO.grantCount).toBe(2);
   });
 
-  it('the by-share-class breakdown sums rather than concatenating', async () => {
+  /**
+   * Issue #1920: this used to assert that `byShareClass.sc1` summed rather than
+   * concatenated. The breakdown is gone, and HOW that test passed is the part
+   * worth keeping.
+   *
+   * It passed because this file's own fixture put `shareClassId: 'sc1'` on both
+   * grants. No real grant row carries that field — `EquityGrant`'s schema does
+   * not declare it and none of the three grant write paths sets it — so the
+   * fixture was the only reason the grouping ever produced a bucket to coerce.
+   * #1811 was a sweep for numeric TYPES, not field NAMES, so it correctly
+   * coerced the values of a read whose key never resolves on real data, and the
+   * fixture made that invisible.
+   *
+   * The general caution, which is why this is a comment and not a silent
+   * deletion: a fixture supplying a field production never writes turns an
+   * unreachable code path into a covered one. The coverage is real; the path is
+   * not. `byGrantType` above exercises the identical coercion on `grantType`, a
+   * field that IS written, so dropping this loses no numeric assurance.
+   */
+  it('reports no share-class breakdown, because no grant carries a share class', async () => {
     mockFind();
 
     const r = await service.generateOptionPoolSummary(COMPANY);
 
-    expect(r.byShareClass.sc1.totalShares).toBe(5000000);
-    expect(r.byShareClass.sc1.exercisedShares).toBe(0);
+    expect(Object.prototype.hasOwnProperty.call(r, 'byShareClass')).toBe(false);
   });
 
   it('the echoed share-class rows are numbers, not strings', async () => {

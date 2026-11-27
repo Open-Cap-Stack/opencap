@@ -55,6 +55,44 @@ class EquityPlanReportService {
 
   /**
    * Generate option pool summary report
+   *
+   * Issue #1920: this response used to carry a `byShareClass` breakdown built
+   * by grouping grants on `grant.shareClassId`. That key is gone, and the
+   * reason it was REMOVED rather than pointed at the right field matters,
+   * because the obvious repair is wrong:
+   *
+   * There is no right field. `EquityGrant`'s schema declares no share class
+   * (see `models/EquityGrant.js`), and neither does `EquityPlanModel`, which is
+   * the only relation a grant actually carries (`equityPlanId`). This was not a
+   * misspelled field whose correct name lives elsewhere — the grant-to-share-class
+   * relationship is not modelled anywhere in this codebase. Inventing one inside
+   * a report builder is the mistake #1875 recorded: a presentation layer must not
+   * derive a relation the data model does not have.
+   *
+   * The issue described the section as *structurally impossible to populate*.
+   * It was not, and that is why leaving it in place was worse than an empty
+   * section would have been. All three grant write paths
+   * (`equityGrantController.js:188`, `:621`, `dataRoomExtractController.js:386`)
+   * spread caller-supplied data into the row, and `stripTenancyFields` is a
+   * tenancy denylist, not a field allowlist — so a caller who sent
+   * `shareClassId` in the request body got it persisted (#1189 lets ZeroDB store
+   * undeclared fields). Measured: for three grants totalling 18,000 shares with
+   * the field smuggled onto one of them, `byShareClass` reported 10,000 shares
+   * under a single class while `byGrantType` correctly reported 18,000. Two
+   * breakdowns of the same grants, disagreeing by a whole grant, with nothing
+   * marking either as partial.
+   *
+   * So the failure mode was not "empty section": it was a breakdown of whichever
+   * arbitrary subset of grants happened to have the field, labelled as a
+   * breakdown of all of them. Removing the key means a consumer asking for a
+   * share-class view gets no answer instead of a wrong one.
+   *
+   * If the relationship is ever wanted, it needs modelling first — adding
+   * `shareClassId` to `EquityGrant` and its write path, plus a decision about
+   * what a share class means for options (which convert to a class on exercise)
+   * versus RSAs (issued into a class directly). `shareClasses` below is
+   * unaffected: it reads ShareClass rows directly and is real data.
+   *
    * @param {string} companyId - Company ID
    * @param {Object} options - Report options
    * @returns {Object} Option pool summary data
@@ -73,7 +111,6 @@ class EquityPlanReportService {
     let totalGrantedShares = 0;
     let totalExercisedShares = 0;
     const byGrantType = {};
-    const byShareClass = {};
 
     for (const grant of grants) {
       totalGrantedShares += numericField(grant.numberOfShares);
@@ -91,19 +128,9 @@ class EquityPlanReportService {
       byGrantType[grant.grantType].exercisedShares += numericField(grant.exercisedShares);
       byGrantType[grant.grantType].grantCount += 1;
 
-      // Group by share class if available
-      if (grant.shareClassId) {
-        if (!byShareClass[grant.shareClassId]) {
-          byShareClass[grant.shareClassId] = {
-            totalShares: 0,
-            exercisedShares: 0,
-            grantCount: 0
-          };
-        }
-        byShareClass[grant.shareClassId].totalShares += numericField(grant.numberOfShares);
-        byShareClass[grant.shareClassId].exercisedShares += numericField(grant.exercisedShares);
-        byShareClass[grant.shareClassId].grantCount += 1;
-      }
+      // Issue #1920: a `byShareClass` grouping over `grant.shareClassId` used
+      // to sit here. It is removed rather than repaired, because there is no
+      // field to repair it to — see the block comment above this method.
     }
 
     // Calculate total pool from share classes
@@ -129,7 +156,6 @@ class EquityPlanReportService {
         ? ((totalGrantedShares / totalPoolShares) * 100).toFixed(2)
         : 0,
       byGrantType,
-      byShareClass,
       shareClasses: shareClasses.map(sc => ({
         name: sc.name,
         authorizedShares: numericField(sc.authorizedShares),
