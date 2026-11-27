@@ -23,8 +23,61 @@ const { isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/compa
  * in each handler, so a future `dataroom:`/`spv:` convention has one obvious
  * place to be added instead of four places to forget (#984).
  */
+/**
+ * Issue #1764: resolve a document by the ids a client can actually be holding.
+ *
+ * THE BUG. This map resolved via `Document.findByDocumentId`, which filters on
+ * a `documentId` column. `controllers/documentController.js` RETURNS a
+ * `documentId` to the caller (`:268`, on the `savedDocument` object) but never
+ * PERSISTS one — the `documentData` object actually inserted (`:229-244`)
+ * carries `id, _id, fileId, companyId, uploadedBy, uploadedAt, createdAt,
+ * updatedAt, status, type, documentType, folderId` and no `documentId`.
+ * (Worth checking with a word-boundary match rather than a grep: `documentType`
+ * contains `documentId` as a substring and a naive search says the opposite.)
+ *
+ * So the filter named a column no API-created document row has, and
+ * `canAccessRoom` returned falsy for EVERY caller. #1190/#1426's room
+ * authorization was closed to everyone, not just to attackers — a fail-closed
+ * bug, which is why it reads as a working security control.
+ *
+ * WHAT A CLIENT CAN ACTUALLY BE HOLDING. Every document read path unwraps with
+ * `idFields: ['id', '_id']` (`documentController.js:133`), so the API exposes
+ * `id` = `row_id || row_data.id`. `findDocumentById` (`:514-543`) accordingly
+ * accepts the stored `id` field, then `row_id`. Those two are the addressable
+ * keys; `documentId` is not one of them, and #1773 fixed global search for
+ * handing it out for the same reason.
+ *
+ * `Document.findById` is NOT usable here either: it is `ZeroDBModel.findById`,
+ * which tries `_id` ONLY (ZeroDBModel.js:768-781) — never `row_id` — so it
+ * would still miss rows created by the raw-insert path
+ * (`mercuryImportController.js:106`).
+ *
+ * ORDER. `id` first because that is the field the create path writes and the
+ * read paths prefer; then `row_id`; then `_id` for model-created rows. The
+ * legacy `documentId` lookup is kept LAST rather than dropped, so a row that
+ * does somehow carry one still resolves instead of becoming newly inaccessible.
+ *
+ * FAIL-CLOSED IS PRESERVED. This returns the row or a falsy value; every
+ * authorization decision still happens in `canAccessRoom`, which denies an
+ * absent resource and then applies `isCompanyScopeSatisfied`. Widening
+ * RESOLUTION is not widening ACCESS — the company check runs on whatever is
+ * found, so a caller resolving another tenant's document is still denied.
+ */
+const findDocumentForRoom = async (resourceId) => {
+  const byId = await Document.findOne({ id: resourceId });
+  if (byId) return byId;
+
+  const byRowId = await Document.findOne({ row_id: resourceId });
+  if (byRowId) return byRowId;
+
+  const byUnderscoreId = await Document.findOne({ _id: resourceId });
+  if (byUnderscoreId) return byUnderscoreId;
+
+  return Document.findByDocumentId(resourceId);
+};
+
 const SCOPED_ROOM_PREFIXES = {
-  'document:': (resourceId) => Document.findByDocumentId(resourceId),
+  'document:': (resourceId) => findDocumentForRoom(resourceId),
 };
 
 class WebSocketService {
@@ -198,9 +251,22 @@ class WebSocketService {
         userConnections.delete(ws);
         if (userConnections.size === 0) {
           this.clients.delete(userId);
-          this.userSessions.delete(userId);
-          // Notify others about user offline status
+
+          // Issue #1764: broadcast BEFORE deleting the session, not after.
+          //
+          // `broadcastUserStatus` early-returns unless
+          // `userSessions.get(userId)` is present (:481-483) — it needs the
+          // session to put the user object in the payload. This deleted the
+          // session on the line immediately above the broadcast, so the
+          // `offline` notice NEVER fired, while `online` (:193, which runs
+          // after the session is set) always did.
+          //
+          // Net effect: every client's presence list is append-only. A user
+          // who disconnects stays shown as online forever, and only a page
+          // reload clears it. The `online` half working is what makes this
+          // look like a feature that works.
           this.broadcastUserStatus(userId, 'offline');
+          this.userSessions.delete(userId);
         }
       }
 
