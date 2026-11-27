@@ -1,5 +1,17 @@
 import { z } from 'zod';
 import { coerceFloat, coerceBool, coerceInt } from '../schema.js';
+import { confirmField, confirmationRequired, RISK, usd } from '../confirm.js';
+/**
+ * Issue #1532: the two write tools here are gated.
+ *
+ * A SAFE is a security. The PRD rule #767 quotes in capitals names this case
+ * explicitly — "reconcile_capital_transaction (or ANY TOOL THAT
+ * CREATES/MODIFIES A SECURITY) MUST require explicit user confirmation before
+ * executing ... No silent agent-driven capitalization changes." #767 applied
+ * the convention only to the two reconciliation tools it was adding, so
+ * create_safe and update_safe stayed ungated despite being the rule's own
+ * stated bar. #1532's sweep found them.
+ */
 export const safeTools = [
     {
         name: 'list_safes',
@@ -31,8 +43,11 @@ export const safeTools = [
     },
     {
         name: 'create_safe',
-        description: 'Record a new SAFE instrument (e.g. post-money SAFE from a YC-style round).',
+        description: 'Record a new SAFE instrument (e.g. post-money SAFE from a YC-style round). '
+            + 'This CREATES A SECURITY on the cap table and requires explicit user confirmation: '
+            + 'call with confirm: true only after the user has approved these exact terms.',
         inputSchema: z.object({
+            confirm: confirmField,
             investmentAmount: coerceFloat('Investment amount in USD'),
             valuationCap: coerceFloat('Valuation cap in USD (for valuation cap SAFEs)')
                 .optional(),
@@ -49,7 +64,22 @@ export const safeTools = [
                 .default(false),
         }),
         handler: async (input, client) => {
-            const { data: created } = await client.post('/api/v1/safes', input);
+            // Issue #1532: gate BEFORE the POST. The terms are named in the prompt
+            // because a user asked to approve "a SAFE" has not meaningfully
+            // approved a $250,000 one at a $5M cap.
+            if (input.confirm !== true) {
+                const terms = [
+                    input.valuationCap ? `${usd(input.valuationCap)} cap` : null,
+                    input.discountRate != null ? `${input.discountRate}% discount` : null,
+                ].filter(Boolean).join(', ');
+                return confirmationRequired(`record a ${input.safeType} SAFE of ${usd(input.investmentAmount)} `
+                    + `from investor ${input.investorId} at company ${input.companyId}`
+                    + (terms ? ` (${terms})` : '')
+                    + `, dated ${input.investmentDate}`, RISK.SECURITY);
+            }
+            // `confirm` is a control flag for this layer, not a field of the SAFE.
+            const { confirm: _confirm, ...payload } = input;
+            const { data: created } = await client.post('/api/v1/safes', payload);
             const id = created?.data?.safeId ?? created?.safeId ?? created?.data?.row_id ?? created?.row_id ?? created?._id;
             try {
                 const { data: confirmed } = await client.get(`/api/v1/safes/${id}`);
@@ -80,8 +110,11 @@ export const safeTools = [
         description: 'Update an existing SAFE instrument (e.g. change status, record conversion). ' +
             'Use the `safeId` field (e.g. `safe_xxx`) from `list_safes`, not the `_id` field. ' +
             'When `status` is provided, uses the dedicated status-transition endpoint (PATCH /safes/:id/status). ' +
-            'Non-status fields use the generic PUT endpoint.',
+            'Non-status fields use the generic PUT endpoint. ' +
+            'This MODIFIES A SECURITY on the cap table and requires explicit user confirmation: '
+            + 'call with confirm: true only after the user has approved this specific change.',
         inputSchema: z.object({
+            confirm: confirmField,
             id: z.string().describe('SAFE ID — use the `safeId` field from list_safes, not `_id`'),
             status: z
                 .enum(['draft', 'sent', 'fully_signed', 'funded', 'converted', 'cancelled', 'expired'])
@@ -102,7 +135,17 @@ export const safeTools = [
             convertedShares: coerceInt('Number of shares issued upon conversion').optional(),
         }),
         handler: async (input, client) => {
-            const { id, status, reason, ...rest } = input;
+            const { confirm, id, status, reason, ...rest } = input;
+            // Issue #1532: gate BEFORE either write. Note this handler can make TWO
+            // writes (a status PATCH and a field PUT), so the gate has to sit above
+            // both — refusing between them would leave a half-applied change.
+            if (confirm !== true) {
+                const changes = [
+                    status ? `set status to "${status}"${reason ? ` (reason: ${reason})` : ''}` : null,
+                    ...Object.entries(rest).map(([k, v]) => `set ${k} to ${String(v)}`),
+                ].filter(Boolean);
+                return confirmationRequired(`update SAFE ${id}: ${changes.length ? changes.join('; ') : 'no field changes supplied'}`, RISK.SECURITY);
+            }
             // If status is provided, use the dedicated status-transition endpoint
             if (status) {
                 await client.patch(`/api/v1/safes/${id}/status`, { status, reason });

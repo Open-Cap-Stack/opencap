@@ -21,6 +21,7 @@ import { exportTools } from './tools/export.js';
 import { kycTools } from './tools/kyc.js';
 import { mercuryTools } from './tools/mercury.js';
 import { boardTools } from './tools/board.js';
+import { reconciliationTools } from './tools/reconciliation.js';
 import { formatMcpError } from './errors.js';
 const ALL_TOOLS = [
     ...metaTools,
@@ -40,6 +41,9 @@ const ALL_TOOLS = [
     ...kycTools,
     ...mercuryTools,
     ...boardTools,
+    // Issue #767: QuickBooks capital reconciliation. Write tools here gate on
+    // an explicit `confirm` flag — see tools/reconciliation.ts.
+    ...reconciliationTools,
 ];
 export function createServer(client) {
     const server = new Server({
