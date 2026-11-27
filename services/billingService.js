@@ -487,9 +487,52 @@ class BillingService {
     delete updates.row_id;
     delete updates.invoiceId;
 
-    // Check if paid invoice can be updated
-    if (invoice.status === 'paid' && !updates.status) {
-      throw new Error('Cannot update paid invoice');
+    /**
+     * Issue #1574: a paid invoice is immutable APART FROM its status
+     * transition — and the transition may not smuggle other fields along with
+     * it.
+     *
+     * This read `if (invoice.status === 'paid' && !updates.status)`, which says
+     * "a paid invoice is immutable UNLESS you also send a status". Adding a
+     * `status` field disarmed the guard and the ENTIRE `updates` object was
+     * then written, so `{ status: 'refunded', amount: 999999 }` silently
+     * rewrote the settled amount. Measured, not inferred: the honest payload
+     * was refused and the one that matters was allowed.
+     *
+     * A guard a caller disarms by ADDING a field is the #1565 shape. The fix
+     * is to narrow what a status-bearing payload may carry rather than to
+     * re-check the status and keep writing everything: on a settled financial
+     * record, the question is not "did you declare a transition" but "is a
+     * transition ALL you are doing".
+     *
+     * So for a paid invoice, only the status key survives. `paid -> refunded`
+     * stays possible — it is a real business operation and the transition map
+     * permits exactly it — while amount, dates, line items and currency are
+     * dropped. They are dropped rather than rejected because a client echoing
+     * the whole record back (the common edit-form shape) would otherwise be
+     * unable to refund at all; the subsequent transition check still refuses
+     * an illegitimate target status.
+     */
+    if (invoice.status === 'paid') {
+      const attempted = Object.keys(updates);
+      const nonStatus = attempted.filter((k) => k !== 'status');
+
+      if (!updates.status) {
+        throw new Error('Cannot update paid invoice');
+      }
+
+      if (nonStatus.length > 0) {
+        // Logged rather than silently discarded: an attempt to rewrite a
+        // settled figure is worth a trace even when it is refused, and a
+        // legitimate client echoing unchanged fields produces the same line
+        // harmlessly.
+        console.warn(
+          `[#1574] Paid invoice ${invoice.invoiceId || invoice._id}: ignoring `
+          + `non-status fields in update (${nonStatus.join(', ')}); only a status `
+          + 'transition is permitted on a settled invoice.'
+        );
+        updates = { status: updates.status };
+      }
     }
 
     // Validate status transition if status is being changed
