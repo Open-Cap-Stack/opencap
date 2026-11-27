@@ -1,4 +1,18 @@
 /**
+ * Issue #1642: the `findByIdAndUpdate` assertions below expect the row's
+ * BUSINESS id (`webhookId` / `deliveryId`), not `._id`.
+ *
+ * webhookService used to address these rows by `._id`, which ZeroDB rows never
+ * carry — the adapter's unwrap attaches only `row_id` (#1178) — so every
+ * update was issued with `undefined` and rejected by the #818 falsy-id guard.
+ * Both loops swallow per-item errors, so the endpoints answered 200 while no
+ * bookkeeping was written at all.
+ *
+ * These fixtures set BOTH `_id` and the business id, so the old assertions
+ * passed against a mock while the real calls threw. Only the expectation
+ * changed; the fixtures are untouched.
+ */
+/**
  * Webhook Service Unit Tests
  * Issue #118: Build Webhook System
  * TDD Red Phase: Tests written before implementation
@@ -374,7 +388,7 @@ describe('WebhookService', () => {
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'Webhook',
-        mockWebhook._id,
+        mockWebhook.webhookId,
         expect.objectContaining({
           lastTriggeredAt: expect.any(Date)
         }),
@@ -392,7 +406,7 @@ describe('WebhookService', () => {
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'Webhook',
-        mockWebhook._id,
+        mockWebhook.webhookId,
         expect.objectContaining({
           $inc: { failureCount: 1 }
         }),
@@ -511,7 +525,7 @@ describe('WebhookService', () => {
       expect(axiosPost.mock.calls.length).toBeGreaterThanOrEqual(1);
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'WebhookDelivery',
-        mockFailedDelivery._id,
+        mockFailedDelivery.deliveryId,
         expect.objectContaining({
           status: 'success',
           attempts: 2
@@ -534,7 +548,7 @@ describe('WebhookService', () => {
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'WebhookDelivery',
-        mockFailedDelivery._id,
+        mockFailedDelivery.deliveryId,
         expect.objectContaining({
           attempts: 2
         }),
@@ -555,7 +569,7 @@ describe('WebhookService', () => {
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'WebhookDelivery',
-        deliveryWith1Attempt._id,
+        deliveryWith1Attempt.deliveryId,
         expect.objectContaining({
           attempts: 2,
           nextRetryAt: expect.any(Date)
@@ -576,7 +590,7 @@ describe('WebhookService', () => {
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
         'WebhookDelivery',
-        maxRetriesDelivery._id,
+        maxRetriesDelivery.deliveryId,
         expect.objectContaining({
           status: 'failed',
           nextRetryAt: null

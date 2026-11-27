@@ -23,6 +23,67 @@ const { safeRequest } = require('../utils/safeOutboundRequest');
 
 class WebhookService {
   /**
+   * Issue #1642: the id a webhook or delivery row is addressed by.
+   *
+   * Six sites in this file read `webhook._id` / `delivery._id` on rows that
+   * came from `databaseAdapter.find`/`.create`, and ZeroDB rows never carry
+   * `_id` — the adapter's unwrap attaches only `row_id` (#1178):
+   *
+   *     return { ...item.row_data, row_id: item.row_id };
+   *
+   * So every one of those ids was `undefined`, and
+   * `databaseAdapter.findByIdAndUpdate` throws on a falsy id by design (the
+   * #818 guard, which exists because an undefined filter value previously
+   * meant "match everything" and let one caller update a whole table).
+   *
+   * The failure was silent: `triggerWebhook`'s loop and
+   * `retryFailedDeliveries`'s loop both swallow per-item errors, so the
+   * endpoints still answered 200 while no delivery bookkeeping was written at
+   * all. A webhook's `failureCount` never incremented, so it was never
+   * auto-disabled; a retried delivery never moved off `failed`, so it stayed
+   * eligible for retry forever.
+   *
+   * TWO resolvers, not one. `WebhookDelivery` carries BOTH `deliveryId` (its
+   * own id) and `webhookId` (its parent's), so a single combined resolver with
+   * `webhookId ?? deliveryId` would address a delivery row by its PARENT's id
+   * — updating the wrong record, which is worse than the undefined that threw
+   * loudly. Keeping them separate makes the intended target explicit at every
+   * call site.
+   *
+   * Written as resolvers rather than six inline `row_id ?? _id` expressions,
+   * following the `investorKey` precedent #1302 set and #1618 reused: one
+   * definition each, so the next correction cannot reach five of six sites.
+   * Business id first — it is the value the API hands out and the one
+   * `databaseAdapter._resolveById` can look up — then `row_id`, then the
+   * legacy spellings.
+   *
+   * @param {Object} webhook - a Webhook row
+   * @returns {string|null} the addressable id, or null when none is present
+   */
+  webhookKey(webhook) {
+    return webhook?.webhookId
+      ?? webhook?.row_id
+      ?? webhook?._id
+      ?? webhook?.id
+      ?? null;
+  }
+
+  /**
+   * Issue #1642: the id a WebhookDelivery row is addressed by. Deliberately
+   * does NOT fall back to `webhookId` — see webhookKey above.
+   *
+   * @param {Object} delivery - a WebhookDelivery row
+   * @returns {string|null} the addressable id, or null when none is present
+   */
+  deliveryKey(delivery) {
+    return delivery?.deliveryId
+      ?? delivery?.row_id
+      ?? delivery?._id
+      ?? delivery?.id
+      ?? null;
+  }
+
+  /**
    * Register a new webhook
    * @param {Object} webhookData - Webhook configuration data
    * @returns {Object} Created webhook with secret
@@ -186,7 +247,7 @@ class WebhookService {
       if (isSuccess) {
         await databaseAdapter.findByIdAndUpdate(
           'Webhook',
-          webhook._id,
+          this.webhookKey(webhook),
           {
             lastTriggeredAt: new Date(),
             failureCount: 0
@@ -196,7 +257,7 @@ class WebhookService {
       } else {
         await databaseAdapter.findByIdAndUpdate(
           'Webhook',
-          webhook._id,
+          this.webhookKey(webhook),
           {
             lastTriggeredAt: new Date(),
             $inc: { failureCount: 1 }
@@ -239,7 +300,7 @@ class WebhookService {
       // Update webhook failure count
       await databaseAdapter.findByIdAndUpdate(
         'Webhook',
-        webhook._id,
+        this.webhookKey(webhook),
         {
           lastTriggeredAt: new Date(),
           $inc: { failureCount: 1 }
@@ -407,7 +468,7 @@ class WebhookService {
         // Mark as successful
         await databaseAdapter.findByIdAndUpdate(
           'WebhookDelivery',
-          delivery._id,
+          this.deliveryKey(delivery),
           {
             status: 'success',
             statusCode: response.status,
@@ -431,7 +492,7 @@ class WebhookService {
 
         await databaseAdapter.findByIdAndUpdate(
           'WebhookDelivery',
-          delivery._id,
+          this.deliveryKey(delivery),
           {
             status: 'failed',
             statusCode: response.status,
@@ -460,7 +521,7 @@ class WebhookService {
 
       await databaseAdapter.findByIdAndUpdate(
         'WebhookDelivery',
-        delivery._id,
+        this.deliveryKey(delivery),
         {
           status: 'failed',
           statusCode: null,
