@@ -68,13 +68,48 @@ function defaultMount(key) {
   return `/api/v1/${key.replace('Routes', '').toLowerCase()}`;
 }
 
-/** Load a router and read its declared routes, or null if it will not load. */
-function loadRouter(key) {
-  for (const dir of ['routes/v1', 'routes']) {
-    const file = path.join(repoRoot, dir, `${key}.js`);
-    if (!fs.existsSync(file)) continue;
+/**
+ * Issue #1743: `app.js` also mounts routers by DIRECT `app.use(...)` calls,
+ * outside the `routes` loop. Resolve the local variable in such a call back to
+ * the route file it was required from.
+ */
+function directMountDeclarations() {
+  const varToFile = {};
+  const pats = [
+    /const\s+(\w+)\s*=\s*safeRequire\(path\.join\(__dirname,\s*'([^']+)'\)\)/g,
+    /const\s+(\w+)\s*=\s*require\('\.\/(routes\/[^']+)'\)/g,
+  ];
+  for (const re of pats) {
+    for (const m of appSrc.matchAll(re)) varToFile[m[1]] = m[2];
+  }
+
+  const out = [];
+  const seen = new Set();
+  for (const m of appSrc.matchAll(/app\.use\('(\/api\/v1[^']*)',\s*(\w+)\)/g)) {
+    const file = varToFile[m[2]];
+    if (!file) continue; // an inline middleware, not a route module
+    const line = appSrc.slice(0, m.index).split('\n').length;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    out.push({ line, mount: m[1], file });
+  }
+  return out;
+}
+
+/** Source line of the `routes` registration loop, for ordering. */
+function loopLine() {
+  return appSrc.slice(0, appSrc.indexOf('Object.entries(routes)')).split('\n').length;
+}
+
+/** Load a route module by repo-relative path and read its declared routes. */
+function loadRouterByFile(relFile) {
+  for (const candidate of [
+    path.join(repoRoot, `${relFile}.js`),
+    path.join(repoRoot, relFile),
+  ]) {
+    if (!fs.existsSync(candidate)) continue;
     try {
-      const r = require(file);
+      const r = require(candidate);
       if (!r || !Array.isArray(r.stack)) return null;
       return r.stack
         .filter((l) => l.route)
@@ -90,6 +125,16 @@ function loadRouter(key) {
       // it shadows nothing and is shadowed by nothing.
       return null;
     }
+  }
+  return null;
+}
+
+/** Load a router named by its `routes`-object key. */
+function loadRouter(key) {
+  for (const dir of ['routes/v1', 'routes']) {
+    const found = loadRouterByFile(`${dir}/${key}`);
+    if (found) return found;
+    if (fs.existsSync(path.join(repoRoot, dir, `${key}.js`))) return null;
   }
   return null;
 }
@@ -111,16 +156,90 @@ function patternMatches(patternFull, url) {
   return ps.every((seg, i) => seg.startsWith(':') || seg === us[i]);
 }
 
-/** Build the ordered mount table once. */
+/**
+ * Build the mount table.
+ *
+ * Issue #1743: this covers BOTH registration mechanisms, because the first
+ * version of this guard saw only the `routes` loop — 102 of the 114 real
+ * mounts. The other 12 are direct `app.use(...)` calls, and four of them
+ * register BEFORE the loop (`/api/v1/agents`, `/api/v1/companies`,
+ * `/api/v1/newsletter`, `/api/v1/support`). Those four are the sharper half:
+ * registering first, a bare-root or param route on any of them wins over every
+ * loop-registered router at a deeper prefix, and #1713's deepest-first sort
+ * cannot help because it only orders mounts WITHIN the loop.
+ *
+ * Nothing is broken today — verified by running this analysis over all 114
+ * mounts on both sides of #1713's fix: 3 shadowed before, 0 after. But the 12
+ * were clean by luck, and a reviewer seeing this guard pass would reasonably
+ * conclude a new direct mount was safe. That is the same false-clean shape as
+ * #1494's green-tests-over-unloadable-code.
+ *
+ * ORDERING. Each entry carries its real `order` position:
+ *   - a direct mount's own source line;
+ *   - a loop mount's position is the loop's line plus a fractional offset for
+ *     its index in the loop's POST-SORT (deepest-first) sequence, so the table
+ *     reflects what app.js actually does rather than declaration order.
+ *
+ * The direct mounts are deliberately NOT re-sorted. Several are early for
+ * stated reasons (see app.js:331 and :1094 on why `employeeRoutes` is handled
+ * specially), so the guard's job is to report the real order and fail on a real
+ * collision, not to impose an order of its own.
+ */
 function buildMounts() {
   const paths = mountPaths();
+  const atLoop = loopLine();
   const out = [];
+
+  for (const d of directMountDeclarations()) {
+    const routes = loadRouterByFile(d.file);
+    if (!routes) continue;
+    out.push({ key: d.file, mount: d.mount, routes, order: d.line, via: 'direct' });
+  }
+
+  // The loop's own registration order is deepest-prefix-first (#1713).
+  const loopEntries = [];
   for (const key of declarationOrder()) {
     const routes = loadRouter(key);
     if (!routes) continue;
-    out.push({ key, mount: paths[key] || defaultMount(key), routes });
+    loopEntries.push({ key, mount: paths[key] || defaultMount(key), routes, via: 'loop' });
   }
-  return out;
+  depthSorted(loopEntries).forEach((e, i) => {
+    out.push({ ...e, order: atLoop + (i + 1) / 10000 });
+  });
+
+  return out.sort((a, b) => a.order - b.order);
+}
+
+/** Deepest mount prefix first — app.js's registration rule for the loop. */
+function depthSorted(entries) {
+  return [...entries].sort(
+    (a, b) =>
+      b.mount.split('/').filter(Boolean).length - a.mount.split('/').filter(Boolean).length
+  );
+}
+
+/**
+ * The table as app.js registers it: `order` already encodes both mechanisms.
+ */
+function realOrder(mounts) {
+  return [...mounts].sort((a, b) => a.order - b.order).map((m) => m.key);
+}
+
+/**
+ * The table as it would be WITHOUT #1713's sort: direct mounts keep their
+ * source lines, loop mounts fall back to declaration order.
+ */
+function preFixOrder(mounts) {
+  const atLoop = loopLine();
+  const decl = declarationOrder();
+  return [...mounts]
+    .map((m) =>
+      m.via === 'loop'
+        ? { key: m.key, order: atLoop + (decl.indexOf(m.key) + 1) / 10000 }
+        : { key: m.key, order: m.order }
+    )
+    .sort((a, b) => a.order - b.order)
+    .map((m) => m.key);
 }
 
 /**
@@ -175,6 +294,11 @@ describe('#1713 no router shadows a more deeply-mounted router', () => {
     const qb = mounts.find((m) => m.key === 'quickbooksRoutes');
     expect(qb && qb.mount).toBe('/api/v1/integrations/quickbooks');
     expect(qb.routes.some((r) => r.declared === '/' && r.methods.includes('DELETE'))).toBe(true);
+    // Both registration mechanisms must be represented (#1743).
+    expect(mounts.some((m) => m.via === 'loop')).toBe(true);
+    expect(mounts.some((m) => m.via === 'direct')).toBe(true);
+    // Every entry must carry a real order, or the ordering cases are nonsense.
+    expect(mounts.every((m) => Number.isFinite(m.order))).toBe(true);
   });
 
   it('app.js registers deepest-prefix-first, not in declaration order', () => {
@@ -188,15 +312,7 @@ describe('#1713 no router shadows a more deeply-mounted router', () => {
   });
 
   it('no route is shadowed under the real registration order', () => {
-    const order = [...mounts]
-      .sort(
-        (a, b) =>
-          b.mount.split('/').filter(Boolean).length - a.mount.split('/').filter(Boolean).length
-      )
-      .map((m) => m.key);
-
-    const shadowed = findShadowed(mounts, order);
-    expect(shadowed).toEqual([]);
+    expect(findShadowed(mounts, realOrder(mounts))).toEqual([]);
   });
 
   it('detects the three real #1713 regressions if declaration order returns', () => {
@@ -204,7 +320,7 @@ describe('#1713 no router shadows a more deeply-mounted router', () => {
     // detector must find exactly the three routes the issue reported. If this
     // goes green with an empty list, the detector has stopped working and the
     // test above means nothing.
-    const shadowed = findShadowed(mounts, declarationOrder());
+    const shadowed = findShadowed(mounts, preFixOrder(mounts));
 
     expect(shadowed.join('\n')).toMatch(/DELETE \/api\/v1\/integrations\/quickbooks/);
     expect(shadowed.join('\n')).toMatch(/POST \/api\/v1\/documents\/search/);
@@ -216,27 +332,85 @@ describe('#1713 no router shadows a more deeply-mounted router', () => {
     // mercury and clerky sit under /api/v1/integrations and are unshadowed
     // today only because neither declares a bare-root route. Assert the
     // ORDERING protects them, so adding one later cannot silently break.
-    const marketplace = mounts.find((m) => m.key === 'integrationMarketplaceRoutes');
     const mercury = mounts.find((m) => m.key === 'mercuryRoutes');
-    expect(marketplace && mercury).toBeTruthy();
+    expect(mounts.find((m) => m.key === 'integrationMarketplaceRoutes')).toBeTruthy();
+    expect(mercury).toBeTruthy();
 
-    const withBareRoot = {
-      ...mercury,
-      routes: [...mercury.routes, { declared: '/', methods: ['DELETE'] }],
-    };
-    const hypothetical = mounts.map((m) => (m.key === 'mercuryRoutes' ? withBareRoot : m));
+    const hypothetical = mounts.map((m) =>
+      m.key === 'mercuryRoutes'
+        ? { ...m, routes: [...m.routes, { declared: '/', methods: ['DELETE'] }] }
+        : m
+    );
 
-    const order = [...hypothetical]
-      .sort(
-        (a, b) =>
-          b.mount.split('/').filter(Boolean).length - a.mount.split('/').filter(Boolean).length
-      )
-      .map((m) => m.key);
-
-    expect(findShadowed(hypothetical, order)).toEqual([]);
+    expect(findShadowed(hypothetical, realOrder(hypothetical))).toEqual([]);
     // ...and would have been broken under the old order, which is the point.
-    expect(findShadowed(hypothetical, declarationOrder()).join('\n')).toMatch(
+    expect(findShadowed(hypothetical, preFixOrder(hypothetical)).join('\n')).toMatch(
       /DELETE \/api\/v1\/integrations\/mercury/
     );
+  });
+
+  /**
+   * Issue #1743: the direct `app.use(...)` mounts.
+   */
+  describe('#1743 the direct app.use mounts are covered too', () => {
+    const direct = mounts.filter((m) => m.via === 'direct');
+
+    it('the direct mounts are actually in the table, by name', () => {
+      // Anti-decoration. If the `app.use` parser silently stops matching, the
+      // extension becomes ornamental and the "no route is shadowed" case
+      // quietly narrows back to the loop — green, and checking less.
+      expect(direct.length).toBeGreaterThanOrEqual(8);
+      const byMount = direct.map((m) => m.mount);
+      for (const m of ['/api/v1/companies', '/api/v1/api-keys', '/api/v1/securities']) {
+        expect(byMount).toContain(m);
+      }
+    });
+
+    it('includes mounts registered BEFORE the routes loop', () => {
+      // These are the sharp ones: registering first, they beat every
+      // loop-registered router at a deeper prefix, and #1713's sort cannot
+      // reach them because it only orders mounts within the loop.
+      const atLoop = loopLine();
+      const early = direct.filter((m) => m.order < atLoop);
+      expect(early.length).toBeGreaterThan(0);
+      expect(early.map((m) => m.mount)).toContain('/api/v1/companies');
+    });
+
+    it('a colliding route on a pre-loop direct mount is CAUGHT', () => {
+      // The real non-vacuity proof for this extension. `/api/v1/companies` is
+      // mounted early and shallow, with loop routers beneath it; give it a
+      // `/:id` and the deeper router's bare-root route must be reported.
+      const companies = direct.find((m) => m.mount === '/api/v1/companies');
+      expect(companies).toBeTruthy();
+
+      const victim = mounts.find(
+        (m) =>
+          m.mount.startsWith('/api/v1/companies/') &&
+          m.routes.some((r) => r.declared === '/' && r.methods.length)
+      );
+      const deeper =
+        victim ||
+        // No real router sits under /api/v1/companies with a bare-root route
+        // today, so synthesise one rather than skipping the assertion.
+        {
+          key: 'syntheticDeepRouter',
+          mount: '/api/v1/companies/widgets',
+          routes: [{ declared: '/', methods: ['DELETE'] }],
+          order: loopLine() + 0.5,
+          via: 'loop',
+        };
+
+      const hypothetical = [
+        ...mounts.filter((m) => m.key !== deeper.key),
+        deeper,
+        {
+          ...companies,
+          routes: [...companies.routes, { declared: '/:id', methods: ['DELETE'] }],
+        },
+      ].filter((m, i, a) => a.findIndex((x) => x.key === m.key) === i);
+
+      const found = findShadowed(hypothetical, realOrder(hypothetical));
+      expect(found.join('\n')).toMatch(/DELETE \/api\/v1\/companies\/widgets/);
+    });
   });
 });
