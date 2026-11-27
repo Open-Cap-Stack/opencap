@@ -9,6 +9,7 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 // Enum definitions
 const DOCUMENT_TYPES = [
@@ -284,7 +285,12 @@ const ValuationDocument = {
             companyId: existing.companyId,
             valuationId: existing.valuationId,
             documentType: existing.documentType,
-            version: existing.version + 1,
+            // Issue #1892: `existing` came from `findByDocumentId`, a ZeroDB
+            // read, so `version` is a string and `+` concatenated it into the
+            // new row's stored version — "31" after three versions, not 4.
+            // 409A valuation documents, where the version is what tells an
+            // auditor which document superseded which.
+            version: numericField(existing.version, 0) + 1,
             previousVersionId: existing.documentId,
             isLatestVersion: true,
             status: 'draft',

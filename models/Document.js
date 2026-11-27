@@ -14,6 +14,7 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 // Valid relationship types
 const relationTypes = [
@@ -301,7 +302,13 @@ const Document = {
         };
 
         const versionHistory = [...(document.versionHistory || []), historyEntry];
-        const newVersion = document.version + 1;
+        // Issue #1892: LATENT, not reproduced — this exported helper has no
+        // production caller today (only tests), so no stored document is wrong
+        // because of it. But it takes a `document` and the only sensible thing
+        // to pass is a stored row, whose `version` ZeroDB returns as a string;
+        // the first real caller would get "31" instead of 4 and store it. Fixed
+        // now rather than left as a loaded gun for whoever wires it up.
+        const newVersion = numericField(document.version, 0) + 1;
 
         return {
             versionHistory,

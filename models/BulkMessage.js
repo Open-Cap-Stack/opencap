@@ -10,6 +10,7 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 const MESSAGE_TYPES = ['email', 'sms', 'notification', 'in-app'];
 const STATUSES = ['draft', 'scheduled', 'processing', 'sent', 'partially_sent', 'failed', 'cancelled'];
@@ -217,11 +218,22 @@ const BulkMessage = {
           totalFailed: 0
         };
       }
+      // Issue #1892: the `+=` accumulator variant of the same defect. Each
+      // right-hand side is read off a stored row, so ZeroDB hands it back as a
+      // string (#1220), and `||` guards absence rather than type. The
+      // accumulator starts as the numeric 0 and then concatenates every row it
+      // visits: 0 += "5", "3", "12" yields the string "05312" where the true
+      // total is 20. Every per-status figure this method reports is digit soup
+      // the moment there is more than one message in the status.
+      //
+      // `count++` on the line above is safe — `++` coerces to a number — which
+      // is exactly why the bug is hard to see here: one counter in the group
+      // stays right while the four beside it do not.
       statsByStatus[status].count++;
-      statsByStatus[status].totalRecipients += msg.deliveryStats?.totalRecipients || 0;
-      statsByStatus[status].totalSent += msg.deliveryStats?.sent || 0;
-      statsByStatus[status].totalDelivered += msg.deliveryStats?.delivered || 0;
-      statsByStatus[status].totalFailed += msg.deliveryStats?.failed || 0;
+      statsByStatus[status].totalRecipients += numericField(msg.deliveryStats?.totalRecipients, 0);
+      statsByStatus[status].totalSent += numericField(msg.deliveryStats?.sent, 0);
+      statsByStatus[status].totalDelivered += numericField(msg.deliveryStats?.delivered, 0);
+      statsByStatus[status].totalFailed += numericField(msg.deliveryStats?.failed, 0);
     });
 
     return Object.values(statsByStatus);

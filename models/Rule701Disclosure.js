@@ -6,6 +6,7 @@
  */
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 // Constants
 const PERIOD_TYPES = ['annual', 'quarterly', 'rolling_12_month'];
@@ -123,15 +124,36 @@ const calculateThresholds = (companyFinancials, basicThreshold = 1000000) => {
  * @returns {Object} Compliance status
  */
 const calculateCompliance = (totalSales, applicableThreshold) => {
-    const isCompliant = totalSales <= applicableThreshold;
-    const thresholdUtilization = (totalSales / applicableThreshold) * 100;
-    const remainingCapacity = applicableThreshold - totalSales;
+    // Issue #1892: `totalSales` reaches here straight off a stored row
+    // (`doc.aggregateSales.totalSales` at addGrant), and ZeroDB returns declared
+    // numerics as strings (#1220), so it can be a string — and after `addGrant`
+    // ran once on such a row it can be a CONCATENATED string: "500000" + 200000
+    // is "500000200000", not 700000. Coerce before every comparison and every
+    // division, because each of the four values below was wrong in a different
+    // and separately alarming way. Measured for $500k already recorded plus a
+    // $200k grant against the $1M basic threshold:
+    //
+    //   isCompliant        false            <- truth: true. A SPURIOUS SEC
+    //                                         Rule 701 violation.
+    //   thresholdUtilization  50,000,020 %  <- truth: 70 %
+    //   remainingCapacity  -499,999,200,000 <- truth: 300,000
+    //   disclosureLevel    'enhanced'       <- truth: 'none'. Demands enhanced
+    //                                         disclosure the company does
+    //                                         not owe.
+    const sales = numericField(totalSales, 0);
+    const threshold = numericField(applicableThreshold, 0);
+
+    const isCompliant = sales <= threshold;
+    // Guard the divide separately: a zero/absent threshold would otherwise
+    // report Infinity or NaN utilization rather than an honest 0.
+    const thresholdUtilization = threshold > 0 ? (sales / threshold) * 100 : 0;
+    const remainingCapacity = threshold - sales;
 
     return {
         isCompliant,
         thresholdUtilization,
         remainingCapacity,
-        ...determineDisclosureRequirements(totalSales)
+        ...determineDisclosureRequirements(sales)
     };
 };
 
@@ -140,7 +162,10 @@ const calculateCompliance = (totalSales, applicableThreshold) => {
  * @param {number} totalSales - Total aggregate sales
  * @returns {Object} Disclosure requirements
  */
-const determineDisclosureRequirements = (totalSales) => {
+const determineDisclosureRequirements = (rawTotalSales) => {
+    // Issue #1892: exported and reachable independently of calculateCompliance,
+    // so it coerces for itself rather than trusting its caller to have done it.
+    const totalSales = numericField(rawTotalSales, 0);
     if (totalSales > 10000000) {
         return {
             disclosureRequired: true,
@@ -201,7 +226,13 @@ const getDetailedDisclosureRequirements = (level) => {
  * @returns {boolean} True if over threshold
  */
 const isOverThreshold = (doc) => {
-    return doc.aggregateSales?.totalSales > doc.thresholds?.applicable;
+    // Issue #1892: BOTH operands come off the same stored row, so both are
+    // strings and `>` compared them lexicographically — and the bias is
+    // systematic, not random: the longer digit string wins regardless of
+    // magnitude. `"900000" > "1000000"` is true (900k is not over a $1M
+    // threshold) and `"1500000" > "900000"` is false (1.5M plainly is).
+    return numericField(doc.aggregateSales?.totalSales, 0) >
+        numericField(doc.thresholds?.applicable, 0);
 };
 
 /**
@@ -210,7 +241,12 @@ const isOverThreshold = (doc) => {
  * @returns {string} Utilization status
  */
 const getUtilizationStatus = (doc) => {
-    const util = doc.compliance?.thresholdUtilization || 0;
+    // Issue #1892: a stored utilization is a string, and these three bounds are
+    // numeric literals, so the comparisons coerce — but only because the
+    // literals happen to be numbers. Coerce explicitly so the banding does not
+    // depend on that, and so `''`/`null` band as 'normal' rather than NaN-ing
+    // through every branch to 'normal' by accident.
+    const util = numericField(doc.compliance?.thresholdUtilization, 0);
     if (util >= 100) return 'exceeded';
     if (util >= 90) return 'critical';
     if (util >= 75) return 'warning';
@@ -380,17 +416,27 @@ const Rule701Disclosure = {
         // Add grant to array
         const grantsInPeriod = [...(doc.grantsInPeriod || []), grantData];
 
+        // Issue #1892: every accumulator below reads its running total off `doc`
+        // — a ZeroDB row, whose declared numerics come back as strings (#1220) —
+        // so `+` concatenated instead of adding, one grant at a time. The money
+        // totals are the dangerous ones: they feed the SEC Rule 701 threshold
+        // decision at calculateCompliance below, so a company $700k into its $1M
+        // allowance was reported as already in violation and owing enhanced
+        // disclosure. `grantData.aggregateValue` is caller-supplied rather than
+        // stored, but is coerced on the same principle — nothing validates it.
+        const grantValue = numericField(grantData.aggregateValue, 0);
+
         // Update aggregates
         const aggregateSales = { ...doc.aggregateSales };
-        aggregateSales.totalSales = (aggregateSales.totalSales || 0) + grantData.aggregateValue;
+        aggregateSales.totalSales = numericField(aggregateSales.totalSales, 0) + grantValue;
 
         // Update by grant type
         const category = GRANT_TYPE_MAP[grantData.grantType] || 'other';
-        aggregateSales[category] = (aggregateSales[category] || 0) + grantData.aggregateValue;
+        aggregateSales[category] = numericField(aggregateSales[category], 0) + grantValue;
 
         // Update grants summary
         const grantsSummary = { ...doc.grantsSummary };
-        grantsSummary.totalGrants = (grantsSummary.totalGrants || 0) + 1;
+        grantsSummary.totalGrants = numericField(grantsSummary.totalGrants, 0) + 1;
 
         // Update by recipient type
         if (grantData.recipientType) {
@@ -399,7 +445,7 @@ const Rule701Disclosure = {
                 grantsSummary.byRecipientType = { employees: 0, directors: 0, consultants: 0 };
             }
             grantsSummary.byRecipientType[recipientKey] =
-                (grantsSummary.byRecipientType[recipientKey] || 0) + 1;
+                numericField(grantsSummary.byRecipientType[recipientKey], 0) + 1;
         }
 
         // Recalculate compliance

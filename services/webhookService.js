@@ -20,6 +20,7 @@ const { validateWebhookUrl } = require('../utils/urlValidator');
 // connection, with redirects refused. Both are needed — see
 // utils/safeOutboundRequest.js.
 const { safeRequest } = require('../utils/safeOutboundRequest');
+const { numericField } = require('../utils/numericField');
 
 class WebhookService {
   /**
@@ -476,8 +477,34 @@ class WebhookService {
    * @private
    */
   async _retryDelivery(delivery, webhook) {
-    const newAttempts = delivery.attempts + 1;
-    const maxRetries = webhook.retryConfig?.maxRetries || 3;
+    // Issue #1892: a THRESHOLD-GATED instance that fails inverted, and one the
+    // sweep's own grep could not have found — `delivery.attempts + 1` has no
+    // `|| 0`, so the `(x.y || 0) + 1` signature does not match it.
+    //
+    // `delivery` and `webhook` are both ZeroDB reads, so both operands of the
+    // `newAttempts >= maxRetries` gates below (`:537`, `:566`, and again inside
+    // `_calculateNextRetry`) can be strings, and `>=` then compares them
+    // lexicographically. Measured for a delivery on its third attempt against
+    // a stored maxRetries of 3:
+    //
+    //   newAttempts  "21"                     truth: 3
+    //   "21" >= "3"  false                     truth: TRUE (stop retrying)
+    //
+    // `'2' < '3'` at the first character decides it, so `nextRetryAt` is never
+    // set to null and the delivery is retried INDEFINITELY — the
+    // ScheduledTrigger failure direction, in the webhook path, against a
+    // customer's endpoint. The stored `attempts` compounds alongside it, and
+    // the value also ships to the customer in the
+    // `X-Webhook-Retry-Attempt: 21` header and feeds the `2^(attempts-1)`
+    // backoff, which computed 62,914,560,000 ms (728 days) where the truth was
+    // 240,000 ms — survived only by the 1-hour `maxDelay` clamp.
+    const newAttempts = numericField(delivery.attempts, 0) + 1;
+    const configuredMaxRetries = numericField(webhook.retryConfig?.maxRetries, 0);
+    // Floored, not passed as a numericField fallback: `numericField(null, 3)`
+    // returns 0, NOT 3, because `Number(null)` is 0 and finite so the fallback
+    // never fires. A limit of 0 would make `newAttempts >= 0` true on the
+    // first retry and abandon every delivery immediately — worse than the bug.
+    const maxRetries = configuredMaxRetries > 0 ? configuredMaxRetries : 3;
 
     const payloadString = JSON.stringify(delivery.payload);
     const signature = this.generateSignature(payloadString, webhook.secret);
@@ -595,9 +622,17 @@ class WebhookService {
    * Calculate next retry time with exponential backoff
    * @private
    */
-  _calculateNextRetry(attempts, retryConfig) {
-    const baseDelay = retryConfig?.retryDelay || 60000;
-    const maxRetries = retryConfig?.maxRetries || 3;
+  _calculateNextRetry(rawAttempts, retryConfig) {
+    // Issue #1892: `retryConfig` comes off the stored webhook row, so both of
+    // these are strings, and this method is also reachable from callers other
+    // than `_retryDelivery` — so it coerces for itself rather than trusting
+    // its caller. Both limits are floored instead of being passed as
+    // numericField fallbacks: `numericField(null, 3)` returns 0, not 3.
+    const attempts = numericField(rawAttempts, 0);
+    const configuredDelay = numericField(retryConfig?.retryDelay, 0);
+    const baseDelay = configuredDelay > 0 ? configuredDelay : 60000;
+    const configuredMaxRetries = numericField(retryConfig?.maxRetries, 0);
+    const maxRetries = configuredMaxRetries > 0 ? configuredMaxRetries : 3;
 
     if (attempts >= maxRetries) {
       return null;

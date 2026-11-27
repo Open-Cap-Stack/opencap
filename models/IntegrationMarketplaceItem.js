@@ -7,6 +7,7 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 // Valid categories
 const CATEGORIES = ['payments', 'accounting', 'communication', 'crm', 'hr', 'legal', 'analytics', 'storage', 'productivity', 'security', 'other'];
@@ -166,8 +167,12 @@ const IntegrationMarketplaceItem = {
     }
 
     return baseModel.updateOne.call(baseModel,
+      // Issue #1892: `integration` came from `findByIntegrationId`, a ZeroDB
+      // read, so `installCount` is a string and `+` concatenated it — then
+      // wrote it back, so it compounded: 1, "11", "111". A marketplace listing
+      // installed three times advertised 111 installs.
       { integrationId },
-      { $set: { installCount: (integration.installCount || 0) + 1 } }
+      { $set: { installCount: numericField(integration.installCount, 0) + 1 } }
     );
   },
 
@@ -183,9 +188,23 @@ const IntegrationMarketplaceItem = {
       throw new Error('Integration not found');
     }
 
+    // Issue #1892: this one corrupts more than a count. `currentRating` is off
+    // a ZeroDB row, so `count` and `average` are both strings. `*` coerces, so
+    // the numerator was fine — but `count + 1` CONCATENATED, and the result is
+    // the DIVISOR. Measured for a listing at average 4 over 3 ratings
+    // receiving a new 5:
+    //
+    //   newCount    "31"                  truth: 4
+    //   newAverage  0.548387096774...     truth: 4.25
+    //
+    // So a 4-star integration is published as half a star, and both wrong
+    // values are stored. The rating is the user-facing number here, which
+    // makes this the worst of the non-threshold sites in the sweep.
     const currentRating = integration.rating || { average: 0, count: 0 };
-    const newCount = currentRating.count + 1;
-    const newAverage = ((currentRating.average * currentRating.count) + newRating) / newCount;
+    const currentCount = numericField(currentRating.count, 0);
+    const currentAverage = numericField(currentRating.average, 0);
+    const newCount = currentCount + 1;
+    const newAverage = ((currentAverage * currentCount) + numericField(newRating, 0)) / newCount;
 
     return baseModel.updateOne.call(baseModel,
       { integrationId },

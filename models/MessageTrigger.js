@@ -12,6 +12,7 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 // Valid event types
 const EVENT_TYPES = [
@@ -297,7 +298,10 @@ const MessageTrigger = {
       {
         $set: {
           lastFiredAt: new Date().toISOString(),
-          fireCount: (trigger.fireCount || 0) + 1
+          // Issue #1892: `trigger` came from `findByTriggerId`, a ZeroDB read,
+          // so `fireCount` is a string and `+` concatenated then wrote back,
+          // compounding one digit per firing: 1, "11", "111".
+          fireCount: numericField(trigger.fireCount, 0) + 1
         }
       }
     );

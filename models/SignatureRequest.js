@@ -7,6 +7,7 @@
  */
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 // Schema definition for signer
 const signerSchema = {
@@ -612,15 +613,36 @@ const SignatureRequestModel = {
             throw new Error('Signer has already signed');
         }
 
-        const maxReminders = request.settings?.maxReminders || 3;
-        if (signer.remindersSent >= maxReminders) {
+        // Issue #1892: a threshold gate that fails INVERTED, the
+        // ScheduledTrigger shape — and here BOTH operands come off the same
+        // stored row, so `>=` compared them lexicographically rather than
+        // numerically. Measured after two reminders, with the default limit
+        // stored rather than defaulted:
+        //
+        //   "11" >= "3"  ->  false      numeric truth: TRUE (limit exhausted)
+        //
+        // `'1' < '3'` at the first character decides it, so the guard never
+        // trips and the signer is emailed a reminder on every call, forever,
+        // past a configured maximum of 3. That is a spam vector against a
+        // counterparty's inbox on a live signature request, not just a wrong
+        // stored number.
+        //
+        // Floor the limit at 1 rather than passing it as a numericField
+        // fallback: `numericField(null, 3)` returns 0, NOT 3, because
+        // `Number(null)` is 0 and finite, so the fallback never fires — the
+        // trap this helper's own header warns about. A limit of 0 would make
+        // `remindersSent >= 0` true immediately and block the FIRST reminder,
+        // a worse bug than the one being fixed.
+        const configuredMax = numericField(request.settings?.maxReminders, 0);
+        const maxReminders = configuredMax > 0 ? configuredMax : 3;
+        if (numericField(signer.remindersSent, 0) >= maxReminders) {
             throw new Error('Maximum reminders already sent');
         }
 
         const now = new Date().toISOString();
         request.signers[signerIndex] = {
             ...signer,
-            remindersSent: (signer.remindersSent || 0) + 1,
+            remindersSent: numericField(signer.remindersSent, 0) + 1,
             lastReminderAt: now
         };
 

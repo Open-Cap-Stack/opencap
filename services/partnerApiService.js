@@ -20,6 +20,7 @@ const databaseAdapter = require('./databaseAdapter');
 // (databaseAdapter.js:412-414). Shared resolver, not a local copy: this class has
 // been fixed four times one subsystem at a time (#818, #1618, #1629, #1661).
 const { rowKey } = require('../utils/rowKey');
+const { numericField } = require('../utils/numericField');
 
 
 /**
@@ -605,7 +606,16 @@ const recordApiUsage = async (apiKeyId) => {
     'ApiKey',
     rowKey(apiKey),
     {
-      usageCount: (apiKey.usageCount || 0) + 1,
+      // Issue #1892: `apiKey` is a ZeroDB read (`databaseAdapter.findOne`
+      // above), so `usageCount` is a string and `+` concatenated it, then wrote
+      // it back — compounding one digit per API call: 1, "11", "111", "1111".
+      // This is billing-adjacent accounting, so the stored number being wrong
+      // is the whole point of the field.
+      //
+      // `todayEntry.count++` above is incidentally safe: `++` coerces to a
+      // number. Another instance of one counter in a pair staying right while
+      // its neighbour does not, which is why reading past this is easy.
+      usageCount: numericField(apiKey.usageCount, 0) + 1,
       usageHistory,
       lastUsedAt: new Date()
     },

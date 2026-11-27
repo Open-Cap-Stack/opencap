@@ -14,6 +14,7 @@ const databaseAdapter = require('./databaseAdapter');
 // (databaseAdapter.js:412-414). Shared resolver, not a local copy: this class has
 // been fixed four times one subsystem at a time (#818, #1618, #1629, #1661).
 const { rowKey } = require('../utils/rowKey');
+const { numericField } = require('../utils/numericField');
 
 
 /**
@@ -434,20 +435,27 @@ async function retryFailedRecipients(message) {
       batch.map(async (recipient) => {
         const sendResult = await sendSingleMessage(message, recipient);
 
+        // Issue #1892: `recipient` is a sub-object of `message.recipients`,
+        // which came off a stored row, and the incremented `retryCount` is
+        // written straight back below — so it compounds across retries, 1,
+        // "11", "111". Nothing gates on it today, so this is a wrong-stored-
+        // value defect rather than a wrong-decision one, but a future "stop
+        // after N retries" check reading "11" would be the ScheduledTrigger
+        // shape all over again.
         if (sendResult.success) {
           results.succeeded++;
           return {
             ...recipient,
             status: 'sent',
             sentAt: sendResult.sentAt,
-            retryCount: (recipient.retryCount || 0) + 1,
+            retryCount: numericField(recipient.retryCount, 0) + 1,
             errorMessage: null
           };
         } else {
           results.stillFailed++;
           return {
             ...recipient,
-            retryCount: (recipient.retryCount || 0) + 1,
+            retryCount: numericField(recipient.retryCount, 0) + 1,
             errorMessage: sendResult.error
           };
         }
@@ -460,8 +468,17 @@ async function retryFailedRecipients(message) {
       return retried || r;
     });
 
-    const currentSent = message.deliveryStats?.sent || 0;
-    const currentFailed = message.deliveryStats?.failed || 0;
+    // Issue #1892: the pair below is the clearest illustration of why this
+    // family survives review. Both read the same stored row, both are written
+    // back, and only ONE of them was wrong: `+` on a string concatenates
+    // ("7" + 3 is "73" where the truth is 10), while `-` coerces to a number
+    // and so `failed` was incidentally correct all along. A reviewer checking
+    // the `failed` line and finding it fine learns nothing about the `sent`
+    // line two characters away. Coercing both so neither depends on which
+    // operator happens to be in use, and so the `Math.max(0, ...)` floor is
+    // not what is quietly keeping the second one honest.
+    const currentSent = numericField(message.deliveryStats?.sent, 0);
+    const currentFailed = numericField(message.deliveryStats?.failed, 0);
     await databaseAdapter.findByIdAndUpdate('BulkMessage', rowKey(message), {
       recipients: updatedRecipients,
       'deliveryStats.sent': currentSent + results.succeeded,
