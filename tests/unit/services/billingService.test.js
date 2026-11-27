@@ -92,9 +92,31 @@ describe('BillingService', () => {
         .mockResolvedValueOnce(mockSubscription)
         .mockResolvedValueOnce(mockPlan);
 
-      databaseAdapter.count
-        .mockResolvedValueOnce(45) // stakeholders
-        .mockResolvedValueOnce(120); // documents
+      // Issue #2005: the stakeholder count no longer comes from
+      // databaseAdapter.count either, for the same class of reason #1377
+      // records for documents below — `stakeholders` is a SHARED table (the
+      // adapter maps both `Stakeholder` and `Investor` onto it with no
+      // row-type predicate), so a bare count returned stakeholders +
+      // investors. Usage is now the company's rows minus the ones
+      // `Investor.isInvestorRow` identifies.
+      //
+      // Keyed by model rather than fed positionally, so these assertions no
+      // longer depend on the sequence of adapter calls inside the method —
+      // exactly the fragility #1377's note below describes, and the reason
+      // removing one `count` call broke two unrelated tests further down this
+      // file when the positional queue shifted.
+      databaseAdapter.count.mockImplementation(async () => 0);
+      databaseAdapter.find.mockImplementation(async (model) => {
+        if (model !== 'Stakeholder') return [];
+        // 45 genuine stakeholder rows carrying the key field
+        // `Stakeholder.create` writes, so the number is reached through the
+        // real predicate rather than handed over as a literal.
+        return Array.from({ length: 45 }, (_, i) => ({
+          row_id: `stk-${i}`,
+          stakeholderId: `STK-${i}`,
+          companyId: 'company-123'
+        }));
+      });
 
       const result = await BillingService.getUsageMetrics('company-123');
 
@@ -126,9 +148,20 @@ describe('BillingService', () => {
         .mockResolvedValueOnce(mockSubscription)
         .mockResolvedValueOnce(mockPlan);
 
-      databaseAdapter.count
-        .mockResolvedValueOnce(500)
-        .mockResolvedValueOnce(1000);
+      // Issue #2005: keyed rather than positional. This case asserts only
+      // `unlimited`, so the counts are immaterial to it — but a positional
+      // queue here still leaks into later tests in this file once the number
+      // of adapter calls changes, which is how removing one `count` call broke
+      // getInvoices and getPaymentHistory.
+      databaseAdapter.count.mockImplementation(async () => 1000);
+      databaseAdapter.find.mockImplementation(async (model) => {
+        if (model !== 'Stakeholder') return [];
+        return Array.from({ length: 500 }, (_, i) => ({
+          row_id: `stk-${i}`,
+          stakeholderId: `STK-${i}`,
+          companyId: 'company-123'
+        }));
+      });
 
       const result = await BillingService.getUsageMetrics('company-123');
 
@@ -171,11 +204,18 @@ describe('BillingService', () => {
       // and counted in JS. Mocks are keyed by model rather than by call order,
       // so these assertions no longer depend on the sequence of adapter calls
       // inside the method.
-      databaseAdapter.count.mockImplementation(async (model) => {
-        if (model === 'Stakeholder') return 25; // 50% of 50
-        return 0;
-      });
+      databaseAdapter.count.mockImplementation(async () => 0);
       databaseAdapter.find.mockImplementation(async (model, filter = {}) => {
+        // Issue #2005: the stakeholder count moved off `count` for the same
+        // class of reason — `stakeholders` is a shared table and the bare
+        // count included investors. 25 genuine stakeholder rows = 50% of 50.
+        if (model === 'Stakeholder') {
+          return Array.from({ length: 25 }, (_, i) => ({
+            row_id: `stk-${i}`,
+            stakeholderId: `STK-${i}`,
+            companyId: 'company-123'
+          }));
+        }
         if (model !== 'Document') return [];
         // 75 documents tenanted under `ownerCompany`; the `companyId` query
         // returns none, exactly as real rows written by the Clerky path would.

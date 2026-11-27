@@ -157,7 +157,58 @@ class BillingService {
     }
 
     // Count current usage
-    const stakeholderCount = await databaseAdapter.count('Stakeholder', { companyId });
+    //
+    // Issue #2005: `stakeholders` is a SHARED physical table. The adapter maps
+    // both `'Stakeholder'` and `'Investor'` onto it (databaseAdapter.js:928/951,
+    // #1626/#1302) and applies NO row-type predicate anywhere — the only two
+    // `_type` mentions in that file are comments inside `_modelToTableName`
+    // explaining the discriminator it then does not apply. So
+    // `count('Stakeholder', { companyId })` returned stakeholders + investors,
+    // and this dashboard showed a 5-seat customer with 3 stakeholders and 3
+    // investors as 6 of 5 — 120% of a limit they are comfortably inside.
+    //
+    // THE SIBLING LINE BELOW WAS ALREADY AUDITED, which is what made this one
+    // read as covered. #1377 fixed the `Document` count in this same function
+    // (filtered on a field models/Document.js does not declare, so it was
+    // always 0) and left a long docblock on tenancy spellings and no-OR
+    // unions directly beneath this untouched line. #1949 then edited this
+    // function again for the `-1` sentinel. Three careful passes, none asking
+    // what KIND of row the stakeholder count counts — the false-clean shape
+    // #1894 records and #1990 repeats at the other call site.
+    //
+    // THE PREDICATE IS EXCLUSION-OF-INVESTORS, and the obvious alternative is
+    // wrong. `Stakeholder.countDocuments` counts through `Stakeholder.find`,
+    // which post-filters on `stakeholderId` PRESENCE — right for resolving a
+    // row to read or mutate (#1626/#1658) but not a census. A row predating
+    // the discriminator carries NEITHER key field, is a real stakeholder in
+    // production, and gets dropped: that UNDERCOUNTS, which is fail-open and
+    // strictly worse than the over-count being fixed. A count and a lookup
+    // want different predicates on a shared table. (#1990 found this via a
+    // control test rather than by reasoning; recorded here so it is not
+    // rediscovered a third time.)
+    //
+    // `isInvestorRow` is imported rather than reimplemented — #1626 records it
+    // and `isStakeholderRow` as the same idea written twice already, #1894
+    // exported it for exactly this, and #984/#1148 are the standing lesson
+    // about a rule with more than one definition.
+    //
+    // COST, stated rather than hidden: `count` used `countOnly: true`, a
+    // server-side total with no row transfer; this fetches rows, because the
+    // predicate cannot be expressed server-side — ZeroDB cannot filter inside
+    // `row_data` (ZeroDBModel.js:59), the reason this family post-filters in
+    // memory at all. Accepted because `stakeholders` is cap-table sized and
+    // this read carries the caller's own companyId, so no cross-tenant result
+    // set is materialised — the same line #1377's union draws below.
+    //
+    // `User` keeps the adapter count: no second model declares `users`.
+    // Verified exhaustively rather than assumed — across all 65 model names
+    // reached through the adapter, `stakeholders` is the ONLY aliased table.
+    const { isInvestorRow } = require('../models/Investor');
+    const stakeholderRows = await databaseAdapter.find('Stakeholder', { companyId });
+    const stakeholderCount = (Array.isArray(stakeholderRows) ? stakeholderRows : []).filter(
+      (row) => !isInvestorRow(row)
+    ).length;
+
     const userCount = await databaseAdapter.count('User', { companyId });
 
     // Issue #1377: this counted `Document` filtered on `{ companyId }`, a field
