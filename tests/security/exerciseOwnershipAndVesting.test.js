@@ -33,7 +33,13 @@ process.env.SKIP_DB_SETUP = 'true';
 
 jest.mock('../../models/ExerciseRequest', () => ({
   create: jest.fn(),
+  // #1700: `findById` resolves nothing, as the real base model does on a
+  // ZeroDB row — those carry `row_id` and never `_id`, and
+  // `ZeroDBModel.findById` compares `_id` in both of its halves. The finders
+  // the service actually uses are declared alongside it.
   findById: jest.fn(),
+  findByExerciseRequestId: jest.fn(),
+  findOne: jest.fn(),
   find: jest.fn(),
   findOneAndUpdate: jest.fn(),
   getExerciseSummaryByGrant: jest.fn(),
@@ -192,16 +198,33 @@ describe('exerciseService validates against the real grant (#936)', () => {
 
   describe('completion re-validates and records against the grant', () => {
     beforeEach(() => {
-      ExerciseRequest.findById.mockResolvedValue({
-        _id: 'req-1',
+      // #1700: staged as a real ZeroDB row (`row_id` + `exerciseRequestId`, no
+      // `_id`) and reached through the finder the service actually uses. The
+      // previous fixture staged it on `findById` with an `_id`, a row shape
+      // production cannot produce — so this suite's #936 share-ceiling
+      // assertions were running against a record that, in production, could
+      // never have been found at all.
+      const row = {
+        row_id: 'zr_req1row',
+        exerciseRequestId: 'exr_req-1',
         companyId: ATTACKER_COMPANY,
         equityGrantId: 'grant-1',
         optionType: 'NSO',
         status: 'processed',
         paymentMethod: 'cash',
         exerciseDetails: { sharesRequested: 500, exercisePrice: 1, totalExerciseCost: 500 }
+      };
+      ExerciseRequest.findById.mockResolvedValue(null);
+      ExerciseRequest.findByExerciseRequestId.mockImplementation(
+        async (id) => (id === 'exr_req-1' ? { ...row } : null)
+      );
+      ExerciseRequest.findOne.mockImplementation(
+        async (q = {}) => (q.row_id === 'zr_req1row' ? { ...row } : null)
+      );
+      ExerciseRequest.findOneAndUpdate.mockResolvedValue({
+        ...row,
+        status: 'completed'
       });
-      ExerciseRequest.findOneAndUpdate.mockResolvedValue({ _id: 'req-1', status: 'completed' });
     });
 
     it('refuses to complete when the shares are no longer available', async () => {
@@ -211,7 +234,7 @@ describe('exerciseService validates against the real grant (#936)', () => {
       grantWith100Left();
 
       await expect(
-        ExerciseService.completeExerciseRequest('req-1', 'u1', { certificateNumber: 'C-1' })
+        ExerciseService.completeExerciseRequest('exr_req-1', 'u1', { certificateNumber: 'C-1' })
       ).rejects.toThrow('Only 100 shares available');
       expect(ExerciseRequest.findOneAndUpdate).not.toHaveBeenCalled();
     });
@@ -227,7 +250,7 @@ describe('exerciseService validates against the real grant (#936)', () => {
       });
       EquityGrant.recordExercise.mockResolvedValue({ modifiedCount: 1 });
 
-      await ExerciseService.completeExerciseRequest('req-1', 'u1', { certificateNumber: 'C-1' });
+      await ExerciseService.completeExerciseRequest('exr_req-1', 'u1', { certificateNumber: 'C-1' });
 
       // Nothing in the codebase called this before, so exercisedShares stayed
       // 0 forever and a fully-exercised grant could be exercised again.

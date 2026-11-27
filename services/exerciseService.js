@@ -11,6 +11,120 @@ const Form3921 = require('../models/Form3921');
 const EquityGrant = require('../models/EquityGrant');
 const VestingCalculatorService = require('./vestingCalculatorService');
 
+/**
+ * Issue #1700: reach an exercise request the way its rows are actually stored.
+ *
+ * THE BUG. Every single-record operation in this file addressed the request as
+ * `{ _id: requestId }` — six reads via `ExerciseRequest.findById` and six
+ * writes via `findOneAndUpdate`. **ZeroDB rows carry `row_id` and never `_id`**
+ * (CLAUDE.md lesson 1), and `ZeroDBModel.findById` compares against `_id` in
+ * BOTH of its halves: the server-side `findOne({ _id: id })` and the
+ * client-side `_scanPagesFor((item) => item._id === id)` fallback
+ * (`models/base/ZeroDBModel.js:659-670`). `ExerciseRequest` does not override
+ * it — it re-exports the base binding (`models/ExerciseRequest.js:459`) — so
+ * neither the business id nor the row_id could ever match.
+ *
+ * Reproduced against the real model and base with only the transport stubbed:
+ *
+ *     findById(exerciseRequestId)  -> null
+ *     findById(row_id)             -> null
+ *     findByExerciseRequestId(...) -> exr_1111-2222-3333   (the row IS there)
+ *
+ * All seven mounted routes in `routes/v1/exerciseRoutes.js` funnel through
+ * `getExerciseRequestById` (the controller's `resolveOwnedRequest` runs the
+ * #909 ownership check first), so approve/reject/process/complete/cancel and
+ * both GET-by-id answered `404 Exercise request not found` for every caller
+ * regardless of role or company. Functional break, not an access gap — the
+ * whole option-exercise lifecycle was unreachable through the API.
+ *
+ * Same family as #1560 (six SAFE handlers keyed the write on the raw URL id)
+ * and #1581 (avatar write keyed on the raw JWT userId), and the fix takes the
+ * shape #1560 established: a resolver saying how a record is REACHED, and a
+ * separate write key derived from the record that was actually FOUND rather
+ * than from the URL. Keeping those two concerns apart is what stops the read
+ * and the write disagreeing about what identifies the row — precisely the
+ * defect that made #1560 unreproducible for three agents.
+ *
+ * ORDERING, and why business-id-first is correct HERE. `ExerciseRequest` mints
+ * a unique `exerciseRequestId` (`exr_${uuid}`, `models/ExerciseRequest.js:34`
+ * and `:172`), and that is the id the API returns and receives. #1650's
+ * warning is that business-id-first is WRONG for a model absent from
+ * `databaseAdapter._businessIdField`, because the adapter's `_resolveById`
+ * would then try the prefixed id as an `_id`, miss, and return null — a silent
+ * no-op in place of a loud throw (#1007). I checked: `ExerciseRequest` is
+ * indeed absent from that map. The warning still does not apply, and the
+ * reason is the part worth recording — `ExerciseRequest` is a `ZeroDBModel`,
+ * not a `databaseAdapter` model, so `_resolveById` and its fixed list are
+ * never consulted on this path at all. The ordering is decided by this
+ * resolver alone, and both branches below are real lookups against real
+ * columns, so neither can degrade into a no-op.
+ *
+ * Resolution is about reach, not permission: `exerciseController`'s
+ * `resolveOwnedRequest` still runs `assertCompanyOwnership` on whatever this
+ * returns, so widening the lookup does not widen access (the way #1142 did).
+ *
+ * @param {string} requestId - `exerciseRequestId` or ZeroDB `row_id`
+ * @returns {Promise<Object|null>} The request row, or null
+ */
+async function resolveExerciseRequest(requestId) {
+  if (!requestId) return null;
+
+  if (typeof ExerciseRequest.findByExerciseRequestId === 'function') {
+    const byBusinessId = await Promise.resolve(
+      ExerciseRequest.findByExerciseRequestId(requestId)
+    ).catch(() => null);
+    if (byBusinessId) return byBusinessId;
+  }
+
+  // Throw-safe and tolerant of a model double that does not expose `findOne`,
+  // for the reason `safeController.resolveSafe` documents: a boundary that
+  // answers 500 where it should answer 404 is a boundary whose tests have
+  // stopped checking it.
+  if (typeof ExerciseRequest.findOne !== 'function') return null;
+  const byRowId = await Promise.resolve(
+    ExerciseRequest.findOne({ row_id: requestId })
+  ).catch(() => null);
+  return byRowId || null;
+}
+
+/**
+ * Issue #1700: the filter a WRITE must be keyed on, taken from the record
+ * `resolveExerciseRequest` actually found rather than from the URL.
+ *
+ * The six writes in this file were keyed on an `_id` filter built from the raw
+ * caller id, which resolves through `ZeroDBModel.findOneAndUpdate` -> `this.findOne(query)`
+ * (`models/base/ZeroDBModel.js:1028`) — the same `_id`-only path as the reads.
+ * Fixing only the reads would have moved the failure one line down rather than
+ * closing it, which is why both halves land in one change.
+ *
+ * Prefers `exerciseRequestId`: it is the model's declared unique key
+ * (`models/ExerciseRequest.js:34`) and what every other finder on the model
+ * filters by. Falls back to `row_id` for a row that somehow lacks one.
+ *
+ * The last resort deliberately re-keys the caller's id as `exerciseRequestId`
+ * rather than emitting `{ row_id: undefined }`: #1033 records that an
+ * undefined value in a filter object serialises away, leaving an EMPTY filter
+ * that matches every row in the table — on a write, across every tenant. A
+ * filter that cannot match is the correct failure here; one that matches
+ * everything is not.
+ *
+ * Lookup-key change only, never an access change: every caller is already past
+ * `assertCompanyOwnership` on the resolved record before this is used.
+ *
+ * @param {Object} request - The resolved exercise request row
+ * @param {string} fallbackId - The caller-supplied id
+ * @returns {Object} A filter addressing exactly that row
+ */
+function writeFilterFor(request, fallbackId) {
+  if (request?.exerciseRequestId) {
+    return { exerciseRequestId: request.exerciseRequestId };
+  }
+  if (request?.row_id) {
+    return { row_id: request.row_id };
+  }
+  return { exerciseRequestId: fallbackId };
+}
+
 class ExerciseService {
   /**
    * Resolve the authoritative exercisable-share count for a grant (issue #936).
@@ -255,7 +369,7 @@ class ExerciseService {
    * @returns {Promise<Object>} Updated exercise request
    */
   static async approveExerciseRequest(requestId, approvedBy, notes = '') {
-    const exerciseRequest = await ExerciseRequest.findById(requestId);
+    const exerciseRequest = await resolveExerciseRequest(requestId);
 
     if (!exerciseRequest) {
       throw new Error('Exercise request not found');
@@ -266,7 +380,7 @@ class ExerciseService {
     }
 
     return await ExerciseRequest.findOneAndUpdate(
-      { _id: requestId },
+      writeFilterFor(exerciseRequest, requestId),
       {
         status: 'approved',
         approvedBy,
@@ -288,7 +402,7 @@ class ExerciseService {
       throw new Error('Rejection reason is required');
     }
 
-    const exerciseRequest = await ExerciseRequest.findById(requestId);
+    const exerciseRequest = await resolveExerciseRequest(requestId);
 
     if (!exerciseRequest) {
       throw new Error('Exercise request not found');
@@ -299,7 +413,7 @@ class ExerciseService {
     }
 
     return await ExerciseRequest.findOneAndUpdate(
-      { _id: requestId },
+      writeFilterFor(exerciseRequest, requestId),
       {
         status: 'rejected',
         rejectedBy,
@@ -316,7 +430,7 @@ class ExerciseService {
    * @returns {Promise<Object>} Updated exercise request with tax calculations
    */
   static async processExerciseRequest(requestId, processedBy) {
-    const exerciseRequest = await ExerciseRequest.findById(requestId);
+    const exerciseRequest = await resolveExerciseRequest(requestId);
 
     if (!exerciseRequest) {
       throw new Error('Exercise request not found');
@@ -379,7 +493,7 @@ class ExerciseService {
     };
 
     return await ExerciseRequest.findOneAndUpdate(
-      { _id: requestId },
+      writeFilterFor(exerciseRequest, requestId),
       {
         taxWithholding,
         status: 'processed',
@@ -397,7 +511,7 @@ class ExerciseService {
    * @returns {Promise<Object>} Completed exercise request
    */
   static async completeExerciseRequest(requestId, completedBy, certificateInfo) {
-    const exerciseRequest = await ExerciseRequest.findById(requestId);
+    const exerciseRequest = await resolveExerciseRequest(requestId);
 
     if (!exerciseRequest) {
       throw new Error('Exercise request not found');
@@ -453,7 +567,18 @@ class ExerciseService {
         const mergedRequest = { ...exerciseRequest, ...updateData };
         const form3921 = await this.generateForm3921(mergedRequest, completedBy, certificateInfo);
         if (form3921) {
-          updateData.form3921Id = form3921._id;
+          // #1700: was `form3921._id`. `Form3921` is a ZeroDB model
+          // (`models/Form3921.js:104`) whose rows carry `row_id` and a unique
+          // business id `formId` (`:17`, auto-generated `f3921_${uuid}` at
+          // `:120`) — never `_id`. So this stored `undefined`, and because
+          // `undefined` merges silently rather than throwing, an ISO exercise
+          // and the Form 3921 that reports it to the IRS ended up with no link
+          // in either direction (the reverse link is fixed in
+          // `generateForm3921` below). `form3921Generated: true` was still set,
+          // so the record asserted a filing exists while holding no way to
+          // reach it. Form 3921 is an IRS requirement for every ISO exercise;
+          // this is the audit trail tying a filing to the exercise it reports.
+          updateData.form3921Id = form3921.formId || form3921.row_id || null;
           updateData.form3921Generated = true;
           updateData.form3921GeneratedAt = new Date().toISOString();
         }
@@ -464,7 +589,7 @@ class ExerciseService {
     }
 
     const completed = await ExerciseRequest.findOneAndUpdate(
-      { _id: requestId },
+      writeFilterFor(exerciseRequest, requestId),
       updateData
     );
 
@@ -511,8 +636,30 @@ class ExerciseService {
       return null;
     }
 
-    const taxYear = exerciseRequest.completedAt
-      ? exerciseRequest.completedAt.getFullYear()
+    // Issue #1700: this was `exerciseRequest.completedAt.getFullYear()`, and
+    // `completedAt` is ALWAYS an ISO string — `completeExerciseRequest` writes
+    // it as `new Date().toISOString()` (see `updateData` above), and a ZeroDB
+    // row round-trips through JSON, so it can never arrive as a `Date`.
+    // Strings have no `getFullYear`, so this threw `TypeError` on **every ISO
+    // exercise**, the only kind of exercise that reaches this function at all
+    // (the `optionType !== 'ISO'` guard three lines up returns early otherwise).
+    //
+    // The throw was invisible because `completeExerciseRequest`'s call site
+    // wraps it in `try { … } catch { console.error(…) }` with the deliberate
+    // comment "Log error but don't fail the completion" — a reasonable choice
+    // for a genuinely optional artefact, which turned a 100% failure into a
+    // log line. So the exercise completed, the API answered 200, and the IRS
+    // Form 3921 that every ISO exercise is legally required to have was never
+    // created. Not a missing link this time: a missing filing.
+    //
+    // Parsed defensively rather than assuming the string form, because the
+    // caller passes a MERGED object (`{ ...exerciseRequest, ...updateData }`)
+    // and a future caller could legitimately hand over a real `Date`.
+    const completedAt = exerciseRequest.completedAt
+      ? new Date(exerciseRequest.completedAt)
+      : null;
+    const taxYear = completedAt && !Number.isNaN(completedAt.getTime())
+      ? completedAt.getFullYear()
       : new Date().getFullYear();
 
     const form3921Data = {
@@ -547,7 +694,13 @@ class ExerciseService {
         sharesTransferred: exerciseRequest.exerciseDetails.sharesRequested
       },
       optionGrantId: exerciseRequest.equityGrantId,
-      optionExerciseId: exerciseRequest._id,
+      // #1700: was `exerciseRequest._id`, which is `undefined` on a ZeroDB row
+      // — the reverse half of the broken Form 3921 link. `exerciseRequestId`
+      // is the model's declared unique key (`models/ExerciseRequest.js:34`)
+      // and the id the API speaks, so it is what a filing should name.
+      optionExerciseId: exerciseRequest.exerciseRequestId
+        || exerciseRequest.row_id
+        || null,
       status: 'draft',
       createdBy: userId
     };
@@ -588,7 +741,7 @@ class ExerciseService {
    * @returns {Promise<Object>} Cancelled exercise request
    */
   static async cancelExerciseRequest(requestId, cancelledBy, reason) {
-    const exerciseRequest = await ExerciseRequest.findById(requestId);
+    const exerciseRequest = await resolveExerciseRequest(requestId);
 
     if (!exerciseRequest) {
       throw new Error('Exercise request not found');
@@ -599,7 +752,7 @@ class ExerciseService {
     }
 
     return await ExerciseRequest.findOneAndUpdate(
-      { _id: requestId },
+      writeFilterFor(exerciseRequest, requestId),
       {
         status: 'cancelled',
         cancelledBy,
@@ -615,7 +768,10 @@ class ExerciseService {
    * @returns {Promise<Object|null>} Exercise request or null
    */
   static async getExerciseRequestById(requestId) {
-    return await ExerciseRequest.findById(requestId);
+    // #1700: this is the read the controller's `resolveOwnedRequest` calls
+    // first on all seven routes, so it is the single point at which the whole
+    // lifecycle was 404-ing.
+    return await resolveExerciseRequest(requestId);
   }
 
   /**
@@ -651,8 +807,19 @@ class ExerciseService {
    * @returns {Promise<Object>} Updated exercise request
    */
   static async updateExerciseRequest(requestId, updateData) {
+    // #1700: the only write in this file with no prior read of its own, so it
+    // resolves the record before deriving the key rather than filtering on the
+    // caller's id directly. Returning null on a miss (instead of letting an
+    // unmatched filter report a phantom success) is the #1560 lesson from
+    // `updateSAFE`, which answered 200 with a re-read, unchanged record and
+    // showed the user a save that had silently not happened.
+    const exerciseRequest = await resolveExerciseRequest(requestId);
+    if (!exerciseRequest) {
+      return null;
+    }
+
     return await ExerciseRequest.findOneAndUpdate(
-      { _id: requestId },
+      writeFilterFor(exerciseRequest, requestId),
       updateData
     );
   }

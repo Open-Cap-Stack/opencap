@@ -5,11 +5,36 @@
  * Updated for ZeroDB-compatible patterns (no Mongoose constructor/save)
  */
 
-// Mock dependencies first
+// Issue #1700: this mock's SHAPE was the reason this suite was 29/41 green
+// against a defect that 404'd every by-id route in production.
+//
+// It declared `findById` as a bare `jest.fn()` and every fixture below fed it
+// a row with `_id: 'request-id-123'` — a row shape the real adapter CANNOT
+// produce, because ZeroDB rows carry `row_id` and never `_id` (CLAUDE.md
+// lesson 1). So the suite asserted that a lookup which always returns null in
+// production returns a record, and the service's six `{ _id: requestId }`
+// writes were checked against a mock that accepted any filter at all.
+//
+// The mock now mirrors the real model's resolution behaviour: the business id
+// (`exerciseRequestId`) and the ZeroDB `row_id` both resolve, and `findById`
+// resolves NOTHING, exactly as `ZeroDBModel.findById` does on a row with no
+// `_id`. That is what makes the by-id assertions below mean something.
+//
+// Per #1650's harness note: fixtures are repointed to the real row shape and
+// no assertion is weakened — the behavioural expectations are unchanged.
+const MOCK_ROW_ID = 'zr_request_row_123';
+const MOCK_REQUEST_ID = 'exr_request-id-123';
+
 jest.mock('../../../models/ExerciseRequest', () => {
   const mock = {
     create: jest.fn(),
-    findById: jest.fn(),
+    // Resolves nothing, like the real base model on an `_id`-less row. Kept
+    // declared (rather than deleted) so that if the service regresses to
+    // calling it, these tests fail loudly instead of throwing "not a function"
+    // and being mistaken for a harness problem.
+    findById: jest.fn().mockResolvedValue(null),
+    findByExerciseRequestId: jest.fn(),
+    findOne: jest.fn(),
     find: jest.fn(),
     findOneAndUpdate: jest.fn(),
     getExerciseSummaryByGrant: jest.fn(),
@@ -46,8 +71,42 @@ describe('ExerciseService', () => {
     ExerciseService = require('../../../services/exerciseService');
   });
 
+  /**
+   * Issue #1700: stage a request row the way ZeroDB really stores one, and
+   * wire the finders that can actually reach it.
+   *
+   * Every call site below used to be
+   * `ExerciseRequest.findById.mockResolvedValue({ _id: 'request-id-123', … })`.
+   * This replaces that with a row carrying `row_id` and `exerciseRequestId`
+   * and no `_id`, reachable by the two finders the real model exposes — so a
+   * test author CANNOT express an `_id`-shaped row and re-pin the bug as the
+   * expectation.
+   *
+   * @param {Object} fields - The request's domain fields
+   * @returns {Object} The staged row, for assertions
+   */
+  const stageRequest = (fields) => {
+    const row = {
+      row_id: MOCK_ROW_ID,
+      exerciseRequestId: MOCK_REQUEST_ID,
+      ...fields,
+    };
+    ExerciseRequest.findByExerciseRequestId.mockImplementation(
+      async (id) => (id === MOCK_REQUEST_ID ? { ...row } : null)
+    );
+    ExerciseRequest.findOne.mockImplementation(
+      async (query = {}) => (query.row_id === MOCK_ROW_ID ? { ...row } : null)
+    );
+    return row;
+  };
+
   beforeEach(() => {
     jest.clearAllMocks();
+    // #1700: default both finders to "not found", so a test that forgets to
+    // stage a row gets a clean miss rather than inheriting a previous one.
+    ExerciseRequest.findById.mockResolvedValue(null);
+    ExerciseRequest.findByExerciseRequestId.mockResolvedValue(null);
+    ExerciseRequest.findOne.mockResolvedValue(null);
     // Issue #936: default the authoritative grant to one with ample vested
     // shares, so the existing behavioural assertions exercise the success path.
     // Tests about the available-shares validation itself override this.
@@ -135,11 +194,10 @@ describe('ExerciseService', () => {
   describe('approveExerciseRequest', () => {
     it('should change status from pending to approved', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'pending'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
       ExerciseRequest.findOneAndUpdate.mockResolvedValue({
         _id: 'request-id-123',
         status: 'approved',
@@ -147,7 +205,7 @@ describe('ExerciseService', () => {
         approvedAt: new Date().toISOString()
       });
 
-      const result = await ExerciseService.approveExerciseRequest('request-id-123', 'admin-001');
+      const result = await ExerciseService.approveExerciseRequest(MOCK_REQUEST_ID, 'admin-001');
 
       expect(result.status).toBe('approved');
       expect(result.approvedBy).toBe('admin-001');
@@ -162,13 +220,12 @@ describe('ExerciseService', () => {
 
     it('should throw error if status is not pending', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'processed'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
 
-      await expect(ExerciseService.approveExerciseRequest('request-id-123', 'admin-001'))
+      await expect(ExerciseService.approveExerciseRequest(MOCK_REQUEST_ID, 'admin-001'))
         .rejects.toThrow('Can only approve pending requests');
     });
   });
@@ -176,11 +233,10 @@ describe('ExerciseService', () => {
   describe('rejectExerciseRequest', () => {
     it('should change status from pending to rejected', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'pending'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
       ExerciseRequest.findOneAndUpdate.mockResolvedValue({
         _id: 'request-id-123',
         status: 'rejected',
@@ -188,8 +244,7 @@ describe('ExerciseService', () => {
         rejectionReason: 'Insufficient vested shares'
       });
 
-      const result = await ExerciseService.rejectExerciseRequest(
-        'request-id-123',
+      const result = await ExerciseService.rejectExerciseRequest(MOCK_REQUEST_ID,
         'admin-001',
         'Insufficient vested shares'
       );
@@ -200,13 +255,12 @@ describe('ExerciseService', () => {
 
     it('should require rejection reason', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'pending'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
 
-      await expect(ExerciseService.rejectExerciseRequest('request-id-123', 'admin-001', ''))
+      await expect(ExerciseService.rejectExerciseRequest(MOCK_REQUEST_ID, 'admin-001', ''))
         .rejects.toThrow('Rejection reason is required');
     });
   });
@@ -214,7 +268,6 @@ describe('ExerciseService', () => {
   describe('processExerciseRequest', () => {
     it('should process approved request and calculate tax withholding', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'approved',
         optionType: 'NSO',
         exerciseDetails: {
@@ -231,7 +284,7 @@ describe('ExerciseService', () => {
         paymentMethod: 'cash'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
 
       TaxWithholdingService.calculateNSOExerciseWithholding = jest.fn().mockReturnValue({
         income: { ordinaryIncome: 9000 },
@@ -250,7 +303,7 @@ describe('ExerciseService', () => {
         processedAt: new Date().toISOString()
       });
 
-      const result = await ExerciseService.processExerciseRequest('request-id-123', 'admin-001');
+      const result = await ExerciseService.processExerciseRequest(MOCK_REQUEST_ID, 'admin-001');
 
       expect(result.status).toBe('processed');
       expect(TaxWithholdingService.calculateNSOExerciseWithholding).toHaveBeenCalled();
@@ -258,7 +311,6 @@ describe('ExerciseService', () => {
 
     it('should process ISO exercise without regular withholding', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'approved',
         optionType: 'ISO',
         exerciseDetails: {
@@ -275,7 +327,7 @@ describe('ExerciseService', () => {
         paymentMethod: 'cash'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
 
       TaxWithholdingService.calculateISOExerciseWithholding = jest.fn().mockReturnValue({
         income: { amtIncome: 9000 },
@@ -294,7 +346,7 @@ describe('ExerciseService', () => {
         processedAt: new Date().toISOString()
       });
 
-      const result = await ExerciseService.processExerciseRequest('request-id-123', 'admin-001');
+      const result = await ExerciseService.processExerciseRequest(MOCK_REQUEST_ID, 'admin-001');
 
       expect(result.status).toBe('processed');
       expect(TaxWithholdingService.calculateISOExerciseWithholding).toHaveBeenCalled();
@@ -302,13 +354,12 @@ describe('ExerciseService', () => {
 
     it('should throw error if status is not approved', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'pending'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
 
-      await expect(ExerciseService.processExerciseRequest('request-id-123', 'admin-001'))
+      await expect(ExerciseService.processExerciseRequest(MOCK_REQUEST_ID, 'admin-001'))
         .rejects.toThrow('Can only process approved requests');
     });
   });
@@ -316,7 +367,6 @@ describe('ExerciseService', () => {
   describe('completeExerciseRequest', () => {
     it('should complete processed request and generate certificate data', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'processed',
         companyId: 'company-123',
         stakeholderId: 'stakeholder-456',
@@ -326,7 +376,7 @@ describe('ExerciseService', () => {
         paymentMethod: 'cash'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
       ExerciseRequest.findOneAndUpdate.mockResolvedValue({
         ...mockRequest,
         status: 'completed',
@@ -338,7 +388,7 @@ describe('ExerciseService', () => {
         }
       });
 
-      const result = await ExerciseService.completeExerciseRequest('request-id-123', 'admin-001', {
+      const result = await ExerciseService.completeExerciseRequest(MOCK_REQUEST_ID, 'admin-001', {
         certificateNumber: 'CERT-001'
       });
 
@@ -349,13 +399,12 @@ describe('ExerciseService', () => {
 
     it('should throw error if status is not processed', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'approved'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
 
-      await expect(ExerciseService.completeExerciseRequest('request-id-123', 'admin-001', {}))
+      await expect(ExerciseService.completeExerciseRequest(MOCK_REQUEST_ID, 'admin-001', {}))
         .rejects.toThrow('Can only complete processed requests');
     });
   });
@@ -363,11 +412,10 @@ describe('ExerciseService', () => {
   describe('cancelExerciseRequest', () => {
     it('should cancel pending request', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'pending'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
       ExerciseRequest.findOneAndUpdate.mockResolvedValue({
         ...mockRequest,
         status: 'cancelled',
@@ -376,8 +424,7 @@ describe('ExerciseService', () => {
         cancellationReason: 'User requested cancellation'
       });
 
-      const result = await ExerciseService.cancelExerciseRequest(
-        'request-id-123',
+      const result = await ExerciseService.cancelExerciseRequest(MOCK_REQUEST_ID,
         'user-001',
         'User requested cancellation'
       );
@@ -387,30 +434,39 @@ describe('ExerciseService', () => {
 
     it('should throw error if request is already processed', async () => {
       const mockRequest = {
-        _id: 'request-id-123',
         status: 'processed'
       };
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      stageRequest(mockRequest);
 
-      await expect(ExerciseService.cancelExerciseRequest('request-id-123', 'user-001', 'reason'))
+      await expect(ExerciseService.cancelExerciseRequest(MOCK_REQUEST_ID, 'user-001', 'reason'))
         .rejects.toThrow('Cannot cancel processed or completed requests');
     });
   });
 
   describe('getExerciseRequestById', () => {
     it('should return exercise request by id', async () => {
-      const mockRequest = {
-        _id: 'request-id-123',
-        exerciseRequestId: 'exr_123',
-        status: 'pending'
-      };
+      // #1700: the fixture used to carry its own `exerciseRequestId: 'exr_123'`
+      // alongside an `_id`, which `stageRequest` would spread over the id the
+      // row is actually staged under — making the row unreachable. The staged
+      // row IS the fixture now, so the id the test looks up and the id the row
+      // carries cannot drift apart.
+      const staged = stageRequest({ status: 'pending' });
 
-      ExerciseRequest.findById.mockResolvedValue(mockRequest);
+      const result = await ExerciseService.getExerciseRequestById(MOCK_REQUEST_ID);
 
-      const result = await ExerciseService.getExerciseRequestById('request-id-123');
+      expect(result).toEqual(staged);
+      expect(result.exerciseRequestId).toBe(MOCK_REQUEST_ID);
+    });
 
-      expect(result).toEqual(mockRequest);
+    // #1700: the same record must also be reachable by its ZeroDB row_id, the
+    // other id a caller can legitimately hold.
+    it('should return exercise request by its ZeroDB row_id', async () => {
+      const staged = stageRequest({ status: 'pending' });
+
+      const result = await ExerciseService.getExerciseRequestById(MOCK_ROW_ID);
+
+      expect(result).toEqual(staged);
     });
 
     it('should return null if not found', async () => {
@@ -836,22 +892,34 @@ describe('ExerciseService', () => {
 
   describe('updateExerciseRequest', () => {
     it('should update exercise request by ID', async () => {
+      // Issue #1700: this assertion used to be
+      // `toHaveBeenCalledWith({ _id: 'request-id-123' }, …)` — the suite
+      // pinning the defect as the expected contract. An `_id` filter matches
+      // NO ZeroDB row, so what it was really asserting is that the service
+      // issues a write which can never apply.
+      //
+      // Corrected to the real contract: the write is keyed on the resolved
+      // record's business id. Same behavioural intent (the update reaches the
+      // record and the result comes back), nothing weakened.
+      const staged = stageRequest({ status: 'pending' });
+
       const mockUpdated = {
-        _id: 'request-id-123',
+        row_id: staged.row_id,
+        exerciseRequestId: staged.exerciseRequestId,
         form3921Generated: true,
         form3921Id: 'form-123'
       };
 
       ExerciseRequest.findOneAndUpdate.mockResolvedValue(mockUpdated);
 
-      const result = await ExerciseService.updateExerciseRequest('request-id-123', {
+      const result = await ExerciseService.updateExerciseRequest(MOCK_REQUEST_ID, {
         form3921Generated: true,
         form3921Id: 'form-123'
       });
 
       expect(result.form3921Generated).toBe(true);
       expect(ExerciseRequest.findOneAndUpdate).toHaveBeenCalledWith(
-        { _id: 'request-id-123' },
+        { exerciseRequestId: MOCK_REQUEST_ID },
         { form3921Generated: true, form3921Id: 'form-123' }
       );
     });
