@@ -197,6 +197,47 @@ const verifyEmailVerificationToken = (token) => {
 const SELF_REGISTRATION_ROLE = 'investor';
 
 /**
+ * Issue #1562: normalise a submitted email without assuming it is a string.
+ *
+ * Four handlers — registerUser, loginUser, requestPasswordReset and
+ * resendVerification, all unauthenticated — did this:
+ *
+ *     const email = req.body.email ? req.body.email.trim().toLowerCase() : null;
+ *
+ * The guard tests TRUTHINESS, so any truthy non-string reaches `.trim()` and
+ * throws `TypeError: req.body.email.trim is not a function`, which each
+ * handler's catch turns into a 500. Reproduced live on production:
+ *
+ *     POST /api/v1/auth/login {"email":{"$ne":null},"password":"x"} -> 500
+ *
+ * Returning null for a non-string is deliberately the SAME outcome as
+ * "absent": all four handlers already reject a missing email with a 400, so a
+ * wrong-typed email now takes that existing path instead of crashing. No new
+ * branch, and no new message to keep consistent across four call sites.
+ *
+ * WHY THIS MATTERED MORE THAN THE STATUS CODE
+ *
+ * tests/security/sql-injection-prevention.test.js and
+ * tests/security/owasp-top-10.test.js deliberately POST operator objects
+ * (`{"$ne": null}`, `{"$regex": ...}`) at login — that is their whole purpose.
+ * The endpoint 500'd on the payload rather than rejecting it cleanly, so their
+ * assertions failed on the STATUS CODE while the protection itself was
+ * working. Both suites sat in the "pre-existing, unrelated" bucket for that
+ * reason. A security suite everyone has learned to ignore is worse than none.
+ *
+ * One helper rather than four inline type checks: four hand-copied
+ * normalisations is the drift #984 documents, and the next correction would
+ * reach three of them.
+ *
+ * @param {*} value - req.body.email, of unknown type
+ * @returns {string|null} trimmed lowercase email, or null when absent, blank,
+ *   or not a string
+ */
+const normalizeSubmittedEmail = (value) => (
+  typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null
+);
+
+/**
  * Register a new user
  * Feature: OCAE-202: Implement user registration endpoint
  * @param {Object} req - Express request object
@@ -205,7 +246,7 @@ const SELF_REGISTRATION_ROLE = 'investor';
 const registerUser = async (req, res) => {
   try {
     const { firstName, lastName, password, confirmPassword } = req.body;
-    const email = req.body.email ? req.body.email.trim().toLowerCase() : null;
+    const email = normalizeSubmittedEmail(req.body.email);
 
     // Validate required fields
     const errors = [];
@@ -435,7 +476,7 @@ const registerUser = async (req, res) => {
 const loginUser = async (req, res) => {
   try {
     const { password } = req.body;
-    const email = req.body.email ? req.body.email.trim().toLowerCase() : null;
+    const email = normalizeSubmittedEmail(req.body.email);
 
     // Validate input
     if (!email || !password) {
@@ -876,7 +917,7 @@ const logout = async (req, res) => {
  */
 const requestPasswordReset = async (req, res) => {
   try {
-    const email = req.body.email ? req.body.email.trim().toLowerCase() : null;
+    const email = normalizeSubmittedEmail(req.body.email);
 
     if (!email) {
       return res.status(400).json({ message: 'Email is required' });
@@ -1397,7 +1438,7 @@ const sendVerificationEmailToUser = async (user) => {
  */
 const resendVerification = async (req, res) => {
   try {
-    const email = req.body.email ? req.body.email.trim().toLowerCase() : null;
+    const email = normalizeSubmittedEmail(req.body.email);
 
     if (!email) {
       return res.status(400).json({ message: 'Email is required' });
