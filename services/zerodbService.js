@@ -1931,6 +1931,28 @@ class ZeroDBService {
    * @returns {Array} Query results
    */
   async queryRows(tableName, query = {}, options = {}) {
+    // Issue #1602: queryRows was the ONLY read method on this service with no
+    // `useLocalFallback` branch. queryTable, countRows and listTables all have
+    // one, so with the fallback engaged — which is what an expired credential
+    // leaves behind (#1409) — a caller using queryRows got a raw 401 where the
+    // identical call through queryTable would have been served locally.
+    //
+    // Found while diagnosing tests/security/zerodb-security.test.js, whose
+    // round-trip cases insert via insertRow and read back via queryRows: the
+    // write was served locally and the read went to the network, so the two
+    // halves disagreed about which store they were even using.
+    //
+    // Routed through the same `_localQuery` path and the same #1409 marker as
+    // queryTable, so an empty local read reports LOCAL_FALLBACK rather than
+    // passing as a real empty table.
+    if (this.useLocalFallback) {
+      const local = this._localQuery(tableName, { ...options, filter: query });
+      const rows = Array.isArray(local) ? local : (local?.data || []);
+      if (rows.length === 0) {
+        return markQueryFailedPreservingShape(local, LOCAL_FALLBACK, tableName);
+      }
+      return local;
+    }
     try {
       const params = { ...options };
       if (Object.keys(query).length > 0) {
