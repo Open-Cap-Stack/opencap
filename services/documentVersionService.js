@@ -248,15 +248,50 @@ class DocumentVersionService {
 
     const contentChanged = version1.fileHash !== version2.fileHash;
 
+    // Issue #1650: this is the READ side of the same `._id` defect #1661 fixed
+    // on the write paths in this file, and it fails differently — quietly
+    // rather than loudly.
+    //
+    // `_findInZeroDB` unwraps a row as `{ ...row_data, row_id }`
+    // (databaseAdapter.js:1094-1099), so a version read back from ZeroDB has no
+    // `_id`. On the write paths that produced a throw, because
+    // `findByIdAndUpdate` refuses a falsy id (#818). Here it produces
+    // `_id: undefined`, which `JSON.stringify` DELETES from the response
+    // altogether — so the two identity blocks ship with no id of any kind and
+    // the 200 looks perfectly healthy. A client diffing two versions gets back
+    // two anonymous blobs it cannot link to a row, cannot label, and cannot
+    // feed to restore/publish/delete. Same silent-success class as #1033 and
+    // #1007: absence of a key reads as "this object has no id", not as a bug.
+    //
+    // `versionId` is included as the final fallback because `DocumentVersion`
+    // IS registered in `databaseAdapter._businessIdField` (:246), so a caller
+    // handed a `DV-` id can resolve it through `_resolveById`'s third step.
+    // Ordering matters and is NOT cosmetic: `rowKey` prefers `row_id`, the real
+    // ZeroDB column and the key `_resolveById` tries FIRST. Putting the
+    // business id first would hand back a `DV-` prefix that ZeroDB
+    // substring-matches, and a near-miss can land on a neighbouring row
+    // (databaseAdapter.js:341-345) — the trap called out on #1650 for
+    // TransferRequest, avoided here by keeping the generic keys ahead of it.
+    //
+    // Both `_id` and `row_id` are emitted. `_id` keeps the response shape
+    // backward-compatible for any existing consumer reading that key, and
+    // model-created rows (which do carry `_id`) still report their own.
+    const key1 = rowKey(version1, ['versionId']);
+    const key2 = rowKey(version2, ['versionId']);
+
     return {
       version1: {
-        _id: version1._id,
+        _id: key1,
+        row_id: version1.row_id,
+        versionId: version1.versionId,
         versionNumber: version1.versionNumber,
         fileHash: version1.fileHash,
         fileSize: version1.fileSize
       },
       version2: {
-        _id: version2._id,
+        _id: key2,
+        row_id: version2.row_id,
+        versionId: version2.versionId,
         versionNumber: version2.versionNumber,
         fileHash: version2.fileHash,
         fileSize: version2.fileSize
