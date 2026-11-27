@@ -908,13 +908,44 @@ class DigitalSignatureService {
       throw new Error('Signature request not found for external ID');
     }
 
+    // Issue #1650: address the row we just read by an id it actually carries.
+    //
+    // THE BUG THIS FIXES. These two sites passed `request._id` — a field a
+    // ZeroDB row NEVER has (#1661). #1661's sweep reached the two branches
+    // immediately below, which call `findByIdAndUpdate` directly and so
+    // matched its grep; these two pass the id DOWN a level instead, and were
+    // invisible to it.
+    //
+    // The consequence was not a "not found". `recordSignature`'s first act is
+    // `databaseAdapter.findById('DigitalSignature', undefined)`, and the READ
+    // path has no falsy-id guard — `findByIdAndUpdate` has one (#818),
+    // `findById` -> `_resolveById` does not. `_resolveById` sends
+    // `{ _id: undefined }`, `_extractIdClause` returns null for an undefined
+    // value so #978's client-side filtering never engages,
+    // `_warnOnEvaporatingTenancyFilter` inspects only tenancy keys so `_id`
+    // draws no warning, and `JSON.stringify({ _id: undefined })` is `'{}'`.
+    //
+    // So the wire filter was EMPTY: the webhook resolved to an arbitrary row
+    // of `digital_signatures` — ANOTHER TENANT'S — and signed or declined it.
+    // #1033's evaporating-filter shape, reached through `_id`.
+    //
+    // `POST /api/v1/digital-signatures/webhook` is unauthenticated and the
+    // caller supplies `externalSignatureId`, `signerEmail` and `type`.
+    //
+    // `signatureId` is passed as the business-id fallback because
+    // `DigitalSignature` IS registered in `databaseAdapter._businessIdField`
+    // (databaseAdapter.js:286), so `_resolveById` can resolve it. Ordering is
+    // rowKey's own — row_id first, business id last — which is correct here
+    // and deliberately NOT the business-id-first ordering #1618/#1629 used.
+    const requestId = rowKey(request, ['signatureId']);
+
     // Process based on webhook type
     switch (type) {
       case 'signature_completed':
       case 'signer_complete':
         if (signerEmail) {
           await this.recordSignature(
-            request._id,
+            requestId,
             signerEmail,
             { externalSignature: true, timestamp },
             'external',
@@ -927,7 +958,7 @@ class DigitalSignatureService {
       case 'signer_declined':
         if (signerEmail) {
           await this.recordDecline(
-            request._id,
+            requestId,
             signerEmail,
             webhookPayload.reason || 'Declined via external provider',
             'external',
