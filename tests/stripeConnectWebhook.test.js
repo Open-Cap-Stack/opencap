@@ -225,7 +225,15 @@ describe('Stripe Connect Webhook Controller', () => {
   });
 
   describe('handlePayoutFailed (unit)', () => {
-    it('should log error and attempt email alert gracefully', async () => {
+    /**
+     * Issue #1985: this case was named "should log error and attempt email
+     * alert gracefully" and asserted NOTHING about the email — so it passed
+     * identically whether the alert fired or was skipped entirely, which it
+     * always was. Renamed to what it actually checks. The alert itself is now
+     * covered by tests/stripeConnectPayoutAlert.test.js, which asserts on the
+     * send rather than on a log line emitted either way.
+     */
+    it('logs the failure to the console', async () => {
       const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
       const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
 
