@@ -413,6 +413,48 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * is a guard that silently tolerates its own staleness, which is decorative.
  * Five units of allowance is five regressions that land green.
  *
+ * 130 -> 129 (#1898): `controllers/waterfallAnalysisController.js:402`,
+ * `avgExitValuation: comparison.reduce((sum, c) => sum + c.exitValuation, 0) / n`.
+ * Live bug — min and max beside it were correct because `Math.*` coerces, so
+ * three real scenarios at $50M/$20M/$100M averaged to `1.6666666733333334e+24`
+ * in a response that otherwise looked sane.
+ *
+ * TWO THINGS THIS ENTRY TAUGHT ABOUT THIS GUARD, both measured by mutation
+ * rather than reasoned about:
+ *
+ * 1. A PRODUCER-SIDE FIX DOES NOT CLEAR THE ENTRY. The real fix is in
+ *    `waterfallAnalysisService.compareScenarios`, which now coerces so every
+ *    consumer is correct by construction. With only that change the bug was
+ *    GONE and this guard still listed the line and still counted 131 — it keys
+ *    on the operand at the accumulation, so it cannot tell "fixed upstream"
+ *    from "not fixed". Left alone it would have reported a resolved site
+ *    indefinitely, which is #1235's drift arriving from the opposite
+ *    direction: not an excused-but-broken site, a listed-but-fixed one.
+ *
+ *    Resolved by coercing at the consumer too (redundant today, deliberately)
+ *    rather than by a DELIBERATE exception — that map's staleness check only
+ *    verifies the FILE still exists, not the line, so a line-keyed exception
+ *    here would rot silently the first time the file shifted.
+ *
+ * 2. THE CONSUMER-SIDE FIX IS INVISIBLE TO THIS GUARD EITHER WAY. The rewritten
+ *    metric block reduces over a bare identifier (`sum + v`), which the
+ *    detector cannot see at all — its own passing test says so ("does NOT flag
+ *    accumulation of a bare identifier"). Deleting the `numericField` call
+ *    while keeping that shape leaves the count at 130 with the site unlisted
+ *    and genuinely broken. So this line's correctness now rests entirely on
+ *    `tests/security/waterfallExitValuationCoercion.test.js`, not on this
+ *    ratchet. Worth knowing before reading a decreasing count as increasing
+ *    safety.
+ *
+ * 3. THE EXACT-MATCH MECHANISM EARNED ITS KEEP AGAIN, on a near-collision. I
+ *    measured 131 -> 130 on my base commit; while I was writing tests, #1873
+ *    independently took main's EXPECTED to 130 for
+ *    `stakeholderReportService`. Rebasing before pushing turned my number into
+ *    a stale 130 against a real 129, and this test failed and said so. Under
+ *    the old ceiling semantics both changes would have merged green and the
+ *    guard would have carried one unit of silent slack — from two people each
+ *    doing the arithmetic correctly on their own branch.
+ *
  * 133 -> 131 (#1890): `#1869`/`#1884` fixed more than it recorded, and left
  * `main` RED on this test. Two separate effects, and the second one is a
  * mechanism nobody had hit before:
@@ -531,7 +573,7 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * instance of this family. Both halves shipped together, through
  * `utils/numericField`.
  */
-const EXPECTED = 130;
+const EXPECTED = 129;
 
 function currentFindings() {
   const out = [];

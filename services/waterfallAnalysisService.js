@@ -417,7 +417,43 @@ class WaterfallAnalysisService {
       const result = this.calculateWaterfall(scenario);
       return {
         scenarioName: scenario.scenarioName || 'Unnamed Scenario',
-        exitValuation: scenario.exitValuation,
+        /**
+         * Issue #1898: this was `scenario.exitValuation`, echoed back raw.
+         *
+         * `models/WaterfallAnalysis.js:31` declares it
+         * `{ type: 'number', required: true }`, and
+         * `waterfallAnalysisController.compareScenarios` reads these rows
+         * straight out of ZeroDB — so per #1220 it arrives as a STRING for a
+         * real row, and per #1189 nothing enforces the declaration. The
+         * controller then built its metrics from this field:
+         *
+         *   avgExitValuation: comparison.reduce((sum, c) => sum + c.exitValuation, 0) / n
+         *
+         * Measured pre-fix on three stored scenarios at $50M / $20M / $100M,
+         * true average $56.67M:
+         *
+         *   minExitValuation   20000000               correct (Math.* coerces)
+         *   maxExitValuation  100000000               correct
+         *   avgExitValuation   1.6666666733333334e+24 wrong by 2.9e16
+         *
+         * Only the average was wrong, which is what made the response look
+         * sane — the same camouflage as #1859's `avgValuation` in
+         * dilutionCalculationService, one controller over.
+         *
+         * COERCED HERE, NOT AT THE CONTROLLER'S REDUCE. `generateWaterfallChart`
+         * reads the same rows, and any future consumer of this shape would
+         * otherwise have to rediscover the rule — the #1772 -> #1779
+         * trajectory, where a per-caller fix did not survive one hop. Fixing
+         * the producer makes every consumer correct by construction.
+         *
+         * The waterfall MATH was never affected: `netProceeds` is
+         * `Math.max(0, exitValuation - …)` and `-` coerces.
+         * `_generateSensitivityData` is safe for the same reason
+         * (`baseValuation * mult` coerces before its own echo). So this is the
+         * single site in this file, verified by reading every `exitValuation`
+         * reference, not a sweep.
+         */
+        exitValuation: numericField(scenario.exitValuation, 0),
         ...result
       };
     });

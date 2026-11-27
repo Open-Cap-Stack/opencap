@@ -16,6 +16,8 @@ const { v4: uuidv4 } = require('uuid');
 // class name beginning with `=`/`+`/`-`/`@` was written straight into the
 // downloaded file and parsed as a formula by the spreadsheet that opened it.
 const { csvRow } = require('../utils/csvSafe');
+// Issue #1898: the shared numeric coercion (#1784).
+const { numericField } = require('../utils/numericField');
 // Issues #910/#1053: the shared tenancy helpers, rather than a comparison
 // re-derived here. #984 documents that re-deriving it per controller is exactly
 // how these holes keep reopening — a local copy misses the next fix (e.g. #970's
@@ -396,10 +398,39 @@ exports.compareScenarios = async (req, res) => {
     const comparison = WaterfallAnalysisService.compareScenarios(ownedAnalyses);
 
     // Calculate comparison metrics
+    //
+    // Issue #1898: `avgExitValuation` was
+    // `reduce((sum, c) => sum + c.exitValuation, 0) / n` over a field that
+    // arrives from ZeroDB as a string (#1220; `exitValuation` is declared
+    // `type: 'number'` at models/WaterfallAnalysis.js:31, and #1189 means the
+    // declaration is not enforced). Measured pre-fix on three stored scenarios
+    // at $50M / $20M / $100M, true average $56.67M:
+    //
+    //   minExitValuation   20000000               correct (Math.* coerces)
+    //   maxExitValuation  100000000               correct
+    //   avgExitValuation   1.6666666733333334e+24 wrong by 2.9e16
+    //
+    // The real fix is in the producer — `compareScenarios` now coerces, so
+    // every consumer of that shape is correct by construction rather than each
+    // one remembering. These `numericField` calls are therefore REDUNDANT
+    // today, and deliberately kept for two reasons:
+    //
+    //   1. #1811's ledger reports THIS line, and it keys on the operand at the
+    //      accumulation. A producer-side fix leaves the entry listed and the
+    //      count unchanged, so the guard cannot distinguish "fixed upstream"
+    //      from "not fixed" — it would have kept reporting a resolved site
+    //      indefinitely. Coercing here resolves the entry truthfully instead
+    //      of excusing it in DELIBERATE, whose staleness check only verifies
+    //      the FILE still exists, not the line, so a line-keyed exception here
+    //      would quietly rot the moment this file shifted.
+    //   2. `comparison` is a service return value, so this handler does not
+    //      own its types. Not trusting a caller's shape is what stopped the
+    //      dilution family (#1859) recurring at each new entry point.
+    const exitValuations = comparison.map(c => numericField(c.exitValuation, 0));
     const comparisonMetrics = {
-      minExitValuation: Math.min(...comparison.map(c => c.exitValuation)),
-      maxExitValuation: Math.max(...comparison.map(c => c.exitValuation)),
-      avgExitValuation: comparison.reduce((sum, c) => sum + c.exitValuation, 0) / comparison.length
+      minExitValuation: Math.min(...exitValuations),
+      maxExitValuation: Math.max(...exitValuations),
+      avgExitValuation: exitValuations.reduce((sum, v) => sum + v, 0) / exitValuations.length
     };
 
     res.status(200).json({
