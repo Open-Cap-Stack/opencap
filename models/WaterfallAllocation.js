@@ -48,6 +48,25 @@ const waterfallAllocationSchema = {
     // Each object: { shareClassId, name, shares, liquidationPreference, participatingPreferred,
     //                participationCap, seniorityRank, conversionRatio, securityType,
     //                originalInvestment, pricePerShare }
+    //
+    // #1518 — IMPORTANT, AND THE EXCEPTION IN THIS REPO. `liquidationPreference`
+    // here is a DOLLAR AMOUNT: the already-computed preference claim in
+    // currency, which `applyLiquidationPreferences` spends directly
+    // (`Math.min(liqPref, remaining)` against exit proceeds).
+    //
+    // Everywhere else in the codebase the field of this name is a MULTIPLE
+    // (1 = 1x) — see models/ShareClass.js, FundraisingModel, ModelScenario,
+    // and PreferredTerms.liquidationPreferenceMultiple. Reading one convention
+    // as the other has caused two production bugs already (#1524's "$1" in an
+    // auditor-facing 409A PDF, and #1610's $2.4M misallocation to common in the
+    // waterfall), so the difference is called out rather than left implied.
+    //
+    // Do NOT "harmonise" this by multiplying it here: these entries carry no
+    // reliable `pricePerShare`/`originalInvestment` to multiply against, so the
+    // conversion is not available locally. Changing it means changing what
+    // callers must supply — an API decision, deliberately not taken while this
+    // module has no production caller (`grep -rn WaterfallAllocation
+    // controllers services routes` is empty).
   },
 
   // Option pool configuration

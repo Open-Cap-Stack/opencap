@@ -34,6 +34,9 @@ const schema = {
         preMoneyValuation: { type: 'number', min: 0 },
         postMoneyValuation: { type: 'number', min: 0 },
         optionPoolTargetPercentage: { type: 'number', min: 0, max: 100 },
+        // #1518: a MULTIPLE (1 = 1x), not a dollar amount. This overrides
+        // FundraisingModel.liquidationPreference, which
+        // dilutionCalculationService reads straight into `liquidationMultiple`.
         liquidationPreference: { type: 'number', min: 0 },
         participatingPreferred: { type: 'boolean' },
         investors: { type: 'array', items: {

@@ -83,6 +83,9 @@ const schema = {
         }},
 
         // Terms
+        // #1518: a MULTIPLE (1 = 1x), not a dollar amount — which is what the
+        // `default: 1` means. dilutionCalculationService assigns this straight
+        // into `liquidationMultiple`.
         liquidationPreference: { type: 'number', default: 1, min: 0 },
         participatingPreferred: { type: 'boolean', default: false },
         participationCap: { type: 'number', min: 0 },
