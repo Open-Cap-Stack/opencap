@@ -327,6 +327,26 @@ class DatabaseAdapter {
       // with its own field, and `_modelToTableName` resolves it to
       // `equity_plan_reports`.
       EquityPlanReport: 'reportId',
+      // #1748: sixth recurrence, and the first one caused BY a fix rather than
+      // by an omission. #1642 reordered `webhookService`'s resolvers to put the
+      // business id first, citing "the one `_resolveById` can look up" — but
+      // `Webhook` was not in this map, so it could not. The id resolved to
+      // `null`, which since #1452 means "matched nothing", turning what had
+      // been a loud #818 throw into a silent no-op across 12 write sites.
+      //
+      // Two entries because `WebhookDelivery` has its OWN id (`deliveryId`)
+      // and ALSO carries its parent's `webhookId`. Mapping it to `webhookId`
+      // would resolve a delivery row by its parent and update the wrong
+      // record — the hazard `webhookService`'s two separate resolvers exist to
+      // avoid, and it must not be re-introduced here.
+      //
+      // These entries fix a DISJOINT set of call sites from the resolver
+      // reorder: five handlers (`updateWebhook`, `rotateSecret`,
+      // `pauseWebhook`, `resumeWebhook`, `deleteWebhook`) take the id straight
+      // from `req.params.id`, so there is no row to read a `row_id` off and
+      // only a map entry can resolve them.
+      Webhook: 'webhookId',
+      WebhookDelivery: 'deliveryId',
     };
     return map[modelName] || null;
   }

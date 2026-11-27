@@ -53,16 +53,60 @@ class WebhookService {
    * Written as resolvers rather than six inline `row_id ?? _id` expressions,
    * following the `investorKey` precedent #1302 set and #1618 reused: one
    * definition each, so the next correction cannot reach five of six sites.
-   * Business id first — it is the value the API hands out and the one
-   * `databaseAdapter._resolveById` can look up — then `row_id`, then the
-   * legacy spellings.
+   *
+   * ISSUE #1748 — THE ORDERING WAS BACKWARDS, AND THE REASON IS WORTH READING.
+   *
+   * #1642 put the business id FIRST, on this stated premise:
+   *
+   *     "Business id first — it is the value the API hands out and the one
+   *      `databaseAdapter._resolveById` can look up"
+   *
+   * The second half of that was false. `_resolveById` can only look up a
+   * business id for a model listed in `databaseAdapter._businessIdField`, and
+   * neither `Webhook` nor `WebhookDelivery` was in that map. So a `WH-…` missed
+   * `_id`, missed `row_id`, found no map entry, and `_resolveById` returned
+   * `null` — which since #1452 is `findByIdAndUpdate`'s "matched nothing"
+   * answer. Reproduced:
+   *
+   *     _resolveById('Webhook', 'WH-ABCD1234')   -> null
+   *     findByIdAndUpdate(webhookKey(row), …)    -> null, write did not land
+   *     findByIdAndUpdate(row.row_id, …)         -> ok
+   *
+   * That made #1642 strictly worse than what it replaced: before it, these
+   * sites passed `undefined` and the #818 guard THREW, which is visible. After
+   * it, they passed a well-formed id and got a silent no-op. Exactly the trap
+   * #1666 called out while fixing `transferApprovalService`.
+   *
+   * `row_id` now comes FIRST, and that ordering is correct INDEPENDENTLY of the
+   * map — which is the point. Every row reaching these resolvers came from an
+   * adapter read, so it carries a `row_id` by construction. A resolver whose
+   * correctness depends on a line in another file is the condition that created
+   * this bug; this one cannot be re-broken by editing the map.
+   *
+   * The business id is kept as a fallback, not dropped: `Webhook` and
+   * `WebhookDelivery` ARE in `_businessIdField` as of this change (see below),
+   * so a hand-built object carrying only a `WH-…` still resolves.
+   *
+   * WHY THE MAP ENTRIES ARE ALSO NEEDED, AND ARE A SEPARATE FIX.
+   *
+   * Reordering alone fixes only the six sites that pass `webhookKey(row)` /
+   * `deliveryKey(row)`. Five others — `updateWebhook`, `rotateSecret`,
+   * `pauseWebhook`, `resumeWebhook`, `deleteWebhook` — take a `webhookId`
+   * parameter straight from `req.params.id`, i.e. a client-supplied `WH-…` with
+   * no row to resolve from. Those need the map entry and nothing else would fix
+   * them. Their current failure is at least loud-ish rather than silent:
+   * `_assertWebhookCompany` also calls `findById`, so it returns false first
+   * and the caller gets `null` ("not found") before reaching the write.
+   *
+   * So the two changes cover disjoint sets of call sites. Neither alone is
+   * sufficient, and the tests say which covers which.
    *
    * @param {Object} webhook - a Webhook row
    * @returns {string|null} the addressable id, or null when none is present
    */
   webhookKey(webhook) {
-    return webhook?.webhookId
-      ?? webhook?.row_id
+    return webhook?.row_id
+      ?? webhook?.webhookId
       ?? webhook?._id
       ?? webhook?.id
       ?? null;
@@ -72,12 +116,14 @@ class WebhookService {
    * Issue #1642: the id a WebhookDelivery row is addressed by. Deliberately
    * does NOT fall back to `webhookId` — see webhookKey above.
    *
+   * Issue #1748: `row_id` first, for the reason given above.
+   *
    * @param {Object} delivery - a WebhookDelivery row
    * @returns {string|null} the addressable id, or null when none is present
    */
   deliveryKey(delivery) {
-    return delivery?.deliveryId
-      ?? delivery?.row_id
+    return delivery?.row_id
+      ?? delivery?.deliveryId
       ?? delivery?._id
       ?? delivery?.id
       ?? null;

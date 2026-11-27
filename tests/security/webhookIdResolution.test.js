@@ -31,6 +31,28 @@
  * #1629 billingService, now this), so these tests assert the ids reaching the
  * adapter rather than only the handler's return value — the return value was
  * always fine, which is exactly why it went unnoticed.
+ *
+ * ISSUE #1748 — REPOINTED FROM THE BUSINESS ID TO `row_id`.
+ *
+ * This suite originally asserted `webhookKey` returns the BUSINESS id, with the
+ * justification "what databaseAdapter._resolveById can look up, so it must
+ * win". That premise was FALSE: `Webhook` and `WebhookDelivery` were not in
+ * `databaseAdapter._businessIdField`, so `_resolveById` could NOT look a `WH-`
+ * up and returned `null` — which since #1452 is findByIdAndUpdate's "matched
+ * nothing" answer. So #1642 replaced a loud #818 throw with a silent no-op
+ * across 12 write sites, and this suite pinned that as the expectation.
+ *
+ * It could not detect the problem because it MOCKS `databaseAdapter`: it
+ * asserts which id is handed to a jest.fn(), never whether that id resolves to
+ * a row. Both are worth asserting, but only the second catches this family —
+ * the trap recorded on #1650, #1657, #1666 and #1708.
+ *
+ * The expected ids are now `row_id`. Every behavioural property this suite was
+ * written for is unchanged and still asserted: that an id reaches the adapter
+ * at all (never `undefined`), that a delivery is addressed by its OWN id and
+ * never by its parent's, and that the resolvers fall back rather than return
+ * `undefined`. Resolution against a real adapter is asserted separately in
+ * tests/security/webhookKeyOrdering.test.js, which fakes only the transport.
  */
 
 process.env.NODE_ENV = 'test';
@@ -95,7 +117,7 @@ describe('#1642 the fixtures have no _id, so these cannot pass vacuously', () =>
   it('a ZeroDB-shaped webhook row carries row_id and not _id', () => {
     expect(webhookRow()._id).toBeUndefined();
     expect(webhookRow().row_id).toBe('wrow-1');
-    expect(webhookService.webhookKey(webhookRow())).toBe('WH-ABC123');
+    expect(webhookService.webhookKey(webhookRow())).toBe('wrow-1');
   });
 
   it('databaseAdapter.findByIdAndUpdate rejects a falsy id (#818)', () => {
@@ -129,18 +151,26 @@ describe('#1642 a successful delivery records bookkeeping against a real id', ()
     expect(ids.length).toBeGreaterThan(0);
     for (const id of ids) {
       expect(id).toBeDefined();
-      expect(id).toBe('WH-ABC123');
+      expect(id).toBe('wrow-1');
     }
   });
 
-  it('falls back to row_id for a webhook with no business id', async () => {
-    const row = webhookRow({ webhookId: undefined });
-    expect(webhookService.webhookKey(row)).toBe('wrow-1');
+  it('falls back to the business id for a webhook with no row_id', async () => {
+    // Issue #1748: this case used to be `{ webhookId: undefined }` expecting
+    // `wrow-1`. After the reorder that is the SAME expectation as the main case
+    // above, so it proved nothing — a silently vacuous test. Inverted to
+    // exercise the direction that is NOW the fallback: an object carrying only
+    // a business id, which is exactly what a handler taking `req.params.id`
+    // has, and the case the map entries exist to resolve.
+    const row = webhookRow({ row_id: undefined });
+    expect(webhookService.webhookKey(row)).toBe('WH-ABC123');
 
     await webhookService._sendWebhookRequest(row, 'document.created', {});
 
-    for (const id of idsPassedTo('Webhook')) {
-      expect(id).toBe('wrow-1');
+    const ids = idsPassedTo('Webhook');
+    expect(ids.length).toBeGreaterThan(0);
+    for (const id of ids) {
+      expect(id).toBe('WH-ABC123');
     }
   });
 });
@@ -167,7 +197,7 @@ describe('#1642 a failed delivery still records, instead of throwing', () => {
     // endpoint was retried indefinitely.
     const ids = idsPassedTo('Webhook');
     expect(ids.length).toBeGreaterThan(0);
-    for (const id of ids) expect(id).toBe('WH-ABC123');
+    for (const id of ids) expect(id).toBe('wrow-1');
   });
 
   it('records against a real id when the request itself errors', async () => {
@@ -180,7 +210,7 @@ describe('#1642 a failed delivery still records, instead of throwing', () => {
     );
 
     expect(result.success).toBe(false);
-    for (const id of idsPassedTo('Webhook')) expect(id).toBe('WH-ABC123');
+    for (const id of idsPassedTo('Webhook')) expect(id).toBe('wrow-1');
   });
 });
 
@@ -205,7 +235,10 @@ describe('#1642 a retried delivery is addressed by its OWN id', () => {
     const ids = idsPassedTo('WebhookDelivery');
     expect(ids.length).toBeGreaterThan(0);
     for (const id of ids) {
-      expect(id).toBe('DEL-999');
+      // The property that matters here is unchanged: a delivery is addressed
+      // by its OWN row, never by its parent webhook's id.
+      expect(id).toBe('drow-1');
+      expect(id).not.toBe('wrow-1');
       expect(id).not.toBe('WH-ABC123');
     }
   });
@@ -217,7 +250,7 @@ describe('#1642 a retried delivery is addressed by its OWN id', () => {
 
     const ids = idsPassedTo('WebhookDelivery');
     expect(ids.length).toBeGreaterThan(0);
-    for (const id of ids) expect(id).toBe('DEL-999');
+    for (const id of ids) expect(id).toBe('drow-1');
   });
 
   it('marks a retry that itself errored against the delivery id', async () => {
@@ -227,7 +260,7 @@ describe('#1642 a retried delivery is addressed by its OWN id', () => {
 
     const ids = idsPassedTo('WebhookDelivery');
     expect(ids.length).toBeGreaterThan(0);
-    for (const id of ids) expect(id).toBe('DEL-999');
+    for (const id of ids) expect(id).toBe('drow-1');
   });
 });
 
@@ -248,11 +281,23 @@ describe('#1642 the resolvers themselves', () => {
     expect(webhookService.deliveryKey(undefined)).toBeNull();
   });
 
-  it('prefers the business id over row_id', () => {
-    // The business id is what the API hands out and what
-    // databaseAdapter._resolveById can look up, so it must win.
-    expect(webhookService.webhookKey({ webhookId: 'WH-9', row_id: 'r' })).toBe('WH-9');
-    expect(webhookService.deliveryKey({ deliveryId: 'DEL-9', row_id: 'r' })).toBe('DEL-9');
+  it('prefers row_id over the business id (#1748 — this assertion was inverted)', () => {
+    // #1642 asserted the opposite, citing "_resolveById can look it up". It
+    // could not: neither model was in _businessIdField, so a WH- resolved to
+    // null and the write silently matched nothing. row_id is the real ZeroDB
+    // column and is present by construction on any adapter-read row, so this
+    // ordering is correct whether or not the map has an entry — which is the
+    // property that stops the regression recurring.
+    expect(webhookService.webhookKey({ webhookId: 'WH-9', row_id: 'r' })).toBe('r');
+    expect(webhookService.deliveryKey({ deliveryId: 'DEL-9', row_id: 'r' })).toBe('r');
+  });
+
+  it('still falls back to the business id when there is no row_id (#1748)', () => {
+    // The business id is kept as a fallback, not dropped: a hand-built object
+    // carrying only a client-supplied WH- must still resolve, which it now can
+    // because the map entries were added alongside the reorder.
+    expect(webhookService.webhookKey({ webhookId: 'WH-9' })).toBe('WH-9');
+    expect(webhookService.deliveryKey({ deliveryId: 'DEL-9' })).toBe('DEL-9');
   });
 });
 

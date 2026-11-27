@@ -71,27 +71,93 @@ const INTERNAL_ROW_ID = '9f1c0e2a-0000-4000-8000-aaaaaaaaaaaa';
 const INTERNAL_UNDERSCORE_ID = '9f1c0e2a-0000-4000-8000-bbbbbbbbbbbb';
 
 /**
- * Each model paired with the business-id field its service generates and
- * returns to clients, and a realistic prefixed value. These are the shapes
- * named in #961, #963 and #964's spot-checks.
+ * Issue #1748: THIS LIST USED TO BE HAND-MAINTAINED, AND THAT WAS THE BUG.
+ *
+ * This guard exists for the "model mints a prefixed business id, is absent from
+ * `_businessIdField`, so its own by-id endpoints resolve to nothing" family —
+ * and it stayed GREEN through #1200, #1696 and #1748, three further
+ * recurrences of exactly that.
+ *
+ * The cause is structural rather than an oversight: a hand-written case list
+ * guarding a hand-written map inherits the map's exact weakness. A model
+ * missing from BOTH is invisible to the guard by construction, and a model
+ * present in the map but absent here is simply never exercised. Measured when
+ * this was changed: 23 map entries, 10 listed cases, 40 models with live
+ * `findById*` callers — so 9 mapped-and-called models were untested, including
+ * `EquityPlanReport`, whose absence was #1696.
+ *
+ * The case set is now DERIVED from the map by parsing `databaseAdapter.js`, so
+ * every entry is behaviourally exercised and a new entry cannot be added
+ * without being covered. `PREFIXES` only supplies a realistic minted value per
+ * field; a field with no entry falls back to a generic prefixed shape, so an
+ * unknown field is still tested rather than silently skipped.
+ *
+ * Parsing the source rather than calling `_businessIdField` per candidate model
+ * is deliberate: calling it requires knowing the model names already, which is
+ * the thing being derived.
  */
-const CASES = [
-  ['Termination', 'terminationId', 'TERM-2026-4821'],
-  ['WaterfallAnalysis', 'analysisId', 'WF-A1B2C3D4'],
-  ['DigitalSignature', 'signatureId', 'SIG-11223344'],
-  ['InvestorRights', 'rightId', 'RIGHT-99887766'],
-  ['TenderOffer', 'offerId', 'TO-55667788'],
-  ['Subscription', 'subscriptionId', 'SUB-12345678'],
-  ['SubscriptionPlan', 'planId', 'PLAN-ABCDEF01'],
-  ['ReportTemplate', 'templateId', 'TPL-DEADBEEF'],
-  // #1200: three more subsystems hit the identical break because the map is a
-  // fixed list and these models were never swept into it. DocumentTemplate and
-  // DocumentVersion are the two with live findById* callers (every single-record
-  // op in documentTemplateService / documentVersionService), so they are the
-  // ones whose resolution is asserted behaviourally here.
-  ['DocumentTemplate', 'templateId', 'TMPL-1764100000000-AB12CD'],
-  ['DocumentVersion', 'versionId', 'DV-1A2B3C4D'],
-];
+const ADAPTER_SRC = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'services', 'databaseAdapter.js'),
+  'utf8'
+);
+
+/** Realistic minted values, keyed by business-id field. */
+const PREFIXES = {
+  terminationId: 'TERM-2026-4821',
+  analysisId: 'WF-A1B2C3D4',
+  signatureId: 'SIG-11223344',
+  rightId: 'RIGHT-99887766',
+  offerId: 'TO-55667788',
+  submissionId: 'TS-11AA22BB',
+  subscriptionId: 'SUB-12345678',
+  planId: 'PLAN-ABCDEF01',
+  scheduleId: 'VS-77665544',
+  documentId: 'TAXDOC-2026-0001',
+  activityId: 'ACT-1A2B3C4D',
+  notificationId: 'NOTIF-1A2B3C4D',
+  communicationId: 'INVCOM-1764100000000-AB12',
+  messageId: 'BM-1A2B3C4D',
+  trackingId: 'ET-1A2B3C4D',
+  templateId: 'TPL-DEADBEEF',
+  categoryId: 'CAT-1A2B3C4D',
+  shareId: 'SHR-1A2B3C4D',
+  grantId: 'GRANT-1764100000000-AB12',
+  safeId: 'SAFE-1A2B3C4D',
+  versionId: 'DV-1A2B3C4D',
+  reportId: 'RPT-1764100000000-AB12CD',
+  webhookId: 'WH-ABCD1234',
+  deliveryId: 'DEL-ABCD1234',
+};
+
+function deriveCasesFromMap() {
+  const block = ADAPTER_SRC.match(
+    /_businessIdField\(modelName\)\s*\{\s*const map = \{([\s\S]*?)\n {4}\};/
+  );
+  if (!block) {
+    throw new Error(
+      "businessIdResolutionGuard: could not locate _businessIdField's map in "
+      + 'services/databaseAdapter.js. Failing loudly rather than deriving zero '
+      + 'cases — a guard that cannot read its own input must not look like a pass.'
+    );
+  }
+  return [...block[1].matchAll(/^\s*(\w+):\s*'(\w+)',/gm)].map(([, model, field]) => [
+    model,
+    field,
+    PREFIXES[field] || `${field.toUpperCase()}-GENERATED-0001`,
+  ]);
+}
+
+const CASES = deriveCasesFromMap();
+
+/**
+ * Issue #1748: a floor, because the parse above is now the single point of
+ * failure. A regex that silently stops matching yields zero cases and a GREEN
+ * suite — the worst possible outcome for a ratchet, and the same shape as
+ * #1697's sourcemap false-positive: a checker that cannot check must fail, not
+ * pass. Set below the count at the time of writing (25) so that legitimately
+ * REMOVING a map entry does not fail this, while a broken parse does.
+ */
+const MIN_EXPECTED_CASES = 20;
 
 /**
  * Make zerodbService.queryTable behave like the real thing for one seeded row:
@@ -122,6 +188,54 @@ describe('Business-id resolution guard (#964)', () => {
     jest.clearAllMocks();
     zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
     zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
+  });
+
+  /**
+   * Issue #1748: the derivation itself must be verifiable, or the whole suite
+   * can go vacuous without anyone noticing.
+   */
+  describe('the derivation of the case set (#1748)', () => {
+    it('derived a plausible number of cases, so a broken parse cannot pass as green', () => {
+      expect(CASES.length).toBeGreaterThanOrEqual(MIN_EXPECTED_CASES);
+    });
+
+    it('every derived case names a real model and a real field', () => {
+      for (const [model, field, value] of CASES) {
+        expect(typeof model).toBe('string');
+        expect(model.length).toBeGreaterThan(0);
+        expect(databaseAdapter._businessIdField(model)).toBe(field);
+        expect(typeof value).toBe('string');
+        expect(value.length).toBeGreaterThan(0);
+      }
+    });
+
+    it('covers every entry in the map, with none skipped', () => {
+      // The property that makes this guard stop inheriting the map's fixed-list
+      // weakness: the case set IS the map, not a subset someone maintained.
+      const block = ADAPTER_SRC.match(
+        /_businessIdField\(modelName\)\s*\{\s*const map = \{([\s\S]*?)\n {4}\};/
+      );
+      const inMap = [...block[1].matchAll(/^\s*(\w+):\s*'(\w+)',/gm)].map((m) => m[1]);
+      expect(CASES.map(([m]) => m).sort()).toEqual([...inMap].sort());
+    });
+
+    it('includes the models whose absence from the CASES list was #1696 and #1748', () => {
+      // Named explicitly so a future refactor that reintroduces a hand-written
+      // subset fails on the exact models that proved the gap was real.
+      const covered = CASES.map(([m]) => m);
+      expect(covered).toContain('EquityPlanReport');  // #1696
+      expect(covered).toContain('Webhook');           // #1748
+      expect(covered).toContain('WebhookDelivery');   // #1748
+    });
+
+    it('does not map WebhookDelivery to its PARENT webhook id', () => {
+      // A delivery row carries both `deliveryId` (its own) and `webhookId` (its
+      // parent's). Mapping it to `webhookId` would resolve a delivery by its
+      // parent and update the WRONG record — worse than not resolving at all,
+      // and the exact hazard webhookService's two separate resolvers exist for.
+      expect(databaseAdapter._businessIdField('WebhookDelivery')).toBe('deliveryId');
+      expect(databaseAdapter._businessIdField('WebhookDelivery')).not.toBe('webhookId');
+    });
   });
 
   describe('findById resolves the id the API actually returns', () => {
@@ -275,18 +389,81 @@ describe('Business-id resolution guard (#964)', () => {
   describe('the map covers every model whose business id reaches findById* (#1200)', () => {
     const repoRoot = path.join(__dirname, '..', '..');
 
-    /** Models that mint their own prefixed business id, e.g. data.fooId = `FOO-...` */
+    /**
+     * Models that mint their own prefixed business id, e.g. data.fooId = `FOO-...`
+     *
+     * Issue #1748: this detector had TWO blind spots, and `Webhook` fell through
+     * both of them, which is why this ratchet was green while #1642's resolver
+     * reorder silently broke 12 write sites.
+     *
+     * 1. THE PREFIX WAS ANCHORED TO AN UPPERCASE LETTER (`` = `[A-Z] ``).
+     *    `models/Webhook.js:100` mints `` data.webhookId = `wh_${uuid}` `` —
+     *    lowercase — so it was skipped. The casing of a prefix has nothing to do
+     *    with whether the id needs resolving, so the anchor now accepts either.
+     *
+     * 2. IT SCANNED ONLY `models/`. Several models' ids are minted in the
+     *    SERVICE instead, as a plain local or an object property rather than a
+     *    `data.fooId = …` assignment — `webhookService.js:148`
+     *    (`const webhookId = \`WH-…\``), `reportSchedulingService.js`
+     *    (`scheduleId: \`RS-…\``), `billingService`, `partnerApiService`,
+     *    `secondaryTransactionService`. A model with no `models/` generator at
+     *    all was invisible.
+     *
+     * `Webhook` is the worst case of the two combined: the model mints `wh_`
+     * and the service mints `WH-`, so the two creation paths disagree about the
+     * id's shape as well. Only the service path runs in practice.
+     *
+     * Both scans are kept because they catch different things, and the union is
+     * deduplicated by model. Where a model mints in both places the service
+     * value wins, since that is the path that actually executes.
+     */
     function modelsMintingBusinessIds() {
-      const dir = path.join(repoRoot, 'models');
-      const found = [];
-      for (const file of fs.readdirSync(dir)) {
+      const byModel = new Map();
+
+      // (1) models/ — `data.someId = ` + a template literal with any prefix.
+      const modelsDir = path.join(repoRoot, 'models');
+      for (const file of fs.readdirSync(modelsDir)) {
         if (!file.endsWith('.js')) continue;
-        const src = fs.readFileSync(path.join(dir, file), 'utf8');
-        // `data.someId = ` + a template literal opening with an uppercase prefix.
-        const m = src.match(/data\.([a-zA-Z]+I[dD]) = `[A-Z]/);
-        if (m) found.push({ model: path.basename(file, '.js'), field: m[1] });
+        const src = fs.readFileSync(path.join(modelsDir, file), 'utf8');
+        const m = src.match(/data\.([a-zA-Z]+I[dD]) = `[A-Za-z]/);
+        if (m) byModel.set(path.basename(file, '.js'), m[1]);
       }
-      return found;
+
+      // (2) services/ — an id minted as a local or an object property, paired
+      // with a findById*('<Model>') call in the SAME file. Requiring the call
+      // site in the same file is what keeps this from flagging every service
+      // that happens to build a string: the pair is the signal.
+      const servicesDir = path.join(repoRoot, 'services');
+      for (const file of fs.readdirSync(servicesDir)) {
+        if (!file.endsWith('.js')) continue;
+        const src = fs.readFileSync(path.join(servicesDir, file), 'utf8');
+        const minted = new Set(
+          [...src.matchAll(/(?:const |let |\s)([a-zA-Z]+I[dD])\s*[:=]\s*`[A-Za-z]+[-_]/g)]
+            .map((m) => m[1])
+        );
+        if (minted.size === 0) continue;
+        for (const [, model] of src.matchAll(/findById[A-Za-z]*\(\s*\n?\s*'(\w+)'/g)) {
+          // EXACT `<model>Id` only. My first draft fell back to "any single
+          // minted candidate in the file", which mis-paired four models —
+          // BulkMessage:'activityId', SubscriptionPlan:'subscriptionId',
+          // TenderOffer:'submissionId', TransferRequest:'approvalId' — because
+          // these services mint several ids and the one that happened to match
+          // was a sibling entity's.
+          //
+          // A ratchet that reports the wrong field is worse than one that
+          // reports nothing: it sends the reader to add a map entry that would
+          // resolve the WRONG row, which for a delete is destructive. So this
+          // deliberately under-reports rather than guesses. Models whose id
+          // field is not named `<model>Id` are a known residual gap, recorded
+          // in the ledger below rather than approximated.
+          const exact = [...minted].find(
+            (f) => f.toLowerCase() === `${model.toLowerCase()}id`
+          );
+          if (exact) byModel.set(model, exact);
+        }
+      }
+
+      return [...byModel].map(([model, field]) => ({ model, field }));
     }
 
     /** Does any service/controller pass an id into findById* for this model? */
@@ -309,15 +486,103 @@ describe('Business-id resolution guard (#964)', () => {
       expect(minting.map((m) => m.model)).toContain('DocumentTemplate');
     });
 
-    it('leaves no business-id model with a findById* caller out of the map', () => {
-      const uncovered = modelsMintingBusinessIds()
-        .filter(({ model }) => hasByIdCallSite(model))
-        .filter(({ model, field }) => databaseAdapter._businessIdField(model) !== field)
-        .map(({ model, field }) => `${model}: '${field}'`);
+    /**
+     * Issue #1748: a RATCHET with an explicit ledger, not a blanket assertion.
+     *
+     * Widening the detector (see modelsMintingBusinessIds) took this from 0
+     * candidates to 14. The previous `expect(uncovered).toEqual([])` was green
+     * only because the detector could not see them, so restoring that form now
+     * would mean either a red ratchet on main or 14 fixes in an issue about
+     * webhooks — and #1235's complaint is exactly about ratchets that are
+     * reported but never enforced.
+     *
+     * So: the ledger below is the KNOWN set, and the assertion is that nothing
+     * NEW appears. A model added to the map leaves the ledger automatically
+     * (the filter is against the live map), and a model that stops minting or
+     * stops having a call site must be removed, so the ledger cannot rot into a
+     * suppression list.
+     *
+     * Each entry states what is actually true of it, because the 14 are NOT
+     * all the same severity and treating them alike is how a real one gets
+     * mistaken for noise:
+     *
+     *   ALREADY SAFE — the call site passes a resolver, not the business id, so
+     *   the map entry is unnecessary. The detector cannot see the difference
+     *   between `findByIdAndUpdate('X', rowKey(row))` and
+     *   `findByIdAndUpdate('X', req.params.id)`, which is its main limitation.
+     *     BulkMessage      — all sites pass rowKey(message)
+     *
+     *   GENUINE, LATENT — the business id reaches a by-id call, but the route
+     *   is unmounted or no row is ever created, so nothing is broken today.
+     *     ScheduledReport        — reportSchedulingController has no route (#1748)
+     *     ReportExecution        — same controller
+     *     ScheduledTrigger       — service-internal, no route
+     *     SecondaryMarketListing — secondaryTransaction routes unmounted
+     *     SecondaryTransaction   — same
+     *     TransferRequest        — controller in KNOWN_UNREFERENCED_CONTROLLERS
+     *     InstalledIntegration   — reached via findOne in practice
+     *
+     *   GENUINE, NEEDS SEPARATE TRIAGE — live route, id from req.params.
+     *     Investor        — investorController:178/265
+     *     MessageTrigger  — messageTriggerController:63/425
+     *     Invoice         — billingService
+     *     PaymentMethod   — billingService
+     *     User            — triggerEngineService:573 (passes a recipientId, not
+     *                       a minted id — likely a false pairing, unverified)
+     *
+     *   DO NOT TOUCH — overlaps the escalated partner-API-key work.
+     *     ApiKey — see #1020/#1023, blocked on an expired credential
+     *
+     * Tracked on #1748 Finding 2. Deliberately NOT fixed here: this issue is
+     * about #1642's resolver regression, and bundling 13 unrelated models into
+     * it would make the diff unreviewable and collide with other agents.
+     */
+    const KNOWN_UNMAPPED = [
+      "ApiKey: 'apiKeyId'",
+      "BulkMessage: 'bulkMessageId'",
+      "InstalledIntegration: 'installationId'",
+      "Investor: 'investorId'",
+      "Invoice: 'invoiceId'",
+      "MessageTrigger: 'triggerId'",
+      "PaymentMethod: 'methodId'",
+      "ReportExecution: 'executionId'",
+      "ScheduledReport: 'scheduleId'",
+      "ScheduledTrigger: 'scheduleId'",
+      "SecondaryMarketListing: 'listingId'",
+      "SecondaryTransaction: 'transactionId'",
+      "TransferRequest: 'requestId'",
+      "User: 'userId'",
+    ];
 
-      // A failure here is the #1200 bug recurring: a model whose documented
-      // client-facing id 404s on every single-record read/write.
-      expect(uncovered).toEqual([]);
+    const uncoveredModels = () => modelsMintingBusinessIds()
+      .filter(({ model }) => hasByIdCallSite(model))
+      .filter(({ model, field }) => databaseAdapter._businessIdField(model) !== field)
+      .map(({ model, field }) => `${model}: '${field}'`)
+      .sort();
+
+    it('adds no NEW business-id model with a findById* caller outside the map', () => {
+      // A failure here is the #1200/#1696/#1748 bug recurring: a model whose
+      // documented client-facing id resolves to nothing on every single-record
+      // read/write. Fix it or ledger it with a reason — do not just extend the
+      // array.
+      const newlyUncovered = uncoveredModels().filter((e) => !KNOWN_UNMAPPED.includes(e));
+      expect(newlyUncovered).toEqual([]);
+    });
+
+    it('the ledger has no stale entries', () => {
+      // Mirrors routeMountCoverageGuard's discipline: an entry for a model that
+      // is now mapped, no longer mints, or no longer has a call site must be
+      // deleted, so the ledger cannot quietly become a suppression list.
+      const stale = KNOWN_UNMAPPED.filter((e) => !uncoveredModels().includes(e));
+      expect(stale).toEqual([]);
+    });
+
+    it('Webhook and WebhookDelivery are NOT on the ledger — they are mapped (#1748)', () => {
+      // The two this issue actually fixed. Named so a revert of the map entries
+      // fails here rather than silently reappearing as "known".
+      expect(KNOWN_UNMAPPED.join(',')).not.toMatch(/\bWebhook/);
+      expect(databaseAdapter._businessIdField('Webhook')).toBe('webhookId');
+      expect(databaseAdapter._businessIdField('WebhookDelivery')).toBe('deliveryId');
     });
   });
 
