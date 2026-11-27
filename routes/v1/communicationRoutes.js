@@ -85,6 +85,56 @@ const scopeToCompany = (rows, req) => {
   return list.filter((row) => isCompanyScopeSatisfied(row, req.user));
 };
 
+/**
+ * Issue #1753: BOTH create routes accept a caller-supplied `ThreadId`, and
+ * #1043 guarded only `POST /thread`.
+ *
+ * A `ThreadId` naming an EXISTING conversation makes the write an append to
+ * that conversation. `POST /thread` refused a foreign one; `POST /` accepted
+ * the identical body and wrote the row, measured:
+ *
+ *     POST /thread  -> 404 Thread not found
+ *     POST /        -> 201, create() called with ThreadId: THREAD-victim
+ *
+ * SCOPE OF THE RISK, STATED HONESTLY so nobody weakens this on a false premise
+ * or over-claims it in a changelog: the injected row was NOT readable by the
+ * other tenant. Every read in this file goes through `scopeToCompany`, which
+ * filters on the READER's company, and #1043 also stamps `companyId`
+ * server-side from the JWT — so the row was correctly tenanted to its author
+ * and silently dropped from the victim's reads. Verified against all five read
+ * paths, not assumed.
+ *
+ * So this closes a defence-in-depth gap, not a live breach. It is still worth
+ * closing because the boundary was being held by the `companyId` stamping
+ * rather than by any decision about `ThreadId`: relax the stamping, honour a
+ * client `companyId` for a non-platform role, or add a "thread participants"
+ * read that queries by `ThreadId` without re-scoping, and the injection the
+ * `/thread` comment describes becomes real with no test to catch it. That is
+ * the #1235 shape — a boundary held by something other than the guard that
+ * appears to hold it.
+ *
+ * A SHARED HELPER, not a copied block (#984/#1148): a duplicated tenancy
+ * comparison in this repo has drifted every single time. This file is itself
+ * the cautionary case — #1043 was closed TWICE against a fix applied to
+ * `controllers/Communication.js`, which is dead code, because the live
+ * handlers are defined inline here.
+ *
+ * `existingRows.length > 0 &&` is carried over verbatim and is load-bearing:
+ * it is what allows STARTING a thread. A brand-new threadId has nothing stored
+ * under it, so there is no conversation to join and nothing to refuse. Without
+ * that clause this would reject every legitimate new-thread creation — turning
+ * a hardening fix into an outage, which would be a worse outcome than the gap.
+ *
+ * @returns {Promise<boolean>} true when the caller may write to this thread
+ */
+const mayWriteToThread = async (threadId, req) => {
+  if (!threadId) return true; // no thread named: nothing to authorize
+  const existing = await Communication.findByThread(threadId);
+  const existingRows = Array.isArray(existing) ? existing : [];
+  if (existingRows.length === 0) return true; // starting a conversation, not joining one
+  return scopeToCompany(existingRows, req).length > 0;
+};
+
 // POST /api/communications - Create a new communication
 router.post('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), async (req, res) => {
   try {
@@ -105,6 +155,13 @@ router.post('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service
       // Validation above runs first, so a malformed body still answers 400
       // rather than being reported as an authorization failure.
       return res.status(403).json({ message: 'Access denied: no company scope' });
+    }
+
+    // Issue #1753: this route accepts a ThreadId too, so it appends to an
+    // existing conversation exactly as POST /thread does. #1043 guarded only
+    // the sibling; the identical body was refused there and written here.
+    if (!await mayWriteToThread(ThreadId, req)) {
+      return res.status(404).json({ message: 'Thread not found' });
     }
 
     // Use ZeroDB create method instead of Mongoose constructor
@@ -158,12 +215,11 @@ router.post('/thread', hasRole(['super_admin', 'admin', 'founder', 'manager', 's
     // injection, not merely a mis-filed row. A thread the caller's company has
     // no messages in is refused; a brand-new threadId (nothing stored under it
     // yet) is allowed, since that starts a conversation rather than joining one.
-    if (ThreadId) {
-      const existing = await Communication.findByThread(ThreadId);
-      const existingRows = Array.isArray(existing) ? existing : [];
-      if (existingRows.length > 0 && scopeToCompany(existingRows, req).length === 0) {
-        return res.status(404).json({ message: 'Thread not found' });
-      }
+    // Issue #1753: the inline form of this check lived here only, leaving the
+    // sibling POST / route accepting the same foreign ThreadId. Same decision,
+    // now shared.
+    if (!await mayWriteToThread(ThreadId, req)) {
+      return res.status(404).json({ message: 'Thread not found' });
     }
 
     // Use ZeroDB create method instead of Mongoose constructor

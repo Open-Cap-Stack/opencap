@@ -297,6 +297,117 @@ describe('Issue #1043: communication routes must be company-scoped', () => {
       expect(res.status).toBe(400);
       expect(Communication.create).not.toHaveBeenCalled();
     });
+
+    /**
+     * Issue #1753: this route accepts a `ThreadId` just as POST /thread does,
+     * so it appends to an existing conversation just as effectively. #1043
+     * guarded only the sibling, and the four cases above exercise `companyId`
+     * stamping without ever naming a thread — so the field was tested on one
+     * route and untested on the other. Measured before the fix:
+     *
+     *     POST /thread  -> 404 Thread not found
+     *     POST /        -> 201, create() called with ThreadId: THREAD-victim
+     *
+     * These mirror the four /thread cases, so the two routes can no longer
+     * disagree about the same field without a test saying so.
+     *
+     * What these do NOT assert, deliberately: that the other tenant could READ
+     * the injected row. They could not — every read here goes through
+     * scopeToCompany, which filters on the reader's company, and #1043 stamps
+     * companyId server-side, so the row was correctly tenanted to its author
+     * and dropped from the victim's reads. Asserting a consequence that does
+     * not occur would be a vacuous test dressed as a security regression guard.
+     * The honest property is that the write is refused.
+     */
+    describe('ThreadId (#1753 — the same guard as POST /thread)', () => {
+      it("refuses to append to another company's existing thread, and WRITES NOTHING", async () => {
+        Communication.findByThread.mockResolvedValue([victimMsg()]);
+
+        const res = await request(buildApp(attacker())).post('/api/v1/communications')
+          .send({ ...body, ThreadId: 'THREAD-victim' });
+
+        expect(res.status).toBe(404);
+        // The status alone is not the property that matters: a 404 with the row
+        // still written would be the #1550/#1603 shape.
+        expect(Communication.create).not.toHaveBeenCalled();
+      });
+
+      it('refuses for every company-scoped role, not just founder', async () => {
+        for (const role of SCOPED_ROLES) {
+          jest.clearAllMocks();
+          Communication.create.mockImplementation(async (doc) => ({ ...doc }));
+          Communication.findByThread.mockResolvedValue([victimMsg()]);
+
+          const res = await request(buildApp(attacker(role))).post('/api/v1/communications')
+            .send({ ...body, ThreadId: 'THREAD-victim' });
+
+          expect(res.status).toBe(404);
+          expect(Communication.create).not.toHaveBeenCalled();
+        }
+      });
+
+      it("appends to the caller's own existing thread", async () => {
+        Communication.findByThread.mockResolvedValue([ownMsg()]);
+
+        const res = await request(buildApp(attacker())).post('/api/v1/communications')
+          .send({ ...body, ThreadId: 'THREAD-own' });
+
+        expect(res.status).toBe(201);
+        expect(Communication.create.mock.calls[0][0].ThreadId).toBe('THREAD-own');
+      });
+
+      it('allows STARTING a brand-new thread with no stored messages', async () => {
+        // The `existingRows.length === 0` escape is load-bearing: without it
+        // this fix would refuse every legitimate new-thread creation through
+        // POST /, which is a worse outcome than the gap it closes.
+        Communication.findByThread.mockResolvedValue([]);
+
+        const res = await request(buildApp(attacker())).post('/api/v1/communications')
+          .send({ ...body, ThreadId: 'THREAD-brand-new' });
+
+        expect(res.status).toBe(201);
+        expect(Communication.create.mock.calls[0][0].ThreadId).toBe('THREAD-brand-new');
+      });
+
+      it('does not look up a thread when no ThreadId is supplied', async () => {
+        const res = await request(buildApp(attacker())).post('/api/v1/communications').send(body);
+
+        expect(res.status).toBe(201);
+        expect(Communication.findByThread).not.toHaveBeenCalled();
+      });
+
+      it('lets a platform role append to any thread, as on the sibling route', async () => {
+        Communication.findByThread.mockResolvedValue([victimMsg()]);
+
+        // The `platform()` fixture deliberately carries no companyId, and
+        // `resolveTargetCompanyId` then answers 403 BEFORE this guard runs —
+        // pre-existing #1043 behaviour, not something this fix introduces. So
+        // the companyId has to be supplied for the request to reach the thread
+        // check at all, which a platform role is permitted to do.
+        const res = await request(buildApp(platform())).post('/api/v1/communications')
+          .send({ ...body, ThreadId: 'THREAD-victim', companyId: VICTIM });
+
+        // scopeToCompany returns every row unfiltered for a platform role, so
+        // the shared guard permits this by the same rule #1043 chose. Pinned so
+        // the fix cannot quietly become a platform-wide refusal.
+        expect(res.status).toBe(201);
+        expect(Communication.create.mock.calls[0][0].companyId).toBe(VICTIM);
+      });
+
+      it('403s a platform role with no resolvable company BEFORE consulting the thread', async () => {
+        // The ordering above, pinned explicitly rather than left as an
+        // incidental observation inside another test — and it also proves the
+        // 403 is not my guard misreporting a refusal as a scope failure.
+        Communication.findByThread.mockResolvedValue([victimMsg()]);
+
+        const res = await request(buildApp(platform())).post('/api/v1/communications')
+          .send({ ...body, ThreadId: 'THREAD-victim' });
+
+        expect(res.status).toBe(403);
+        expect(Communication.findByThread).not.toHaveBeenCalled();
+        expect(Communication.create).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe('POST /thread', () => {
