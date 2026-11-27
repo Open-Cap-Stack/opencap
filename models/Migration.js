@@ -26,6 +26,45 @@ const migrationSchema = {
 const baseModel = createModel('companies', migrationSchema);
 
 /**
+ * Issue #1636 (item 3): a MIRROR half of the `companies` shared-table leak.
+ *
+ * FOUR models write to the one physical `companies` table:
+ *
+ *   models/Company.js                companyId
+ *   models/Migration.js              name           (this file)
+ *   models/Migration.js              name
+ *   models/integrationModel.js       IntegrationID
+ *   models/investmentTrackerModel.js TrackID
+ *
+ * See the long note in models/Company.js for the mechanism, the measured
+ * severity, and why `companyId` presence is the right predicate on THIS table
+ * while it would have been wrong on `valuations` (item 2).
+ *
+ * Every read below already names `_type: 'migration'`, which reads as
+ * protection and is not: ZeroDB cannot filter inside `row_data` (documented at
+ * `ZeroDBModel._scanPagesFor`) and `_type` lives there, so the term is accepted
+ * and silently ignored. #1626 established this empirically for the
+ * `stakeholders` table and #1636 items 1-2 confirmed it again. So these reads
+ * were returning COMPANY rows as migration records.
+ *
+ * The `_type` terms are KEPT in the queries deliberately: they are correct, and
+ * become effective for free if ZeroDB ever gains `row_data` filtering.
+ *
+ * Keyed on the ABSENCE of `companyId` plus the presence of this model's own
+ * `name` — symmetric with `Company.isCompanyRow` so the two cannot disagree
+ * about which rows belong to whom, and requiring no migration of existing rows.
+ * `companyId` is `required: true` on every Company row and has 0 occurrences in
+ * this file.
+ *
+ * Matters most at `getPending`/`getApplied` below: a company row surfacing
+ * there would be handed to a migration runner as an unapplied migration.
+ */
+const isMigrationRow = (row) => Boolean(row && typeof row === 'object' && !row.companyId && row.name);
+
+/** Keep only genuine migration rows from a read of the shared table. */
+const onlyMigrationRows = (rows) => (Array.isArray(rows) ? rows.filter(isMigrationRow) : []);
+
+/**
  * Validate migration data
  * @param {Object} data - Migration data to validate
  * @returns {Object} Validation result with isValid and errors
@@ -83,7 +122,9 @@ const Migration = {
      * @returns {Object|null} Migration or null
      */
     async findByName(name) {
-        return baseModel.findOne({ name, _type: 'migration' });
+        // #1636: a Company row must not resolve as a migration here.
+        const found = await baseModel.findOne({ name, _type: 'migration' });
+        return isMigrationRow(found) ? found : null;
     },
 
     /**
@@ -91,11 +132,12 @@ const Migration = {
      * @returns {Array} Pending migrations sorted by registered date
      */
     async getPending() {
-        const migrations = await baseModel.find(
+        // #1636: without this guard a Company row reaches a migration
+        // runner as an unapplied migration.
+        return onlyMigrationRows(await baseModel.find(
             { applied: false, _type: 'migration' },
             { sort: { registered: 1 } }
-        );
-        return migrations;
+        ));
     },
 
     /**
@@ -103,11 +145,10 @@ const Migration = {
      * @returns {Array} Applied migrations sorted by appliedAt date
      */
     async getApplied() {
-        const migrations = await baseModel.find(
+        return onlyMigrationRows(await baseModel.find(
             { applied: true, _type: 'migration' },
             { sort: { appliedAt: 1 } }
-        );
-        return migrations;
+        ));
     },
 
     /**
@@ -176,7 +217,7 @@ const Migration = {
      * @returns {Array} Migrations that have errors
      */
     async getWithErrors() {
-        const allMigrations = await baseModel.find({ _type: 'migration' });
+        const allMigrations = onlyMigrationRows(await baseModel.find({ _type: 'migration' }));
         return allMigrations.filter(m => m.error && m.error.message);
     },
 
@@ -196,7 +237,10 @@ const Migration = {
      * @returns {Array} Migrations
      */
     async find(query = {}, options = {}) {
-        return baseModel.find({ ...query, _type: 'migration' }, options);
+        // #1636: the `_type` term above is inert (ZeroDB cannot filter inside
+        // row_data), so the client-side guard is what actually excludes
+        // Company rows from this shared table.
+        return onlyMigrationRows(await baseModel.find({ ...query, _type: 'migration' }, options));
     },
 
     /**
@@ -206,7 +250,23 @@ const Migration = {
      * @returns {Object|null} Migration or null
      */
     async findOne(query = {}, options = {}) {
-        return baseModel.findOne({ ...query, _type: 'migration' }, options);
+        const found = await baseModel.findOne({ ...query, _type: 'migration' }, options);
+        return isMigrationRow(found) ? found : null;
+    },
+
+    /**
+     * #1636: findById was NOT defined in this literal and so arrived from
+     * `...baseModel` as a pre-bound, unguarded base method — a gap the
+     * discrimination test caught by inspecting the exported function rather
+     * than by exercising a read. Defining it here overrides the spread.
+     *
+     * @param {string} id - Row id
+     * @param {Object} options - Query options
+     * @returns {Object|null} the row, or null when it is not a migration row
+     */
+    async findById(id, options = {}) {
+        const found = await baseModel.findById(id, options);
+        return isMigrationRow(found) ? found : null;
     },
 
     /**
@@ -215,7 +275,9 @@ const Migration = {
      * @returns {number} Count
      */
     async countDocuments(query = {}) {
-        return baseModel.countDocuments({ ...query, _type: 'migration' });
+        // #1636: derived from the guarded read rather than delegated, so a
+        // count cannot include Company rows the list excludes.
+        return (await this.find(query)).length;
     }
 };
 

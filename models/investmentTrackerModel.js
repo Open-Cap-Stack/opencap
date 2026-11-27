@@ -19,6 +19,45 @@ const trackerSchema = {
 const baseModel = createModel('companies', trackerSchema);
 
 /**
+ * Issue #1636 (item 3): a MIRROR half of the `companies` shared-table leak.
+ *
+ * FOUR models write to the one physical `companies` table:
+ *
+ *   models/Company.js                companyId
+ *   models/Migration.js              name
+ *   models/integrationModel.js       IntegrationID
+ *   models/investmentTrackerModel.js TrackID
+ *
+ * See the long note in models/Company.js for the mechanism, the measured
+ * severity, and why `companyId` presence is the right predicate on THIS table
+ * while it would have been wrong on `valuations` (item 2).
+ *
+ * Every read below already names `_type: 'investment_tracker'`, which reads as
+ * protection and is not: ZeroDB cannot filter inside `row_data` (documented at
+ * `ZeroDBModel._scanPagesFor`) and `_type` lives there, so the term is accepted
+ * and silently ignored. #1626 established this empirically for the
+ * `stakeholders` table and #1636 items 1-2 confirmed it again. So these reads
+ * were returning COMPANY rows as investment tracker records.
+ *
+ * The `_type` terms are KEPT in the queries deliberately: they are correct, and
+ * become effective for free if ZeroDB ever gains `row_data` filtering.
+ *
+ * Keyed on the PRESENCE of `TrackID`, this model's own required key field
+ * (enforced by `validateTracker` below), which no Company row carries. Needs no
+ * migration of existing rows.
+ *
+ * Note this model's `Company` field is a company NAME string rather than an id,
+ * so it is not a tenancy key and does not collide with Company's `companyId`.
+ *
+ * Matters most at the portfolio aggregates below, which sum `CurrentValue` and
+ * `EquityPercentage` over whatever `find` returned.
+ */
+const isInvestmentTrackerRow = (row) => Boolean(row && typeof row === 'object' && row.TrackID);
+
+/** Keep only genuine investment tracker rows from a read of the shared table. */
+const onlyInvestmentTrackerRows = (rows) => (Array.isArray(rows) ? rows.filter(isInvestmentTrackerRow) : []);
+
+/**
  * Validate investment tracker data
  * @param {Object} data - Investment tracker data to validate
  * @returns {Object} Validation result with isValid and errors
@@ -72,7 +111,9 @@ const InvestmentTracker = {
      * @returns {Object|null} Investment tracker or null
      */
     async findByTrackId(trackId) {
-        return baseModel.findOne({ TrackID: trackId, _type: 'investment_tracker' });
+        // #1636: a Company row must not resolve as an investment tracker.
+        const found = await baseModel.findOne({ TrackID: trackId, _type: 'investment_tracker' });
+        return isInvestmentTrackerRow(found) ? found : null;
     },
 
     /**
@@ -82,10 +123,10 @@ const InvestmentTracker = {
      * @returns {Array} Investment trackers for company
      */
     async findByCompany(company, options = {}) {
-        return baseModel.find(
+        return onlyInvestmentTrackerRows(await baseModel.find(
             { Company: company, _type: 'investment_tracker' },
             options
-        );
+        ));
     },
 
     /**
@@ -116,7 +157,7 @@ const InvestmentTracker = {
      * @returns {number} Total current value across all trackers
      */
     async getTotalPortfolioValue() {
-        const trackers = await baseModel.find({ _type: 'investment_tracker' });
+        const trackers = onlyInvestmentTrackerRows(await baseModel.find({ _type: 'investment_tracker' }));
         return trackers.reduce((total, tracker) => total + (tracker.CurrentValue || 0), 0);
     },
 
@@ -125,7 +166,7 @@ const InvestmentTracker = {
      * @returns {number} Total equity percentage across all trackers
      */
     async getTotalEquityPercentage() {
-        const trackers = await baseModel.find({ _type: 'investment_tracker' });
+        const trackers = onlyInvestmentTrackerRows(await baseModel.find({ _type: 'investment_tracker' }));
         return trackers.reduce((total, tracker) => total + (tracker.EquityPercentage || 0), 0);
     },
 
@@ -136,7 +177,10 @@ const InvestmentTracker = {
      * @returns {Array} Investment trackers
      */
     async find(query = {}, options = {}) {
-        return baseModel.find({ ...query, _type: 'investment_tracker' }, options);
+        // #1636: the `_type` term above is inert (ZeroDB cannot filter inside
+        // row_data), so the client-side guard is what actually excludes
+        // Company rows from this shared table.
+        return onlyInvestmentTrackerRows(await baseModel.find({ ...query, _type: 'investment_tracker' }, options));
     },
 
     /**
@@ -146,7 +190,23 @@ const InvestmentTracker = {
      * @returns {Object|null} Investment tracker or null
      */
     async findOne(query = {}, options = {}) {
-        return baseModel.findOne({ ...query, _type: 'investment_tracker' }, options);
+        const found = await baseModel.findOne({ ...query, _type: 'investment_tracker' }, options);
+        return isInvestmentTrackerRow(found) ? found : null;
+    },
+
+    /**
+     * #1636: findById was NOT defined in this literal and so arrived from
+     * `...baseModel` as a pre-bound, unguarded base method — a gap the
+     * discrimination test caught by inspecting the exported function rather
+     * than by exercising a read. Defining it here overrides the spread.
+     *
+     * @param {string} id - Row id
+     * @param {Object} options - Query options
+     * @returns {Object|null} the row, or null when it is not a investment tracker row
+     */
+    async findById(id, options = {}) {
+        const found = await baseModel.findById(id, options);
+        return isInvestmentTrackerRow(found) ? found : null;
     },
 
     /**
@@ -155,7 +215,9 @@ const InvestmentTracker = {
      * @returns {number} Count
      */
     async countDocuments(query = {}) {
-        return baseModel.countDocuments({ ...query, _type: 'investment_tracker' });
+        // #1636: derived from the guarded read rather than delegated, so a
+        // count cannot include Company rows the list excludes.
+        return (await this.find(query)).length;
     }
 };
 

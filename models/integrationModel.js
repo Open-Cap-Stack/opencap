@@ -19,6 +19,39 @@ const integrationSchema = {
 const baseModel = createModel('companies', integrationSchema);
 
 /**
+ * Issue #1636 (item 3): a MIRROR half of the `companies` shared-table leak.
+ *
+ * FOUR models write to the one physical `companies` table:
+ *
+ *   models/Company.js                companyId
+ *   models/Migration.js              name
+ *   models/integrationModel.js       IntegrationID
+ *   models/investmentTrackerModel.js TrackID
+ *
+ * See the long note in models/Company.js for the mechanism, the measured
+ * severity, and why `companyId` presence is the right predicate on THIS table
+ * while it would have been wrong on `valuations` (item 2).
+ *
+ * Every read below already names `_type: 'integration_module'`, which reads as
+ * protection and is not: ZeroDB cannot filter inside `row_data` (documented at
+ * `ZeroDBModel._scanPagesFor`) and `_type` lives there, so the term is accepted
+ * and silently ignored. #1626 established this empirically for the
+ * `stakeholders` table and #1636 items 1-2 confirmed it again. So these reads
+ * were returning COMPANY rows as integration module records.
+ *
+ * The `_type` terms are KEPT in the queries deliberately: they are correct, and
+ * become effective for free if ZeroDB ever gains `row_data` filtering.
+ *
+ * Keyed on the PRESENCE of `IntegrationID`, this model's own `required: true`,
+ * `unique: true` key field (schema :13, enforced by `validateIntegration`
+ * below), which no Company row carries. Needs no migration of existing rows.
+ */
+const isIntegrationModuleRow = (row) => Boolean(row && typeof row === 'object' && row.IntegrationID);
+
+/** Keep only genuine integration module rows from a read of the shared table. */
+const onlyIntegrationModuleRows = (rows) => (Array.isArray(rows) ? rows.filter(isIntegrationModuleRow) : []);
+
+/**
  * Validate integration data
  * @param {Object} data - Integration data to validate
  * @returns {Object} Validation result with isValid and errors
@@ -76,7 +109,9 @@ const IntegrationModule = {
      * @returns {Object|null} Integration or null
      */
     async findByIntegrationId(integrationId) {
-        return baseModel.findOne({ IntegrationID: integrationId, _type: 'integration_module' });
+        // #1636: a Company row must not resolve as an integration module.
+        const found = await baseModel.findOne({ IntegrationID: integrationId, _type: 'integration_module' });
+        return isIntegrationModuleRow(found) ? found : null;
     },
 
     /**
@@ -86,10 +121,10 @@ const IntegrationModule = {
      * @returns {Array} Integrations with tool name
      */
     async findByToolName(toolName, options = {}) {
-        return baseModel.find(
+        return onlyIntegrationModuleRows(await baseModel.find(
             { ToolName: toolName, _type: 'integration_module' },
             options
-        );
+        ));
     },
 
     /**
@@ -122,7 +157,10 @@ const IntegrationModule = {
      * @returns {Array} Integrations
      */
     async find(query = {}, options = {}) {
-        return baseModel.find({ ...query, _type: 'integration_module' }, options);
+        // #1636: the `_type` term above is inert (ZeroDB cannot filter inside
+        // row_data), so the client-side guard is what actually excludes
+        // Company rows from this shared table.
+        return onlyIntegrationModuleRows(await baseModel.find({ ...query, _type: 'integration_module' }, options));
     },
 
     /**
@@ -132,7 +170,23 @@ const IntegrationModule = {
      * @returns {Object|null} Integration or null
      */
     async findOne(query = {}, options = {}) {
-        return baseModel.findOne({ ...query, _type: 'integration_module' }, options);
+        const found = await baseModel.findOne({ ...query, _type: 'integration_module' }, options);
+        return isIntegrationModuleRow(found) ? found : null;
+    },
+
+    /**
+     * #1636: findById was NOT defined in this literal and so arrived from
+     * `...baseModel` as a pre-bound, unguarded base method — a gap the
+     * discrimination test caught by inspecting the exported function rather
+     * than by exercising a read. Defining it here overrides the spread.
+     *
+     * @param {string} id - Row id
+     * @param {Object} options - Query options
+     * @returns {Object|null} the row, or null when it is not a integration module row
+     */
+    async findById(id, options = {}) {
+        const found = await baseModel.findById(id, options);
+        return isIntegrationModuleRow(found) ? found : null;
     },
 
     /**
@@ -141,7 +195,9 @@ const IntegrationModule = {
      * @returns {number} Count
      */
     async countDocuments(query = {}) {
-        return baseModel.countDocuments({ ...query, _type: 'integration_module' });
+        // #1636: derived from the guarded read rather than delegated, so a
+        // count cannot include Company rows the list excludes.
+        return (await this.find(query)).length;
     }
 };
 
