@@ -16,6 +16,11 @@ const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
 // them share one definition of what references a stakeholder — if they
 // disagree, the guard permits exactly the orphans the audit then reports.
 const stakeholderReferenceGuard = require('../services/stakeholderReferenceGuard');
+// Issue #1989: the shared answer to "how many shares does this row hold?",
+// introduced by #1942 after three readers had each invented their own — one of
+// which invented a field name (`equityHoldings`) that no schema declares and no
+// write path sets, so every analytic it fed was structurally 0.
+const { sharesHeld } = require('../utils/stakeholderShares');
 
 // Roles permitted on GET /api/v1/stakeholders (see routes/v1/stakeholderRoutes.js)
 // whose permission set is scoped to their OWN data only, per rbacMiddleware's
@@ -50,7 +55,32 @@ function normalizeForDisplay(stakeholder) {
   if (obj.status) obj.status = capitalize(obj.status);
   // Cap-table page compatibility: expose share count under legacy field names used by
   // the frontend (sharesHeld, shares, sharesOwned) alongside the canonical names.
-  const issuedShares = obj.totalGrantedShares || 0;
+  //
+  // Issue #1989: this was `obj.totalGrantedShares || 0`, and that is a defect,
+  // not merely a duplicate of the alias logic — it never had the aliases.
+  // `exportController` has read four spellings since #1942, and kept them
+  // deliberately because an importer or sync path may write a row carrying the
+  // legacy name (#1189: the base model enforces no declared schema, so such a
+  // row is storable). Measured against the shared helper:
+  //
+  //   { sharesHeld: 250000 }                      ->  0  (should be 250000)
+  //   { currentSharesHeld: 90000 }                ->  0  (should be  90000)
+  //   { shares: 1000 }                            ->  0  (should be   1000)
+  //   { totalGrantedShares: '', sharesHeld: 4242 } ->  0  (should be   4242)
+  //   { totalGrantedShares: 'abc' }               -> "abc" (should be 0)
+  //
+  // So a stakeholder carrying only a legacy spelling reported ZERO shares in
+  // all four of the fields this function exists to populate — the #1942/#1533
+  // information-loss shape, on the four endpoints the cap table page reads
+  // (create, list, get, update). And a non-numeric value came back as the
+  // literal string, because `'abc' || 0` is `'abc'`.
+  //
+  // `sharesHeld()` also keeps the two distinctions a naive alias chain loses: a
+  // legitimately stored 0 stops the search rather than falling through to the
+  // next alias ("holds zero shares" and "field absent" are different facts on a
+  // cap table), and a string numeric is coerced (#1220: ZeroDB returns declared
+  // numerics as strings, so `'500000'` must not be compared or summed as text).
+  const issuedShares = sharesHeld(obj);
   obj.sharesHeld = issuedShares;
   obj.sharesOwned = issuedShares;
   obj.shares = issuedShares;

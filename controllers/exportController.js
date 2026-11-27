@@ -15,6 +15,14 @@ const { resourceCompanyId } = require('../middleware/companyScope');
 // them as STRINGS (#1784/#1220), so `sum + row.totalGrantedShares` would
 // CONCATENATE rather than add. Every numeric read below goes through this.
 const { numericField } = require('../utils/numericField');
+// Issue #1989: the `granted` share count comes from the shared helper (#1942)
+// rather than a fourth private copy of the alias list. `totalShares` is aliased
+// on import because this file has local `totalShares` variables of its own, and
+// a shadowed import is how a shared helper silently stops being used.
+const {
+  sharesHeld,
+  totalShares: sumSharesHeld,
+} = require('../utils/stakeholderShares');
 
 /**
  * Issue #1875 — the field names a Stakeholder row ACTUALLY carries.
@@ -56,8 +64,22 @@ const { numericField } = require('../utils/numericField');
  * `sharesHeld` must not start exporting 0 because this fix landed. Declared
  * name first, so the authoritative field always wins.
  */
+/**
+ * Issue #1989: the `granted` group is GONE from this table — it now comes from
+ * `utils/stakeholderShares.sharesHeld`, the shared helper #1942 introduced
+ * after finding that this file's alias knowledge existed in two other places
+ * and that a third reader had invented a field name (`equityHoldings`) which no
+ * schema declares and no write path sets.
+ *
+ * The other three groups STAY here, deliberately. They have no counterpart in
+ * the shared helper and exactly one caller — this file. Promoting them would
+ * mean exporting three more functions on the strength of one consumer each,
+ * which is how a shared helper turns into a dumping ground; the argument for
+ * sharing `granted` is that three readers already needed it, and that argument
+ * does not transfer. If a second reader ever needs vested/unvested, that is
+ * when it moves.
+ */
 const SHARE_FIELD_ALIASES = {
-  granted: ['totalGrantedShares', 'sharesHeld', 'currentSharesHeld', 'shares'],
   vested: ['totalVestedShares', 'vestedShares', 'vested'],
   unvested: ['totalUnvestedShares', 'unvestedShares', 'unvested'],
   equityValue: ['totalEquityValue', 'equityValue'],
@@ -71,6 +93,12 @@ const SHARE_FIELD_ALIASES = {
  * shares" and "field absent" are different facts. Presence is decided before
  * coercion, and coercion uses the explicit-undefined fallback so a
  * non-numeric value is treated as absent rather than silently becoming 0.
+ *
+ * `utils/stakeholderShares.sharesHeld` implements this same rule for the
+ * `granted` group, and its docblock credits this function's reasoning for it.
+ * The two must not drift: a change to the presence-before-coercion rule here
+ * needs the same change there, which is the cost of keeping three groups local
+ * and is why the duplication is this narrow.
  */
 function sharesFrom(row, group) {
   for (const key of SHARE_FIELD_ALIASES[group]) {
@@ -229,11 +257,12 @@ async function exportCapTable(req, res) {
       return (s.shareClassId && scMap[s.shareClassId]) || s.shareClassName || '';
     };
 
-    // Ownership denominators. `sharesFrom` reads the declared field name and
-    // coerces, so these are additions rather than string concatenations.
-    const totalShares = (stakeholders || []).reduce(
-      (sum, s) => sum + sharesFrom(s, 'granted'), 0
-    );
+    // Ownership denominators. `sumSharesHeld` reads the declared field name and
+    // coerces per row, so this is addition rather than string concatenation —
+    // and it exists precisely so a caller cannot write back the
+    // `reduce((s, r) => s + r.field, 0)` this replaces, which is the #1784/#1811
+    // bug whenever the field is a string (#1220: it always is, on a real row).
+    const totalShares = sumSharesHeld(stakeholders || []);
 
     // Fully diluted. `fullyDilutedShares` is not a declared Stakeholder field
     // and has no counterpart on the row, so there is nothing to read: the
@@ -245,7 +274,7 @@ async function exportCapTable(req, res) {
     const fullyDilutedTotal = totalShares;
 
     const rows = (stakeholders || []).map(s => {
-      const shares = sharesFrom(s, 'granted');
+      const shares = sharesHeld(s);
       return {
         stakeholder: s.name || `${s.firstName || ''} ${s.lastName || ''}`.trim() || 'N/A',
         email: s.email || '',
@@ -287,12 +316,10 @@ async function exportStakeholders(req, res) {
     // `totalVestedShares`, `totalUnvestedShares`, `totalEquityValue`) rather
     // than the response-only aliases, and coerces — ZeroDB returns these
     // declared-numeric fields as strings, so `sum + x` would concatenate.
-    const totalShares = (stakeholders || []).reduce(
-      (sum, s) => sum + sharesFrom(s, 'granted'), 0
-    );
+    const totalShares = sumSharesHeld(stakeholders || []);
 
     const rows = (stakeholders || []).map(s => {
-      const shares = sharesFrom(s, 'granted');
+      const shares = sharesHeld(s);
       return {
         name: s.name || `${s.firstName || ''} ${s.lastName || ''}`.trim() || 'N/A',
         email: s.email || '',
