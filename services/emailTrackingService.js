@@ -10,6 +10,11 @@
 
 const databaseAdapter = require('./databaseAdapter');
 const crypto = require('crypto');
+// Issue #1889: ZeroDB returns numeric fields as STRINGS (#1220), the base
+// model enforces no declared type (#1189), and `+` on strings concatenates.
+// `|| 0` does NOT coerce — `'3' || 0` is the string. #1784 made this the one
+// definition of the rule; do not add a local copy.
+const { numericField } = require('../utils/numericField');
 
 // Configuration
 const config = {
@@ -441,7 +446,28 @@ class EmailTrackingService {
     let suppression = await databaseAdapter.findOne(this.SUPPRESSION_MODEL, { email: email.toLowerCase() });
 
     if (suppression) {
-      const newCount = (suppression.softBounceCount || 0) + 1;
+      // Issue #1889: this was `(suppression.softBounceCount || 0) + 1`. The
+      // stored value comes back from ZeroDB as a STRING, so the read-modify-
+      // write CONCATENATED and then persisted the result — the corruption
+      // compounded one digit per bounce and never recovered:
+      //
+      //   bounce 1 -> stored 1        (created numerically below, correct)
+      //   bounce 2 -> '1'  + 1 = '11'   >= 3  -> SUPPRESSED
+      //   bounce 3 -> '11' + 1 = '111'  >= 3  -> SUPPRESSED
+      //
+      // So the threshold below (3) fired on bounce TWO. A soft bounce is by
+      // definition transient — a full mailbox, a greylist, a server hiccup —
+      // and the consequence was permanent: a real stakeholder or investor
+      // silently dropped off cap-table notifications after two transient
+      // failures. The stored count also read 11 where the truth was 2, and it
+      // is the only evidence that exists for "how many times did we actually
+      // fail to reach this address".
+      //
+      // This is the READ-MODIFY-WRITE member of the family, which is why it
+      // matters more than the read-side sums fixed in #1772/#1800/#1811/#1859:
+      // those recompute from scratch each request, so the error lives in one
+      // response. This one persisted.
+      const newCount = numericField(suppression.softBounceCount) + 1;
       const update = { softBounceCount: newCount, lastBounceAt: new Date() };
 
       if (newCount >= config.softBounceThreshold) {
@@ -665,8 +691,13 @@ class EmailTrackingService {
         recipientEngagement[recipient] = { opens: 0, clicks: 0, emails: 0 };
       }
       recipientEngagement[recipient].emails++;
-      recipientEngagement[recipient].opens += email.openCount || 0;
-      recipientEngagement[recipient].clicks += email.clickCount || 0;
+      // Issue #1889: `+= email.openCount || 0` on ZeroDB strings. These two
+      // feed `engagementRate = opens / emails` below, so any recipient with a
+      // single nonzero open concatenated to a value far above the 0.5 cutoff
+      // and landed in highlyEngaged — the three-bucket breakdown that is the
+      // whole point of this report conveyed no information.
+      recipientEngagement[recipient].opens += numericField(email.openCount);
+      recipientEngagement[recipient].clicks += numericField(email.clickCount);
     });
 
     // Categorize engagement levels
@@ -685,8 +716,15 @@ class EmailTrackingService {
       }
     });
 
-    const totalOpens = emails.reduce((sum, e) => sum + (e.openCount || 0), 0);
-    const totalClicks = emails.reduce((sum, e) => sum + (e.clickCount || 0), 0);
+    // Issue #1889, measured with 3 rows at 3/2/5 opens and 1/0/2 clicks:
+    //   totalOpens        '0325'   expected 10
+    //   totalClicks       '0102'   expected 3
+    //   averageOpenRate   108.33   expected 3.33
+    // The division below COERCES, so this never threw and never rendered NaN —
+    // it rendered a confident two-decimal number claiming 108 opens per email
+    // sent. That is why it survived review: nothing looked broken.
+    const totalOpens = emails.reduce((sum, e) => sum + numericField(e.openCount), 0);
+    const totalClicks = emails.reduce((sum, e) => sum + numericField(e.clickCount), 0);
 
     return {
       highlyEngaged,

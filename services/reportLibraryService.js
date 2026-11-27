@@ -12,6 +12,9 @@
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
 const { isValidEmailFormat } = require('../utils/emailFormat');
+// Issue #1889: ZeroDB returns numeric fields as STRINGS (#1220) and `+`
+// concatenates. #1784 made this the single definition of the rule.
+const { numericField } = require('../utils/numericField');
 
 /**
  * Default report categories
@@ -306,7 +309,39 @@ class ReportLibraryService {
 
     // Add updatedAt timestamp and increment version
     updateData.updatedAt = new Date();
-    updateData.version = (existing.version || 1) + 1;
+    // Issue #1889: this was `(existing.version || 1) + 1` on a value the
+    // findOne above had just read back from ZeroDB as a STRING, so it
+    // CONCATENATED and persisted — a template created at version 1 went
+    // 1 -> '11' -> '111' -> '1111', one digit per edit. Version history was
+    // unusable after the first edit, and any `version > N` comparison on it
+    // was lexicographic.
+    //
+    // numericField rather than `$inc` here, deliberately: `updateData` is the
+    // CALLER's object and is merged wholesale into the write, so introducing
+    // an operator key into it would mean a caller could supply one too. $inc
+    // is the better tool where the update object is ours (see CustomReport's
+    // recordExecution); it is the wrong tool on a pass-through.
+    //
+    // The explicit `1` fallback is load-bearing and is why numericField's
+    // fallback is NOT an ES default parameter (see its header): the original
+    // `|| 1` deliberately treats an absent version as 1, and
+    // `numericField(x)` alone would make it 0.
+    //
+    // But the fallback alone is NOT sufficient to preserve `|| 1`, and this is
+    // worth stating because it is easy to get wrong by one step. numericField
+    // returns the fallback only when `Number(value)` is non-finite — and
+    // `Number(null)` is 0 and `Number('')` is 0, both FINITE. So
+    // `numericField(null, 1)` is 0, where `(null || 1)` was 1. Three of the
+    // four absent-ish shapes a ZeroDB field can arrive in (#1189: absent,
+    // null, '', garbage) would therefore have produced a first edit at
+    // version 1 instead of 2 — a silent off-by-one introduced by the fix.
+    //
+    // `|| 1` applied to the coerced number restores the original intent
+    // exactly: any falsy result (0 from null/'' , or the 1 fallback's own
+    // path) becomes 1, and a real stored 0 — not a value this field ever
+    // legitimately holds, since templates are created at 1 — also becomes 1,
+    // which is what the pre-fix code did too.
+    updateData.version = (numericField(existing.version, 1) || 1) + 1;
 
     await databaseAdapter.findByIdAndUpdate(
       'ReportTemplate',

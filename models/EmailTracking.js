@@ -12,6 +12,16 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1889: ZeroDB returns numeric fields as STRINGS (#1220) and `+`
+// concatenates. #1784 made utils/numericField the single definition.
+//
+// Note getEngagementScore below reads the same two counters and is SAFE
+// without this: `Math.min(openCount, 5)` coerces and `clickCount * 2` coerces,
+// because `*` is not `+`. Likewise the `openCount > 0` tests in this file and
+// in emailTrackingService — `>` coerces a numeric string, so '3' > 0 is true
+// and '0' > 0 is false, both correct. Recorded here so the next person
+// grepping these field names does not change working code.
+const { numericField } = require('../utils/numericField');
 
 // Valid email providers
 const EMAIL_PROVIDERS = ['sendgrid', 'mailgun', 'ses', 'postmark', 'sparkpost', 'other'];
@@ -313,8 +323,14 @@ const EmailTracking = {
         stats[r.status] = { count: 0, totalOpens: 0, totalClicks: 0 };
       }
       stats[r.status].count++;
-      stats[r.status].totalOpens += r.openCount || 0;
-      stats[r.status].totalClicks += r.clickCount || 0;
+      // Issue #1889: `+= r.openCount || 0` on ZeroDB strings concatenated, so
+      // two 'opened' rows at 3 and 4 opens reported totalOpens '034' instead
+      // of 7. Reported by #1811's ledger since that guard existed — it sat
+      // unfixed because that suite's assertion is an exact match on a TOTAL
+      // (136), not on the SET of sites, so 136 green read the same as 136
+      // reviewed.
+      stats[r.status].totalOpens += numericField(r.openCount);
+      stats[r.status].totalClicks += numericField(r.clickCount);
     });
 
     return Object.entries(stats).map(([status, data]) => ({

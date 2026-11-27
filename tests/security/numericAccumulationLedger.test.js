@@ -572,8 +572,57 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * "075000" — i.e. fixing the #1873 defect alone would have ADDED a real
  * instance of this family. Both halves shipped together, through
  * `utils/numericField`.
+ *
+ * 129 -> 123 (#1889): the six email-tracking counter sites, all now through
+ * `numericField`:
+ *
+ *   services/emailTrackingService.js:668/669  opens/clicks += email.*Count
+ *   services/emailTrackingService.js:688/689  reduce(sum) += e.*Count
+ *   models/EmailTracking.js:316/317           totalOpens/totalClicks += r.*Count
+ *
+ * Re-measured from this detector's own output after rebasing onto main, not
+ * decremented by hand — per the warning above, which has now been earned twice
+ * more: main moved four commits during the fix, and #1873 was in flight
+ * against this same number from the other direction.
+ *
+ * Worth recording WHY these six needed finding by hand despite being reported
+ * here since this guard existed: the assertion is an exact match on a TOTAL,
+ * not on the SET of sites. That mechanism is right and was chosen for the
+ * documented reason above — but 131 green is indistinguishable from 131
+ * reviewed, so nothing could tell anyone that six of them were a live
+ * wrong-policy defect on a mailing path rather than a `duration` false
+ * positive. The gap is in triage, not in the mechanism.
+ *
+ * A FOURTH BLIND SPOT FOR THE LIST ABOVE, and it is the severe one.
+ *
+ * #1889 also fixed three sites this detector cannot see, in a shape that is
+ * NOT any of the three excluded shapes already listed:
+ *
+ *   services/emailTrackingService.js:444   const n = (s.softBounceCount || 0) + 1
+ *   models/CustomReport.js:170             $set: { executionCount: (r.x || 0) + 1 }
+ *   services/reportLibraryService.js:309   updateData.version = (e.version || 1) + 1
+ *
+ * These are READ-MODIFY-WRITE counters: read a stored value, add to it, write
+ * it back. `const n = (x.f || 0) + 1` is a plain BinaryExpression in a
+ * VariableDeclarator and `obj.v = (x.v || 1) + 1` is an `=` assignment —
+ * neither is `+=` nor a `reduce`, so the matcher never looks at them.
+ *
+ * Worth stating plainly because it inverts the severity ordering this guard
+ * implies: every site it DOES catch is a read-side aggregation, recomputed
+ * from scratch each request, so the error lives in one response. The shape it
+ * CANNOT catch persists the corruption and compounds it — one digit per
+ * operation, with no self-correcting path. `softBounceCount` reached '11' on
+ * the second bounce and permanently suppressed a recipient's email against a
+ * configured threshold of 3.
+ *
+ * Deliberately NOT widening the matcher for it here: `x = y + 1` is far more
+ * common than `x += y` and the false-positive rate is unmeasured, so that is a
+ * judgement for whoever owns this detector rather than a change to smuggle in
+ * alongside a fix. #1889's guard for these three is behavioural, the #1859
+ * pattern: `tests/security/emailAndReportCounterCoercion.test.js` and
+ * `tests/security/emailAndReportModelCounters.test.js`.
  */
-const EXPECTED = 129;
+const EXPECTED = 123;
 
 function currentFindings() {
   const out = [];

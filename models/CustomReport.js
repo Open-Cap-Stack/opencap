@@ -163,13 +163,25 @@ const CustomReport = {
   async recordExecution(reportId) {
     const report = await this.findByReportId(reportId);
     if (report) {
+      // Issue #1889: this was
+      //   $set: { executionCount: (report.executionCount || 0) + 1 }
+      // on a value the findByReportId above had just read back from ZeroDB as
+      // a STRING, so it CONCATENATED and persisted — '0' -> '01' -> '011',
+      // one digit per execution. `isScheduleActive`'s sibling check at :146
+      // then compared it with `> 0`, lexicographically.
+      //
+      // `$inc` instead of a coerced read-modify-write: the adapter already
+      // coerces $inc with Number() plus a finite check and refuses rather than
+      // writing NaN (#972), and because $inc is relative to current state it
+      // retries under contention (#1573) rather than losing an increment. The
+      // pre-read stays only because it is the existence check that decides
+      // between an update and `null` — the increment no longer depends on the
+      // value it returns, which is the point.
       return baseModel.updateOne.call(baseModel,
         { reportId },
         {
-          $set: {
-            executionCount: (report.executionCount || 0) + 1,
-            lastExecutedAt: new Date().toISOString()
-          }
+          $inc: { executionCount: 1 },
+          $set: { lastExecutedAt: new Date().toISOString() }
         }
       );
     }

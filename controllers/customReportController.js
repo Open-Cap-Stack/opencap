@@ -452,8 +452,23 @@ class CustomReportController {
       );
 
       // Update execution statistics
+      //
+      // Issue #1889: this was `executionCount: (report.executionCount || 0) + 1`
+      // on a value `CustomReport.findOne` above had just read back from ZeroDB
+      // as a STRING, so the read-modify-write CONCATENATED and then PERSISTED
+      // the result — '0' -> '01' -> '011' -> '0111', one digit per run, never
+      // a true count again. `models/CustomReport.js:146` then compared that
+      // value with `> 0`, lexicographically.
+      //
+      // Fixed with `$inc` rather than by coercing the read, because $inc is
+      // the better answer twice over: the adapter already coerces it with
+      // Number() plus a finite check and refuses rather than writing NaN
+      // (#972, services/zerodbService.js:1230-1248), AND it is relative to
+      // current state, so it retries under contention (#1573) instead of
+      // losing an increment the way any read-modify-write does — two
+      // simultaneous runs of the same report previously recorded one.
       await CustomReport.updateOne({ reportId: report.reportId }, {
-        executionCount: (report.executionCount || 0) + 1,
+        $inc: { executionCount: 1 },
         lastExecutedAt: new Date()
       });
 
