@@ -159,7 +159,127 @@ const repoRoot = path.resolve(__dirname, '..', '..');
  */
 // 15 -> 10 (#1913): the five SPV.js reads above are fixed. Measured from this
 // scanner's own output after the fix, not decremented by hand.
-const EXPECTED_FINDINGS = 10;
+//
+// 10 -> 17 -> 9 (#1945). TWO MOVEMENTS IN OPPOSITE DIRECTIONS, and they must be
+// read separately or the number looks like noise:
+//
+//   10 -> 17  the detector was WIDENED, so this went UP without anything
+//             regressing. Both widenings are measured with positive controls
+//             below.
+//   17 ->  9  eight MEMBER-FORM entries were fixed by two merges that landed
+//             while this was being built. Attributed by re-running the scanner
+//             at my own base revision and DIFFING THE SETS, not by decrementing
+//             by hand and not by reading commit subjects:
+//
+//               81e4996d (#1942)  advancedAnalyticsService  sh.equityHoldings
+//                                 x4 sites (:295, :304, :308, :740)
+//               9fde80bc (#1940)  fundraisingAnalyticsService
+//                                 financials.monthlyBurnRate + .currentCash
+//                                 x4 sites (:154, :155, :429, :430)
+//
+//             None of those is a destructured or viaHop finding, so the
+//             widening lost nothing to them.
+//
+//    9 ->  5  178991fb (#1945) then fixed financialAnalyticsService itself,
+//             removing the four entries THIS WIDENING HAD SURFACED
+//             (:323 cash, :351 shareholdersEquity, :381 costOfGoodsSold,
+//             :385 accountsPayable).
+//
+//             That coincidence is the strongest validation available here and
+//             it is worth stating plainly: the detector independently named
+//             four fields, and an unrelated fix by another agent removed
+//             exactly those four and no others. The scanner and the human
+//             reading of #1945 agree on the population.
+//
+//             It also means the SURVIVING three riskAssessmentService entries
+//             are not covered by #1945's fix — `git show 178991fb --stat`
+//             touches only services/financialAnalyticsService.js, so that
+//             defect is live and still unfiled. Checked rather than assumed,
+//             because "a fix landed nearby" is exactly how a real finding gets
+//             written off.
+//
+// Why the equality assertion is right even though it went red on me: I rebased
+// before pushing, the ledger immediately failed 17-vs-9, and that is the #1968
+// lesson working as intended. A one-directional floor would have stayed green
+// at 17 and left room for eight new undetected sites to land. The cost is this
+// comment; the alternative is a ratchet that reads as enforcement and is not.
+//
+// The two widenings, each measured with a positive control below:
+//
+//   (a) DESTRUCTURING WITH A NUMERIC DEFAULT is now a recognised read shape.
+//       `const { currentAssets = 0 } = row` is `row.currentAssets || 0` written
+//       differently and produces the identical confident zero, but has no
+//       MemberExpression for the member walk to see.
+//
+//   (b) CONDITION 1 IS RELAXED BY ONE HOP along `this._helper(boundRow)`.
+//       #1945's instance fetches the row in `calculateRatios` and passes it to
+//       three `_calculate*Ratios(data)` helpers, so `bindings.size === 0` inside
+//       each helper and the detector never looked at all.
+//
+// NEITHER ALONE WAS ENOUGH, which is why both shipped together: with only (a),
+// financialAnalyticsService still scored 0 because the binding never reaches
+// the helper; with only (b), the destructuring inside the helper is invisible.
+// Measured per-half rather than assumed — see the two mutation cases below.
+//
+// THE SEVEN ENTRIES THIS WIDENING ADDED, classified. FOUR have since been
+// FIXED by 178991fb (#1945) — the group below, kept because the record of what
+// the detector found is the point. THREE survive and are 3 of the 5 total. The second group is a NEW DEFECT
+// this widening found that nobody had filed:
+//
+//   #1945, CONFIRMED by the filer's own reading (4 of its 11 fields)
+//     financialAnalyticsService.js:323  FinancialReport.cash
+//     financialAnalyticsService.js:351  FinancialReport.shareholdersEquity
+//     financialAnalyticsService.js:381  FinancialReport.costOfGoodsSold
+//     financialAnalyticsService.js:385  FinancialReport.accountsPayable
+//       The other 7 fields #1945 names (currentAssets, currentLiabilities,
+//       inventory, grossProfit, operatingIncome, totalAssets,
+//       accountsReceivable) are deliberately NOT here: they are declared on
+//       models/BalanceSheet.js, so `allDeclared.has(field)` suppresses them.
+//       That suppressor is intentional and documented at its site — it is what
+//       keeps cross-model NAME COLLISIONS out of the list. The cost is that a
+//       genuine CROSS-MODEL READ (declared on BalanceSheet, read off a
+//       FinancialReport row) stays invisible here. Recorded as a known
+//       limitation rather than papered over: removing the suppressor floods the
+//       ledger with unresolvable reads, which is #1235's failure mode.
+//
+//   NEW DEFECT, found by this widening, not previously filed
+//     riskAssessmentService.js:485  FinancialReport.totalDebt
+//     riskAssessmentService.js:561  FinancialReport.operatingCashFlow
+//     riskAssessmentService.js:561  FinancialReport.totalDebt
+//       Neither name is declared on models/financialReport.js, and the row IS a
+//       FinancialReport row — `riskAssessmentService.js:64` reads it via
+//       `databaseAdapter.findOne('FinancialReport', …)` and :81/:83 pass it
+//       straight into these two helpers. That edge is what the one-hop widening
+//       made visible; before it, `bindings.size === 0` inside each helper.
+//
+//       CONSEQUENCE MEASURED, NOT INFERRED. Called with a genuinely distressed
+//       but DECLARED-FIELD row ($9M liabilities, $1M assets, -$500k income):
+//
+//         leverage : {score: 0, debtToEquity: 0, interestCoverage: 999,
+//                     assessment: 'low'}
+//         cashflow : {score: 30, cashFlowToDebt: 999, cashFlowQuality: 0,
+//                     assessment: 'medium'}
+//
+//       So leverage risk is structurally `low` for every company however
+//       indebted: `debtToEquity` is 0/1, and `interestCoverage` is the 999
+//       sentinel because the `interestExpense > 0` guard can never pass. Both
+//       of its threshold ladders are unreachable. A risk assessment that cannot
+//       report risk — the #1913 confident-zero shape, in a module whose entire
+//       purpose is to raise an alarm.
+//
+//       I FIRST WROTE THAT CASH FLOW WAS "the same shape" AND THE MEASUREMENT
+//       SAYS OTHERWISE: it scores 30/'medium', because `cashFlowQuality` is
+//       0/-500000 = 0 and that ladder DOES fire. It is still wrong — the 30 is
+//       reached by a path unrelated to real cash flow, and `cashFlowToDebt`
+//       is the 999 sentinel — but it is not a constant floor, and the two
+//       helpers are not interchangeable. Corrected rather than left as the
+//       tidier claim, since overstating a severity is how a ledger entry gets
+//       discounted wholesale later.
+//
+//       NOT FILED OR FIXED HERE: this ledger's job is to make it visible, and
+//       the fix is a financial-domain change (decide the real source for debt
+//       and operating cash flow) belonging to whoever owns that model.
+const EXPECTED_FINDINGS = 5;
 
 /** The two known instances, at the revisions where they were still live. */
 const CONTROLS = [
@@ -188,13 +308,105 @@ describe('#1906 undeclared-field reads that silently become zero', () => {
     const rendered = scan.results
       .map((r) => `${r.file}:${r.line} ${r.binding}.${r.field} [${r.model}] (${r.context})`)
       .join('\n');
-    // Printed on failure so a change is diagnosable without re-running the
-    // scanner by hand — and so a DROP is as loud as an addition.
-    expect({ count: scan.results.length, rendered }).toEqual({
-      count: EXPECTED_FINDINGS,
-      rendered,
+    // #1945: this used to read
+    //     expect({count, rendered}).toEqual({count: EXPECTED, rendered})
+    // which compares `rendered` to ITSELF — so the listing contributed nothing
+    // to the assertion and only the count was ever checked. My own vacuity bug,
+    // found while updating the ledger, and exactly the shape this file exists to
+    // catch elsewhere. The listing is now attached to the failure message, where
+    // it actually helps, instead of masquerading as a second assertion.
+    expect(scan.results.length).toBe(EXPECTED_FINDINGS);
+    // A drop must be as loud as an addition, so this is an equality not a floor
+    // — the #1968 lesson, where a one-directional floor went stale by 4 and let
+    // regressions land green.
+    if (scan.results.length !== EXPECTED_FINDINGS) {
+      throw new Error(`Ledger drift. Live population:\n${rendered}`);
+    }
+  });
+
+  /**
+   * #1945: pins BOTH widenings, each independently.
+   *
+   * These are the positive controls. Narrowing either widening back fails
+   * exactly one of them, which is how I know they are not one capability
+   * wearing two hats — the mistake the CONTROLS list guards against above.
+   */
+  describe('the two #1945 widenings are each load-bearing', () => {
+    it('(a) sees a destructured numeric default, which has no member expression', () => {
+      const schemas = declaredFieldsByModel();
+      const source = `
+        async function f(companyId) {
+          const d = await databaseAdapter.findOne('FinancialReport', { companyId });
+          const { shareholdersEquity = 0, costOfGoodsSold = 0 } = d;
+          return shareholdersEquity > 0 ? costOfGoodsSold / shareholdersEquity : null;
+        }`;
+      const fields = findUndeclaredFieldReads(source, schemas).map((h) => h.field);
+      expect(fields).toContain('shareholdersEquity');
+      expect(fields).toContain('costOfGoodsSold');
     });
-    expect(scan.results).toHaveLength(EXPECTED_FINDINGS);
+
+    it('(b) follows a bound row one hop into this._helper(row)', () => {
+      // Deliberately uses a MEMBER read, not a destructured default, so this
+      // control isolates the hop. My first draft used destructuring in the
+      // helper and therefore failed when widening (a) was mutated out — one
+      // control wearing two hats, which proves neither half independently.
+      const schemas = declaredFieldsByModel();
+      const source = `
+        class S {
+          async calc(companyId) {
+            const financialData = await databaseAdapter.findOne('FinancialReport', { companyId });
+            return this._ratios(financialData);
+          }
+          _ratios(data) {
+            return (data.shareholdersEquity || 0) + (data.costOfGoodsSold || 0);
+          }
+        }`;
+      expect(findUndeclaredFieldReads(source, schemas).map((h) => h.field))
+        .toContain('shareholdersEquity');
+    });
+
+    it('does not follow a hop whose argument is not a resolved row', () => {
+      // The hop must never GUESS. An unbound argument resolves to nothing, so
+      // the helper is not inspected and no finding is invented.
+      const schemas = declaredFieldsByModel();
+      const source = `
+        class S {
+          async calc(input) {
+            return this._ratios(input);
+          }
+          _ratios(data) {
+            return (data.shareholdersEquity || 0) + (data.costOfGoodsSold || 0);
+          }
+        }`;
+      expect(findUndeclaredFieldReads(source, schemas)).toEqual([]);
+    });
+
+    it('does not flag a destructured default that is not numeric', () => {
+      // A string or null default leaves the absence VISIBLE in output, which is
+      // the same line `zeroProducingContext` already draws for `|| "none"`.
+      const schemas = declaredFieldsByModel();
+      const source = `
+        async function f(companyId) {
+          const d = await databaseAdapter.findOne('FinancialReport', { companyId });
+          const { shareholdersEquity = 'none' } = d;
+          return shareholdersEquity;
+        }`;
+      expect(findUndeclaredFieldReads(source, schemas)).toEqual([]);
+    });
+
+    it('does not flag a destructured default on a DECLARED field', () => {
+      // totalRevenue and netIncome ARE declared on financialReport, and `= 0`
+      // on a genuinely optional declared field is correct code. Flagging it
+      // would make this detector cry wolf on the two real fields in the file.
+      const schemas = declaredFieldsByModel();
+      const source = `
+        async function f(companyId) {
+          const d = await databaseAdapter.findOne('FinancialReport', { companyId });
+          const { totalRevenue = 0, netIncome = 0 } = d;
+          return totalRevenue - netIncome;
+        }`;
+      expect(findUndeclaredFieldReads(source, schemas)).toEqual([]);
+    });
   });
 
   it('reports itself as a lower bound, never as a total', () => {
@@ -384,6 +596,62 @@ describe('#1906 undeclared-field reads that silently become zero', () => {
    */
   it('the sibling numeric ledger it complements still exists', () => {
     expect(fs.existsSync(path.join(repoRoot, 'tests/security/numericAccumulationLedger.test.js'))).toBe(true);
+  });
+
+  /**
+   * The ledger's riskAssessmentService entry claims a SEVERITY, and #1911's
+   * Finding 1 is that an unassessed entry gets read as a low-severity chore.
+   * So the claim is pinned behaviourally here rather than left in a comment
+   * where nothing can contradict it — and so that FIXING the underlying defect
+   * fails this test and forces the ledger entry to be revisited, instead of the
+   * entry outliving the bug the way #1911's Finding 2 describes.
+   *
+   * This asserts CURRENT WRONG BEHAVIOUR. That is deliberate and is why the
+   * message says so: it is a characterisation test, not an endorsement.
+   */
+  it('records the measured consequence of the riskAssessmentService entry', () => {
+    const svc = require('../../services/riskAssessmentService');
+    const service = svc.default || svc;
+
+    // A genuinely distressed company, written entirely in DECLARED
+    // models/financialReport.js field names. Nothing here is undefined by the
+    // caller's mistake — the undefined-ness comes from the service reading
+    // names the schema never declares.
+    const distressed = {
+      totalRevenue: 1000000,
+      netIncome: -500000,
+      totalLiabilities: 9000000,
+      totalAssets: 1000000,
+    };
+
+    const leverage = service._calculateLeverageRisk(distressed);
+
+    // $9M of liabilities against $1M of assets is assessed 'low' risk, with a
+    // score of 0, because `totalDebt` and `totalEquity` are absent.
+    expect(leverage.debtToEquity).toBe(0);
+    expect(leverage.score).toBe(0);
+    expect(leverage.assessment).toBe('low');
+    // The 999 sentinel, reached because `interestExpense > 0` can never pass —
+    // so the interest-coverage ladder is unreachable too.
+    expect(leverage.interestCoverage).toBe(999);
+
+    // A SOLVENT company scores identically, which is the real proof the output
+    // carries no information: the two are indistinguishable.
+    const healthy = service._calculateLeverageRisk({
+      totalRevenue: 50000000,
+      netIncome: 12000000,
+      totalLiabilities: 100,
+      totalAssets: 80000000,
+    });
+    expect(healthy).toEqual(leverage);
+
+    // Cash flow is NOT the same shape — the ledger says so because this was
+    // measured. `cashFlowQuality` = 0 / netIncome does fire a ladder, so the
+    // score is not a constant floor; `cashFlowToDebt` is still the sentinel.
+    const cashflow = service._calculateCashFlowRisk(distressed);
+    expect(cashflow.operatingCashFlow).toBe(0);
+    expect(cashflow.cashFlowToDebt).toBe(999);
+    expect(cashflow.score).not.toBe(0);
   });
 
   /**

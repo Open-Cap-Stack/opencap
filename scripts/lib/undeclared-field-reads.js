@@ -388,6 +388,86 @@ function zeroProducingContext(member, ancestors) {
   return null;
 }
 
+/**
+ * Issue #1945 exposed a SECOND SURFACE FORM of this family that the member-read
+ * walk below cannot see, and it produces the identical confident zero:
+ *
+ *     const { currentAssets = 0, currentLiabilities = 0 } = data;
+ *     return currentLiabilities > 0 ? currentAssets / currentLiabilities : null;
+ *
+ * There is no MemberExpression anywhere. The `= 0` in the pattern IS the zero
+ * default — `row.x || 0` written differently — so conditions 1 and 2 are
+ * unchanged, and condition 3 is satisfied by the default itself rather than by
+ * the surrounding expression.
+ *
+ * Measured with a positive control before widening, not inferred. Identical
+ * undeclared names, two syntaxes:
+ *
+ *     destructure+default -> []                                    MISSED
+ *     member || 0         -> [shareholdersEquity, costOfGoodsSold]  caught
+ *
+ * All three of `services/financialAnalyticsService.js`'s ratio calculators are
+ * written this way, which is why that whole 11-field instance scored ZERO hits.
+ * The ledger's count was therefore a count of ONE SPELLING rather than a
+ * population figure — now said in the ledger header instead of left to be read
+ * as coverage.
+ *
+ * Only NUMERIC defaults are accepted, matching `zeroProducingContext`'s rule
+ * that `|| 'none'` is excluded: a string or `null` default leaves the absence
+ * visible in output instead of silently numeric.
+ */
+function destructuredZeroDefaults(fnNode, bindings) {
+  const out = [];
+
+  const numericDefault = (node) => {
+    if (!node) return false;
+    if (node.type === 'NumericLiteral') return true;
+    // `-1` and other unary-negated numeric forms.
+    return node.type === 'UnaryExpression'
+      && node.operator === '-'
+      && node.argument
+      && node.argument.type === 'NumericLiteral';
+  };
+
+  walkAst(fnNode, (node) => {
+    const isDeclarator = node.type === 'VariableDeclarator'
+      && node.id && node.id.type === 'ObjectPattern' && node.init;
+    const isAssign = node.type === 'AssignmentExpression'
+      && node.operator === '='
+      && node.left && node.left.type === 'ObjectPattern';
+    if (!isDeclarator && !isAssign) return;
+
+    const pattern = isDeclarator ? node.id : node.left;
+    const rhs = isDeclarator ? node.init : node.right;
+
+    // The right-hand side must be a known model binding, read directly.
+    const root = rootIdentifier(rhs);
+    if (!root) return;
+    const model = bindings.get(root);
+    if (!model) return;
+
+    for (const prop of pattern.properties || []) {
+      if (!prop || prop.type !== 'ObjectProperty' || prop.computed) continue;
+      if (!prop.value || prop.value.type !== 'AssignmentPattern') continue;
+      if (!numericDefault(prop.value.right)) continue;
+      const field = prop.key && (prop.key.name || prop.key.value);
+      if (!field) continue;
+
+      out.push({
+        field,
+        model,
+        binding: root,
+        line: prop.loc.start.line,
+        // Named distinctly from the member contexts so the ledger can tell the
+        // two surface forms apart rather than conflating them.
+        context: 'destructured zero default',
+      });
+    }
+  });
+
+  return out;
+}
+
 /** Every zero-producing read of an undeclared field in one source file. */
 function findUndeclaredFieldReads(source, { byModel, allDeclared }) {
   let ast;
@@ -396,6 +476,80 @@ function findUndeclaredFieldReads(source, { byModel, allDeclared }) {
   const findings = [];
   const seen = new Set();
 
+  /**
+   * #1945, condition 1 relaxed by ONE HOP, and only along a statically certain
+   * edge: `this._helper(row)` where `row` is already a resolved model binding
+   * and `_helper` is a sibling method in the same file taking one parameter.
+   *
+   * WHY THIS HOP AND NO OTHER
+   *
+   * Condition 1 is same-function-only, which makes every count a lower bound —
+   * stated honestly by this module from the start. But #1945's whole 11-field
+   * instance lives on the far side of exactly this edge:
+   *
+   *     const financialData = await databaseAdapter.findOne('FinancialReport', …);
+   *     result.liquidity = this._calculateLiquidityRatios(financialData);   // <- hop
+   *     ...
+   *     _calculateLiquidityRatios(data) {
+   *       const { currentAssets = 0, currentLiabilities = 0 } = data;        // <- defect
+   *
+   * So the detector scored ZERO on an 11-field instance not because of the
+   * destructuring syntax alone, but because `bindings.size === 0` inside the
+   * helper — it never looked. Measured, not assumed: `modelBindingsInFunction`
+   * on `_calculateLiquidityRatios` returns an empty map.
+   *
+   * The edge is kept deliberately narrow, because general interprocedural
+   * dataflow is how a detector starts crying wolf and gets disabled:
+   *
+   *   - receiver must be `this`, so the callee is resolvable within the file;
+   *   - the callee must be a method in THIS file, matched by name;
+   *   - the callee must take exactly ONE parameter, an Identifier, so there is
+   *     no positional ambiguity about which argument it binds;
+   *   - the argument must ALREADY be a resolved binding — never a guess.
+   *
+   * One hop only, and not transitive. A helper calling a further helper is not
+   * followed, so the count remains a lower bound and this module keeps saying
+   * so rather than implying completeness.
+   */
+  const methodsByName = new Map();
+  walkAst(ast, (node) => {
+    if (node.type !== 'ClassMethod' && node.type !== 'ObjectMethod') return;
+    const name = node.key && (node.key.name || node.key.value);
+    if (name) methodsByName.set(name, node);
+  });
+
+  /** `fnNode`'s bindings, plus one hop into `this._helper(boundRow)` callees. */
+  const bindingsWithOneHop = (fnNode) => {
+    const own = modelBindingsInFunction(fnNode);
+    const hops = [];
+    if (own.size === 0) return { own, hops };
+
+    walkAst(fnNode, (node) => {
+      if (node.type !== 'CallExpression') return;
+      const callee = node.callee;
+      if (!callee || callee.type !== 'MemberExpression' || callee.computed) return;
+      if (!callee.object || callee.object.type !== 'ThisExpression') return;
+      const name = callee.property && callee.property.name;
+      if (!name) return;
+      const target = methodsByName.get(name);
+      if (!target || target === fnNode) return;
+      if (!target.params || target.params.length !== 1) return;
+      const param = target.params[0];
+      if (!param || param.type !== 'Identifier') return;
+      if (node.arguments.length !== 1) return;
+      const arg = node.arguments[0];
+      if (!arg || arg.type !== 'Identifier') return;
+      const model = own.get(arg.name);
+      if (!model) return;
+      hops.push({ node: target, bindings: new Map([[param.name, model]]) });
+    });
+
+    return { own, hops };
+  };
+
+  /** Every function body to inspect, with the bindings that apply inside it. */
+  const scopes = [];
+  const seenScopes = new Set();
   walkAst(ast, (node) => {
     const isFn = node.type === 'FunctionDeclaration'
       || node.type === 'FunctionExpression'
@@ -403,9 +557,42 @@ function findUndeclaredFieldReads(source, { byModel, allDeclared }) {
       || node.type === 'ObjectMethod'
       || node.type === 'ClassMethod';
     if (!isFn) return;
+    const { own, hops } = bindingsWithOneHop(node);
+    if (own.size > 0) scopes.push({ node, bindings: own });
+    for (const hop of hops) {
+      // A helper called from several places resolves to the same model each
+      // time in practice; dedupe on (node, model) so it is reported once.
+      const key = `${hop.node.start}|${[...hop.bindings.values()].join(',')}`;
+      if (seenScopes.has(key)) continue;
+      seenScopes.add(key);
+      scopes.push({ node: hop.node, bindings: hop.bindings, viaHop: true });
+    }
+  });
 
-    const bindings = modelBindingsInFunction(node);
-    if (bindings.size === 0) return;
+  for (const scope of scopes) {
+    const node = scope.node;
+    const bindings = scope.bindings;
+
+    // #1945: the destructuring surface form. Conditions 1 and 2 below are
+    // applied identically — only condition 3 differs, being satisfied by the
+    // pattern's own numeric default rather than by a surrounding expression.
+    for (const hit of destructuredZeroDefaults(node, bindings)) {
+      const declaredHere = byModel.get(hit.model);
+      // Same "cannot tell" rule as the member path: a model with no schema file
+      // makes "undeclared" undeterminable, not true.
+      if (!declaredHere || declaredHere.size === 0) continue;
+      if (declaredHere.has(hit.field)) continue;
+      if (allDeclared.has(hit.field)) continue;
+
+      const key = `${hit.line}|${hit.binding}.${hit.field}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      findings.push({
+        ...hit,
+        expression: `{ ${hit.field} = <number> } = ${hit.binding}`,
+        ...(scope.viaHop ? { viaHop: true } : {}),
+      });
+    }
 
     walkAst(node, (inner, innerAncestors) => {
       if (inner.type !== 'MemberExpression' || inner.computed) return;
@@ -454,9 +641,10 @@ function findUndeclaredFieldReads(source, { byModel, allDeclared }) {
         field,
         context,
         expression: source.slice(inner.start, inner.end).replace(/\s+/g, ' '),
+        ...(scope.viaHop ? { viaHop: true } : {}),
       });
     });
-  });
+  }
 
   return findings.sort((a, b) => a.line - b.line);
 }
@@ -505,6 +693,9 @@ function scanRepo(repoRoot = REPO_ROOT) {
 module.exports = {
   scanRepo,
   findUndeclaredFieldReads,
+  // #1945: exported so the ledger can pin the destructuring surface form
+  // independently of the member form, and prove each is load-bearing.
+  destructuredZeroDefaults,
   declaredFieldsByModel,
   modelBindingsInFunction,
   zeroProducingContext,
