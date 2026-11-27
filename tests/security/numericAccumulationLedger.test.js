@@ -752,6 +752,124 @@ const NUMERIC_FIELDS = declaredNumericFields();
  */
 const EXPECTED = 100;
 
+/**
+ * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
+ * primary guard.
+ *
+ * MEASURED RECURRENCE. `EXPECTED` has been hand-lowered TEN times, traced
+ * through this file's own history:
+ *
+ *   137 d767ced0   136 ff9da90b   133 5c5de6d9   131 b6bd7100   130 b504be3e
+ *   129 80520e9d   123 136bd121   115 85c186ca   111 3cb2c20d   100 (#1968)
+ *
+ * One of those commits is titled "unbreaking main's ledger" and this file's
+ * header documents three separate staleness incidents, one of them in the
+ * guard whose own comment warns about staleness, written by the author who had
+ * just fixed #1826 for being stale by nineteen units. That is not carelessness
+ * ten times over; it is the structural property #1748 identified about the
+ * hand-maintained `_businessIdField` list — a floor that must be lowered by
+ * hand after every fix will go stale, and at this fleet's merge rate the
+ * window is minutes.
+ *
+ * DEMONSTRATED WHILE WRITING THIS FIX, which is the best available evidence
+ * that the recurrence is structural. #1968 was filed reporting EXPECTED=115
+ * against a real 111. By the time this change was written the floor had been
+ * hand-corrected to 111; by the time it was rebased before opening the PR,
+ * THREE more fixes had landed (#1946's valuation409AExportController, plus
+ * FundraisingRoundModel and taxWithholdingService) and the real figure was
+ * 100. So the floor went stale twice more inside one ~30-minute change.
+ *
+ * The difference the per-file ledger already made, on that very rebase: the
+ * new staleness assertion named all three files and the exact value to set,
+ *
+ *   controllers/valuation409AExportController.js: 0 findings remain, cap says 8
+ *   models/FundraisingRoundModel.js:              0 findings remain, cap says 2
+ *   services/taxWithholdingService.js:            0 findings remain, cap says 1
+ *
+ * where the global count could only have said "100, but EXPECTED says 111" and
+ * left the reader to find the eleven. That is the whole argument for the
+ * change: the bookkeeping still exists, but it is attributable and local
+ * instead of global and anonymous.
+ *
+ * WHY THE STALENESS MATTERS rather than being tidy-up: slack is a hole. The
+ * regression assertion is `out.length > EXPECTED`, so while the floor sat at
+ * 115 against a real 111, four NEW uncoerced accumulations could merge green —
+ * in the only systemic detector for a family that has produced #1811, #1889,
+ * #1892, #1898, #1911, #1939, #1941, #1949, #1950, #1952 and #1955.
+ *
+ * THE FIX IS TO DERIVE THE GUARANTEE PER FILE. A file that currently has N
+ * findings may never have more than N. That is strictly stronger than the
+ * global count and needs no hand-maintenance in the direction everyone is
+ * pushing:
+ *
+ *   - A fix in file A can no longer create slack in file B. Under the global
+ *     count it always did, which is exactly how all nine lowerings happened.
+ *   - A file that reaches zero is pinned at zero automatically, so the
+ *     hand-written "stays fixed" list below stops being the only thing
+ *     protecting a fixed file — it covered 4 files out of the ~20 fixed.
+ *   - Lowering is still RECORDED, but only for the file that changed, and the
+ *     failure message names it. Bookkeeping is proportional to the fix.
+ *
+ * WHAT THIS DELIBERATELY DOES NOT DO. It does not auto-accept a lowered count
+ * by rewriting itself. "Progress must be recorded" is the right rule and
+ * #1826's argument for keeping both directions distinguishable in CI output
+ * stands: a regression and a bookkeeping lapse must not look alike. What
+ * changes is the BLAST RADIUS of the bookkeeping, from global to one file.
+ *
+ * The global EXPECTED is kept as a secondary total, because it is the number
+ * the issue history refers to and because it catches a whole file disappearing
+ * from FILES (a per-file cap of N on a file that is no longer scanned reads as
+ * 0 findings, which per-file alone would accept).
+ */
+const PER_FILE_CAP = new Map([
+  ['services/fundraisingAnalyticsService.js', 16],
+  ['models/Stakeholder.js', 10],
+  ['services/performanceOptimizer.js', 8],
+  ['models/CashFlowStatement.js', 7],
+  ['models/Investor.js', 7],
+  ['services/advancedAnalyticsService.js', 6],
+  ['services/zerodbMonitoringService.js', 5],
+  ['services/safeConversionService.js', 3],
+  ['services/secondaryTransactionService.js', 3],
+  ['services/stakeholderReportService.js', 3],
+  ['models/EquityGrant.js', 2],
+  ['models/investmentTrackerModel.js', 2],
+  ['models/RiskFactors.js', 2],
+  ['models/TriggerHistory.js', 2],
+  ['services/dilutionCalculationService.js', 2],
+  ['services/rlhfService.js', 2],
+  ['controllers/mercuryController.js', 1],
+  ['controllers/transactionController.js', 1],
+  ['models/ConvertibleNote.js', 1],
+  ['models/DilutionCalculation.js', 1],
+  ['models/FinancialForecast.js', 1],
+  ['models/PreferredTerms.js', 1],
+  ['models/SAFE.js', 1],
+  ['models/SAFEConversion.js', 1],
+  ['models/ShareClass.js', 1],
+  ['models/SPVasset.js', 1],
+  ['models/TaxCalculator.js', 1],
+  ['models/ValuationDocument.js', 1],
+  ['models/ValuationMethods.js', 1],
+  ['models/Warrant.js', 1],
+  ['models/WebhookDelivery.js', 1],
+  ['services/complianceTrackingService.js', 1],
+  ['services/documentClassificationService.js', 1],
+  ['services/financialAnalyticsService.js', 1],
+  ['services/investmentSimilarityService.js', 1],
+  ['services/tenderOfferService.js', 1],
+]);
+
+/** Findings grouped by file path, from the live scan. */
+function findingsByFile(out) {
+  const byFile = new Map();
+  for (const entry of out) {
+    const file = entry.slice(0, entry.indexOf(':'));
+    byFile.set(file, (byFile.get(file) || 0) + 1);
+  }
+  return byFile;
+}
+
 function currentFindings() {
   const out = [];
   const unparseable = [];
@@ -840,6 +958,103 @@ describe('#1811 the numeric-accumulation ledger', () => {
       );
     }
     expect(out.length).toBe(EXPECTED);
+  });
+
+  /**
+   * Issue #1968: the per-file guarantee. This is the assertion that actually
+   * prevents a regression; the global EXPECTED above is now a secondary total.
+   *
+   * A file not in PER_FILE_CAP has a cap of ZERO, so every already-clean file
+   * is pinned clean automatically — including the ~16 fixed files the
+   * hand-written "stays fixed" list below never covered.
+   */
+  it('no file exceeds its recorded number of uncoerced accumulations', () => {
+    const { out } = currentFindings();
+    const byFile = findingsByFile(out);
+
+    const regressions = [];
+    for (const [file, count] of byFile.entries()) {
+      const cap = PER_FILE_CAP.get(file) || 0;
+      if (count > cap) {
+        const sites = out.filter((o) => o.startsWith(`${file}:`));
+        regressions.push(
+          `${file}: ${count} findings, recorded cap ${cap}\n`
+          + sites.map((s) => `    ${s}`).join('\n')
+        );
+      }
+    }
+
+    if (regressions.length) {
+      throw new Error(
+        `${regressions.length} file(s) gained uncoerced accumulations over `
+        + 'schema-declared numeric fields. New sites must use '
+        + 'utils/numericField.\n\n'
+        + regressions.join('\n\n')
+        + '\n\nA file absent from PER_FILE_CAP has a cap of 0 — deliberate, so '
+        + 'a clean file stays clean without anyone having to list it.\n'
+      );
+    }
+    expect(regressions).toEqual([]);
+  });
+
+  /**
+   * Issue #1968: the counterpart, scoped per file so bookkeeping is
+   * proportional to the fix.
+   *
+   * Under the global count, fixing ANY file made EXPECTED stale and turned the
+   * suite red for the whole fleet until someone re-measured — which happened
+   * nine times (see PER_FILE_CAP's header). Here, fixing file A requires
+   * lowering only file A's entry, and the message names it.
+   */
+  it('no file has a stale cap — a fix must be recorded against that file', () => {
+    const { out } = currentFindings();
+    const byFile = findingsByFile(out);
+
+    const stale = [];
+    for (const [file, cap] of PER_FILE_CAP.entries()) {
+      const actual = byFile.get(file) || 0;
+      if (actual < cap) {
+        stale.push(
+          `${file}: ${actual} findings remain, cap says ${cap} — `
+          + `${cap - actual} fixed without lowering it`
+          + (actual === 0 ? ' (remove the entry entirely)' : ` (set it to ${actual})`)
+        );
+      }
+    }
+
+    if (stale.length) {
+      throw new Error(
+        'Progress was made and not recorded. Slack is not harmless: a '
+        + 'regression must EXCEED the cap, so each unit of slack is one new '
+        + 'site that would land green.\n\n'
+        + stale.join('\n')
+        // Only mention the global total when it actually needs moving. Saying
+        // "set EXPECTED = 111 (currently 111)" on an offsetting change is the
+        // kind of noise that teaches a reader to skim the message.
+        + (out.length !== EXPECTED
+          ? `\n\nAlso set EXPECTED = ${out.length} (currently ${EXPECTED}).\n`
+          : '\n')
+      );
+    }
+    expect(stale).toEqual([]);
+  });
+
+  it('PER_FILE_CAP sums to EXPECTED, so the two signals cannot disagree', () => {
+    // Guards the one thing per-file alone cannot see: a file dropping out of
+    // FILES entirely reads as 0 findings and would be accepted as "fixed".
+    // Cross-checking the total catches that.
+    let sum = 0;
+    for (const n of PER_FILE_CAP.values()) sum += n;
+    expect(sum).toBe(EXPECTED);
+  });
+
+  it('PER_FILE_CAP names no file that is no longer scanned', () => {
+    // Same reasoning as the DELIBERATE staleness check: a cap on a file the
+    // detector cannot see is an excuse nothing can check (#1235).
+    const scanned = new Set(FILES.map((f) => path.relative(REPO_ROOT, f)));
+    for (const file of PER_FILE_CAP.keys()) {
+      expect(scanned.has(file)).toBe(true);
+    }
   });
 
   it('the files fixed for #1811, #1800, #1772 and #1779 stay fixed', () => {
