@@ -478,27 +478,172 @@ describe('DocumentTemplateService', () => {
   });
 
   describe('searchTemplates', () => {
-    it('should search templates by name', async () => {
-      const companyId = generateObjectId();
-      const searchTerm = 'option';
+    /**
+     * Issue #2017: this block previously asserted the BROKEN SHAPE as the
+     * contract —
+     *
+     *   expect(databaseAdapter.find).toHaveBeenCalledWith('DocumentTemplate',
+     *     expect.objectContaining({ companyId,
+     *       $or: expect.arrayContaining([
+     *         expect.objectContaining({ name: expect.any(Object) })]) }), ...)
+     *
+     * It asserted that a `$or` was BUILT, never that it MATCHED, and the mocked
+     * `databaseAdapter.find` returned its one fixture regardless of the filter.
+     * So it passed green on a dead feature and would have kept passing while
+     * the endpoint returned every active template in the company — note that
+     * `expect.any(Object)` is satisfied by the `{}` that `JSON.stringify` makes
+     * of a RegExp, which is precisely the defect.
+     *
+     * Worse, it would have FAILED a correct fix, demanding the `$or` back. That
+     * is the #1873/#1945/#1979 shape: the test and the code share one wrong
+     * assumption and agree with each other, so the suite confirms the bug
+     * instead of catching it.
+     *
+     * Replaced with cases asserting which templates come BACK for a term. The
+     * mock returns the company's rows and the service does the matching, so the
+     * filter under test actually executes.
+     */
+    const TEMPLATES = [
+      { templateId: 't1', name: 'Stock Option Agreement', description: 'Grant of options', tags: ['equity', 'grant'] },
+      { templateId: 't2', name: 'Board Consent', description: 'Approves an option pool increase', tags: ['board'] },
+      { templateId: 't3', name: 'NDA', description: 'Mutual confidentiality', tags: ['legal', 'OPTIONAL rider'] },
+      { templateId: 't4', name: 'SAFE Note', description: 'Post-money SAFE', tags: ['fundraising'] }
+    ];
 
+    beforeEach(() => {
+      databaseAdapter.find.mockResolvedValue(TEMPLATES);
+    });
+
+    it('matches on name', async () => {
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'stock option');
+      expect(result.templates.map((t) => t.templateId)).toEqual(['t1']);
+    });
+
+    it('matches on description, not only name', async () => {
+      // t2's name has nothing to do with options; its description does.
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'option pool');
+      expect(result.templates.map((t) => t.templateId)).toEqual(['t2']);
+    });
+
+    it('matches on a tag inside the tags ARRAY', async () => {
+      // `tags` is declared `type: 'array'`, so it must be matched per element.
+      // The old `{ tags: searchRegex }` needed Mongo's implicit array
+      // semantics, which ZeroDB does not have either.
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'fundraising');
+      expect(result.templates.map((t) => t.templateId)).toEqual(['t4']);
+    });
+
+    it('is case-insensitive across all three fields', async () => {
+      const byName = await documentTemplateService.searchTemplates('COMP-1', 'STOCK');
+      const byDesc = await documentTemplateService.searchTemplates('COMP-1', 'MUTUAL');
+      const byTag = await documentTemplateService.searchTemplates('COMP-1', 'optional');
+      expect(byName.templates.map((t) => t.templateId)).toEqual(['t1']);
+      expect(byDesc.templates.map((t) => t.templateId)).toEqual(['t3']);
+      expect(byTag.templates.map((t) => t.templateId)).toEqual(['t3']);
+    });
+
+    it('returns every template whose any field matches, not just the first', async () => {
+      // 'option' hits t1 (name), t2 (description) and t3 (tag) — the union the
+      // `$or` was supposed to express and never did.
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'option');
+      expect(result.templates.map((t) => t.templateId)).toEqual(['t1', 't2', 't3']);
+    });
+
+    it('returns NOTHING for a term that matches nothing', async () => {
+      // The assertion the old test could not make. On the remote path this
+      // previously returned all four, because `_rowMatchesFilterExactly` skips
+      // an object-valued term so every row satisfied the `$or`.
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'zzz-no-such-template');
+      expect(result.templates).toEqual([]);
+      expect(result.count).toBe(0);
+      expect(result.totalCount).toBe(0);
+    });
+
+    it('does not ask the store for $or or $regex, which it does not implement', async () => {
+      await documentTemplateService.searchTemplates('COMP-1', 'option');
+
+      const [, filter] = databaseAdapter.find.mock.calls[0];
+      expect(filter.$or).toBeUndefined();
+      expect(JSON.stringify(filter)).not.toContain('$regex');
+      // Scope still goes to the store, where it belongs: the tenancy term was
+      // never inside the `$or` and must not drift into JS.
+      expect(filter).toEqual({ companyId: 'COMP-1', isActive: true });
+    });
+
+    it('treats a regex metacharacter as literal text, not as a pattern', async () => {
+      // `new RegExp(userInput)` on a `?q=` value is a ReDoS surface and wrong
+      // for a search box: a user typing `C++ Agreement` or `(draft)` would get
+      // "Invalid regular expression" rather than a result. The old RegExp never
+      // reached the store, so no caller could have depended on pattern
+      // semantics.
       databaseAdapter.find.mockResolvedValue([
-        { _id: '1', name: 'Stock Option Agreement' }
+        { templateId: 'p1', name: 'C++ Coding Agreement', description: '', tags: [] },
+        { templateId: 'p2', name: 'Plain Agreement', description: '', tags: [] }
       ]);
 
-      const result = await documentTemplateService.searchTemplates(companyId, searchTerm);
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'C++');
+      expect(result.templates.map((t) => t.templateId)).toEqual(['p1']);
+    });
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith(
-        'DocumentTemplate',
-        expect.objectContaining({
-          companyId,
-          $or: expect.arrayContaining([
-            expect.objectContaining({ name: expect.any(Object) })
-          ])
-        }),
-        expect.any(Object)
-      );
-      expect(result.templates).toHaveLength(1);
+    it('pages the MATCHED set, not the unfiltered one', async () => {
+      // The trap in moving the filter to JS: `skip`/`limit` used to go to the
+      // adapter, i.e. paging happened BEFORE matching. Leaving them there would
+      // page an unfiltered set and hand back a page of the wrong templates
+      // while looking like it worked.
+      const page1 = await documentTemplateService.searchTemplates('COMP-1', 'option', { skip: 0, limit: 2 });
+      const page2 = await documentTemplateService.searchTemplates('COMP-1', 'option', { skip: 2, limit: 2 });
+
+      expect(page1.templates.map((t) => t.templateId)).toEqual(['t1', 't2']);
+      expect(page2.templates.map((t) => t.templateId)).toEqual(['t3']);
+      // The matched total is stable across pages, so a caller can page without
+      // inferring it from a short page.
+      expect(page1.totalCount).toBe(3);
+      expect(page2.totalCount).toBe(3);
+
+      // And paging is NOT delegated to the store, which would reintroduce it.
+      const [, , opts] = databaseAdapter.find.mock.calls[0];
+      expect(opts.limit).toBeUndefined();
+      expect(opts.skip).toBeUndefined();
+    });
+
+    it('keeps count as this page size, the previous contract', async () => {
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'option', { skip: 0, limit: 2 });
+      expect(result.count).toBe(2);
+      expect(result.count).toBe(result.templates.length);
+      expect(result.searchTerm).toBe('option');
+    });
+
+    it('matches a tags value stored as a bare string rather than an array', async () => {
+      // #1189: the base model enforces no declared schema, so a row whose
+      // `tags` is a string is storable. Matched rather than skipped.
+      databaseAdapter.find.mockResolvedValue([
+        { templateId: 's1', name: 'X', description: '', tags: 'fundraising' }
+      ]);
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'fundraising');
+      expect(result.templates.map((t) => t.templateId)).toEqual(['s1']);
+    });
+
+    it('survives a row with no searchable fields, and a null row', async () => {
+      databaseAdapter.find.mockResolvedValue([{ templateId: 'e1' }, null]);
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'anything');
+      expect(result.templates).toEqual([]);
+    });
+
+    it('returns nothing for a blank term rather than everything', async () => {
+      // The controller already 400s on a missing `q`; this is the defensive
+      // half, because "match every template" is the exact wrong answer #2017
+      // is about.
+      for (const term of ['', '   ', null, undefined]) {
+        const result = await documentTemplateService.searchTemplates('COMP-1', term);
+        expect(result.templates).toEqual([]);
+      }
+    });
+
+    it('survives the store returning nothing', async () => {
+      databaseAdapter.find.mockResolvedValue(null);
+      const result = await documentTemplateService.searchTemplates('COMP-1', 'option');
+      expect(result.templates).toEqual([]);
+      expect(result.totalCount).toBe(0);
     });
   });
 });

@@ -397,29 +397,124 @@ class DocumentTemplateService {
   async searchTemplates(companyId, searchTerm, options = {}) {
     const { skip = 0, limit = 50 } = options;
 
-    const searchRegex = new RegExp(searchTerm, 'i');
+    // Issue #2017 (site 1 of four). This built:
+    //
+    //   const searchRegex = new RegExp(searchTerm, 'i');
+    //   { companyId, isActive: true,
+    //     $or: [{ name: searchRegex }, { description: searchRegex },
+    //           { tags: searchRegex }] }
+    //
+    // and ZeroDB implements NEITHER `$or` NOR `$regex`. Both of its matchers
+    // get it wrong, in opposite directions:
+    //
+    //   _localMatchesFilter (zerodbService.js:2526) has no `$or` branch, so it
+    //     falls through to `actual === value` with `actual` undefined and
+    //     `value` an array — never equal, so a true hit is DISCARDED.
+    //   _rowMatchesFilterExactly (:1368) does
+    //     `if (val && typeof val === 'object') return true; // skip $operators`
+    //     and `typeof [] === 'object'`, so the `$or` is SKIPPED and a true miss
+    //     is KEPT.
+    //
+    // So the local path returned zero rows and the remote path returned every
+    // active template in the company, whatever `q` was. The search box was
+    // decorative.
+    //
+    // AND SITE 1 WAS WORSE THAN THE OTHER THREE: a bare `RegExp`, not even
+    // `{ $regex }`. Measured —
+    //
+    //   JSON.stringify({ $or: [{ name: /Series/i }] })
+    //     -> {"$or":[{"name":{}}]}
+    //
+    // `JSON.stringify` renders a RegExp as `{}`, so the search term was
+    // PHYSICALLY ABSENT from the request body. That is why this site is fixed
+    // here while #2017's other three wait on its shared decision: whichever
+    // option is chosen for them, there would still be no term on the wire for
+    // it to act on, so for this one endpoint fetch-then-filter is not a
+    // preference, it is the only thing that can work.
+    //
+    // Fetch-then-filter is also already this codebase's settled answer to this
+    // exact gap, with four reference implementations that each say so in a
+    // comment: `authController` (4 sites), `valuationPartnerController:200`,
+    // `models/DocumentFolder.js:203`, `services/valuationAuditService.js:211`.
+    // Not inventing a fifth approach.
+    //
+    // PAGINATION MOVED, AND IT HAD TO. `skip`/`limit` were passed to the
+    // adapter, i.e. applied BEFORE any matching. With the match in JS, paging
+    // first would page an unfiltered set and return a page of the wrong 50
+    // templates — the search would look like it worked and be answering a
+    // different question. The adapter call is now scope-only and paging is
+    // applied to the matched set.
+    //
+    // LOAD, stated rather than implied: this reads one company's active
+    // templates per search. That is the performance question #2017's shared
+    // decision exists to answer for the other three sites, and this fix does
+    // NOT settle it for them — a company's template library is a bounded,
+    // human-curated set, which is not true of the report library or financial
+    // reports.
+    const matches = (await databaseAdapter.find(
+      'DocumentTemplate',
+      { companyId, isActive: true },
+      { sort: { name: 1 } }
+    )) || [];
 
-    const query = {
-      companyId,
-      isActive: true,
-      $or: [
-        { name: searchRegex },
-        { description: searchRegex },
-        { tags: searchRegex }
-      ]
-    };
+    const matched = matches.filter((t) => this._templateMatchesSearch(t, searchTerm));
 
-    const templates = await databaseAdapter.find('DocumentTemplate', query, {
-      skip,
-      limit,
-      sort: { name: 1 }
-    });
+    const offset = Number.isFinite(skip) && skip > 0 ? skip : 0;
+    const size = Number.isFinite(limit) && limit > 0 ? limit : 50;
+    const templates = matched.slice(offset, offset + size);
 
     return {
       templates,
+      // The size of THIS page, as before — `templates.length` was the previous
+      // contract and the controller returns it to the client unchanged. The
+      // matched total is reported separately so a caller can page without
+      // having to infer it.
       count: templates.length,
+      totalCount: matched.length,
       searchTerm
     };
+  }
+
+  /**
+   * Does one template row match a free-text search term?
+   *
+   * Issue #2017: a plain case-insensitive substring test, not a RegExp built
+   * from the term. The term is user-supplied via `?q=`, and `new
+   * RegExp(userInput)` is both a ReDoS surface and wrong for a search box — a
+   * user typing `C++ Agreement` or `(draft)` would get "Invalid regular
+   * expression" or silently different semantics from what they typed. The old
+   * code's RegExp never reached the store, so this is not a behaviour anyone
+   * could have depended on.
+   *
+   * `tags` is declared `type: 'array'` (models/DocumentTemplate.js:47), so it
+   * is matched per element. The original `{ tags: searchRegex }` would have
+   * needed Mongo's implicit array semantics, which ZeroDB does not have either.
+   *
+   * @param {Object} template - a DocumentTemplate row as stored
+   * @param {string} searchTerm
+   * @returns {boolean}
+   */
+  _templateMatchesSearch(template, searchTerm) {
+    if (!template || typeof template !== 'object') return false;
+
+    const term = String(searchTerm == null ? '' : searchTerm).trim().toLowerCase();
+    // An empty term matches nothing rather than everything. The controller
+    // already refuses a missing `q` with a 400, so this is the defensive half:
+    // "match every template" is the exact wrong answer this issue is about.
+    if (!term) return false;
+
+    const contains = (value) =>
+      typeof value === 'string' && value.toLowerCase().includes(term);
+
+    if (contains(template.name)) return true;
+    if (contains(template.description)) return true;
+
+    const tags = template.tags;
+    if (Array.isArray(tags)) return tags.some(contains);
+    // A row whose `tags` is a bare string rather than an array is storable
+    // (#1189: the base model enforces no declared schema), so it is matched
+    // rather than skipped.
+    return contains(tags);
   }
 }
 
