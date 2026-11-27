@@ -100,10 +100,10 @@ class WaterfallAnalysisService {
     // Process each preferred class for conversion/participation decision
     for (const sc of preferredClasses) {
       const preferenceAmount = allocations[sc.shareClassId] || 0;
-      const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+      const investment = sc.originalInvestment || (this._shareCount(sc.totalShares) * this._shareCount(sc.pricePerShare));
 
       // Calculate what they'd get with conversion (pro-rata of entire exit)
-      const conversionProRata = (sc.totalShares / fullyDilutedShares) * netProceeds;
+      const conversionProRata = this._proRataShare(sc, fullyDilutedShares) * netProceeds;
 
       let result = {
         shareClassId: sc.shareClassId,
@@ -137,7 +137,7 @@ class WaterfallAnalysisService {
 
         // Calculate participation in remaining proceeds
         if (remainingAfterPreferences > 0) {
-          const participationShare = sc.totalShares / fullyDilutedShares;
+          const participationShare = this._proRataShare(sc, fullyDilutedShares);
           result.participationAmount = participationShare * remainingAfterPreferences;
         }
         result.totalProceeds = result.preferenceAmount + result.participationAmount;
@@ -149,7 +149,7 @@ class WaterfallAnalysisService {
         const remainingToMax = maxReturn - result.preferenceAmount;
 
         if (remainingToMax > 0 && remainingAfterPreferences > 0) {
-          const participationShare = sc.totalShares / fullyDilutedShares;
+          const participationShare = this._proRataShare(sc, fullyDilutedShares);
           const uncappedParticipation = participationShare * remainingAfterPreferences;
           result.participationAmount = Math.min(uncappedParticipation, remainingToMax);
         }
@@ -166,18 +166,31 @@ class WaterfallAnalysisService {
     let proceedsForCommon = netProceeds - totalToPreferred;
 
     // Recalculate if any preferred converted
+    //
+    // Issue #1772: both of these sums had the SAME concatenation defect as
+    // `_calculateFullyDiluted`, found while fixing that one. They are the
+    // denominators for the COMMON distribution (and `sharesForDistribution`
+    // adds them together), so on string rows the common split was wrong by the
+    // same mechanism as the preferred split. Fixing only the function the issue
+    // named would have left the common holders' numbers broken — worth stating
+    // because the two sums are five lines apart and were easy to miss.
     const convertedShares = shareClassResults
       .filter(r => r.conversionElected)
-      .reduce((sum, r) => sum + (shareClasses.find(sc => sc.shareClassId === r.shareClassId)?.totalShares || 0), 0);
+      .reduce((sum, r) => sum + this._shareCount(
+        shareClasses.find(sc => sc.shareClassId === r.shareClassId)?.totalShares
+      ), 0);
 
-    const commonTotalShares = commonClasses.reduce((sum, sc) => sum + sc.totalShares, 0);
+    const commonTotalShares = commonClasses.reduce(
+      (sum, sc) => sum + this._shareCount(sc && sc.totalShares),
+      0
+    );
     const sharesForDistribution = commonTotalShares + convertedShares;
 
     // If no conversion happened, distribute remaining to common only
     if (convertedShares === 0 && proceedsForCommon > 0) {
       for (const sc of commonClasses) {
         // Fall back to equal split when no share counts provided
-        const shareRatio = commonTotalShares > 0 ? sc.totalShares / commonTotalShares : (1 / commonClasses.length);
+        const shareRatio = commonTotalShares > 0 ? this._shareCount(sc.totalShares) / commonTotalShares : (1 / commonClasses.length);
         const proceeds = shareRatio * proceedsForCommon;
 
         shareClassResults.push({
@@ -212,7 +225,7 @@ class WaterfallAnalysisService {
 
       // Distribute pro-rata to common and converting preferred
       for (const sc of commonClasses) {
-        const shareRatio = sharesForDistribution > 0 ? sc.totalShares / sharesForDistribution : 0;
+        const shareRatio = sharesForDistribution > 0 ? this._shareCount(sc.totalShares) / sharesForDistribution : 0;
         const proceeds = shareRatio * proceedsAfterNonConverting;
 
         shareClassResults.push({
@@ -234,11 +247,11 @@ class WaterfallAnalysisService {
       for (const result of convertingPreferred) {
         const sc = shareClasses.find(s => s.shareClassId === result.shareClassId);
         if (sc) {
-          const shareRatio = sharesForDistribution > 0 ? sc.totalShares / sharesForDistribution : 0;
+          const shareRatio = sharesForDistribution > 0 ? this._shareCount(sc.totalShares) / sharesForDistribution : 0;
           result.conversionAmount = shareRatio * proceedsAfterNonConverting;
           result.totalProceeds = result.conversionAmount;
           result.percentageOfExit = netProceeds > 0 ? (result.totalProceeds / netProceeds) * 100 : 0;
-          const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+          const investment = sc.originalInvestment || (this._shareCount(sc.totalShares) * this._shareCount(sc.pricePerShare));
           result.effectiveMultiple = investment > 0 ? result.totalProceeds / investment : 0;
         }
       }
@@ -318,21 +331,21 @@ class WaterfallAnalysisService {
 
       // Calculate total preference needed for this seniority level
       const totalPreferenceNeeded = group.reduce((sum, sc) => {
-        const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+        const investment = sc.originalInvestment || (this._shareCount(sc.totalShares) * this._shareCount(sc.pricePerShare));
         return sum + (investment * (sc.liquidationMultiple || 1));
       }, 0);
 
       if (remainingProceeds >= totalPreferenceNeeded) {
         // Enough for full preferences at this level
         group.forEach(sc => {
-          const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+          const investment = sc.originalInvestment || (this._shareCount(sc.totalShares) * this._shareCount(sc.pricePerShare));
           allocations[sc.shareClassId] = investment * (sc.liquidationMultiple || 1);
         });
         remainingProceeds -= totalPreferenceNeeded;
       } else {
         // Not enough - split pro-rata within this seniority level
         group.forEach(sc => {
-          const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+          const investment = sc.originalInvestment || (this._shareCount(sc.totalShares) * this._shareCount(sc.pricePerShare));
           const preferenceAmount = investment * (sc.liquidationMultiple || 1);
           const proRataShare = totalPreferenceNeeded > 0 ? preferenceAmount / totalPreferenceNeeded : 0;
           allocations[sc.shareClassId] = proRataShare * remainingProceeds;
@@ -353,10 +366,10 @@ class WaterfallAnalysisService {
    */
   static calculateParticipation(shareClasses, remainingProceeds) {
     const participation = {};
-    const totalShares = shareClasses.reduce((sum, sc) => sum + sc.totalShares, 0);
+    const totalShares = (shareClasses || []).reduce((sum, sc) => sum + this._shareCount(sc && sc.totalShares), 0);
 
     for (const sc of shareClasses) {
-      const shareRatio = totalShares > 0 ? sc.totalShares / totalShares : 0;
+      const shareRatio = totalShares > 0 ? this._shareCount(sc.totalShares) / totalShares : 0;
       let amount = shareRatio * remainingProceeds;
 
       // Apply cap if applicable
@@ -381,10 +394,10 @@ class WaterfallAnalysisService {
    */
   static distributeProceeds(shareClasses, proceeds) {
     const distribution = {};
-    const totalShares = shareClasses.reduce((sum, sc) => sum + sc.totalShares, 0);
+    const totalShares = (shareClasses || []).reduce((sum, sc) => sum + this._shareCount(sc && sc.totalShares), 0);
 
     shareClasses.forEach(sc => {
-      const shareRatio = totalShares > 0 ? sc.totalShares / totalShares : 0;
+      const shareRatio = totalShares > 0 ? this._shareCount(sc.totalShares) / totalShares : 0;
       distribution[sc.shareClassId] = shareRatio * proceeds;
     });
 
@@ -466,11 +479,105 @@ class WaterfallAnalysisService {
   }
 
   /**
+   * Issue #1772: a share count as a NUMBER, whatever the row carried.
+   *
+   * THE BUG THIS EXISTS TO STOP. `_calculateFullyDiluted` was a bare
+   * `reduce((sum, sc) => sum + sc.totalShares, 0)`, and `+` on strings
+   * CONCATENATES. Measured against the real service:
+   *
+   *     totalShares "1000000" and "4000000"
+   *       -> fullyDilutedShares  "010000004000000"   (expected 5,000,000)
+   *       -> pricePerShareAtExit 9.9999960000016e-7  (expected 2.00)
+   *       -> Series A proceeds   1000000.89999964    pct 10.0000089999964
+   *
+   * That case neither throws nor looks wrong: the per-class proceeds still sum
+   * to the exit value and the percentages still total 100%, so every sanity
+   * check a reader would apply passes. The numbers are simply wrong by nine
+   * orders of magnitude, and they are the numbers that tell a founder what
+   * they receive at exit.
+   *
+   * STRING SHARE COUNTS ARE WHAT PRODUCTION ROWS CONTAIN. Not hypothetical —
+   * #1220 established it in `capTableHealthService` against live data: "ZeroDB
+   * returns these as STRINGS for real rows — the live ainative-studio share
+   * classes come back as issuedShares "500000" / authorizedShares "2000000"".
+   * #1220 fixed the COMPARISON in one service; this is the same data meeting
+   * ARITHMETIC, in the service that decides exit proceeds.
+   *
+   * `Number(x)` with a finite check rather than `parseFloat` or a unary `+`:
+   * `parseFloat('1e5abc')` silently accepts trailing garbage, and the finite
+   * check is what makes `undefined`/`null`/`NaN`/`Infinity` collapse to zero
+   * instead of poisoning the sum. A missing `totalShares` is reachable because
+   * #1189 records that the ZeroDB base model never enforces schema `required`.
+   *
+   * @param {*} value - a share count from a row, body, or model
+   * @returns {number} a finite number, or 0
+   * @private
+   */
+  static _shareCount(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  /**
+   * Issue #1772: one share class's pro-rata fraction of the fully-diluted cap.
+   *
+   * The expression `sc.totalShares / fullyDilutedShares` appeared THREE times
+   * (the conversion test, and the participation share for both `participating`
+   * and `participating_capped`) and was the ONLY unguarded division in a file
+   * that guards every other one it does:
+   *
+   *     :159 :191 :226 :240   netProceeds > 0 ? … : 0
+   *     :180 :359 :387        totalShares > 0 ? … : fallback
+   *     :288                  fullyDilutedShares > 0 ? … : 0   <- SAME variable
+   *
+   * Line 288 guarded `fullyDilutedShares` by name, 24 lines after line 106
+   * divided by it unguarded. Because `calculateWaterfall` returns early when
+   * `netProceeds === 0`, these produced `Infinity`/`NaN` rather than throwing,
+   * which is why no stack trace for this ever existed.
+   *
+   * ZERO FULLY-DILUTED SHARES RETURNS 0, DELIBERATELY. With no shares
+   * outstanding there is no pro-rata basis, so there is no defensible non-zero
+   * answer — and reporting `NaN` as an investor's payout is not one. Taking the
+   * narrow option on purpose: the richer behaviour (surfacing a warning in the
+   * response) is a product decision about what the UI should show, and
+   * inventing a warning channel here would change the response shape for every
+   * caller. Recorded on #1772 rather than decided unilaterally.
+   *
+   * Extracted rather than fixed in place three times: this codebase carries
+   * repeated notes (#984/#1148/#1161) about duplicated logic where a correction
+   * to one copy never reached the others, and three copies of a pro-rata rule
+   * in one loop is exactly that shape.
+   *
+   * @param {Object} shareClass - the class whose fraction is wanted
+   * @param {number} fullyDilutedShares - the already-coerced denominator
+   * @returns {number} a fraction in [0, 1], or 0 when there is no basis
+   * @private
+   */
+  static _proRataShare(shareClass, fullyDilutedShares) {
+    const denominator = this._shareCount(fullyDilutedShares);
+    if (denominator <= 0) return 0;
+    return this._shareCount(shareClass && shareClass.totalShares) / denominator;
+  }
+
+  /**
    * Calculate fully diluted share count
+   *
+   * Issue #1772: coerces each term. Placed HERE rather than in each
+   * controller's normalizer because this service is the one point both callers
+   * pass through, and because a per-controller normalizer demonstrably does
+   * NOT catch it — `waterfallAnalysisController` already had
+   * `totalShares: sc.totalShares || sc.shares || 0`, which guards ABSENCE but
+   * not TYPE, so a truthy string passed straight through. The other caller
+   * (`fundraiseModelController` -> `DilutionCalculationService`) hands over
+   * `model.proFormaCapTable` raw from a ZeroDB row with no normalizer at all.
+   *
    * @private
    */
   static _calculateFullyDiluted(shareClasses) {
-    return shareClasses.reduce((sum, sc) => sum + sc.totalShares, 0);
+    return (shareClasses || []).reduce(
+      (sum, sc) => sum + this._shareCount(sc && sc.totalShares),
+      0
+    );
   }
 
   /**
@@ -483,7 +590,7 @@ class WaterfallAnalysisService {
 
     for (const sc of shareClasses) {
       if (sc.preferenceType !== 'common') {
-        const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+        const investment = sc.originalInvestment || (this._shareCount(sc.totalShares) * this._shareCount(sc.pricePerShare));
         totalInvestment += investment;
 
         const result = results.find(r => r.shareClassId === sc.shareClassId);
