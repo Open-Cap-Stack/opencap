@@ -692,13 +692,70 @@ const Valuation409A = {
      * @returns {Object|null} Current valuation
      */
     async findCurrentValuation(companyId) {
+        // Issue #2075: ordered HERE by a parsed timestamp, not by passing
+        // `{ sort: { effectiveDate: -1 } }`.
+        //
+        // THE BUG THIS REPLACES. That option delegates ordering to the storage
+        // layer, and both paths compare the raw value as a STRING:
+        //
+        //   remote — `ZeroDBModel.find` forwards `sort` to
+        //            `zerodbService.queryTable`, which puts it on the wire.
+        //   local  — `zerodbService._localQuery` sorts with bare `<` / `>` on
+        //            `row_data[key]` (zerodbService.js:2637-2638).
+        //
+        // That is correct for ISO dates and wrong for anything else, and
+        // `effectiveDate` genuinely can hold anything: it is declared
+        // `{ type: 'date' }` above, but a declared type is not enforced at the
+        // ZeroDB layer (#1189), and `receiveDraft` (:546) stores the caller's
+        // value verbatim from `req.body`. So the #2015 shape reaches the
+        // column, and 'March 15, 2026' begins with 'M' (0x4D) — above every
+        // ISO date's '2' (0x32).
+        //
+        // WHY IT IS NOT SELF-CORRECTING. `approveValuation` (:477) derives
+        // `expirationDate` from `effectiveDate` via `new Date(...)` +
+        // `.toISOString()`, and 'March 15, 2026' parses fine — so such a row
+        // gets a VALID ISO expiration twelve months out and passes the
+        // unexpired filter below unchanged. A verbose-dated valuation from
+        // within the last year is therefore both unexpired AND first in the
+        // string order, and is returned as "current" over a genuinely newer
+        // one. Measured: FMV 0.25 returned where 3.00 was correct.
+        //
+        // This is the same remedy #2064 built for the sibling call site in
+        // services/stakeholderReportService.js, which was scoped to that file
+        // and left this one — same field, same risk.
+        //
+        // An unparseable or absent date sorts LAST (never "latest"), so one
+        // bad row cannot capture the strike-price basis. The explicit
+        // -Infinity rather than letting NaN into the comparator is #2064's own
+        // stated reason: NaN comparisons are all false, which makes the
+        // comparator non-transitive and the resulting order input-dependent.
+        //
+        // ON THE PAGE SIZE, stated rather than assumed. `find` defaults to
+        // `limit = 100`, so sorting in-process sorts the first page rather
+        // than the table. That bound was already there — the previous call
+        // inherited the same default — but it did move: the storage layer used
+        // to pick its top 100 by the (broken) string order, and now an
+        // arbitrary 100 are picked and ordered correctly. For this table that
+        // is not a practical limit: a 409A is valid for twelve months
+        // (:477-480), so 100 APPROVED valuations is a century of a company's
+        // history, and the expiry filter below discards all but the current
+        // one regardless. Raising the limit is therefore not worth the extra
+        // page fetches on every call — but if this method is ever reused for a
+        // table where rows accumulate, the limit must be revisited WITH the
+        // sort, not separately.
         const valuations = await this.find({
             companyId,
             status: 'approved'
-        }, { sort: { effectiveDate: -1 } });
+        });
+
+        const asTime = (v) => {
+            const t = new Date(v && v.effectiveDate).getTime();
+            return Number.isFinite(t) ? t : -Infinity;
+        };
+        const newestFirst = [...valuations].sort((a, b) => asTime(b) - asTime(a));
 
         const now = new Date();
-        return valuations.find(v => v.expirationDate && new Date(v.expirationDate) > now) || null;
+        return newestFirst.find(v => v.expirationDate && new Date(v.expirationDate) > now) || null;
     },
 
     /**
