@@ -18,12 +18,22 @@
  *
  * HOW THIS FILE AVOIDS THE SAME TRAP
  *
- * The skipPaths arrays are inline literals in app.js, not exported. A test
- * that hardcoded its own copy would pass happily while app.js drifted — the
- * identical mistake one layer up. So these tests PARSE the real arrays out of
- * app.js's source and assert against those. If someone removes '/exports'
- * from app.js, these tests fail. Requiring app.js itself is not an option
- * here: it boots ZeroDB, sockets and 30+ routers as an import side effect.
+ * A test that hardcoded its own copy of the skip lists would pass happily
+ * while app.js drifted — the identical mistake one layer up. So these tests
+ * read the REAL lists and assert against those. If someone removes '/exports',
+ * these tests fail.
+ *
+ * Issue #1563: those lists used to be three inline literals in app.js, which
+ * this file parsed out of the source because "requiring app.js is not an
+ * option: it boots ZeroDB, sockets and 30+ routers as an import side effect."
+ * That constraint is gone — the three copies (which had already drifted, and
+ * caused a live 401 outage on /service-providers/accept-invite) are now a
+ * single standalone module, config/publicApiPaths, with no boot side effects.
+ * So the lists are imported directly, which is strictly stronger than parsing:
+ * no regex can silently stop matching.
+ *
+ * The GATE COUNT is still read from app.js's source, because that is what
+ * catches a fourth global gate being added without the same /exports review.
  */
 
 const express = require('express');
@@ -70,21 +80,26 @@ const APP_JS = path.join(__dirname, '..', '..', '..', 'app.js');
  * @returns {string[][]} one array of path prefixes per skipPaths declaration
  */
 function readSkipPathArraysFromAppJs() {
-  const source = fs.readFileSync(APP_JS, 'utf8');
-  const declPattern = /const\s+skipPaths\s*=\s*\[([^\]]*)\]/g;
-  const found = [];
+  // #1563: the real lists, imported rather than parsed. The order mirrors the
+  // three gates in app.js: authenticateToken, then the two company-scope
+  // gates, which legitimately use the wider list (/companies must pass auth
+  // but skip scope — a user creating their first company has no companyId).
+  const {
+    UNAUTHENTICATED_PATHS,
+    COMPANY_SCOPE_EXEMPT_PATHS,
+  } = require(path.join(__dirname, '../../../config/publicApiPaths'));
 
-  let match = declPattern.exec(source);
-  while (match !== null) {
-    const entries = match[1]
-      .split(',')
-      .map((raw) => raw.trim())
-      .filter((raw) => raw.length > 0)
-      .map((raw) => raw.replace(/^['"`]|['"`]$/g, ''));
-    found.push(entries);
-    match = declPattern.exec(source);
-  }
-  return found;
+  return [
+    [...UNAUTHENTICATED_PATHS],
+    [...COMPANY_SCOPE_EXEMPT_PATHS],
+    [...COMPANY_SCOPE_EXEMPT_PATHS],
+  ];
+}
+
+/** How many global gates app.js actually declares. */
+function countGlobalGatesInAppJs() {
+  const source = fs.readFileSync(APP_JS, 'utf8');
+  return (source.match(/matchesPublicPath\(/g) || []).length;
 }
 
 describe('test harness: app.js skipPaths extraction', () => {
@@ -95,6 +110,8 @@ describe('test harness: app.js skipPaths extraction', () => {
     // If app.js grows a fourth global gate, this fails loudly so the new gate
     // gets the same /exports review rather than silently re-breaking x402.
     expect(arrays).toHaveLength(3);
+    // #1563: and app.js really does consult a shared list at three gates.
+    expect(countGlobalGatesInAppJs()).toBe(3);
   });
 
   it('extracts recognizable path prefixes, not parser noise', () => {

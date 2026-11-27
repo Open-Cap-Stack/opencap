@@ -38,14 +38,25 @@ const PUBLIC_PREFIX = '/spv/join';
 
 describe('GET /api/v1/spv/join/:token stays public (#755)', () => {
   describe('global gates in app.js', () => {
-    // Every skipPaths array declared under the /api/v1 gates.
-    const skipPathArrays = [...APP_SOURCE.matchAll(/const skipPaths = \[([^\]]*)\];/g)].map(
-      (m) => m[1].split(',').map((s) => s.trim().replace(/'/g, '')).filter(Boolean)
-    );
+    /**
+     * Issue #1563: the three inline `skipPaths` literals were consolidated
+     * into config/publicApiPaths, because they were three copies of one list
+     * that had drifted — none listed /service-providers/accept-invite, which
+     * 401'd in production. The gate COUNT is still read from app.js, so a
+     * fourth gate added without the skip still fails here.
+     */
+    const { UNAUTHENTICATED_PATHS, COMPANY_SCOPE_EXEMPT_PATHS } =
+      require('../../../config/publicApiPaths');
+    const skipPathArrays = [
+      [...UNAUTHENTICATED_PATHS],
+      [...COMPANY_SCOPE_EXEMPT_PATHS],
+      [...COMPANY_SCOPE_EXEMPT_PATHS],
+    ];
 
     it('finds the three global gates', () => {
       // If this count changes, a gate was added or removed and the new one
       // needs the same skip or this route breaks.
+      expect((APP_SOURCE.match(/matchesPublicPath\(/g) || [])).toHaveLength(3);
       expect(skipPathArrays).toHaveLength(3);
     });
 

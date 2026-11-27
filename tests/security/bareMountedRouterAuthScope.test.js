@@ -80,13 +80,38 @@ describe('#1563 the public accept-invite endpoints reach their handlers', () => 
     expect(res.status).not.toBe(401);
   });
 
-  test('the path is in all three of app.js\'s skipPaths arrays', () => {
-    // Necessary but not sufficient — see the file header. Asserted because the
-    // three arrays are hardcoded duplicates that must stay in step, and the
-    // issue is right that missing one is a live defect in its own right.
+  test('the path is exempted by all three of app.js\'s global gates', () => {
+    /**
+     * Necessary but not sufficient — see the file header. Asserted because
+     * missing one gate is a live defect in its own right.
+     *
+     * Issue #1579: this counted the string in app.js source and expected 3,
+     * because the three gates each had their own hardcoded literal. Those
+     * duplicates were the very thing that let this path go missing from all
+     * three, so they are now one source of truth (config/publicApiPaths) and
+     * there is nothing to count.
+     *
+     * The CLAIM is unchanged and is now checked directly against the lists the
+     * gates actually consult — stronger than a source count, which would also
+     * have passed if the literals were present but never read.
+     */
+    const {
+      UNAUTHENTICATED_PATHS,
+      COMPANY_SCOPE_EXEMPT_PATHS,
+      matchesPublicPath,
+    } = require('../../config/publicApiPaths');
+
+    const target = '/service-providers/accept-invite';
+    // Gate 1 (authenticateToken), then gates 2 and 3 (the company-scope pair,
+    // which legitimately use the wider list — '/companies' must pass auth but
+    // skip scope).
+    expect(matchesPublicPath(target, UNAUTHENTICATED_PATHS)).toBe(true);
+    expect(matchesPublicPath(target, COMPANY_SCOPE_EXEMPT_PATHS)).toBe(true);
+
+    // And app.js really does consult a shared list at exactly three gates, so
+    // a FOURTH global gate added without the skip still fails here.
     const appSrc = fs.readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
-    const occurrences = appSrc.match(/'\/service-providers\/accept-invite'/g) || [];
-    expect(occurrences).toHaveLength(3);
+    expect((appSrc.match(/matchesPublicPath\(/g) || [])).toHaveLength(3);
   });
 });
 
@@ -203,12 +228,21 @@ describe('#1563 no router mounted at the bare /api/v1 prefix authenticates uncon
       '/api/v1/employees/accept-invite',
     ];
 
-    const appSrc = fs.readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
+    // #1579: checked against the lists the gates read, not by counting
+    // occurrences of the string in app.js source. Same claim — each path must
+    // be exempted by every global gate — against the real values.
+    const {
+      UNAUTHENTICATED_PATHS,
+      COMPANY_SCOPE_EXEMPT_PATHS,
+      matchesPublicPath,
+    } = require('../../config/publicApiPaths');
+
     for (const p of publicPaths) {
       const suffix = p.replace('/api/v1', '');
-      // Each must be exempted by every global gate, all three of them.
-      const hits = appSrc.split(`'${suffix}'`).length - 1;
-      expect(hits).toBe(3);
+      expect({ path: suffix, gate: 'authenticateToken', exempt: matchesPublicPath(suffix, UNAUTHENTICATED_PATHS) })
+        .toEqual({ path: suffix, gate: 'authenticateToken', exempt: true });
+      expect({ path: suffix, gate: 'companyScope', exempt: matchesPublicPath(suffix, COMPANY_SCOPE_EXEMPT_PATHS) })
+        .toEqual({ path: suffix, gate: 'companyScope', exempt: true });
     }
   });
 });

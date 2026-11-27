@@ -23,6 +23,13 @@ const { securityLogger } = require('./middleware/securityAuditLogger'); // OCAE-
 const { verifyCompanyAccess } = require('./middleware/companyAuth');
 const { enforceCompanyScope } = require('./middleware/companyScope');
 const { authenticateToken } = require('./middleware/authMiddleware');
+// Issue #1579: one source of truth for which /api/v1 paths bypass the global
+// gates. Previously three hardcoded literals that had already drifted apart.
+const {
+  UNAUTHENTICATED_PATHS,
+  COMPANY_SCOPE_EXEMPT_PATHS,
+  matchesPublicPath,
+} = require('./config/publicApiPaths');
 // testEndpoints removed - no longer needed
 const { setupSwagger } = require('./middleware/swaggerDocs'); // OCAE-210: Import Swagger middleware
 const { databaseMonitor, metricsMiddleware } = require('./middleware/databaseMonitor'); // GitHub Issue #8: Database monitoring
@@ -936,8 +943,13 @@ app.delete('/api/v1/connect/mercury/disconnect', require('./middleware/authMiddl
 //              and enforceCompanyScope would refuse the request even once
 //              authentication stood down.
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/service-providers/accept-invite', '/billing/plans', '/billing/webhook', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
-  if (skipPaths.some(p => req.path.startsWith(p))) {
+  // Issue #1579: one source of truth, not a literal per gate. These were three
+  // copies that had already DRIFTED — none listed
+  // '/service-providers/accept-invite', which #1563 found 401ing in production.
+  // #1572 fixed that omission in all three; this removes the duplication that
+  // allowed it, so a route author no longer has to know to edit three arrays
+  // in a file they are not touching.
+  if (matchesPublicPath(req.path, UNAUTHENTICATED_PATHS)) {
     return next();
   }
   return authenticateToken(req, res, next);
@@ -969,16 +981,24 @@ app.use('/api/v1', (req, res, next) => {
 //
 // Boundary pinned in tests/security/verifyCompanyAccessCoverage.test.js.
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/service-providers/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
-  if (skipPaths.some(p => req.path.startsWith(p))) {
+  // Issue #1579: COMPANY_SCOPE_EXEMPT_PATHS, not UNAUTHENTICATED_PATHS — the
+  // two genuinely differ. '/companies' must pass authentication but skip
+  // company scope, because a user creating their first company has no
+  // companyId yet (commit eef2ffc8). Collapsing them into one list would make
+  // POST /api/v1/companies either unauthenticated or unusable.
+  if (matchesPublicPath(req.path, COMPANY_SCOPE_EXEMPT_PATHS)) {
     return next();
   }
   return verifyCompanyAccess()(req, res, next);
 });
 
 app.use('/api/v1', (req, res, next) => {
-  const skipPaths = ['/auth', '/health', '/agents', '/exports', '/mcp', '/plugin', '/webhooks', '/reconstruct', '/readiness', '/connect', '/employees/accept-invite', '/service-providers/accept-invite', '/billing/plans', '/billing/webhook', '/companies', '/newsletter', '/support', '/spv/join', '/digital-signatures/public'];
-  if (skipPaths.some(p => req.path.startsWith(p))) {
+  // Issue #1579: COMPANY_SCOPE_EXEMPT_PATHS, not UNAUTHENTICATED_PATHS — the
+  // two genuinely differ. '/companies' must pass authentication but skip
+  // company scope, because a user creating their first company has no
+  // companyId yet (commit eef2ffc8). Collapsing them into one list would make
+  // POST /api/v1/companies either unauthenticated or unusable.
+  if (matchesPublicPath(req.path, COMPANY_SCOPE_EXEMPT_PATHS)) {
     return next();
   }
   return enforceCompanyScope(req, res, next);

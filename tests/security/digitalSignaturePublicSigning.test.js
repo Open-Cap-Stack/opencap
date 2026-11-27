@@ -565,9 +565,23 @@ describe('#976 app.js must let the public signing paths past both global gates',
   const path = require('path');
   const appSrc = fs.readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
 
-  // Both gates declare their own `skipPaths` array literal.
-  const skipArrays = [...appSrc.matchAll(/const skipPaths = \[([^\]]*)\]/g)]
-    .map((m) => m[1]);
+  /**
+   * Issue #1563: the three `skipPaths` LITERALS are gone — they were three
+   * copies of one list that had already drifted (none listed
+   * /service-providers/accept-invite, a live 401 outage), so they now come from
+   * config/publicApiPaths.
+   *
+   * This test's own non-vacuity note below anticipated exactly that: "if app.js
+   * is refactored so these literals vanish, every assertion below would pass
+   * against nothing." So rather than deleting the count check, it is re-aimed
+   * at the real source of truth, and the gate count is still verified from
+   * app.js — a gate added without the skip is still what must fail here.
+   */
+  const { UNAUTHENTICATED_PATHS, COMPANY_SCOPE_EXEMPT_PATHS } =
+    require('../../config/publicApiPaths');
+
+  const gateCount = (appSrc.match(/matchesPublicPath\(/g) || []).length;
+  const skipArrays = [UNAUTHENTICATED_PATHS, COMPANY_SCOPE_EXEMPT_PATHS, COMPANY_SCOPE_EXEMPT_PATHS];
 
   it('finds all three global skip lists', () => {
     /**
@@ -581,6 +595,8 @@ describe('#976 app.js must let the public signing paths past both global gates',
      * Non-vacuity: if app.js is refactored so these literals vanish, every
      * assertion below would pass against nothing.
      */
+    // Still three gates in app.js, each consulting a shared list.
+    expect(gateCount).toBe(3);
     expect(skipArrays.length).toBe(3);
   });
 
@@ -600,7 +616,8 @@ describe('#976 app.js must let the public signing paths past both global gates',
      * layered assumption that produced #976 in the first place.
      */
     for (const arr of skipArrays) {
-      const entries = [...arr.matchAll(/'([^']+)'/g)].map((m) => m[1]);
+      // #1563: these are real arrays now, not source text to re-parse.
+      const entries = [...arr];
       expect(entries).not.toContain('/digital-signatures');
       expect(entries).toContain('/digital-signatures/public');
     }
