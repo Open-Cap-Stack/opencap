@@ -703,8 +703,54 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * found it only because it keys on the accumulation shape rather than on row
  * provenance — worth knowing before anyone assumes a provenance-based detector
  * would strictly dominate this one.
+ *
+ * ──────────────────────────────────────────────────────────────────────────
+ * 101 -> 100: #1952, `services/taxWithholdingService.js`. MEASURED, not
+ * subtracted — and the instruction above is why, because subtracting is
+ * exactly the mistake I made and this guard caught.
+ *
+ * That fix changed SIX accumulations in `calculateWithholding`:
+ *
+ *   totalWithholding += federalWithholding
+ *   totalWithholding += stateWithholding
+ *   totalWithholding += ssWithholding
+ *   totalWithholding += medicareWithholding
+ *   totalWithholding += additionalMedicare
+ *   totalWithholding += employeeProfile.additionalWithholding
+ *
+ * I expected a drop of five or six. The detector reported ONE, across two
+ * independent rebases of the same branch (111 -> 110, then 101 -> 100), so the
+ * delta is a property of the matcher and not of either baseline. Only the last
+ * line was ever counted: this detector keys on an accumulation whose OPERAND
+ * is a member access on a schema-declared field, and the other five accumulate
+ * locally-computed variables. Confirmed by reverting only the service, where
+ * the ledger passes at its unmodified value.
+ *
+ * So those five are a clean instance of this file's own THIRD documented blind
+ * spot — "a stored value reaching an accumulator through a local variable.
+ * Needs dataflow, not shape." The stored `ytdWages` was concatenated into
+ * `cumulativeSupplemental` two statements earlier, which selected a wrong tax
+ * tier whose output flowed into `federalWithholding` and onward into the
+ * total. Every link in that chain was invisible here.
+ *
+ * What that blind spot cost, since it is the sharpest available measure of it:
+ * $28,323.20 of IRS withholding was reported as $809,905,923.20, and the
+ * figure propagated through `calculateSharesToWithhold` into
+ * `exerciseService.js:938` to print **-412,952,021 shares** onto a stock
+ * certificate. The file's only ledger-visible entry was an unrelated
+ * voluntary-withholding line. The single decrement below therefore understates
+ * the fix by five sites — by design of the matcher, not by an error in the
+ * count.
+ *
+ * It is also a counter-example to this file's severity framing above, which
+ * says every site the detector CATCHES is "a read-side aggregation, recomputed
+ * from scratch each request, so the error lives in one response", and that the
+ * invisible shapes are the ones that persist. The one site caught here BOTH
+ * persisted and printed: the result is written to a `TaxWithholding` row and
+ * onto a share certificate. Do not deprioritise a finding here on the strength
+ * of that ordering.
  */
-const EXPECTED = 101;
+const EXPECTED = 100;
 
 function currentFindings() {
   const out = [];
