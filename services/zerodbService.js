@@ -2030,14 +2030,61 @@ class ZeroDBService {
   // In-memory fallback implementations (used when remote ZeroDB is unreachable)
   // =========================================================================
 
+  /**
+   * @param {Object} item - a row's `row_data`, or the whole `{ row_id, row_data }`
+   *   wrapper. Both are accepted; see the `row_id` note below.
+   * @param {Object} filter
+   * @returns {boolean}
+   */
   _localMatchesFilter(item, filter) {
     if (!filter || Object.keys(filter).length === 0) return true;
+
+    // Issue #1624: a filter on `row_id` matched NOTHING here, silently.
+    //
+    // The local store's shape is `{ row_id, row_data }` (:295), so `row_id`
+    // lives on the WRAPPER and is not a `row_data` key. All three callers
+    // (_localQuery, _localUpdate, _localDelete) pass `entry.row_data`, so the
+    // matcher never saw `row_id`, every comparison read `undefined`, and the
+    // filter matched zero rows — while updateRows/deleteRows returned a
+    // success-shaped `{ modified_count: 0 }` / `{ deleted_count: 0 }`.
+    //
+    // `_id` was never broken, by an accident of insertion: :522 copies it INTO
+    // row_data (`{ ...row, _id: row._id || rowId }`). `row_id` gets no such
+    // copy. So this is specifically a WRAPPER-KEY problem, not "ids do not work
+    // in the local engine".
+    //
+    // Why it matters even though the fallback never runs in production
+    // (initialize() gates it on NODE_ENV !== 'production', :382-384):
+    // `{ filter: { row_id } }` is the canonical single-row write that #835,
+    // #829 and #1603 all deliberately converted to. On this engine those fixed
+    // handlers were no-ops REPORTING SUCCESS, so a test could neither prove the
+    // write happened nor catch a regression that stopped it happening. That is
+    // the false-confidence class _localUpdate's own #972 comment argues
+    // against, and #1355 documents.
+    //
+    // The fix already existed twelve lines from the bug: the REMOTE post-filter
+    // `_rowMatchesFilterExactly` (:1047-1048) resolves each key against
+    // row_data and FALLS BACK to the wrapper. Mirrored here so the two matchers
+    // agree — #1260 corrected dotted-path resolution in both and revisited this
+    // split in neither, which is how one ended up handling it and the other not.
+    //
+    // The fallback is deliberately "row_data first, wrapper second", never
+    // "ignore a key absent from row_data": treating a missing key as a match
+    // would turn a silent no-op into a silent MASS update or delete, which is
+    // strictly worse than the bug being fixed. Both directions are asserted in
+    // tests/security/localEngineRowIdFilter.test.js.
+    const wrapper = item;
+    const data = (item && item.row_data) || item || {};
+
     return Object.entries(filter).every(([key, value]) => {
       // Issue #1260: resolved as a path so a DOTTED key ('metadata.companyId')
       // reaches the nested value. `item[key]` was undefined for every real row,
       // which made dotted equality match nothing and dotted $ne match EVERY
       // tenant — the local-fallback engine serves every dev and test run.
-      const actual = resolveFilterPath(item, key);
+      const fromData = resolveFilterPath(data, key);
+      const actual = fromData !== undefined
+        ? fromData
+        : resolveFilterPath(wrapper, key);
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         if (value.$in) return value.$in.includes(actual);
         if (value.$ne) return actual !== value.$ne;
@@ -2056,7 +2103,10 @@ class ZeroDBService {
     const table = this._localStore[tableName] || [];
 
     let results = table.filter(entry =>
-      this._localMatchesFilter(entry.row_data, filter)
+      // Issue #1624: the WHOLE wrapper, not entry.row_data — the matcher
+      // resolves row_data first and falls back to the wrapper, which is what
+      // lets a `row_id` filter match. Passing row_data alone hid row_id.
+      this._localMatchesFilter(entry, filter)
     );
 
     // Sort
@@ -2092,7 +2142,9 @@ class ZeroDBService {
     // large part of the test suite, so tests would pass on semantics
     // production does not have — the same class of false confidence #1355
     // documents for the global ZeroDB mock.
-    const matched = table.filter((entry) => this._localMatchesFilter(entry.row_data, filter));
+    // Issue #1624: the whole wrapper, so a `row_id` filter is visible. See
+    // _localMatchesFilter.
+    const matched = table.filter((entry) => this._localMatchesFilter(entry, filter));
 
     // Compute every new row BEFORE mutating any, so an unsupported operator
     // throws with the store untouched rather than half-applied across rows.
@@ -2118,7 +2170,8 @@ class ZeroDBService {
     if (!this._localStore[tableName]) return { deleted_count: 0 };
     const before = this._localStore[tableName].length;
     this._localStore[tableName] = this._localStore[tableName].filter(
-      entry => !this._localMatchesFilter(entry.row_data, filter)
+      // Issue #1624: the whole wrapper, so a `row_id` filter is visible.
+      entry => !this._localMatchesFilter(entry, filter)
     );
     return { deleted_count: before - this._localStore[tableName].length };
   }
