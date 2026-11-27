@@ -14,6 +14,11 @@ const SPVAsset = require('../models/SPVAssetModel');
 const SPVInvestment = require('../models/SPVInvestment');
 const { isValidObjectId: isValidMongoId } = require('../utils/inputSanitizer');
 const { isCompanyScopeSatisfied } = require('../middleware/companyScope');
+// Issue #1817: ZeroDB returns numeric fields as STRINGS for real rows (#1220
+// measured it on live data), so `+` on them CONCATENATES. See
+// utils/numericField.js's own docblock for why this is a shared helper rather
+// than a sixth private copy.
+const { numericField } = require('../utils/numericField');
 
 /**
  * Helper function to find SPV by ID or SPVID
@@ -230,8 +235,12 @@ exports.getSPVInvestments = async (req, res) => {
       ? (allInvestments || []).filter((inv) => investmentBelongsToCaller(inv, req))
       : (allInvestments || []);
 
-    const totalInvested = investments.reduce((sum, inv) => sum + (inv.investmentAmount || 0), 0);
-    const totalEquity = investments.reduce((sum, inv) => sum + (inv.equityPercentage || 0), 0);
+    // Issue #1817: numericField, not `|| 0`. These fields come back as strings
+    // from ZeroDB, so `sum + inv.investmentAmount` concatenated:
+    // '1000000' + '4000000' -> "010000004000000" was served as totalInvested.
+    // `|| 0` does not help — '1000000' is truthy, so it keeps the string.
+    const totalInvested = investments.reduce((sum, inv) => sum + numericField(inv.investmentAmount), 0);
+    const totalEquity = investments.reduce((sum, inv) => sum + numericField(inv.equityPercentage), 0);
 
     const response = {
       spvId: spv._id,
@@ -281,21 +290,43 @@ exports.getSPVPerformance = async (req, res) => {
 
     const assets = await SPVAsset.find({ spvId: spv._id });
 
+    // Issue #1817: coerce at the ACCUMULATION, which is what makes the five
+    // expressions below correct without changing any of them.
+    //
+    // This handler held the three SILENT failures, and each failed by a
+    // different mechanism than plain concatenation — worth naming, because a
+    // sweep that only looks at `reduce` lines would have fixed the loud ones
+    // and left these:
+    //
+    //   roi    -> 50 instead of 30. The concatenation is UPSTREAM, in nav and
+    //             totalInvestment; `-` and `/` then coerce both back, giving
+    //             49.999990000004004, which rounds to a clean, plausible 50.
+    //
+    //   irr /  -> 0 instead of ~17.69 / ~16.62. Here the NUMERATOR was already
+    //   annual    correct — `*` coerces, so totalIRR really was 115,000,000 —
+    //   Return    and only the DIVISOR (nav) was the concatenated string, so
+    //             115000000 / "015000005000000" is 7.6e-6 and rounds to 0.
+    //             A profitable SPV reported 0% IRR to its LPs.
+    //
+    // So: a concatenation in a DENOMINATOR does not surface as a visibly-wrong
+    // large number. It surfaces as a plausible small one, or a zero, and it
+    // does so even when every other term on the line is coerced correctly.
+
     // Calculate NAV (Net Asset Value) - sum of current values
-    const nav = assets.reduce((sum, asset) => sum + (asset.currentValue || 0), 0);
+    const nav = assets.reduce((sum, asset) => sum + numericField(asset.currentValue), 0);
 
     // Calculate total investment (acquisition cost)
-    const totalInvestment = assets.reduce((sum, asset) => sum + (asset.acquisitionCost || 0), 0);
+    const totalInvestment = assets.reduce((sum, asset) => sum + numericField(asset.acquisitionCost), 0);
 
     // Calculate ROI
     const roi = totalInvestment > 0 ? ((nav - totalInvestment) / totalInvestment) * 100 : 0;
 
     // Calculate weighted average IRR
-    const totalIRR = assets.reduce((sum, asset) => sum + ((asset.irr || 0) * (asset.currentValue || 0)), 0);
+    const totalIRR = assets.reduce((sum, asset) => sum + (numericField(asset.irr) * numericField(asset.currentValue)), 0);
     const weightedIRR = nav > 0 ? totalIRR / nav : 0;
 
     // Calculate weighted average annual return
-    const totalReturn = assets.reduce((sum, asset) => sum + ((asset.annualReturn || 0) * (asset.currentValue || 0)), 0);
+    const totalReturn = assets.reduce((sum, asset) => sum + (numericField(asset.annualReturn) * numericField(asset.currentValue)), 0);
     const weightedAnnualReturn = nav > 0 ? totalReturn / nav : 0;
 
     res.status(200).json({
@@ -372,9 +403,16 @@ exports.getSPVReport = async (req, res) => {
     };
 
     // Calculate summary metrics
-    const nav = assets.reduce((sum, asset) => sum + (asset.currentValue || 0), 0);
-    const totalInvestment = assets.reduce((sum, asset) => sum + (asset.acquisitionCost || 0), 0);
-    const totalInvested = investments.reduce((sum, inv) => sum + inv.investmentAmount, 0);
+    //
+    // Issue #1817. The third line had NO fallback at all, unlike its two
+    // siblings, so an investment row missing the field put the literal text
+    // `undefined` inside the reported total: '1000000' + undefined ->
+    // "01000000undefined". Reachable because #1189 means the ZeroDB base model
+    // enforces neither declared types nor `required`. numericField handles the
+    // absent case and the string case with one call.
+    const nav = assets.reduce((sum, asset) => sum + numericField(asset.currentValue), 0);
+    const totalInvestment = assets.reduce((sum, asset) => sum + numericField(asset.acquisitionCost), 0);
+    const totalInvested = investments.reduce((sum, inv) => sum + numericField(inv.investmentAmount), 0);
 
     // For an investor the summary below is derived from their own rows only, so
     // it describes their position rather than the SPV's. Flag the narrowing so
@@ -425,6 +463,17 @@ exports.getSPVReport = async (req, res) => {
 
     if (type === 'tax') {
       // Calculate gains/losses for tax reporting
+      //
+      // Issue #1817: these two are DELIBERATELY left uncoerced, having been
+      // checked rather than assumed. The inner `-` coerces both operands, so
+      // `(currentValue || 0) - (acquisitionCost || 0)` is already a number and
+      // the outer `+` therefore adds numbers — correct even when the stored
+      // fields are strings, and correct when acquisitionCost is absent.
+      // Verified by the fixture in tests/security/spvNestedNumericFields.js,
+      // which pins both values so a later edit cannot drift them.
+      //
+      // Not wrapping them in numericField for tidiness: changing correct code
+      // to look more correct is how a cleanup introduces a regression.
       const realizedGains = assets
         .filter(a => a.status === 'sold' || a.status === 'liquidated')
         .reduce((sum, asset) => sum + ((asset.currentValue || 0) - (asset.acquisitionCost || 0)), 0);
@@ -446,7 +495,10 @@ exports.getSPVReport = async (req, res) => {
           investorId: inv.investorId,
           investorName: inv.investorName,
           equityPercentage: inv.equityPercentage,
-          proportionalGain: (realizedGains + unrealizedGains) * (inv.equityPercentage / 100)
+          // Issue #1817: as with the liquidation distribution below, `/`
+          // handled a string percentage correctly; numericField is for the
+          // absent case, which gave a proportionalGain of NaN on a tax report.
+          proportionalGain: (realizedGains + unrealizedGains) * (numericField(inv.equityPercentage) / 100)
         }))
       });
     }
@@ -560,7 +612,18 @@ exports.liquidateSPV = async (req, res) => {
     }
 
     // Calculate total value
-    const totalValue = assets.reduce((sum, asset) => sum + (asset.currentValue || 0), 0);
+    //
+    // Issue #1817: this is the site that pays out money, and liquidation is
+    // terminal — the same request marks every asset 'liquidated' and sets the
+    // SPV to 'Closed', so the figure computed here is what the fund's final
+    // distribution record says.
+    //
+    // Concatenated, totalValue was "015000005000000"; the `*` below then
+    // coerced it to a confident number, so an LP entitled to $2,600,000 was
+    // told $6,000,002,000,000 — roughly 2.3 million times over. Loud in a
+    // table of dollars, but arithmetically consistent, so nothing downstream
+    // flagged it.
+    const totalValue = assets.reduce((sum, asset) => sum + numericField(asset.currentValue), 0);
 
     // Calculate distributions
     let distributions;
@@ -569,7 +632,13 @@ exports.liquidateSPV = async (req, res) => {
         investorId: inv.investorId,
         investorName: inv.investorName,
         equityPercentage: inv.equityPercentage,
-        distributionAmount: totalValue * (inv.equityPercentage / 100)
+        // Issue #1817: `/` already coerced a string percentage correctly, so
+        // this was NOT part of the concatenation bug. numericField is here for
+        // the adjacent one: an investment row with no equityPercentage gave
+        // `undefined / 100` -> NaN, and `totalValue * NaN` is NaN — a
+        // distributionAmount of NaN in a terminal, irreversible payout record.
+        // Reachable for the same #1189 reason as the missing fallback above.
+        distributionAmount: totalValue * (numericField(inv.equityPercentage) / 100)
       }));
     } else {
       // Equal distribution
