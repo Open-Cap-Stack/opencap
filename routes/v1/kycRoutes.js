@@ -71,6 +71,58 @@ const requireOwnInvestorId = (req, res, next) => {
   return next();
 };
 
+/**
+ * Issue #1609: resolve the paramless self-lookup routes (`/status`, `/history`)
+ * to the caller, and REFUSE a client-supplied `investorId` instead of silently
+ * discarding it.
+ *
+ * THE BUG. These two routes used an inline shim that overwrote
+ * `req.params.investorId` from the token:
+ *
+ *   (req, res, next) => { req.params.investorId = req.user?.userId || req.user?.id; next(); }
+ *
+ * So `GET /kyc/status?investorId=<someone else>` answered **200 with the
+ * CALLER's own record**. No data leaked — #793's `requireOwnInvestorId` governs
+ * the `/:investorId` routes and that was verified live against two real
+ * accounts — but the caller could not distinguish "your parameter was ignored"
+ * from "your parameter was honoured". That is precisely the response a
+ * genuinely broken scoping would produce, so a real regression here would be
+ * indistinguishable from correct behaviour in a log. A boundary that cannot be
+ * observed is a boundary whose failure nobody notices.
+ *
+ * `requireOwnInvestorId` above already answers 403 for exactly this attempt on
+ * the `/:investorId` form, so these two routes were the outliers rather than
+ * the house style — the #1560/#1581 shape, where one handler is right and its
+ * siblings are not.
+ *
+ * This changes NO authorization outcome: nothing permitted becomes forbidden
+ * and nothing forbidden becomes permitted. A silently-ignored input becomes an
+ * explicit refusal. Naming your OWN id is still accepted, since it agrees with
+ * what the route does anyway and must not become a new failure for an honest
+ * client. Every role is treated alike, admins included: this route means "me",
+ * and a reviewer wanting someone else has the dedicated `/:investorId` route.
+ *
+ * Deliberately NOT addressed here: #1609's headline bug (a self-registered
+ * investor can never complete KYC, because self-registration grants no
+ * companyId while the KYC writes require one). That is a compliance question —
+ * whether an accreditation record is scoped to a person or to an issuer — and
+ * resolving it by choosing the smallest diff would undo #851 or #1018.
+ */
+const resolveOwnInvestorId = (req, res, next) => {
+  const ownInvestorId = req.user?.userId || req.user?.id;
+  const requested = req.query?.investorId;
+
+  if (requested !== undefined && requested !== ownInvestorId) {
+    return res.status(400).json({
+      success: false,
+      error: 'investorId is not accepted on this endpoint; it always returns your own KYC records. Use /status/:investorId or /history/:investorId to look up another investor.'
+    });
+  }
+
+  req.params.investorId = ownInvestorId;
+  return next();
+};
+
 // ── Investor-facing endpoints ──────────────────────────────────────────────
 
 // Submit self-certification questionnaire
@@ -91,7 +143,7 @@ router.post(
 router.get(
   '/status',
   hasRole(['super_admin', 'admin', 'founder', 'manager', 'investor']),
-  (req, res, next) => { req.params.investorId = req.user?.userId || req.user?.id; next(); },
+  resolveOwnInvestorId,
   kycController.getVerificationStatus
 );
 
@@ -107,7 +159,7 @@ router.get(
 router.get(
   '/history',
   hasRole(['super_admin', 'admin', 'founder', 'manager', 'investor']),
-  (req, res, next) => { req.params.investorId = req.user?.userId || req.user?.id; next(); },
+  resolveOwnInvestorId,
   kycController.getVerificationHistory
 );
 

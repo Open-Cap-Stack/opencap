@@ -151,4 +151,85 @@ describe('KYC Routes - investor ownership scoping (#793)', () => {
       expect(historyRes.status).toBe(200);
     });
   });
+
+  /**
+   * Issue #1609 (the "Related, worth deciding together" half): a query
+   * `investorId` on the paramless self-lookup routes was SILENTLY INERT.
+   *
+   *   router.get('/status',
+   *     hasRole([...]),
+   *     (req, res, next) => { req.params.investorId = req.user?.userId || req.user?.id; next(); },
+   *     kycController.getVerificationStatus);
+   *
+   * The shim overwrites `req.params.investorId` from the token, so
+   * `?investorId=<someone else>` was discarded and the route answered 200 with
+   * the CALLER's own record. No data leaked — #793's scoping holds, and that was
+   * verified live against two real accounts — but a caller could not distinguish
+   * "your parameter was ignored" from "your parameter was honoured". That is the
+   * same response a genuinely broken scoping would produce, which makes a real
+   * regression indistinguishable from correct behaviour in a log.
+   *
+   * The house style for this is already in this file: `requireOwnInvestorId`
+   * answers 403 when an investor names someone else's id on
+   * `/status/:investorId`. The two paramless routes were the outliers — the
+   * #1560/#1581 shape, where one handler is right and its siblings are not.
+   *
+   * These assert OBSERVABILITY, not authorization: nothing permitted becomes
+   * forbidden and nothing forbidden becomes permitted. A silently-ignored input
+   * becomes an explicit refusal.
+   *
+   * NOT fixed here, deliberately: #1609's headline bug (a self-registered
+   * investor can never complete KYC) is a compliance question about whether an
+   * accreditation record is scoped to a person or to an issuer. Resolving it by
+   * picking the smallest diff would undo #851 or #1018.
+   */
+  describe('#1609 a query investorId is not silently ignored', () => {
+    ['status', 'history'].forEach((route) => {
+      it(`GET /${route}?investorId=<another investor> is refused, not silently ignored`, async () => {
+        mockCurrentUser = { userId: 'investor-A', role: 'investor', companyId: 'COMP-001' };
+
+        const res = await request(app).get(`/api/v1/kyc/${route}?investorId=investor-B`);
+
+        // Must not answer 200 with the caller's own record as though the
+        // parameter had been honoured.
+        expect(res.status).not.toBe(200);
+        expect(res.body.success).toBe(false);
+      });
+
+      it(`GET /${route}?investorId=<own id> is accepted`, async () => {
+        mockCurrentUser = { userId: 'investor-A', role: 'investor', companyId: 'COMP-001' };
+
+        const res = await request(app).get(`/api/v1/kyc/${route}?investorId=investor-A`);
+
+        // Naming yourself is consistent with what the route does anyway, so it
+        // must not become a new failure mode for an honest client.
+        expect(res.status).toBe(200);
+      });
+
+      // CONTROL: the paramless call — the only shape a real client uses — must
+      // be completely unaffected. This is what proves the fix does not narrow
+      // working behaviour.
+      it(`GET /${route} with no query param still succeeds and resolves to the caller`, async () => {
+        mockCurrentUser = { userId: 'investor-A', role: 'investor', companyId: 'COMP-001' };
+
+        const res = await request(app).get(`/api/v1/kyc/${route}`);
+
+        expect(res.status).toBe(200);
+        const payload = Array.isArray(res.body.data) ? res.body.data[0] : res.body.data;
+        expect(payload.investorId).toBe('investor-A');
+      });
+    });
+
+    // An admin reviewing someone else has the dedicated `/status/:investorId`
+    // route for that, which #793 already governs. The paramless route means
+    // "me" for every role, so an admin naming someone else here is the same
+    // confusing no-op and gets the same explicit answer.
+    it('is refused for an admin too, who should use /status/:investorId', async () => {
+      mockCurrentUser = { userId: 'admin-1', role: 'super_admin', companyId: null };
+
+      const res = await request(app).get('/api/v1/kyc/status?investorId=investor-B');
+
+      expect(res.status).not.toBe(200);
+    });
+  });
 });
