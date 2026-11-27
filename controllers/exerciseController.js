@@ -6,6 +6,9 @@
  */
 const ExerciseService = require('../services/exerciseService');
 const TaxWithholdingService = require('../services/taxWithholdingService');
+// #1763: the Form 3921 duplicate guard reads the form rows directly, because
+// the `form3921Generated` flag on the exercise could disagree with them.
+const Form3921 = require('../models/Form3921');
 const { assertCompanyOwnership, resolveTargetCompanyId,
   PLATFORM_ROLES,
   assertCompanyParam,
@@ -625,10 +628,36 @@ exports.generateForm3921 = async (req, res) => {
       });
     }
 
-    if (exerciseRequest.form3921Generated) {
+    /**
+     * Issue #1763: guard on the FORM ROWS, not only on the denormalised flag.
+     *
+     * `form3921Generated` can disagree with reality, and it did: the
+     * write-back below used `exerciseRequest._id`, which is `undefined` on a
+     * ZeroDB row (#1650/#1661/#1700), and `updateExerciseRequest` resolves the
+     * record from that id and returns null on a falsy one. So the write-back
+     * was DEAD CODE — the flag was never set, this guard could never arm, and
+     * the endpoint minted a NEW federal tax information return on every single
+     * call. No concurrency required.
+     *
+     * #1700 fixed exactly these two expressions on the service's own Form 3921
+     * path and left this controller's copies, which is why it survived that
+     * sweep.
+     *
+     * The row check is kept ALONGSIDE the flag rather than replacing it: the
+     * flag is a free read on a record already in hand, so it short-circuits
+     * the common case, while the row read is what makes the answer true.
+     * Neither is a race guard — `generateForm3921` now derives a deterministic
+     * formId so concurrent calls converge on one row (#1736's deterministic-id
+     * branch). These two only avoid pointless work and give an accurate refusal.
+     */
+    const existingForms = await Form3921.findByExercise(
+      exerciseRequest.exerciseRequestId || exerciseRequest.row_id
+    );
+
+    if (exerciseRequest.form3921Generated || existingForms.length > 0) {
       return res.status(400).json({
         error: 'Form 3921 has already been generated for this exercise',
-        form3921Id: exerciseRequest.form3921Id
+        form3921Id: exerciseRequest.form3921Id || existingForms[0]?.formId || null
       });
     }
 

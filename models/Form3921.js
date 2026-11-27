@@ -305,6 +305,44 @@ const Form3921 = {
     },
 
     /**
+     * Issue #1763: every Form 3921 filed for one ISO exercise.
+     *
+     * The invariant is "at most one", so this normally returns 0 or 1 rows —
+     * but it deliberately returns an ARRAY, because the whole reason it exists
+     * is that duplicates were reachable and some may already be stored. A
+     * `findOne` here would hide exactly the rows this is for.
+     *
+     * Before this, `Form3921` could only be looked up by company+year or
+     * employee+year, so a duplicate was unreachable from the exercise it
+     * reported: the exercise records ONE `form3921Id`, leaving the second row
+     * referenced by nothing and invisible to the guard meant to prevent it.
+     *
+     * `optionExerciseId` is the exercise's BUSINESS id
+     * (`exerciseRequest.exerciseRequestId`) — the link #1700 fixed when it was
+     * being written as `_id`, which is `undefined` on a ZeroDB row. So no
+     * schema change was needed for this; the data was already stored and
+     * simply never read.
+     *
+     * @param {string} optionExerciseId - the exercise's exerciseRequestId
+     * @returns {Array} every form row filed against that exercise
+     */
+    async findByExercise(optionExerciseId) {
+        // A falsy id must match NOTHING rather than scanning the table. An
+        // `undefined` term serialises away and matches every row (#1033), and
+        // on this table that would report another tenant's filing as this
+        // exercise's.
+        if (!optionExerciseId) return [];
+
+        const results = await baseModel.find({ optionExerciseId });
+        // #979: ZeroDB substring-matches string fields, so the filter alone is
+        // not the boundary — an exercise id that is a prefix of another's
+        // would pull in its forms.
+        return (Array.isArray(results) ? results : []).filter(
+            (r) => String(r?.optionExerciseId ?? '') === String(optionExerciseId)
+        );
+    },
+
+    /**
      * Find forms by employee and tax year
      * @param {string} employeeId - Employee ID
      * @param {number} taxYear - Tax year

@@ -705,6 +705,40 @@ class ExerciseService {
       createdBy: userId
     };
 
+    /**
+     * Issue #1763: a formId DERIVED from the exercise, not a fresh uuid.
+     *
+     * Form 3921 is a federal tax information return and there must be at most
+     * one per ISO exercise. That invariant was protected by check-then-act —
+     * read `form3921Generated`, create, then set the flag — with nothing held
+     * between the read and the write. `formId` was `f3921_${uuidv4()}` on every
+     * call, so two concurrent completions had nothing to collide on, and
+     * ZeroDB offers no unique constraint (#1736).
+     *
+     * A duplicate here is not a cosmetic row: the employee receives two
+     * statements reporting the same AMT-triggering spread, and the company's
+     * Copy A transmittal double-reports taxable income. Correcting a filed
+     * information return requires an amended filing, so it does not self-heal.
+     *
+     * This takes #1736's DETERMINISTIC ID branch rather than its
+     * write/verify/both-withdraw dance, because it is available here and is
+     * strictly better: two concurrent writes resolve to ONE row id, so the
+     * second is an overwrite rather than a duplicate. No verify round-trip, no
+     * withdrawal, and — unlike a guard — correctness does not depend on
+     * winning a race. Measured in
+     * tests/security/form3921DuplicateFiling.test.js: a guard that reads the
+     * ROWS still duplicates, while this converges with no guard at all.
+     *
+     * Falls back to a uuid only when the exercise carries neither id, which
+     * would mean an unidentifiable exercise. A uuid is the safer failure mode
+     * there: a FIXED fallback string would make two different exercises
+     * overwrite each other's filing, which is worse than a duplicate.
+     */
+    const exerciseKey = exerciseRequest.exerciseRequestId || exerciseRequest.row_id;
+    if (exerciseKey) {
+      form3921Data.formId = `f3921_${exerciseKey}`;
+    }
+
     try {
       return await Form3921.create(form3921Data);
     } catch (error) {
