@@ -134,7 +134,55 @@ const SPVInvestor = {
    * @returns {Object|null} Investor or null
    */
   async findByInviteToken(token) {
-    return baseModel.findOne.call(baseModel, { inviteToken: token });
+    const found = await baseModel.findOne.call(baseModel, { inviteToken: token });
+
+    /**
+     * Issue #2099: re-compare the token EXACTLY.
+     *
+     * #979: ZeroDB substring-matches string fields on reads, and
+     * `ZeroDBModel.find` applies no client-side exact-match post-filter — it
+     * passes the filter to the store and unwraps the rows. So a value that is
+     * merely a SUBSTRING of a real token returned that token's row.
+     *
+     * For this field that was a pre-auth disclosure and an enumeration
+     * oracle. `generateInviteToken` above produces
+     * `crypto.randomBytes(32).toString('hex')` — a 64-char hex string — so a
+     * short guessed prefix is a plausible value, and the sole caller is
+     * `GET /api/v1/spv/join/:token`, declared BEFORE
+     * `router.use(authenticateToken)` (routes/v1/spvRoutes.js:71 vs :74) and
+     * documented "Public — intentionally unauthenticated ... The 32-byte
+     * token is the credential". A matched prefix returned the SPV's SPVID,
+     * Name, Purpose, Status, targetSize/allocation and lpMinimumInvestment to
+     * an unauthenticated caller, for any SPV on the platform — no tenancy
+     * involved, since the token is the only scope. Measured: a 6-character
+     * prefix matched a real 64-character token.
+     *
+     * It also restores a property the route's docblock already claimed but
+     * did not hold: "answers 404 identically for an unknown and a revoked
+     * token so the endpoint cannot be used to probe which tokens exist".
+     * Short prefixes were exactly that probe, and a successful probe returned
+     * data rather than a 404.
+     *
+     * THIS IS #1546, on the copy that sweep did not reach.
+     * `services/inviteRedemptionService.js:126` carries the identical remedy
+     * for `User.inviteToken`, pinned by
+     * tests/security/inviteRedemptionSingleUse.test.js:263 — same field name,
+     * same generator, same `findOne({ inviteToken })` shape.
+     *
+     * `String(... ?? '')` on both sides deliberately: a row with no stored
+     * token must not compare equal to a caller's `''`, and a non-string
+     * argument (an object such as `{ $ne: null }` — the operator-injection
+     * shape #999/#1001 closed on the write side) must be refused rather than
+     * coerced into a match.
+     *
+     * Read-side only: this method's single caller performs no write, so a
+     * matched prefix never let anyone join an SPV or alter a record.
+     */
+    if (!found || String(found.inviteToken ?? '') !== String(token ?? '')) {
+      return null;
+    }
+
+    return found;
   },
 
   // Expose base model methods
