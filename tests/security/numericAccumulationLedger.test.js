@@ -653,8 +653,31 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * alongside a fix. #1889's guard for these three is behavioural, the #1859
  * pattern: `tests/security/emailAndReportCounterCoercion.test.js` and
  * `tests/security/emailAndReportModelCounters.test.js`.
+ *
+ * 115 -> 111 (#1955, NOT #1892): main was RED when this change rebased onto it.
+ *
+ * #1955 coerced four accumulations in `services/paymentService.js` and did not
+ * lower this number, so `EXPECTED` said 115 while the detector measured 111 —
+ * and because the assertion is an exact match, that fails the suite for every
+ * agent in the fleet until someone corrects it. Measured on a clean checkout of
+ * `2d71ef7b` in a separate worktree before touching anything, so the
+ * attribution is not inferred from my own diff.
+ *
+ * Corrected here rather than filed, because it is a one-line unblock and the
+ * measurement was already in hand — but the credit belongs to #1955, and none
+ * of this delta is #1892's work.
+ *
+ * #1892's OWN sites contribute ZERO to this count, which is the point worth
+ * keeping: all nine of them (documentVersionService versionNumber/major/minor
+ * on both the create and restore paths, fileStorageService's file version,
+ * reportSchedulingService's failureCount, DocumentFolder's level,
+ * digitalSignatureService's remindersSent) are `x = (y || 0) + 1` assignments
+ * or bare `y + 1` expressions. Verified by running `currentFindings()` and
+ * filtering for those five files: no matches before the fix, no matches after.
+ * They are the fourth blind spot described above, and the reason #1892's own
+ * item 2 cannot reuse this detector for that sub-shape.
  */
-const EXPECTED = 115;
+const EXPECTED = 111;
 
 function currentFindings() {
   const out = [];

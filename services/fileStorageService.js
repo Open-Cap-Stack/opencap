@@ -12,6 +12,10 @@ const path = require('path');
 const fs = require('fs').promises;
 const zerodbService = require('./zerodbService');
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1892: ZeroDB returns numeric fields as STRINGS (#1220) and `+`
+// concatenates; `|| 0`/`|| 1` guard absence, not type. #1784 made
+// utils/numericField the one definition of the rule.
+const { numericField } = require('../utils/numericField');
 
 // Maximum file size (100MB by default)
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
@@ -453,7 +457,10 @@ class FileStorageService {
     );
 
     const originalData = original.data;
-    const newVersion = (originalData.version || 1) + 1;
+// Issue #1892: read-modify-write on a value from the ZeroDB file-metadata
+    // endpoint, so it concatenated and PERSISTED: 1 -> '11' -> '111', one digit
+    // per upload. The `|| 1` preserves the original non-zero default.
+    const newVersion = (numericField(originalData.version, 1) || 1) + 1;
 
     // Create new version with reference to original
     let metadata = { previousVersion: fileId };

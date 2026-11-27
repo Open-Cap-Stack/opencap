@@ -17,6 +17,10 @@ const databaseAdapter = require('./databaseAdapter');
 // (databaseAdapter.js:412-414). Shared resolver, not a local copy: this class has
 // been fixed four times one subsystem at a time (#818, #1618, #1629, #1661).
 const { rowKey } = require('../utils/rowKey');
+// Issue #1892: ZeroDB returns numeric fields as STRINGS (#1220) and `+`
+// concatenates; `|| 0`/`|| 1` guard absence, not type. #1784 made
+// utils/numericField the one definition of the rule.
+const { numericField } = require('../utils/numericField');
 
 const { v4: uuidv4 } = require('uuid');
 const DigitalSignature = require('../models/DigitalSignature');
@@ -668,7 +672,11 @@ class DigitalSignatureService {
     const updatedSigners = [...request.signers];
     updatedSigners[signerIndex] = {
       ...signer,
-      remindersSent: (signer.remindersSent || 0) + 1,
+// Issue #1892: a read-modify-write reminder counter, so it concatenated
+      // and persisted: 0 -> '01' -> '011'. This is the record of how many times
+      // a signer has been chased, so a wrong value is both a wrong number shown
+      // to the sender and a wrong input to any "stop after N" rule.
+      remindersSent: numericField(signer.remindersSent) + 1,
       lastReminderAt: new Date()
     };
 

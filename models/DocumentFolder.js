@@ -16,6 +16,10 @@ const { v4: uuidv4 } = require('uuid');
 const zerodbService = require('../services/zerodbService');
 
 const { unwrapRows } = require('../services/zerodbRowUnwrap');
+// Issue #1892: ZeroDB returns numeric fields as STRINGS (#1220) and `+`
+// concatenates; `|| 0`/`|| 1` guard absence, not type. #1784 made
+// utils/numericField the one definition of the rule.
+const { numericField } = require('../utils/numericField');
 /**
  * Helper to unwrap ZeroDB response data
  * ZeroDB returns { data: [{ row_data: {...}, row_id: ... }] }
@@ -108,7 +112,11 @@ const DocumentFolder = {
         if (!parent) {
             return 0;
         }
-        return (parent.level || 0) + 1;
+// Issue #1892: a folder's nesting depth derived from a parent row read
+        // back from ZeroDB, so '0' + 1 was '01', then '011'. `level` is declared
+        // `type: 'number', min: 0`, and a string depth breaks any depth
+        // comparison (a max-nesting guard, a tree render) lexicographically.
+        return numericField(parent.level) + 1;
     },
 
     /**

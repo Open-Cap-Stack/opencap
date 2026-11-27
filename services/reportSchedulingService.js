@@ -12,6 +12,10 @@
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
 const { isValidEmailFormat } = require('../utils/emailFormat');
+// Issue #1892: ZeroDB returns numeric fields as STRINGS (#1220) and `+`
+// concatenates; `|| 0`/`|| 1` guard absence, not type. #1784 made
+// utils/numericField the one definition of the rule.
+const { numericField } = require('../utils/numericField');
 
 class ReportSchedulingService {
   /**
@@ -585,7 +589,18 @@ class ReportSchedulingService {
           'ScheduledReport',
           schedule.scheduleId,
           {
-            failureCount: (schedule.failureCount || 0) + 1,
+// Issue #1892: a read-modify-write counter over a ZeroDB row, so this
+            // concatenated and compounded: 1 -> '11' -> '111'. The already-fixed
+            // sibling is models/ScheduledReport.js:204.
+            //
+            // This does NOT restore a threshold, and must not be described as
+            // doing so: the MAX_CONSECUTIVE_FAILURES check and the
+            // isActive:false write live in ScheduledReport.recordFailure, which
+            // has ZERO callers (grep across services/ controllers/ models/
+            // jobs/ routes/ finds only its own definition). So no schedule is
+            // disabled on failure at all — the #1284/#1316 unwired-module shape,
+            // filed separately rather than drive-by wired.
+            failureCount: numericField(schedule.failureCount) + 1,
             lastError: error.message
           },
           { new: true }

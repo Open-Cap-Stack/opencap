@@ -14,6 +14,10 @@ const crypto = require('crypto');
 const databaseAdapter = require('./databaseAdapter');
 const fileStorageService = require('./fileStorageService');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1892: ZeroDB returns numeric fields as STRINGS (#1220) and `+`
+// concatenates; `|| 0`/`|| 1` guard absence, not type. #1784 made
+// utils/numericField the one definition of the rule.
+const { numericField } = require('../utils/numericField');
 // Issue #1661: adapter-created rows carry row_id, NOT _id — in production.
 // zerodbService's LOCAL FALLBACK invents an _id (zerodbService.js:520-523) but
 // the REMOTE branch stores row_data verbatim (:531-535), and the fallback is
@@ -70,7 +74,19 @@ class DocumentVersionService {
     );
 
     const latestVersion = existingVersions && existingVersions.length > 0 ? existingVersions[0] : null;
-    const newVersionNumber = latestVersion ? latestVersion.versionNumber + 1 : 1;
+    // Issue #1892: a BARE `+ 1` — no `|| 0` — so the one site in this file a
+    // sweep for the guarded idiom could not match, and the most consequential:
+    // v3 became '31', then '311'. `sort: { versionNumber: -1 }` above decides
+    // which version is "current", and the corruption breaks it in TWO
+    // directions (measured; NOT the "longer always wins" rule I first assumed,
+    // since comparison is character-by-character):
+    //   '91' > '9'  true   a corrupted v9 outranks its own source -> a STALE
+    //                      version becomes current
+    //   '31' > '4'  false  a corrupted v3 ranks below a genuine v4 -> the
+    //                      NEWEST version becomes invisible
+    //   '11' > '9'  false  and a genuine v11 ranks below a genuine v9 —
+    //                      #1220's comparison bug, present independently
+    const newVersionNumber = latestVersion ? numericField(latestVersion.versionNumber, 1) + 1 : 1;
 
     // Calculate semantic version
     let majorVersion = 1;
@@ -78,11 +94,16 @@ class DocumentVersionService {
 
     if (latestVersion) {
       if (majorVersionBump) {
-        majorVersion = (latestVersion.majorVersion || 1) + 1;
+        // The `|| 1` is load-bearing: numericField's fallback fires only when
+        // Number(x) is NON-finite, and Number(null)/Number('') are both 0 —
+        // finite. So numericField(x, 1) alone is 0 for null/'' where (x || 1)
+        // was 1, silently renumbering a document's history. Caught by mutation
+        // testing on #1889, not by review.
+        majorVersion = (numericField(latestVersion.majorVersion, 1) || 1) + 1;
         minorVersion = 0;
       } else {
-        majorVersion = latestVersion.majorVersion || 1;
-        minorVersion = (latestVersion.minorVersion || 0) + 1;
+        majorVersion = numericField(latestVersion.majorVersion, 1) || 1;
+        minorVersion = numericField(latestVersion.minorVersion) + 1;
       }
     }
 
@@ -331,7 +352,8 @@ class DocumentVersionService {
     );
 
     // Create new version with restored content
-    const newVersionNumber = latestVersion ? latestVersion.versionNumber + 1 : 1;
+    // Issue #1892: the restore path carried the same bare `+ 1`.
+    const newVersionNumber = latestVersion ? numericField(latestVersion.versionNumber, 1) + 1 : 1;
     const fileKey = `opencap/documents/${versionToRestore.documentId}/v${newVersionNumber}/${versionToRestore.originalFilename}`;
 
     // Upload restored content
@@ -352,8 +374,12 @@ class DocumentVersionService {
       versionId: this._generateVersionId(),
       documentId: versionToRestore.documentId,
       versionNumber: newVersionNumber,
-      majorVersion: latestVersion ? latestVersion.majorVersion : 1,
-      minorVersion: latestVersion ? (latestVersion.minorVersion || 0) + 1 : 0,
+      // Issue #1892: majorVersion was passed through RAW here, so a restore
+      // wrote the stored STRING straight back into a field declared
+      // `type: 'number'` — propagating it one more generation and making the
+      // next bump's arithmetic wrong.
+      majorVersion: latestVersion ? (numericField(latestVersion.majorVersion, 1) || 1) : 1,
+      minorVersion: latestVersion ? numericField(latestVersion.minorVersion) + 1 : 0,
       storageReference: {
         provider: 'zerodb',
         fileKey: uploadResult.fileKey || fileKey,
