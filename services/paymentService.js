@@ -8,6 +8,13 @@
 
 const zerodbService = require('./zerodbService');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1939: every money figure read back from a ZeroDB row is coerced
+// before it is compared or summed. Declared `type: 'number'` fields come back
+// as STRINGS (#1220, measured on live data; #1189 on why nothing enforces the
+// type), so `+` concatenates and `>=` compares lexicographically. The shared
+// helper rather than a local `Number()` — #1784/#1799 made this one rule after
+// six local copies drifted, and #1892 established it for this defect family.
+const { numericField } = require('../utils/numericField');
 
 // Valid currencies
 const validCurrencies = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CNY', 'INR', 'CHF', 'BRL'];
@@ -243,11 +250,100 @@ class PaymentService {
 
   /**
    * Refund a payment
+   *
+   * Issue #1939: every money figure here is coerced before it is compared or
+   * summed. Same family as #1892 (`Webhook`, `ScheduledReport`,
+   * `ScheduledTrigger`, `WebhookDelivery`), one service over and on a path
+   * that moves real money.
+   *
+   * THE DATA REALITY. `models/Payment.js:49` declares
+   * `refundedAmount: { type: 'number', default: 0 }`, but #1220 measured
+   * against live production rows that ZeroDB returns declared-numeric fields
+   * as STRINGS, and #1189 records that the base model enforces no types on
+   * read. `|| 0` guards absence, not type. `options.amount` is a second
+   * untyped source: it arrives from `req.body` untouched
+   * (`controllers/paymentController.js:212`), so it can be a JSON string.
+   *
+   * TWO INDEPENDENT DEFECTS THIS FIXES, plus one consequence of the first. Each
+   * of the two failed on its own:
+   *
+   * 1. The running total CONCATENATED, and stranded the money.
+   *      ('2000' + 1000) -> '20001000';  '20001000' >= 10000 -> true
+   *    A $2,000-then-$1,000 partial refund on a $10,000 payment wrote
+   *    `refundedAmount: '20001000'` AND flipped `status` to `'refunded'`,
+   *    after which the already-refunded guard refused every further attempt.
+   *    The remaining $7,000 became permanently unrefundable through this API.
+   *    Not a cosmetic corruption: money the customer is owed.
+   *
+   * 2. The already-refunded guard was LEXICOGRAPHIC, and systematically wrong.
+   *    Both operands come from the same row, so both are strings:
+   *      '2000' >= '10000' -> true    '900' >= '1000' -> true
+   *    A shorter numeric string sorts before a longer one regardless of
+   *    magnitude (`utils/numericField.js` documents the bias), so ANY payment
+   *    whose refunded total has fewer digits than its amount read as fully
+   *    refunded — an independent second route to the same stranded money,
+   *    reachable with no concatenation having happened.
+   *
+   * 3. The status transition compared the sum against a possibly-string
+   *    amount. CORRECTION TO MY OWN FIRST READING, recorded because the
+   *    convenient answer would have been to leave the claim standing: this is
+   *    NOT an independent third defect. A mutation reverting just this line to
+   *    `payment.amount` killed nothing, and probing says why — with the sum
+   *    now a NUMBER, `number >= string` coerces the string operand correctly
+   *    in every case (`3000 >= '10000'` is false, `10000 >= '10000'` is true),
+   *    and the one shape that would not coerce, a non-numeric `amount`, is
+   *    already refused by the `paymentAmount` guard above. So defect 3 was
+   *    only ever wrong BECAUSE defect 1 made the left operand a string.
+   *    `paymentAmount` is still used here for a single consistent reading of
+   *    the charge total, not because this line independently fails.
+   *
+   * A NEGATIVE RESULT, recorded so it is not re-derived: the ceiling check was
+   * never bypassable by a string `options.amount`, because
+   * `availableForRefund` is the result of `-` and therefore always a number,
+   * which numerically coerces the string operand (`'20000' > 10000` is true).
+   * The ceiling is kept comparing numbers on both sides regardless, so this
+   * fix cannot weaken it into an overpayment hole.
+   *
+   * WHY `numericField` AND NOT A LOCAL `Number()`: #1784/#1799 made this one
+   * shared rule after six local copies drifted, and #1892's PR established it
+   * as the convention for exactly this defect family.
+   *
+   * WHY THE AMOUNT GETS AN EXPLICIT REFUSAL RATHER THAN A FALLBACK. The
+   * helper's default fallback is 0, and for `payment.amount` a 0 would make
+   * `availableForRefund` 0, so every refund would "exceed the available
+   * amount" and legitimate refunds would be refused with a message blaming the
+   * caller. Silently refusing money movement while misreporting the cause is
+   * worse than the bug (#1658/#1675's availability rule), so an unusable
+   * amount names itself. `refundedAmount` DOES take the 0 fallback, because 0
+   * is its schema default and genuinely means "nothing refunded yet".
+   *
+   * TWO ADDITIONAL HOLES FOUND WHILE PROBING, fixed here because the coercion
+   * alone would have left both live and both are silent:
+   *
+   *  - A NaN amount. `Number('abc')` is NaN and every comparison against NaN
+   *    is false, so `'abc'` slipped past the ceiling and wrote
+   *    `refundedAmount: NaN` — a row no later read can interpret, and no
+   *    error raised.
+   *  - A NEGATIVE amount. `-500 > 8000` is false, so a negative amount passed
+   *    the ceiling and wrote the refunded total DOWN, re-opening headroom to
+   *    refund the same money twice. This is the re-opened-headroom shape
+   *    `EquityGrant.recordExercise` (#1261) guards against when it refuses to
+   *    write its counter backwards.
+   *
+   * A $0 `options.amount` is deliberately left meaning "no amount given, refund
+   * the full balance", which is the pre-existing behaviour of
+   * `options.amount || availableForRefund`. It is NOT silently changed here: a
+   * caller asking for a $0 refund is far more likely to be sending an unset
+   * field than to want a no-op, and turning it into a $0 write would be a
+   * behaviour change on a money path that belongs in its own issue rather than
+   * inside a coercion fix.
+   *
    * @param {string} paymentId - Payment ID
    * @param {Object} [options] - Refund options
-   * @param {number} [options.amount] - Partial refund amount
+   * @param {number|string} [options.amount] - Partial refund amount; coerced,
+   *   and refused if not a usable positive number
    * @param {string} [options.reason] - Refund reason
-   * @returns {Object} Refund result
+   * @returns {Object} Refund result, with every money figure a number
    */
   async refundPayment(paymentId, options = {}) {
     // Get existing payment
@@ -261,8 +357,22 @@ class PaymentService {
 
     const payment = payments[0];
 
-    // Check if payment can be refunded
-    if (payment.status === 'refunded' && payment.refundedAmount >= payment.amount) {
+    // The charge total. No fallback: see the docblock on why a 0 here would
+    // refuse every legitimate refund while blaming the caller.
+    const paymentAmount = numericField(payment.amount, null);
+    if (paymentAmount === null || paymentAmount <= 0) {
+      throw new Error(
+        `Payment ${paymentId} has no usable amount; cannot process a refund`
+      );
+    }
+
+    // Already refunded so far. The 0 fallback IS correct here — it is the
+    // schema default and means "nothing refunded yet".
+    const alreadyRefunded = numericField(payment.refundedAmount, 0);
+
+    // Check if payment can be refunded. Numbers on both sides: as strings this
+    // compared lexicographically and reported partial refunds as complete.
+    if (payment.status === 'refunded' && alreadyRefunded >= paymentAmount) {
       throw new Error('Payment has already been fully refunded');
     }
 
@@ -271,15 +381,36 @@ class PaymentService {
     }
 
     // Calculate refund amount
-    const availableForRefund = payment.amount - (payment.refundedAmount || 0);
-    const refundAmount = options.amount || availableForRefund;
+    const availableForRefund = paymentAmount - alreadyRefunded;
+
+    // `|| availableForRefund` is preserved deliberately — see the docblock on
+    // the $0 case. What changes is that a SUPPLIED amount must be a usable
+    // positive number rather than slipping through as NaN or a negative.
+    let refundAmount;
+    if (options.amount === undefined || options.amount === null || options.amount === '') {
+      refundAmount = availableForRefund;
+    } else {
+      refundAmount = numericField(options.amount, null);
+      if (refundAmount === null) {
+        throw new Error('Refund amount is not a usable amount');
+      }
+      // A negative would write the refunded total DOWN and re-open headroom to
+      // refund the same money twice.
+      if (refundAmount < 0) {
+        throw new Error('Refund amount must be a positive amount');
+      }
+      // An explicit 0 keeps the pre-existing `||` meaning: refund the balance.
+      if (refundAmount === 0) {
+        refundAmount = availableForRefund;
+      }
+    }
 
     if (refundAmount > availableForRefund) {
       throw new Error('Refund amount exceeds available amount');
     }
 
-    const newRefundedAmount = (payment.refundedAmount || 0) + refundAmount;
-    const newStatus = newRefundedAmount >= payment.amount ? 'refunded' : payment.status;
+    const newRefundedAmount = alreadyRefunded + refundAmount;
+    const newStatus = newRefundedAmount >= paymentAmount ? 'refunded' : payment.status;
 
     // Update payment
     await zerodbService.updateRows('payments', {
