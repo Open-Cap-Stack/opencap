@@ -318,6 +318,100 @@ const resolveFilterPath = (row, key) => {
   return current;
 };
 
+/**
+ * Issue #1823: compare two range-filter operands that may disagree about type.
+ *
+ * THE BUG THIS FIXES
+ *
+ * `databaseAdapter.create` seeds `createdAt`/`updatedAt` as ISO STRINGS
+ * (#1676, deliberately — row_data is JSON). Every date-range call site passes
+ * a DATE object (`emailTrackingService.js:770-776`, `billingService.js:355`,
+ * `investorCommunicationService.js:137`, …). The local comparator compared
+ * them with bare `<`/`>=`, which coerce with hint Number: a `Date` becomes
+ * epoch ms, an ISO string becomes `NaN`, and EVERY NaN comparison is false —
+ * in BOTH directions. So the row was unmatchable whichever way the bound
+ * pointed, which is exactly why nothing surfaced it: `===` does not coerce
+ * this way, so equality filters kept working.
+ *
+ * It is the same shape as the bug #1676 fixed, one type along: that issue
+ * found `undefined < date` false in both directions and replaced `undefined`
+ * with an ISO string — which is `NaN`-false in both directions too. The row
+ * went from invisible-because-absent to invisible-because-mistyped, with a
+ * byte-identical symptom.
+ *
+ * SCOPE: this is the LOCAL engine only, and therefore dev/test only.
+ * `JSON.stringify` renders a `Date` as the same ISO string, so on the remote
+ * path — the only one production takes, since `useLocalFallback` is set solely
+ * under `NODE_ENV !== 'production'` (:421-424) — the two operand types are
+ * byte-identical on the wire. The cost is false test confidence: #1676's own
+ * date suite passes `cutoff.toISOString()` where the service passes a `Date`,
+ * so it proved the string path and never exercised the real shape.
+ *
+ * WHY DATE-SPECIFIC RATHER THAN A BLANKET COERCION
+ *
+ * Coercing everything to strings would break numeric ranges lexically
+ * ('100' < '20'), and coercing everything to numbers would make an undated row
+ * compare as 0 — which on a `$lt` delete filter is data loss. So: when EITHER
+ * side is a Date, compare both as epoch ms; otherwise leave the operands
+ * exactly as they were, so numbers stay numbers and strings stay strings.
+ *
+ * FAILS CLOSED, which is the load-bearing property. A pair that cannot be
+ * compared returns `undefined` and the caller treats it as NO MATCH. Never
+ * substitute 0 or '' for an absent or unparseable value: making a missing
+ * timestamp satisfy `$lt` would turn a silent no-op into a mass delete, which
+ * is #818's actual production data-loss incident.
+ *
+ * @param {*} actual - the row's value
+ * @param {*} bound - the filter's value
+ * @returns {{a: number, b: number}|null} comparable numeric operands, or null
+ *   when the pair is not comparable as dates
+ */
+const asComparableDates = (actual, bound) => {
+  const isDate = (v) => v instanceof Date;
+  if (!isDate(actual) && !isDate(bound)) return null;
+
+  // One side is a Date, so a date comparison is what the caller meant.
+  const toEpoch = (v) => {
+    if (isDate(v)) {
+      const t = v.getTime();
+      return Number.isNaN(t) ? null : t;        // an Invalid Date is not a bound
+    }
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    if (typeof v !== 'string') return null;     // null/undefined/object: no match
+    const t = Date.parse(v);
+    return Number.isNaN(t) ? null : t;          // 'not-a-date' stays a no-match
+  };
+
+  const a = toEpoch(actual);
+  const b = toEpoch(bound);
+  if (a === null || b === null) return null;
+  return { a, b };
+};
+
+/**
+ * Issue #1823: apply one range operator, normalising a string/Date pair first.
+ * Returns `false` (no match) rather than a coerced guess when the operands
+ * cannot be compared — see `asComparableDates` on why that direction matters.
+ */
+const compareRange = (op, actual, bound) => {
+  const pair = asComparableDates(actual, bound);
+  const a = pair ? pair.a : actual;
+  const b = pair ? pair.b : bound;
+
+  // When one side was a Date and normalisation failed, the pair is genuinely
+  // incomparable: refuse rather than falling through to a raw comparison that
+  // would be NaN-false anyway but for an unstated reason.
+  if (!pair && (actual instanceof Date || bound instanceof Date)) return false;
+
+  switch (op) {
+    case '$gt': return a > b;
+    case '$gte': return a >= b;
+    case '$lt': return a < b;
+    case '$lte': return a <= b;
+    default: return false;
+  }
+};
+
 // Issue #1326: the row unwrap and failure-marker helpers live in
 // services/zerodbRowUnwrap.js, NOT here, because 108 test files mock this
 // module with hand-written factories — a pure helper reached through it is
@@ -1287,6 +1381,66 @@ class ZeroDBService {
   }
 
   /**
+   * Issue #1823: verify the RANGE operators that `_rowMatchesFilterExactly`
+   * deliberately skips. Used only on the DELETE path.
+   *
+   * WHY THIS IS A SEPARATE PREDICATE RATHER THAN A CHANGE TO THAT ONE
+   *
+   * `_rowMatchesFilterExactly` skipping object-valued filters is correct for a
+   * read: a range bound cannot be decided by string equality, and rejecting
+   * those rows would make every range read return nothing. It is reused by the
+   * read path, so changing it would narrow reads — the #1007 availability
+   * regression, and reads have no destructive failure mode to protect against.
+   *
+   * Deletes do. With that skip, a remote that ignored or mis-parsed `$lt` made
+   * `deleteRows` delete every row it had fetched while reporting success —
+   * #818's "filter degrades to match everything" on a delete, in the one branch
+   * #818's fix never reached.
+   *
+   * SEMANTICS, AND WHY EACH IS DELIBERATE
+   *
+   * - only `$gt`/`$gte`/`$lt`/`$lte` are judged. `$in`, `$ne` and `$regex` are
+   *   left alone: narrowing a delete on an operator this method does not fully
+   *   model would DELETE FEWER rows than asked, which is safe, but asserting on
+   *   them without implementing them properly is how a half-modelled predicate
+   *   starts refusing legitimate deletes.
+   * - a field ABSENT from the row fails every bound. "No timestamp" is not "the
+   *   oldest" — the same call #1676 part (4) made for the sort comparator, and
+   *   here it is the difference between skipping an undated row and deleting
+   *   it.
+   * - an incomparable pair fails. `compareRange` fails closed by construction;
+   *   this keeps that property at the call site rather than relying on it.
+   * - the dotted-path and row_data-then-wrapper resolution mirrors
+   *   `_rowMatchesFilterExactly` exactly (#1260), because two predicates
+   *   applied to the same filter must agree about where a key lives. #1260 had
+   *   to fix that resolution in two matchers that had drifted apart; this one
+   *   starts aligned.
+   *
+   * @param {Object} row - a raw ZeroDB row ({ row_id, row_data }) or flat object
+   * @param {Object} filter - the filter as sent
+   * @returns {boolean} whether every range bound in the filter is satisfied
+   */
+  _rowMatchesRangeFilters(row, filter) {
+    if (!filter || typeof filter !== 'object') return true;
+    const data = (row && row.row_data) || row || {};
+    const RANGE_OPS = ['$gt', '$gte', '$lt', '$lte'];
+
+    return Object.entries(filter).every(([key, val]) => {
+      if (!val || typeof val !== 'object' || Array.isArray(val)) return true;
+      const ops = RANGE_OPS.filter((op) => op in val);
+      if (ops.length === 0) return true;
+
+      const fromData = resolveFilterPath(data, key);
+      const rowVal = fromData !== undefined ? fromData : resolveFilterPath(row, key);
+      // An absent field satisfies no bound — see the note above on why this is
+      // the safe direction for a delete.
+      if (rowVal === undefined || rowVal === null) return false;
+
+      return ops.every((op) => compareRange(op, rowVal, val[op]));
+    });
+  }
+
+  /**
    * Issue #979: how many rows to ask the remote for, given how many the caller
    * wants.
    *
@@ -1820,6 +1974,32 @@ class ZeroDBService {
       if (filter && typeof filter === 'object') {
         const beforeCount = rows.length;
         rows = rows.filter(row => this._rowMatchesFilterExactly(row, filter));
+        // Issue #1823: and then VERIFY the range operators that
+        // `_rowMatchesFilterExactly` deliberately skips.
+        //
+        // That predicate returns `true` for any object-valued filter
+        // (:1253-1255), for a stated and correct reason: `{ $gte: ... }` cannot
+        // be decided by string equality, and rejecting such rows would make
+        // every range READ return nothing. Sound for a read.
+        //
+        // For a DELETE it means this guard — whose own comment above says
+        // "ALWAYS post-filter for exact match to prevent deleting unrelated
+        // rows" — did not cover range filters AT ALL. The safety of every
+        // range-filtered delete rested entirely on the remote honouring the
+        // operator, and if the operator were ignored or mis-parsed, this method
+        // deleted EVERY row it fetched and reported `{ deleted_count: N }` as
+        // success. That is #818's exact failure mode (a filter degrading to
+        // "match everything" on a delete) in the one branch #818's fix does not
+        // reach — and `emailTrackingService.cleanupOldRecords` is a real caller
+        // of precisely this shape.
+        //
+        // Measured: with a remote that ignores `$lt`, a 90-day retention sweep
+        // deleted the row INSIDE the window as well as the old one.
+        //
+        // Reads stay permissive; only deletes are verified. Narrowing reads to
+        // protect deletes would be the #1007 availability regression, and the
+        // read path has no destructive failure mode to protect against.
+        rows = rows.filter(row => this._rowMatchesRangeFilters(row, filter));
         if (rows.length !== beforeCount) {
           console.warn(`[ZeroDB] deleteRows post-filter: ${beforeCount} -> ${rows.length} rows for table ${tableName}`);
         }
@@ -2355,10 +2535,22 @@ class ZeroDBService {
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         if (value.$in) return value.$in.includes(actual);
         if (value.$ne) return actual !== value.$ne;
-        if (value.$gt) return actual > value.$gt;
-        if (value.$gte) return actual >= value.$gte;
-        if (value.$lt) return actual < value.$lt;
-        if (value.$lte) return actual <= value.$lte;
+        // Issue #1823: routed through `compareRange`, which normalises a
+        // string/Date operand pair before comparing. A bare `<` coerces a Date
+        // to epoch ms and an ISO string to NaN, and every NaN comparison is
+        // false in BOTH directions — so an adapter-created row (whose
+        // `createdAt` is an ISO string since #1676) was unmatchable against the
+        // `Date` bound every call site passes.
+        //
+        // `'$gt' in value` rather than `value.$gt`: the truthiness test failed
+        // for a bound of 0 (a legitimate numeric or epoch bound) and fell
+        // through to the equality branch below, silently turning a range query
+        // into `actual === { $gt: 0 }` — never true. Same latent shape as the
+        // operator-drop families this file already documents.
+        if ('$gt' in value) return compareRange('$gt', actual, value.$gt);
+        if ('$gte' in value) return compareRange('$gte', actual, value.$gte);
+        if ('$lt' in value) return compareRange('$lt', actual, value.$lt);
+        if ('$lte' in value) return compareRange('$lte', actual, value.$lte);
         if (value.$regex) return new RegExp(value.$regex, value.$options || '').test(actual);
       }
       return actual === value;
