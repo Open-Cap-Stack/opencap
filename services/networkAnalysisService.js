@@ -63,6 +63,64 @@ const assertValidLabel = (label) => {
 };
 
 /**
+ * Issue #1719: the same control for a RELATIONSHIP TYPE, which the aggregate
+ * analysis methods interpolate exactly as they interpolate a label.
+ *
+ * #1103/#1131/#1399 constrained `label` only, because the three by-id methods
+ * they fixed take no relationship type. The aggregate methods below do, from
+ * `req.body`/`req.query`, at nine interpolation sites — and Cypher cannot
+ * parameterise a relationship type any more than it can a label, so the same
+ * format rule is the only available control.
+ *
+ * It is NOT merely the same risk as a label, it is a slightly worse one. A
+ * relationship type lands inside a variable-length pattern in three places
+ * (`-[${relFilter}*]-`, `-[${relFilter}*0..]-`, `-[${relFilter}*2]-`), so a
+ * crafted value sits next to a traversal quantifier it can rewrite — `OWNS*0..999999`
+ * needs no punctuation at all to turn a bounded traversal into one that walks
+ * the entire graph, which is both an unbounded read and a denial of service.
+ * The format rule refuses it because `*` and `.` are not identifier
+ * characters.
+ *
+ * Deliberately NOT an allowlist, for the reason recorded above for labels:
+ * relationship types in this graph are not declared anywhere either
+ * (graphDatabaseService.createRelationship accepts whatever it is given), so a
+ * list would be a guess at the schema enforced as a security control.
+ *
+ * The thrown error carries the same `isValidationError` flag, but its OWN
+ * message, and the controller's matcher is widened to recognise both. Reusing
+ * the "Invalid node label" wording would have kept the existing matcher
+ * unchanged at the cost of a 400 body that names the wrong field — worse for
+ * the caller than a wider matcher is for us.
+ */
+const assertValidRelationshipType = (relationshipType) => {
+  if (typeof relationshipType !== 'string' || !VALID_LABEL_PATTERN.test(relationshipType)) {
+    const err = new Error(
+      `Invalid relationship type: ${relationshipType}. A relationship type ` +
+      'must be a single alphanumeric identifier starting with a letter.'
+    );
+    err.statusCode = 400;
+    err.isValidationError = true;
+    throw err;
+  }
+  return relationshipType;
+};
+
+/**
+ * Validate only if present. The aggregate methods treat an absent label or
+ * relationship type as "no filter" — a legitimate, documented request shape —
+ * so absence must stay absence rather than becoming a 400. An EMPTY STRING is
+ * absence too: `label ? ... : ''` already treats '' as no filter, so rejecting
+ * it would refuse a request the original code served.
+ */
+const assertValidOptionalLabel = (label) =>
+  (label === undefined || label === null || label === '' ? undefined : assertValidLabel(label));
+
+const assertValidOptionalRelationshipType = (relationshipType) =>
+  (relationshipType === undefined || relationshipType === null || relationshipType === ''
+    ? undefined
+    : assertValidRelationshipType(relationshipType));
+
+/**
  * The inline property filter for a node pattern, scoped to one company.
  *
  * `{id: $id, companyId: $companyId}` when a company is given, `{id: $id}` when
@@ -100,27 +158,49 @@ class NetworkAnalysisService {
       label,
       relationshipType,
       limit = 100,
-      dampingFactor = 0.85
+      dampingFactor = 0.85,
+      companyId = null
     } = options;
 
     if (!this.validCentralityTypes.includes(type)) {
       throw new Error(`Invalid centrality type: ${type}. Valid types are: ${this.validCentralityTypes.join(', ')}`);
     }
 
+    // Issue #1719: both interpolated values are constrained BEFORE the switch,
+    // not inside a case. There are five query variants here and each
+    // interpolates the same two values at different points; a guard in one
+    // branch would leave the other four open while satisfying a single-branch
+    // test, so this is deliberately ahead of the branch.
+    assertValidOptionalLabel(label);
+    assertValidOptionalRelationshipType(relationshipType);
+
     try {
       let query;
-      const params = { limit };
+      const params = companyId ? { limit, companyId } : { limit };
 
       const labelFilter = label ? `:${label}` : '';
       const relFilter = relationshipType ? `:${relationshipType}` : '';
+      // Issue #1719: the company predicate for EVERY node binding in these
+      // queries, not just the driving `n`.
+      //
+      // This is the generalisation of what #1103 found for getInfluenceScore's
+      // rank and percentile: these methods return aggregates computed over a
+      // SET of nodes, so a node variable left unscoped keeps a cross-tenant
+      // figure in the response even when `n` is filtered correctly. In
+      // `degree`, the denominator `count { MATCH ()--() }` counts every
+      // relationship in the database; in `closeness`, `reachable` counts every
+      // node `n` can reach; in `eigenvector`, `neighborSum` sums the degrees of
+      // neighbours. All three are the answer the caller actually reads, and all
+      // three cross the tenant boundary unless the binding carries the filter.
+      const scope = scopedPattern(companyId);
 
       switch (type) {
         case 'degree':
           query = `
-            MATCH (n${labelFilter})
-            OPTIONAL MATCH (n)-[r${relFilter}]-()
+            MATCH (n${labelFilter}${scope})
+            OPTIONAL MATCH (n)-[r${relFilter}]-(peer${scope})
             WITH n, count(r) as degree
-            RETURN n as node, toFloat(degree) / (count { MATCH ()--() } * 2) as centrality
+            RETURN n as node, toFloat(degree) / (count { MATCH (x${scope})--(y${scope}) } * 2) as centrality
             ORDER BY centrality DESC
             LIMIT $limit
           `;
@@ -129,9 +209,9 @@ class NetworkAnalysisService {
         case 'betweenness':
           // Simplified betweenness calculation
           query = `
-            MATCH (n${labelFilter})
+            MATCH (n${labelFilter}${scope})
             WITH n
-            MATCH p = shortestPath((a)-[${relFilter}*]-(b))
+            MATCH p = shortestPath((a${scope})-[${relFilter}*]-(b${scope}))
             WHERE a <> b AND n IN nodes(p) AND n <> a AND n <> b
             WITH n, count(p) as pathsThrough
             RETURN n as node, toFloat(pathsThrough) as centrality
@@ -142,9 +222,9 @@ class NetworkAnalysisService {
 
         case 'closeness':
           query = `
-            MATCH (n${labelFilter})
+            MATCH (n${labelFilter}${scope})
             WITH n
-            MATCH p = shortestPath((n)-[${relFilter}*]-(m))
+            MATCH p = shortestPath((n)-[${relFilter}*]-(m${scope}))
             WHERE n <> m
             WITH n, sum(length(p)) as totalDistance, count(m) as reachable
             RETURN n as node, toFloat(reachable) / totalDistance as centrality
@@ -156,8 +236,8 @@ class NetworkAnalysisService {
         case 'eigenvector':
           // Simplified eigenvector approximation using neighbor degrees
           query = `
-            MATCH (n${labelFilter})-[${relFilter}]-(neighbor)
-            WITH n, sum(size((neighbor)-[${relFilter}]-())) as neighborSum
+            MATCH (n${labelFilter}${scope})-[${relFilter}]-(neighbor${scope})
+            WITH n, sum(size((neighbor)-[${relFilter}]-(nbrPeer${scope}))) as neighborSum
             RETURN n as node, toFloat(neighborSum) as centrality
             ORDER BY centrality DESC
             LIMIT $limit
@@ -168,11 +248,11 @@ class NetworkAnalysisService {
           // Simplified PageRank approximation
           params.dampingFactor = dampingFactor;
           query = `
-            MATCH (n${labelFilter})
-            OPTIONAL MATCH (m)-[${relFilter}]->(n)
+            MATCH (n${labelFilter}${scope})
+            OPTIONAL MATCH (m${scope})-[${relFilter}]->(n)
             WITH n, collect(m) as incomingNodes
             WITH n, size(incomingNodes) as inDegree,
-                 reduce(s = 0.0, m IN incomingNodes | s + 1.0 / size((m)-[${relFilter}]->())) as score
+                 reduce(s = 0.0, m IN incomingNodes | s + 1.0 / size((m)-[${relFilter}]->(outPeer${scope}))) as score
             RETURN n as node, (1 - $dampingFactor) + $dampingFactor * score as score
             ORDER BY score DESC
             LIMIT $limit
@@ -260,27 +340,40 @@ class NetworkAnalysisService {
       algorithm = 'louvain',
       nodeLabel,
       relationshipType,
-      calculateModularity = false
+      calculateModularity = false,
+      companyId = null
     } = options;
 
     if (!this.validCommunityAlgorithms.includes(algorithm)) {
       throw new Error(`Invalid algorithm: ${algorithm}. Valid algorithms are: ${this.validCommunityAlgorithms.join(', ')}`);
     }
 
+    // Issue #1719: ahead of the switch, for the same reason as in
+    // calculateCentrality — three query variants, one guard.
+    assertValidOptionalLabel(nodeLabel);
+    assertValidOptionalRelationshipType(relationshipType);
+
     try {
       let query;
-      const params = {};
+      const params = companyId ? { companyId } : {};
 
       const labelFilter = nodeLabel ? `:${nodeLabel}` : '';
       const relFilter = relationshipType ? `:${relationshipType}` : '';
+      // Issue #1719. `neighbor` and `connected` are load-bearing here, not
+      // incidental: community MEMBERSHIP is derived from them. An unscoped
+      // `neighbor` means a node is placed in a community because of an edge to
+      // another tenant's node, and in `wcc` an unscoped `connected` puts
+      // another tenant's nodes directly into the returned `component` array —
+      // the whole node, properties included, not merely a count.
+      const scope = scopedPattern(companyId);
 
       switch (algorithm) {
         case 'louvain':
           // Simplified Louvain community detection using connected components
           query = `
-            MATCH (n${labelFilter})
+            MATCH (n${labelFilter}${scope})
             WITH n
-            MATCH (n)-[${relFilter}]-(neighbor)
+            MATCH (n)-[${relFilter}]-(neighbor${scope})
             WITH n, collect(DISTINCT neighbor) as neighbors
             WITH n, size(neighbors) as connections, neighbors
             WITH n, connections,
@@ -294,9 +387,9 @@ class NetworkAnalysisService {
 
         case 'labelPropagation':
           query = `
-            MATCH (n${labelFilter})
+            MATCH (n${labelFilter}${scope})
             WITH n, id(n) as initialLabel
-            MATCH (n)-[${relFilter}]-(neighbor)
+            MATCH (n)-[${relFilter}]-(neighbor${scope})
             WITH n, collect(id(neighbor)) as neighborLabels
             WITH n,
                  CASE WHEN size(neighborLabels) > 0
@@ -311,9 +404,9 @@ class NetworkAnalysisService {
 
         case 'wcc':
           query = `
-            MATCH (n${labelFilter})
+            MATCH (n${labelFilter}${scope})
             WITH n
-            MATCH path = (n)-[${relFilter}*0..]-(connected)
+            MATCH path = (n)-[${relFilter}*0..]-(connected${scope})
             WITH n, collect(DISTINCT connected) as component
             WITH min(id(head(component))) as componentId, component
             WITH componentId, component as nodes
@@ -447,23 +540,42 @@ class NetworkAnalysisService {
       sourceNode,
       calculateDecay = false,
       decayFactor = 0.5,
-      limit = 20
+      limit = 20,
+      companyId = null
     } = options;
+
+    // Issue #1719: all THREE interpolated values, validated before any query
+    // text is built.
+    //
+    // `sourceNode.label` is the one the issue listed only as a possibility
+    // ("accepted but never validated either IF used downstream"). It is used
+    // downstream — in the influence-paths query below — so it is a real
+    // injection site, and it is validated here rather than at its own use site
+    // so that an injected sourceNode cannot get the MAIN query run first. A
+    // guard next to the paths query would reject the payload but only after
+    // the primary read had already executed and returned.
+    assertValidOptionalLabel(label);
+    assertValidOptionalRelationshipType(relationshipType);
+    if (includeInfluencePaths && sourceNode) {
+      assertValidLabel(sourceNode.label);
+    }
 
     try {
       const labelFilter = label ? `:${label}` : '';
       const relFilter = relationshipType ? `:${relationshipType}` : '';
+      const scope = scopedPattern(companyId);
+      const scopeParams = companyId ? { companyId } : {};
 
       let query = `
-        MATCH (n${labelFilter})
-        OPTIONAL MATCH (n)-[r${relFilter}]-()
+        MATCH (n${labelFilter}${scope})
+        OPTIONAL MATCH (n)-[r${relFilter}]-(peer${scope})
         WITH n, count(r) as connections
       `;
 
       // Add metrics calculations
       if (metrics.includes('betweenness')) {
         query += `
-          OPTIONAL MATCH p = shortestPath((a)-[${relFilter}*]-(b))
+          OPTIONAL MATCH p = shortestPath((a${scope})-[${relFilter}*]-(b${scope}))
           WHERE n IN nodes(p) AND n <> a AND n <> b
           WITH n, connections, count(p) as betweenness
         `;
@@ -471,7 +583,7 @@ class NetworkAnalysisService {
 
       if (metrics.includes('pagerank')) {
         query += `
-          OPTIONAL MATCH (m)-[${relFilter}]->(n)
+          OPTIONAL MATCH (m${scope})-[${relFilter}]->(n)
           WITH n, connections,
                ${metrics.includes('betweenness') ? 'betweenness, ' : ''}
                0.15 + 0.85 * count(m) / 100.0 as pagerank
@@ -491,7 +603,7 @@ class NetworkAnalysisService {
         LIMIT $limit
       `;
 
-      const result = await graphDatabaseService.runCypherQuery(query, { limit });
+      const result = await graphDatabaseService.runCypherQuery(query, { limit, ...scopeParams });
 
       const influentialNodes = result.records.map(record => {
         const nodeData = {
@@ -524,31 +636,43 @@ class NetworkAnalysisService {
 
       // Include influence paths if requested
       if (includeInfluencePaths && sourceNode) {
+        // Issue #1719: `source` is reached by id, so it needs the same
+        // id+company pattern the by-id methods use (scopedIdPattern) rather
+        // than the set pattern — otherwise a caller names another tenant's node
+        // as the path source. `target` is bound by traversal and carries the
+        // set pattern: an unscoped target returns a foreign node's full
+        // properties inside the path object.
         const pathQuery = `
-          MATCH (source:${sourceNode.label} {id: $sourceId})
-          MATCH p = (source)-[${relFilter}*1..3]->(target)
+          MATCH (source:${sourceNode.label} ${scopedIdPattern(companyId)})
+          MATCH p = (source)-[${relFilter}*1..3]->(target${scope})
           RETURN p as path
           LIMIT 10
         `;
-        const pathResult = await graphDatabaseService.runCypherQuery(pathQuery, { sourceId: sourceNode.id });
+        const pathResult = await graphDatabaseService.runCypherQuery(pathQuery, {
+          id: sourceNode.id,
+          ...scopeParams
+        });
         response.influencePaths = pathResult.records.map(r => r.get('path'));
       }
 
       // Calculate influence decay if requested
       if (calculateDecay) {
         const decayQuery = `
-          MATCH (n${labelFilter})
+          MATCH (n${labelFilter}${scope})
           WITH n, 1 as distance, 1.0 as influence
           UNION ALL
-          MATCH (n${labelFilter})-[${relFilter}]-(m)
+          MATCH (n${labelFilter}${scope})-[${relFilter}]-(m${scope})
           WITH m as n, 2 as distance, $decayFactor as influence
           UNION ALL
-          MATCH (n${labelFilter})-[${relFilter}*2]-(m)
+          MATCH (n${labelFilter}${scope})-[${relFilter}*2]-(m${scope})
           WITH m as n, 3 as distance, $decayFactor * $decayFactor as influence
           RETURN distance, avg(influence) as avgInfluence
           ORDER BY distance
         `;
-        const decayResult = await graphDatabaseService.runCypherQuery(decayQuery, { decayFactor });
+        const decayResult = await graphDatabaseService.runCypherQuery(decayQuery, {
+          decayFactor,
+          ...scopeParams
+        });
         response.influenceDecay = decayResult.records.map(r => ({
           distance: this._toNumber(r.get('distance')),
           avgInfluence: this._toNumber(r.get('avgInfluence'))
@@ -888,19 +1012,37 @@ class NetworkAnalysisService {
    * @returns {Promise<Object>} Visualization data
    */
   async getVisualizationData(options) {
-    const { label, relationshipType, limit = 100 } = options;
+    const { label, relationshipType, limit = 100, companyId = null } = options;
+
+    // Issue #1719: THE FOURTH route-reachable method with this defect, and the
+    // one the issue did not list — found by sweeping every `${...}` in the file
+    // rather than reading the three methods it named. It is reached from
+    // graphAnalyticsController line 821 via GET /graph/analysis/visualization,
+    // so it is no more theoretical than the other three.
+    //
+    // It is also the worst of the four if the route is ever mounted: the other
+    // three return aggregates (counts, scores, community ids), while this one
+    // returns `source.properties` and `target.properties` verbatim for every
+    // matched edge. Unscoped, it is a bulk export of every tenant's node
+    // properties, capped only by `limit` — which the caller supplies.
+    assertValidOptionalLabel(label);
+    assertValidOptionalRelationshipType(relationshipType);
 
     try {
       const labelFilter = label ? `:${label}` : '';
       const relFilter = relationshipType ? `:${relationshipType}` : '';
+      const scope = scopedPattern(companyId);
 
       const query = `
-        MATCH (source${labelFilter})-[r${relFilter}]-(target${labelFilter})
+        MATCH (source${labelFilter}${scope})-[r${relFilter}]-(target${labelFilter}${scope})
         RETURN source, target, r as relationship
         LIMIT $limit
       `;
 
-      const result = await graphDatabaseService.runCypherQuery(query, { limit });
+      const result = await graphDatabaseService.runCypherQuery(
+        query,
+        companyId ? { limit, companyId } : { limit }
+      );
 
       const nodesMap = new Map();
       const edges = [];

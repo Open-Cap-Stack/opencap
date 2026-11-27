@@ -76,8 +76,20 @@ const isRawCypherExplicitlyEnabled = () => {
   return value === 'true' || value === '1' || value === 'yes' || value === 'on';
 };
 
+/**
+ * Issue #1719: widened from "Invalid node label" to also recognise an invalid
+ * RELATIONSHIP TYPE, which the aggregate analysis methods interpolate exactly
+ * as they interpolate a label and which had no validation at all.
+ *
+ * The flag check (`isValidationError`) is the real mechanism and already
+ * covered both; the message regex is a fallback for an error that crosses a
+ * `new Error(...)` re-wrap and loses its properties — which is precisely what
+ * the service's own catch blocks do (`throw new Error('Failed to ...:
+ * ${error.message}')`), so the fallback is load-bearing, not belt-and-braces.
+ */
 const isLabelValidationError = (error) =>
-  error?.isValidationError === true || /Invalid node label/.test(error?.message || '');
+  error?.isValidationError === true ||
+  /Invalid node label|Invalid relationship type/.test(error?.message || '');
 
 // ==================== Node Operations ====================
 
@@ -610,17 +622,29 @@ const calculateCentrality = async (req, res) => {
       return res.status(400).json({ error: 'Centrality type is required' });
     }
 
+    // Issue #1719: same scope gate the #1103 node endpoints got. These four
+    // analysis handlers were left out because they take no `:id` path param,
+    // so they did not look like the IDOR shape — but they return aggregates
+    // over a whole label, which is a wider read than a single node, not a
+    // narrower one.
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
     const result = await networkAnalysisService.calculateCentrality({
       type,
       label,
       relationshipType,
       limit,
-      dampingFactor
+      dampingFactor,
+      companyId: scope
     });
 
     res.status(200).json(result);
   } catch (error) {
     console.error('Calculate centrality error:', error);
+    if (isLabelValidationError(error)) {
+      return res.status(400).json({ error: error.message });
+    }
     const statusCode = error.message.includes('Invalid centrality type') ? 400 : 500;
     res.status(statusCode).json({
       error: 'Failed to calculate centrality',
@@ -637,16 +661,23 @@ const detectCommunities = async (req, res) => {
   try {
     const { algorithm, nodeLabel, relationshipType, calculateModularity } = req.body;
 
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
     const result = await networkAnalysisService.detectCommunities({
       algorithm: algorithm || 'louvain',
       nodeLabel,
       relationshipType,
-      calculateModularity
+      calculateModularity,
+      companyId: scope
     });
 
     res.status(200).json(result);
   } catch (error) {
     console.error('Detect communities error:', error);
+    if (isLabelValidationError(error)) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({
       error: 'Failed to detect communities',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined
@@ -671,6 +702,9 @@ const analyzeInfluence = async (req, res) => {
       limit
     } = req.body;
 
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
     const result = await networkAnalysisService.analyzeInfluence({
       label,
       relationshipType,
@@ -679,12 +713,16 @@ const analyzeInfluence = async (req, res) => {
       sourceNode,
       calculateDecay,
       decayFactor,
-      limit
+      limit,
+      companyId: scope
     });
 
     res.status(200).json(result);
   } catch (error) {
     console.error('Analyze influence error:', error);
+    if (isLabelValidationError(error)) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({
       error: 'Failed to analyze influence',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined
@@ -818,15 +856,25 @@ const getVisualizationData = async (req, res) => {
   try {
     const { label, relationshipType, limit } = req.query;
 
+    // Issue #1719: this handler is the fourth with the defect and was not in
+    // the issue's list. It returns node PROPERTIES verbatim rather than an
+    // aggregate, so unscoped it is the broadest read of the four.
+    const scope = graphScopeFor(req);
+    if (scope === undefined) return res.status(403).json(SCOPE_DENIED);
+
     const result = await networkAnalysisService.getVisualizationData({
       label,
       relationshipType,
-      limit: limit ? parseInt(limit) : undefined
+      limit: limit ? parseInt(limit) : undefined,
+      companyId: scope
     });
 
     res.status(200).json(result);
   } catch (error) {
     console.error('Get visualization data error:', error);
+    if (isLabelValidationError(error)) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({
       error: 'Failed to get visualization data',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined
