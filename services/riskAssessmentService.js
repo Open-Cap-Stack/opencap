@@ -18,6 +18,12 @@ const { isServiceScopeSatisfied, PLATFORM_SCOPE } = require('../middleware/compa
 // duplicate-alert sweep must resolve each sibling's id through the shared
 // helper rather than a local chain (#1661).
 const { rowKey } = require('../utils/rowKey');
+// Issue #1841: ZeroDB returns numeric fields as STRINGS for real rows (#1220,
+// measured on live data) and the base model enforces neither declared types
+// nor `required` (#1189). Every statistic below is computed over stored fields,
+// and `+` on strings CONCATENATES — which made two live risk controls inert in
+// opposite directions. Shared coercion (#1779/#1784) rather than a local copy.
+const { numericField } = require('../utils/numericField');
 
 class RiskAssessmentService {
   constructor() {
@@ -599,7 +605,30 @@ class RiskAssessmentService {
     }
 
     // Calculate revenue volatility
-    const revenues = historicalData.map(d => d.totalRevenue || 0);
+    //
+    // Issue #1841: `d.totalRevenue || 0` does NOT protect against a string —
+    // '1000000' is truthy, so it kept the string and the coefficient of
+    // variation below concatenated. The result was pinned at ~1 for ANY input,
+    // which is above every scoring band, so EVERY company was reported at
+    // score 70 / 'high' volatility — including one with perfectly flat
+    // revenue (correct volatility 0.0000).
+    //
+    // The ~1 is structural rather than a coincidence of any fixture: the
+    // concatenated sum is dominated by its own digit count, so `mean` dwarfs
+    // every element, each `val - mean` is approximately `-mean`, the variance
+    // is approximately `mean^2`, and `stdDev / |mean|` is therefore ~1
+    // whatever the inputs. Measured at 1, 1, 1, 0.99999999999699 and
+    // 0.99996047 across five input shapes.
+    //
+    // Failing OPEN here is the mirror of the anomaly detector's failing
+    // closed: the score that exists to distinguish stable from volatile
+    // companies could not distinguish them, and read 'high' for all of them.
+    //
+    // Fallback 0 preserves the existing `|| 0` intent — an absent revenue
+    // contributes nothing to a mean. Decided per-site, not by habit: in #1809
+    // a 0 fallback on a strike price would have written a $0 cost basis into a
+    // federal tax ledger.
+    const revenues = historicalData.map(d => numericField(d.totalRevenue));
     const volatility = this._calculateCoeffientOfVariation(revenues);
 
     let score = 0;
@@ -641,7 +670,26 @@ class RiskAssessmentService {
    * @returns {Array} Detected anomalies
    */
   _detectAmountAnomalies(transactions) {
-    const amounts = transactions.map(t => t.amount);
+    // Issue #1841: coerce at the MAP, not inside the reduces.
+    //
+    // `+` on ZeroDB's string amounts concatenated, so the "mean" came out
+    // astronomical (five wire transfers of ~1000 plus one of 500000 gave a
+    // mean of 2e19) and the standard deviation came out the same magnitude.
+    // Every z-score then collapsed to ~1.0 REGARDLESS of the input, against a
+    // threshold of 2.0 — so this detector could never flag anything, and the
+    // 500x outlier scored LOWEST of the six. Measured across five input
+    // shapes: zero anomalies flagged in every one, including a case where
+    // correct arithmetic flags a real 900M outlier among 10s.
+    //
+    // Failing silently CLOSED is the dangerous direction here: an empty
+    // anomaly list is indistinguishable from "we checked and all is well".
+    //
+    // Coercing at the map rather than in each reduce because `transaction`'s
+    // amount is also ECHOED into the response below (`amount`, and `deviation`
+    // derived from it). Coercing only the sums would leave the maths right and
+    // the response body carrying strings — the #1703 shape, a correct value
+    // internally and a wrong one in the response literal.
+    const amounts = transactions.map(t => numericField(t.amount));
     const mean = amounts.reduce((a, b) => a + b, 0) / amounts.length;
     const variance = amounts.reduce((sum, val) => sum + Math.pow(val - mean, 2), 0) / amounts.length;
     const stdDev = Math.sqrt(variance);
@@ -649,17 +697,23 @@ class RiskAssessmentService {
     const anomalies = [];
     const threshold = this.anomalySettings.standardDeviationThreshold;
 
-    transactions.forEach(transaction => {
-      const zScore = stdDev > 0 ? Math.abs((transaction.amount - mean) / stdDev) : 0;
+    transactions.forEach((transaction, i) => {
+      // Issue #1841: the already-coerced value from `amounts`, so the z-score,
+      // the reported `amount` and the `deviation` all agree and are all
+      // numbers. Indexing the parallel array rather than re-coercing keeps one
+      // coercion per transaction and makes it impossible for the reported
+      // amount to disagree with the one the statistics were computed from.
+      const amount = amounts[i];
+      const zScore = stdDev > 0 ? Math.abs((amount - mean) / stdDev) : 0;
 
       if (zScore > threshold) {
         anomalies.push({
           transactionId: transaction.transactionId,
-          amount: transaction.amount,
+          amount,
           date: transaction.date,
           type: transaction.type,
           zScore,
-          deviation: transaction.amount - mean,
+          deviation: amount - mean,
           severity: this._getAnomalySeverity(zScore)
         });
       }
@@ -726,7 +780,14 @@ class RiskAssessmentService {
       if (hour < businessHoursStart || hour > businessHoursEnd) {
         anomalies.push({
           transactionId: transaction.transactionId,
-          amount: transaction.amount,
+          // Issue #1841: this function does no arithmetic on the amount, so it
+          // was never WRONG — but it echoed the raw stored value, which for a
+          // real row is a string. Two sibling detectors in the same response
+          // reporting `amount` as a number and this one as a string is the
+          // kind of inconsistency a client coerces differently (or not at
+          // all), so it is normalised here for the same reason, not because a
+          // defect was measured in it.
+          amount: numericField(transaction.amount),
           date: transaction.date,
           hour,
           reason: 'Transaction outside business hours',
