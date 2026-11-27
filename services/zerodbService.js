@@ -1377,7 +1377,70 @@ class ZeroDBService {
         return { modified_count: 0, matched_count: 0 };
       }
 
-      // Update each matching row by row_id
+      // Issue #1591: a RELATIVE update on this path was unguarded, and this is
+      // the path almost all real traffic takes.
+      //
+      // #1573's fix guarded the row_id fast path above. But
+      // databaseAdapter.findByIdAndUpdate tries `{ _id: id }` FIRST
+      // (databaseAdapter.js:380-383), which is not a single-key row_id filter,
+      // so it lands HERE instead — exactly as the #972 comment below already
+      // warned about the dropped-operator bug. The window here is WIDER than
+      // the fast path's: `row.row_data` is the snapshot from the queryTable
+      // above, so read-to-write spans the whole query plus every preceding
+      // row's PUT.
+      //
+      // Measured which shapes actually occur before choosing. All nine live
+      // `$inc` sites target a SINGLE logical record — by `_id`
+      // (integrationMarketplaceService, triggerEngineService,
+      // messageTriggerController, documentTemplateService) or by a unique
+      // business key — and zerodbSyncService's is on a Mongoose model that
+      // never reaches this path at all. There is no bulk "increment across many
+      // rows" caller, and such an operation is nearly always a modelling error.
+      //
+      // So: one row goes through the guarded single-row helper, and more than
+      // one is REFUSED rather than silently applied unguarded.
+      //
+      // Deliberately NOT per-row retry. That turns one query into N+1 reads on
+      // hot paths (emailTrackingService.openCount fires per email open), and it
+      // has no honest answer for partial application — rows 1..k succeeding and
+      // k+1 failing leaves modified_count either lying or meaningless, which is
+      // #1550's failure mode. Refusing is cheap, truthful, and reversible if a
+      // legitimate bulk caller ever appears.
+      const relativeOps = RELATIVE_UPDATE_OPERATORS.filter(
+        (op) => update && typeof update === 'object'
+          && Object.prototype.hasOwnProperty.call(update, op)
+      );
+
+      if (relativeOps.length > 0) {
+        if (rows.length > 1) {
+          const error = new Error(
+            `[ZeroDB #1591] Refusing a multi-row relative update (${relativeOps.join(', ')}) `
+            + `on '${tableName}': the filter matched ${rows.length} rows. A relative update is `
+            + 'applied by read-modify-write, so fanning it across rows cannot be made atomic '
+            + 'or reported honestly on partial failure. Target a single row (by row_id or a '
+            + 'unique id), or read the rows and write absolute values per row.'
+          );
+          error.code = 'MULTIROW_RELATIVE_UPDATE';
+          error.table = tableName;
+          error.matchedCount = rows.length;
+          throw error;
+        }
+
+        const only = rows[0];
+        if (only && only.row_id) {
+          // Reuse #1573's verify-and-retry guard rather than keeping a second
+          // copy of the logic — #979's four hand-written exact-match
+          // predicates, one of which had drifted into reintroducing #970, are
+          // the argument against duplication here.
+          return await this._readModifyWriteRow(only.row_id, update, tableName);
+        }
+      }
+
+      // Update each matching row by row_id.
+      //
+      // Reached for $set and bare-field updates only, which are legitimately
+      // multi-row and whose last-writer-wins semantics are DEFINED rather than
+      // accidental. Refusing those would be an outage — the opposite mistake.
       let modifiedCount = 0;
       for (const row of rows) {
         const rowId = row.row_id;
