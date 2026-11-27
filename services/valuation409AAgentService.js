@@ -11,6 +11,120 @@ const Valuation409A = require('../models/Valuation409A');
 const AccountantQueue = require('../models/AccountantQueue');
 const emailService = require('./emailService');
 const User = require('../models/User');
+const ShareClass = require('../models/ShareClass');
+const EquityGrant = require('../models/EquityGrant');
+
+/**
+ * Issue #2119: the fully-diluted share count, derived from real rows.
+ *
+ * THE BUG THIS REPLACES. Three sites divided or multiplied by
+ *
+ *     capTableSnapshot.totalFullyDilutedShares || 10000000
+ *
+ * and `capTableSnapshot` is a field `models/Valuation409A.js` does not declare
+ * and nothing in the repo writes — read 3 times here, written never. So the
+ * `|| 10000000` fired on EVERY real valuation. #1906's fourth defect class: a
+ * field no schema declares, which `||` turns into a confident value.
+ *
+ * MEASURED, on a $42M weighted equity value (`finalFmvPerShare` is
+ * `weightedEquityValue / totalFDShares`):
+ *
+ *     real FD shares    true FMV    reported    error
+ *      2,000,000        $21.0000    $4.2000     0.20x   understated 5x
+ *     10,000,000         $4.2000    $4.2000     1.00x   right by coincidence
+ *     23,500,000         $1.7872    $4.2000     2.35x   overstated
+ *     57,000,000         $0.7368    $4.2000     5.70x   overstated
+ *
+ * Wrong in BOTH directions, by up to 5.7x. And `opmEquityValue` is
+ * `opmFmvPerShare * totalFDShares`, which feeds back into
+ * `weightedEquityValue`, so the fabricated count entered the numerator too and
+ * the error did not cancel.
+ *
+ * WHY THIS IS NOT AN ORDINARY WRONG NUMBER. `fairMarketValue` from a 409A is
+ * the strike-price floor for employee option grants. Understated FMV means
+ * options granted below fair market value, and IRC 409A penalties fall on the
+ * EMPLOYEE (immediate income inclusion plus a 20% additional tax); overstated
+ * means employees overpay to exercise. The agent then sets
+ * `status: 'accountant_review'` and emails the figure to every accountant, so
+ * the fabricated number was presented as a reviewed deliverable.
+ *
+ * THE SAME DERIVATION THE PDF ALREADY USES, deliberately — see
+ * `services/valuation409APdfService.js:504`. That file computed the genuine
+ * total from live rows while the service that PRODUCES the FMV did not, so the
+ * document and the number it carries could disagree about the denominator.
+ * Keeping one derivation means they cannot.
+ *
+ * `Number(...) || 0` per class rather than `+` on the raw value: ZeroDB returns
+ * numerics as STRINGS (#1220) and `+` CONCATENATES, so summing raw
+ * `issuedShares` would give '50000002000000' rather than 7000000 — a far larger
+ * fabrication than the one being fixed.
+ *
+ * RETURNS 0, NEVER A GUESS, for an empty cap table. The decision to refuse
+ * belongs to the caller; a helper that invented a number here would reintroduce
+ * exactly this defect one layer down.
+ */
+function resolveFullyDilutedShares({ shareClasses = [], totalGrantedOptions = 0 } = {}) {
+  const issued = (Array.isArray(shareClasses) ? shareClasses : []).reduce(
+    (sum, sc) => sum + (Number(sc && sc.issuedShares) || 0),
+    0
+  );
+  return issued + (Number(totalGrantedOptions) || 0);
+}
+
+/**
+ * Issue #2119: read the company's capital structure, distinguishing a RETRIEVAL
+ * FAILURE from a genuinely empty cap table.
+ *
+ * That distinction is #1026's, and it is load-bearing for the same reason the
+ * PDF path states it: a read that never reached a table looks identical to
+ * "this company has no share classes", and the most likely production shape of
+ * that is real — `models/ShareClass` reads `securities` while the mounted write
+ * API writes `share_classes`. Treating a failed read as an empty cap table
+ * would hand back a zero denominator, which is how a guessed constant gets
+ * reintroduced as a "sensible default".
+ *
+ * `queryFailed` is the marker `zerodbService` attaches when a read fell through
+ * to the local fallback (#1082/#1409), and it is the only way to tell the two
+ * apart — an empty array alone cannot.
+ */
+async function readCapitalStructure(companyId) {
+  const errors = [];
+  let shareClasses = [];
+  let totalGrantedOptions = 0;
+
+  const readFailed = (result) => Boolean(result && result.queryFailed);
+
+  try {
+    const found = await ShareClass.find({ companyId });
+    if (readFailed(found)) {
+      errors.push(`share classes: ${found.error || 'QUERY_FAILED'}`);
+    } else {
+      shareClasses = found || [];
+    }
+  } catch (err) {
+    errors.push(`share classes: ${err.message}`);
+  }
+
+  try {
+    const grants = await EquityGrant.find({ companyId });
+    if (readFailed(grants)) {
+      // Flagged as loudly as a missing share class: the grants total feeds the
+      // fully-diluted figure, so a silent zero here UNDERSTATES dilution, which
+      // OVERSTATES the FMV per share — the direction that creates 409A exposure
+      // for the employee rather than merely overcharging them.
+      errors.push(`equity grants: ${grants.error || 'QUERY_FAILED'}`);
+    } else {
+      totalGrantedOptions = (grants || []).reduce(
+        (sum, g) => sum + (Number(g && g.numberOfShares) || 0),
+        0
+      );
+    }
+  } catch (err) {
+    errors.push(`equity grants: ${err.message}`);
+  }
+
+  return { shareClasses, totalGrantedOptions, errors };
+}
 
 const AINATIVE_BASE = 'https://api.ainative.studio';
 const AINATIVE_API_KEY = process.env.AINATIVE_API_KEY || process.env.ZERODB_API_KEY;
@@ -250,7 +364,11 @@ async function runOPMorPWERM(inputs, capTableSnapshot) {
   const usePWERM = ['seed', 'series_a', 'pre_seed'].includes(stage.toLowerCase());
   const method = usePWERM ? 'PWERM' : 'OPM';
 
-  const totalFDShares = capTableSnapshot.totalFullyDilutedShares || 10000000;
+  // Issue #2119: no `|| 10000000`. `runValuationAgent` has already refused the
+  // run if the count could not be derived from real rows, so by the time this
+  // executes the value is genuine — and a fallback here would silently restore
+  // the fabrication for any future caller that skipped that gate.
+  const totalFDShares = capTableSnapshot.totalFullyDilutedShares;
   const lastRoundPremoney = financialInputs.lastFundraisingPreMoney || 0;
 
   const messages = [
@@ -299,7 +417,11 @@ async function reconcileMethods(dcfResult, opmResult, comparablesResult, inputs)
   const revenue = financialInputs.revenue || 0;
   const selectedMultiple = comparablesResult?.selectedMultiple || 3;
   const marketCompsValue = revenue * selectedMultiple;
-  const totalFDShares = inputs.capTableSnapshot?.totalFullyDilutedShares || 10000000;
+  // Issue #2119: no `|| 10000000`. This is the site that actually sets the FMV
+  // — `finalFmvPerShare = weightedEquityValue / totalFDShares` below — and the
+  // one whose fallback produced the measured 5.7x error. `runValuationAgent`
+  // guarantees a real count before any of this runs.
+  const totalFDShares = inputs.capTableSnapshot?.totalFullyDilutedShares;
 
   // Get equity values from each method
   const dcfEquityValue = dcfResult?.equityValue || 0;
@@ -408,10 +530,74 @@ async function runValuationAgent(valuationId) {
   const financialInputs = valuation.financialInputs || {};
   const businessContext = valuation.businessContext || {};
 
-  // Cap table snapshot (use stored or defaults)
-  const capTableSnapshot = {
-    totalFullyDilutedShares: valuation.capTableSnapshot?.totalFullyDilutedShares || 10000000
-  };
+  /**
+   * Issue #2119: derive the fully-diluted share count from real rows, and
+   * REFUSE if it cannot be determined.
+   *
+   * This read `valuation.capTableSnapshot?.totalFullyDilutedShares || 10000000`
+   * under the comment "use stored or defaults" — but nothing has ever stored
+   * it, so it was always the default. See `resolveFullyDilutedShares` above for
+   * the measured error (up to 5.7x, both directions).
+   *
+   * REFUSING RATHER THAN DEFAULTING is the whole point, and a different
+   * constant would not be a fix. A 409A that cannot determine the denominator
+   * must not produce a per-share number at all: the output is an employee
+   * option strike price, and a plausible-looking wrong one is worse than an
+   * error, because it is acted on. Same judgement #1026 made for the PDF path,
+   * whose own comment reads "a strike price rests on this section."
+   *
+   * REFUSED BEFORE ANY MODEL CALL, deliberately. Each step below costs an LLM
+   * call and advances `aiStatus`, so refusing late would charge for a valuation
+   * that cannot be priced and advertise progress toward a number that will
+   * never exist.
+   *
+   * The two refusal cases are distinguished because they need different
+   * operator responses — one is an outage to investigate (#1026's table split
+   * being the likeliest), the other is a company that genuinely has to record
+   * its capital structure first.
+   */
+  const capitalStructure = await readCapitalStructure(valuation.companyId);
+  const totalFullyDilutedShares = resolveFullyDilutedShares(capitalStructure);
+
+  if (capitalStructure.errors.length > 0) {
+    const reason =
+      'Capital structure could not be read, so no fully-diluted share count is '
+      + 'available and a per-share fair market value cannot be computed. This is a '
+      + 'data-retrieval failure, NOT a statement that the company has no equity. '
+      + `Causes: ${capitalStructure.errors.join('; ')}. If a table is missing, see `
+      + "#1026: models/ShareClass reads 'securities' while the mounted write API "
+      + "writes 'share_classes'.";
+    console.error(`[409A Agent #2119] ${valuationId}: ${reason}`);
+    await Valuation409A.updateOne(filterKey, {
+      $set: {
+        aiStatus: 'failed',
+        aiErrorMessage: reason,
+        updatedAt: new Date().toISOString()
+      }
+    });
+    throw new Error(reason);
+  }
+
+  if (!(totalFullyDilutedShares > 0)) {
+    // A successful read that found nothing. Legitimate for a newly created
+    // company — and still not a cap table you can price per-share against.
+    // Dividing by 0 is no improvement on dividing by a guess.
+    const reason =
+      'No recorded share classes or equity grants for this company, so the '
+      + 'fully-diluted share count is zero and a per-share fair market value cannot '
+      + 'be computed. Record the capital structure before running the AI valuation.';
+    console.error(`[409A Agent #2119] ${valuationId}: ${reason}`);
+    await Valuation409A.updateOne(filterKey, {
+      $set: {
+        aiStatus: 'failed',
+        aiErrorMessage: reason,
+        updatedAt: new Date().toISOString()
+      }
+    });
+    throw new Error(reason);
+  }
+
+  const capTableSnapshot = { totalFullyDilutedShares };
 
   const inputs = { financialInputs, businessContext, capTableSnapshot };
 
@@ -508,4 +694,13 @@ async function runValuationAgent(valuationId) {
   }
 }
 
-module.exports = { runValuationAgent, generateCoverImage, MODELS };
+module.exports = {
+  runValuationAgent,
+  generateCoverImage,
+  MODELS,
+  // Issue #2119: exported so the derivation can be asserted directly. It is the
+  // denominator of an employee option strike price, so it is worth testing on
+  // its own rather than only through a path that needs the whole agent mocked.
+  resolveFullyDilutedShares,
+  readCapitalStructure
+};
