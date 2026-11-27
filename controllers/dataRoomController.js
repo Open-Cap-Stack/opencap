@@ -524,6 +524,34 @@ exports.getDiff = async (req, res) => {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
 
+    // Issue #1878: this handler had NO ownership check of any kind. Every
+    // other by-id handler in this file has one (:242, :259, :317 via
+    // canViewDataRoom; :460, :595 via isCompanyScopeSatisfied) — getDiff was
+    // the one that resolved a room by id and returned its contents. The route
+    // gate is only `hasRole([... 'admin', 'founder', ...])`, which proves the
+    // caller holds a privileged role at SOME company; `admin` is per-company
+    // in this product (#1007/#1008). And no middleware closes it:
+    // verifyCompanyAccess cannot see `req.params` at a global `app.use` mount
+    // (#1050/#1051), and this GET carries no companyId for it to compare.
+    //
+    // The response is every document's id, name and add/remove/modify
+    // timestamp — with a wide enough window, the room's whole inventory and
+    // change history, which is the fundraising-readiness disclosure #1048
+    // named.
+    //
+    // canViewDataRoom rather than isCompanyScopeSatisfied, deliberately: a
+    // diff is a document-level read an INVITED external reviewer legitimately
+    // reaches through a per-room ACL, and collapsing this into a bare company
+    // comparison is what that helper's own comment (:224-229) warns would
+    // silently revoke their access.
+    //
+    // Placed after the date-parameter validation above so a missing `from`/`to`
+    // still answers 400 — turning that into a 403 would make a client bug look
+    // like a permissions problem.
+    if (!canViewDataRoom(dataRoom, req.user)) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
     const fromDate = new Date(from);
     const toDate = new Date(to);
 
@@ -622,6 +650,54 @@ exports.logLinkAccess = async (req, res) => {
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
 
     const { token, documentsViewed = [], ipAddress } = req.body;
+
+    // Issue #1878: this handler had NO ownership check, and never validated
+    // the `token` whose value it then recorded as authoritative.
+    //
+    // THE ASYMMETRY THAT LET IT SURVIVE A SWEEP OF THIS FILE. getAccessLog
+    // (:~610) READS this same `accessLog` array and carries the full #1081
+    // guard — so the product's own judgement is already that this array is
+    // admin-sensitive. The handler that APPENDS to it, added by the same issue
+    // (#657) and sitting one route below it in dataRoomRoutes.js, had nothing.
+    // #1081 was a sweep of this exact file and came back clean here, because
+    // it checked the read.
+    //
+    // The harm is EVIDENCE, not confidentiality, which is why the write
+    // mattered more than the read:
+    //   FORGERY      `documentsViewed` and `ipAddress` are fully caller-chosen
+    //                and the entry is unshifted to the FRONT, so it reads as
+    //                the most recent access. A company examining "who opened
+    //                our diligence link and what did they read" in a dispute —
+    //                #657's stated purpose — saw fabricated rows
+    //                indistinguishable from real ones.
+    //   DESTRUCTION  the whole array is rewritten with `$set`: no cap, no
+    //                dedup, last-write-wins. A loop grew one row without bound
+    //                and raced legitimate appends away.
+    //
+    // WHY NOT isCompanyScopeSatisfied ALONE. #657 built this endpoint for an
+    // external LINK RECIPIENT, who by design is not a member of the owning
+    // company. Requiring company scope outright would delete the feature
+    // rather than secure it. So the rule is: a VALID access token for THIS
+    // room, OR the same authority getAccessLog requires on the read side.
+    //
+    // The token path is not a new rule — DataRoom.validateAccessToken already
+    // existed and validateExternalAccess, two handlers up in this file,
+    // already used it. What is gone is accepting an absent or forged token and
+    // then storing it as the answer to "which share link was this access
+    // through?".
+    //
+    // The token is checked against `req.params.id` specifically: a token
+    // minted for the caller's OWN room is not authority over this one (#979 —
+    // an id you hold is not an entitlement).
+    const hasRoomAdmin = DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin');
+    let authorised = hasRoomAdmin || isCompanyScopeSatisfied(dataRoom, req.user);
+    if (!authorised && token) {
+      authorised = await DataRoom.validateAccessToken(req.params.id, token);
+    }
+    if (!authorised) {
+      return res.status(403).json({ message: 'A valid access token or admin permission is required to log access' });
+    }
+
     const { v4: uuidv4 } = require('uuid');
 
     const accessEntry = {
