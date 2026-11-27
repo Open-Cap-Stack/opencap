@@ -10,6 +10,7 @@ const TaxWithholdingService = require('./taxWithholdingService');
 const Form3921 = require('../models/Form3921');
 const EquityGrant = require('../models/EquityGrant');
 const VestingCalculatorService = require('./vestingCalculatorService');
+const { numericField } = require('../utils/numericField');
 
 /**
  * Issue #1700: reach an exercise request the way its rows are actually stored.
@@ -242,14 +243,38 @@ class ExerciseService {
     // one-off mischarge.
     //
     // The grant was already loaded above; `strikePrice` simply was never read.
-    const authoritativePrice = authoritative.grant?.strikePrice;
+    const rawAuthoritativePrice = authoritative.grant?.strikePrice;
 
     // A grant with no strike price is refused rather than priced from the
     // request body. Per #1189 the ZeroDB base model never enforces schema
     // `required`, so such a row CAN reach here despite the schema declaring it
     // — and falling back to the caller's number would reinstate this exact bug
     // for precisely the rows where the authoritative value is missing.
-    if (typeof authoritativePrice !== 'number' || !Number.isFinite(authoritativePrice)) {
+    //
+    // Issue #1952: this gate used to read
+    //   `typeof authoritativePrice !== 'number' || !Number.isFinite(...)`
+    // which is #1809 verbatim, in a file that fix did not reach. Neither
+    // `typeof === 'number'` nor `Number.isFinite` COERCES, so a stored
+    // `'0.50'` — the NORMAL shape for a real grant, per #1220 — was refused,
+    // and a fully vested, fully owned, valid exercise returned a 500 claiming
+    // the grant had no usable strike price when it plainly had one. No
+    // workaround existed for the caller.
+    //
+    // The shape below is the one proven in models/EquityGrant.js:432-440: a
+    // presence/TYPE gate SEPARATE from the coercion. Do not "simplify" it to a
+    // bare `numericField(raw, null)` — that returns a finite 0 for `null`,
+    // `''`, `'   '`, `false` and `[]`, so a grant with a MISSING strike price
+    // would silently price the exercise at $0 and write a wrong cost basis into
+    // the permanent exerciseHistory that Form 3921 and the cap table's cost
+    // basis are built from. Invisible rather than loud, on filed tax data. A
+    // test asserts this gate is still here.
+    const priceIsUsableShape = typeof rawAuthoritativePrice === 'number'
+      || (typeof rawAuthoritativePrice === 'string' && rawAuthoritativePrice.trim() !== '');
+    const authoritativePrice = priceIsUsableShape
+      ? numericField(rawAuthoritativePrice, null)
+      : null;
+
+    if (authoritativePrice === null) {
       throw new Error(
         `Grant ${equityGrantId} has no usable strike price; cannot price an exercise against it`
       );
@@ -935,8 +960,40 @@ class ExerciseService {
    * @returns {Object} Certificate data
    */
   static generateCertificateData(exerciseRequest, certificateNumber) {
-    const sharesIssued = exerciseRequest.exerciseDetails.sharesRequested -
-      (exerciseRequest.taxWithholding?.sharesToWithhold || 0);
+    const sharesRequested = exerciseRequest.exerciseDetails.sharesRequested;
+    const sharesToWithhold = exerciseRequest.taxWithholding?.sharesToWithhold || 0;
+    const sharesIssued = sharesRequested - sharesToWithhold;
+
+    // Issue #1961: the last gate before a share count becomes a printed
+    // certificate. A corrupted withholding figure upstream (#1952) produced
+    // sharesToWithhold of 413,052,021 against a 100,000-share exercise, and
+    // this function returned sharesIssued of -412,952,021 without complaint.
+    //
+    // Asserted on the INVARIANT, not on the cause: a certificate can never
+    // issue a negative number of shares, whatever arithmetic produced it. That
+    // is why this is worth having even though #1952 fixes the known cause —
+    // the postcondition still holds for a cause nobody has predicted, and this
+    // call chain terminates at a printed certificate, so there is no later
+    // moment at which somebody notices. Mutation-tested independently of
+    // #1952's coercion (#1898: a producer fix masks a consumer gap).
+    //
+    // `< 0` and not `<= 0`: a full sell-to-cover issuing exactly zero shares is
+    // unusual but legitimate, and refusing it would be a new bug.
+    //
+    // DELIBERATELY NOT COERCING the two operands here. `-` already coerces a
+    // numeric string, so coercion would change behaviour only for genuinely
+    // corrupt input ('abc', or an absent sharesRequested) — where it converts a
+    // loud NaN into a silent, plausible-looking share count. That is the wrong
+    // direction on a share count of record, and the same hazard the strike-price
+    // gate above exists to avoid. A NaN here fails the `< 0` test and surfaces
+    // as an obviously-broken certificate rather than a quietly wrong one.
+    if (sharesIssued < 0) {
+      throw new Error(
+        `Cannot issue a certificate for ${sharesIssued} shares: ` +
+        `${sharesToWithhold} shares withheld exceeds the ${sharesRequested} ` +
+        'shares exercised'
+      );
+    }
 
     return {
       certificateNumber,
