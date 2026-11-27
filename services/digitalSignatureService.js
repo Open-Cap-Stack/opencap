@@ -10,6 +10,61 @@
  */
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
+const DigitalSignature = require('../models/DigitalSignature');
+const { guardedMerge } = require('../models/base/guardedTransition');
+
+/**
+ * Issue #1568: resolve a caller-supplied id to a filter the MODEL can use.
+ *
+ * WHY THIS EXISTS AT ALL
+ *
+ * The per-signer writes below moved off `databaseAdapter.findByIdAndUpdate`
+ * and onto `guardedMerge`, which needs a real `ZeroDBModel` — the adapter has
+ * ZERO `__v` handling (`grep -c '__v' services/databaseAdapter.js` -> 0) and
+ * its own `findByIdAndUpdate` docblock states that `options` is accepted purely
+ * "for call-site compatibility" and ignored. Any optimistic-locking guard
+ * routed through it is inert, which is why #1568's suggested fix needed
+ * re-plumbing rather than a direct copy of #1489's.
+ *
+ * But the adapter also did something the model's `findOne` does not: its
+ * `_resolveById` (#964) accepts the row's internal `_id`/`row_id` OR the
+ * model's business id. That matters here because callers genuinely pass both
+ * forms — the authenticated routes pass `req.params.id`, while the public
+ * token routes pass `request.signatureId` (a `SIG-XXXXXXXX` string). Dropping
+ * that would turn a valid signature into a silent "not found", which is the
+ * #964/#1200 defect shape.
+ *
+ * So the id is resolved once, up front, into a filter keyed on whichever field
+ * actually identifies the row. guardedMerge then re-reads through THAT filter
+ * on every attempt, which is what keeps its retry pointed at the same record.
+ *
+ * @param {Object} request - The already-fetched request row
+ * @returns {Object} A filter the model can re-read the same row with
+ */
+function requestFilter(request) {
+  // Prefer the internal key: it is what the model's own writes target.
+  if (request._id) return { _id: request._id };
+  if (request.row_id) return { row_id: request.row_id };
+  return { signatureId: request.signatureId };
+}
+
+/**
+ * Issue #1568: locate a signer by email within a FRESHLY READ row.
+ *
+ * Case-insensitive, because the email arrives from a signing token or a
+ * request body while the stored value was typed by whoever created the
+ * request. A case-sensitive match would present as "Signer not found" to a
+ * signer holding a perfectly valid link.
+ *
+ * Takes the row's list as an argument rather than closing over one, because
+ * recomputing the index from each attempt's fresh row is guardedMerge's entire
+ * contract — closing over the first read is precisely the bug being fixed.
+ */
+function findSignerIndex(signers, email) {
+  const list = Array.isArray(signers) ? signers : [];
+  const target = String(email || '').toLowerCase();
+  return list.findIndex((s) => String(s.email || '').toLowerCase() === target);
+}
 
 /**
  * Issue #981: request statuses from which no further signer activity is allowed.
@@ -275,65 +330,103 @@ class DigitalSignatureService {
     // Issue #981: the whole request must still be open, not just this signer.
     assertRequestActionable(request, 'sign');
 
-    const signerIndex = request.signers.findIndex(s => s.email === signerEmail);
-    if (signerIndex === -1) {
-      throw new Error('Signer not found');
-    }
+    // Issue #1568: everything below is recomputed from the FRESHLY READ row
+    // inside guardedMerge's callbacks, never from the `request` snapshot above.
+    //
+    // THE BUG THIS FIXES. The old code derived `updatedSigners`, `allSigned`
+    // and `auditTrail` from that one read and then wrote them unconditionally
+    // through `databaseAdapter.findByIdAndUpdate`. Two signers on the same
+    // multi-signer document — routine for a 2-signer SAFE or board consent,
+    // each holding a valid public signing token — both built an array marking
+    // only their own entry and still showing the other as pending. Whichever
+    // write landed second overwrote the whole array and silently discarded the
+    // first signature, after that signer had already been sent a 200.
+    //
+    // `assertRequestActionable` structurally cannot catch it: it only rejects a
+    // TERMINAL request status, and the request legitimately stays
+    // pending/in_progress while signers work through it.
+    //
+    // This is a MERGE, not a transition: when two people sign, both signatures
+    // are legitimate and both must survive. Refusing one would be — in
+    // guardedMerge's own words — "not a correct outcome, just a politer bug".
+    // Hence guardedMerge, the same primitive #1489 used for the identical
+    // shape on SPVDocument.signDocument's `signatories` array.
+    //
+    // The audit trail is appended from the fresh row for the same reason. It
+    // was losing entries by the same mechanism, which for a legal signature
+    // record is arguably the worst of the three losses.
+    const filter = requestFilter(request);
 
-    const signer = request.signers[signerIndex];
+    return await guardedMerge({
+      model: DigitalSignature,
+      filter,
+      notFoundMessage: 'Signature request not found',
+      precondition: (row) => {
+        // Re-checked per attempt: a concurrent write may have closed the
+        // request or recorded this signer between attempts.
+        if (TERMINAL_REQUEST_STATUSES.includes(row.status)) {
+          return `Cannot sign a signature request in ${row.status} status`;
+        }
+        const i = findSignerIndex(row.signers, signerEmail);
+        if (i === -1) return 'Signer not found';
+        if (row.signers[i].status === 'signed') {
+          return 'Document already signed by this signer';
+        }
+        return null;
+      },
+      merge: (row) => {
+        const list = Array.isArray(row.signers) ? row.signers : [];
+        const i = findSignerIndex(list, signerEmail);
+        const now = new Date();
 
-    if (signer.status === 'signed') {
-      throw new Error('Document already signed by this signer');
-    }
+        // Only this signer's own index is replaced. Every other entry is
+        // carried through byte-for-byte — including a signature another signer
+        // added between this request's first read and this attempt.
+        const nextSigners = list.map((s, idx) => (idx === i
+          ? {
+            ...s,
+            status: 'signed',
+            signedAt: now,
+            signatureData: {
+              ...signatureData,
+              ipAddress,
+              userAgent,
+              timestamp: now
+            }
+          }
+          : s));
 
-    // Update signer with signature
-    const updatedSigners = [...request.signers];
-    updatedSigners[signerIndex] = {
-      ...signer,
-      status: 'signed',
-      signedAt: new Date(),
-      signatureData: {
-        ...signatureData,
-        ipAddress,
-        userAgent,
-        timestamp: new Date()
+        const allSigned = nextSigners.every((s) => s.status === 'signed');
+
+        const auditTrail = [
+          ...(row.auditTrail || []),
+          {
+            event: 'signed',
+            timestamp: now,
+            signerEmail,
+            ipAddress,
+            userAgent
+          }
+        ];
+
+        // Only promote the request once EVERY signer is in the persisted row,
+        // so the status agrees with the array rather than with one snapshot.
+        if (allSigned) {
+          auditTrail.push({
+            event: 'completed',
+            timestamp: now,
+            metadata: { totalSigners: nextSigners.length }
+          });
+        }
+
+        return {
+          signers: nextSigners,
+          status: allSigned ? 'completed' : 'in_progress',
+          auditTrail,
+          ...(allSigned ? { completedAt: now } : {})
+        };
       }
-    };
-
-    // Check if all signers have signed
-    const allSigned = updatedSigners.every(s => s.status === 'signed');
-
-    const auditTrail = [
-      ...(request.auditTrail || []),
-      {
-        event: 'signed',
-        timestamp: new Date(),
-        signerEmail,
-        ipAddress,
-        userAgent
-      }
-    ];
-
-    // Add completed event if all signed
-    if (allSigned) {
-      auditTrail.push({
-        event: 'completed',
-        timestamp: new Date(),
-        metadata: { totalSigners: updatedSigners.length }
-      });
-    }
-
-    const updateData = {
-      signers: updatedSigners,
-      status: allSigned ? 'completed' : 'in_progress',
-      auditTrail
-    };
-
-    if (allSigned) {
-      updateData.completedAt = new Date();
-    }
-
-    return await databaseAdapter.findByIdAndUpdate('DigitalSignature', id, updateData, { new: true });
+    });
   }
 
   /**
@@ -356,36 +449,62 @@ class DigitalSignatureService {
     // completed, or that an admin cancelled/voided, back to 'declined'.
     assertRequestActionable(request, 'decline');
 
-    const signerIndex = request.signers.findIndex(s => s.email === signerEmail);
-    if (signerIndex === -1) {
-      throw new Error('Signer not found');
-    }
+    // Issue #1568: same lost-update race as recordSignature, on the same
+    // array, fixed the same way.
+    //
+    // Worth being precise about the mixed nature of this write: the REQUEST's
+    // status is a transition (one decline closes it for everyone), but the
+    // `signers` array is still a merge — a concurrent signature by a different
+    // signer is a legitimate fact that must survive, and the old unconditional
+    // write erased it. So the signers array is merged onto the fresh row while
+    // the status is set outright, which is what guardedMerge's per-attempt
+    // recomputation lets us express in one guarded write.
+    const filter = requestFilter(request);
 
-    const updatedSigners = [...request.signers];
-    updatedSigners[signerIndex] = {
-      ...request.signers[signerIndex],
-      status: 'declined',
-      declinedAt: new Date(),
-      declineReason: reason
-    };
+    return await guardedMerge({
+      model: DigitalSignature,
+      filter,
+      notFoundMessage: 'Signature request not found',
+      precondition: (row) => {
+        if (TERMINAL_REQUEST_STATUSES.includes(row.status)) {
+          return `Cannot decline a signature request in ${row.status} status`;
+        }
+        if (findSignerIndex(row.signers, signerEmail) === -1) {
+          return 'Signer not found';
+        }
+        return null;
+      },
+      merge: (row) => {
+        const list = Array.isArray(row.signers) ? row.signers : [];
+        const i = findSignerIndex(list, signerEmail);
+        const now = new Date();
 
-    const auditTrail = [
-      ...(request.auditTrail || []),
-      {
-        event: 'declined',
-        timestamp: new Date(),
-        signerEmail,
-        reason,
-        ipAddress,
-        userAgent
+        const nextSigners = list.map((s, idx) => (idx === i
+          ? {
+            ...s,
+            status: 'declined',
+            declinedAt: now,
+            declineReason: reason
+          }
+          : s));
+
+        return {
+          signers: nextSigners,
+          status: 'declined',
+          auditTrail: [
+            ...(row.auditTrail || []),
+            {
+              event: 'declined',
+              timestamp: now,
+              signerEmail,
+              reason,
+              ipAddress,
+              userAgent
+            }
+          ]
+        };
       }
-    ];
-
-    return await databaseAdapter.findByIdAndUpdate('DigitalSignature', id, {
-      signers: updatedSigners,
-      status: 'declined',
-      auditTrail
-    }, { new: true });
+    });
   }
 
   /**

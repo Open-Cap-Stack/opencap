@@ -15,12 +15,48 @@ jest.mock('../../../services/databaseAdapter', () => ({
   findByIdAndDelete: jest.fn()
 }));
 
+/**
+ * Issue #1568: recordSignature and recordDecline write through the
+ * DigitalSignature MODEL via guardedMerge now, not through
+ * databaseAdapter.findByIdAndUpdate — the adapter ignores its options argument
+ * and has no `__v`, so the optimistic-locking guard that closes the
+ * lost-update race on the `signers` array is inert when routed through it.
+ *
+ * Mocked here because otherwise the real model makes live network calls and
+ * this suite fails with a 401 instead of testing anything.
+ */
+jest.mock('../../../models/DigitalSignature', () => ({
+  findOne: jest.fn(),
+  updateOne: jest.fn(),
+}));
+
 const DigitalSignatureService = require('../../../services/digitalSignatureService');
 const databaseAdapter = require('../../../services/databaseAdapter');
+const DigitalSignature = require('../../../models/DigitalSignature');
 
 describe('DigitalSignatureService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+
+    // Issue #1568: default the model's read to whatever this test already
+    // staged on databaseAdapter.findById, and let its write mutate that same
+    // object. Done once here rather than edited into six individual tests,
+    // because each test's INTENT is unchanged — only the injection point for
+    // the write moved — and a per-test edit would have been six chances to
+    // alter a fixture while "fixing" it.
+    let staged = null;
+    DigitalSignature.findOne.mockImplementation(async () => {
+      if (!staged) {
+        const fromAdapter = await databaseAdapter.findById();
+        staged = fromAdapter ? { ...fromAdapter, __v: fromAdapter.__v ?? 0 } : null;
+      }
+      return staged ? { ...staged } : null;
+    });
+    DigitalSignature.updateOne.mockImplementation(async (_filter, update) => {
+      const next = update && update.$set ? update.$set : update;
+      staged = { ...(staged || {}), ...next, __v: ((staged && staged.__v) || 0) + 1 };
+      return { matchedCount: 1, modifiedCount: 1 };
+    });
   });
 
   const baseSignatureRequest = {
