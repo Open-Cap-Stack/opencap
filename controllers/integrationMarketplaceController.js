@@ -7,6 +7,132 @@ const integrationMarketplaceService = require('../services/integrationMarketplac
 const { isPlatformRole, COMPANY_ID_ALIASES } = require('../middleware/companyScope');
 
 /**
+ * Issue #1951 — the ONE definition of what an InstalledIntegration row may
+ * reveal, even to its own company's admin.
+ *
+ * THE ASYMMETRY THIS REPLACES
+ *
+ * `getConfiguration` masked secret-shaped config values and returned an
+ * explicit four-field subset. Three sibling handlers returned the row verbatim:
+ *
+ *   getInstalledIntegrations  GET  /installed      EVERY row, raw
+ *   installIntegration        POST /:id/install    the created row, raw
+ *   updateConfiguration       PUT  /:id/config     the updated row, raw
+ *
+ * `models/InstalledIntegration.js` declares `configuration` (the caller's
+ * submitted API keys), `encryptedSecrets`, and `webhookSecret` — and
+ * `services/integrationMarketplaceService.js:71` MINTS a fresh `webhookSecret`
+ * on install, which the create path then echoed straight back.
+ *
+ * The list endpoint is the worst of the three, and was the one missing from
+ * this issue's original filing: it needs no write, is a plain GET (so it
+ * reaches browser history, proxy logs and any response-body-capturing APM),
+ * and returns N secrets per call rather than one.
+ *
+ * SEVERITY, BOUNDED HONESTLY: same-tenant. `resolveCompanyId(req)` is resolved
+ * server-side with a `!companyId` refusal, so this was never a cross-tenant
+ * leak. The cost is a secret that exists to stay server-side taking an extra
+ * trip through the places secrets accumulate — and `webhookSecret` is the one
+ * that matters, because it authenticates INBOUND webhook calls, so a leaked
+ * one can be used to forge them. No caller needs it echoed back.
+ *
+ * ALLOWLIST, NOT DENYLIST — the load-bearing choice. A denylist silently leaks
+ * the next secret-bearing field added to the model; an allowlist fails closed.
+ * `getConfiguration` already demonstrated the allowlist shape here, so this
+ * extends an existing convention rather than inventing one — and it is now the
+ * single definition all four handlers share, because a second copy of a masker
+ * is exactly how two drift (#1938, #1917, #984/#1148).
+ *
+ * `configuration` is MASKED rather than dropped: the install UI legitimately
+ * shows which fields are populated, so non-secret values stay readable and
+ * secret-shaped ones are reduced to their last four characters, identically to
+ * the read path.
+ */
+const INSTALLED_INTEGRATION_PUBLIC_FIELDS = [
+  'installationId',
+  'integrationId',
+  'integrationRef',
+  'companyId',
+  'status',
+  'permissions',
+  'installedAt',
+  'installedBy',
+  'configuredAt',
+  'configuredBy',
+  'activatedAt',
+  'deactivatedAt',
+  'deactivatedBy',
+  'deactivationReason',
+  'syncSettings',
+  'usageMetrics',
+  'lastConnectionTest',
+  'webhookUrl',
+  'notes',
+  'metadata',
+  'createdAt',
+  'updatedAt',
+  'updatedBy',
+  // Deliberately ABSENT: webhookSecret, encryptedSecrets, connectionLogs.
+  // `configuration` is handled separately below — masked, not dropped.
+];
+
+/** True for a config key whose value must never be returned in full. */
+function isSecretConfigKey(key) {
+  const k = String(key).toLowerCase();
+  return k.includes('key') || k.includes('secret') || k.includes('password')
+    || k.includes('token') || k.includes('credential');
+}
+
+/**
+ * Mask secret-shaped values in a configuration object, leaving the rest
+ * readable. The rule the read path has always used, widened to cover
+ * `token`/`credential`, which it did not.
+ */
+function maskConfiguration(configuration) {
+  const masked = {};
+  // A `Map` form is handled because the read path already did — a row loaded
+  // through a model layer can arrive that way, and dropping that branch while
+  // consolidating would have silently emptied the configuration object.
+  let config;
+  if (configuration instanceof Map) {
+    config = Object.fromEntries(configuration);
+  } else if (configuration && typeof configuration.toObject === 'function') {
+    config = configuration.toObject();
+  } else {
+    config = configuration || {};
+  }
+  for (const [key, value] of Object.entries(config)) {
+    masked[key] = isSecretConfigKey(key)
+      ? (value ? `***${value.toString().slice(-4)}` : '')
+      : value;
+  }
+  return masked;
+}
+
+/**
+ * An InstalledIntegration row reduced to what a response may carry. Passes a
+ * missing row straight through so callers keep their own 404 handling.
+ */
+function sanitizeInstalledIntegration(row) {
+  if (!row || typeof row !== 'object') return row;
+  const plain = (typeof row.toObject === 'function') ? row.toObject() : row;
+  const out = {};
+  for (const field of INSTALLED_INTEGRATION_PUBLIC_FIELDS) {
+    if (plain[field] !== undefined) out[field] = plain[field];
+  }
+  // ZeroDB's own row id is not a secret, and callers address rows by it (#1661:
+  // there is no `_id` to consider).
+  if (plain.row_id !== undefined) out.row_id = plain.row_id;
+  if (plain.configuration !== undefined) out.configuration = maskConfiguration(plain.configuration);
+  return out;
+}
+
+/** The list form. */
+function sanitizeInstalledIntegrations(rows) {
+  return Array.isArray(rows) ? rows.map(sanitizeInstalledIntegration) : rows;
+}
+
+/**
  * Issue #1176 — these handlers took `companyId` straight from req.query or
  * req.body with no comparison to the caller, in seven places.
  *
@@ -182,7 +308,9 @@ async function getInstalledIntegrations(req, res, next) {
 
     return res.status(200).json({
       success: true,
-      data: installedIntegrations
+      // Issue #1951: sanitised — this returns EVERY installed integration,
+      // so the raw form leaked one webhookSecret per row in a single GET.
+      data: sanitizeInstalledIntegrations(installedIntegrations)
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -223,7 +351,9 @@ async function installIntegration(req, res, next) {
     
     return res.status(201).json({
       success: true,
-      data: installedIntegration,
+      // Issue #1951: sanitised — the install path MINTS a webhookSecret
+      // (integrationMarketplaceService.js:71) which this echoed back.
+      data: sanitizeInstalledIntegration(installedIntegration),
       message: 'Integration installed successfully'
     });
   } catch (error) {
@@ -291,25 +421,16 @@ async function getConfiguration(req, res, next) {
     if (!installation) {
       return res.status(404).json({ success: false, message: 'Integration not installed' });
     }
-
-    // Mask sensitive configuration values
-    const maskedConfig = {};
-    const config = installation.configuration instanceof Map 
-      ? Object.fromEntries(installation.configuration) 
-      : installation.configuration;
     
-    for (const [key, value] of Object.entries(config || {})) {
-      if (key.toLowerCase().includes('key') || key.toLowerCase().includes('secret') || key.toLowerCase().includes('password')) {
-        maskedConfig[key] = value ? '***' + value.toString().slice(-4) : '';
-      } else {
-        maskedConfig[key] = value;
-      }
-    }
-    
+    // Issue #1951: through the SHARED masker. This handler's inline copy was
+    // the only correct one in the file, and the three write/list handlers had
+    // no masking at all — a second copy is exactly how the two diverged.
+    // Consolidating here also widens this response to cover `token` and
+    // `credential` keys, which the local rule did not.
     return res.status(200).json({
       success: true,
       data: {
-        configuration: maskedConfig,
+        configuration: maskConfiguration(installation.configuration),
         status: installation.status,
         installedAt: installation.installedAt,
         configuredAt: installation.configuredAt
@@ -346,7 +467,9 @@ async function updateConfiguration(req, res, next) {
     
     return res.status(200).json({
       success: true,
-      data: updated,
+      // Issue #1951: sanitised — the just-submitted configuration came back
+      // verbatim, including any API key in it, plus the stored webhookSecret.
+      data: sanitizeInstalledIntegration(updated),
       message: 'Configuration updated successfully'
     });
   } catch (error) {
