@@ -646,7 +646,59 @@ class WaterfallAnalysisService {
 
     for (const sc of shareClasses) {
       if (sc.preferenceType !== 'common') {
-        const investment = sc.originalInvestment || (this._shareCount(sc.totalShares) * this._shareCount(sc.pricePerShare));
+        /**
+         * Issue #2130: coerce `originalInvestment` like every other numeric
+         * read in this file.
+         *
+         * This read `sc.originalInvestment || (...)`, so a STORED STRING passed
+         * straight into `totalInvestment +=` and concatenated. Measured on two
+         * preferred classes at $2M and $3M with $5M returned:
+         *
+         *   totalInvestment        "020000003000000"      correct  5000000
+         *   effectiveExitMultiple  2.499999625000056e-7   correct  1.0
+         *
+         * A clean 1.0x exit reported as 2.5e-7 — which
+         * `controllers/waterfallAnalysisController.js:507` renders into the
+         * investor CSV as `Effective Exit Multiple,0.00x`, and which `:241-253`
+         * PERSISTS onto the analysis row, so the wrong value is stored and
+         * re-served rather than merely computed per response.
+         *
+         * WHY #1772's SWEEP OF THIS FILE MISSED IT, which is the part worth
+         * knowing: the `||` FALLBACK branch was already safe — `_shareCount`
+         * coerces both of its operands. Only the pre-existing-value branch was
+         * raw, so a check that `_shareCount` appears on the line passes.
+         *
+         * `originalInvestment` is also declared on NO ShareClass schema —
+         * `models/ShareClass.js` has pricePerShare, participationCap and
+         * seniorityRank but not this; it lives on
+         * `models/PreferredTerms.js:113`. And `models/WaterfallAnalysis.js:39`
+         * declares `shareClasses` as an untyped array, so elements are
+         * unenforced. The controller normalizer's
+         * `sc.originalInvestment || sc.preferenceAmount || 0` guards ABSENCE
+         * but not TYPE — exactly the hazard the comment above
+         * `_calculateFullyDiluted` already warns about for `totalShares`.
+         *
+         * CAMOUFLAGE: per-class proceeds and ownership percentages stayed
+         * correct and still summed to 100%, because those paths use
+         * `_shareCount` and `/`. So every sanity check a reader would apply
+         * passed, and only the summary figure was wrong — the same shape as
+         * #2125's `averagePricePerShare`.
+         *
+         * `_shareCount(...) ||` preserves the fallback's existing semantics. A
+         * recorded investment of 0 — which is what the controller normalizer
+         * writes when neither `originalInvestment` nor `preferenceAmount` is
+         * present — means "not recorded" rather than "invested nothing", and
+         * the `||` already read it that way. Coercing to a literal 0 instead
+         * would make `totalInvestment` 0 and the multiple 0, replacing a wrong
+         * answer with a differently wrong one.
+         *
+         * `totalReturns` below needs no coercion: `totalProceeds` is computed
+         * in-service from already-coerced values (:129, :135, :146, :159), so
+         * it is genuinely a number on every path. Checked rather than assumed,
+         * since it is the other operand of the same division.
+         */
+        const investment = this._shareCount(sc.originalInvestment)
+          || (this._shareCount(sc.totalShares) * this._shareCount(sc.pricePerShare));
         totalInvestment += investment;
 
         const result = results.find(r => r.shareClassId === sc.shareClassId);
