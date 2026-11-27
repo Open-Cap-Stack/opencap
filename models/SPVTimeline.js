@@ -8,8 +8,57 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 
-// Valid event types
-const VALID_TYPES = ['status_change', 'lp_activity', 'document', 'system', 'wizard'];
+/**
+ * Valid event types.
+ *
+ * ISSUE #2088: `'funding'` AND `'investor'` WERE MISSING, AND THEIR ABSENCE WAS
+ * SILENT.
+ *
+ * This list was written for #269, before the wire flow (#749) and the LP
+ * commitment flow existed. Those flows then shipped writing types this enum did
+ * not contain, and `create` below throws on an out-of-enum type — so three live
+ * audit writes had NEVER succeeded:
+ *
+ *   controllers/SPVWire.js:190      'funding'   wire instructions updated
+ *   controllers/SPVWire.js:433      'funding'   wire funds received
+ *   controllers/SPVInvestor.js:947  'investor'  LP commitment submitted
+ *
+ * Every one of the three wraps the call in `try { } catch { /* Non-critical. *\/ }`
+ * — correct for its own purpose, a timeline write must not fail the money
+ * operation — so the throw was swallowed with no log and the event vanished.
+ *
+ * The events are the money events on an SPV, and what was lost is the
+ * reconstruction. `confirmWireReceived` mutates a CUMULATIVE `wiredAmount` in
+ * place, so after two tranches nothing records either one or which
+ * administrator confirmed them; the timeline entry carried the amount, the
+ * actor and the time and was the only audit trail for it. Likewise a
+ * commitment overwrites `committedAmount`/`status`, and the timeline entry was
+ * the only history of the transition.
+ *
+ * Widening the enum rather than rewriting the three call sites: the names are
+ * right, consistent with the existing members' granularity, and more useful to
+ * a timeline filter than folding both into `'lp_activity'` would be.
+ *
+ * The enum is KEPT — tests/security/spvTimelineEventTypes.test.js pins that an
+ * undeclared type is still refused. Dropping the check would make every call
+ * site "work" and leave a timeline UI's filters meaningless.
+ *
+ * THE REAL FAILURE WAS THE MISSING RECONCILIATION, not the two members: this
+ * list and its only writers live in different files with nothing checking them
+ * against each other (the #2050 shape). That suite's static ratchet is what
+ * closes the class — it sweeps every `type:` literal handed to
+ * `SPVTimeline.create` across the tree, so the next flow to add an event type
+ * cannot reintroduce this silently while the swallow is still there.
+ */
+const VALID_TYPES = [
+  'status_change',
+  'lp_activity',
+  'document',
+  'system',
+  'wizard',
+  'funding',
+  'investor',
+];
 
 const validators = {
   isValidType: (type) => VALID_TYPES.includes(type)
