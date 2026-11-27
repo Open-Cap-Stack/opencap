@@ -456,7 +456,59 @@ class DocumentAuditService {
       documentActivity[docId] = (documentActivity[docId] || 0) + 1;
 
       // Count by day
-      const dateKey = entry.timestamp.toISOString().split('T')[0];
+      //
+      // Issue #1979: this was a bare `entry.timestamp.toISOString()`, and the
+      // store returns that field as a STRING — `logAction:94` writes
+      // `new Date()` through databaseAdapter, row_data is serialised to JSON,
+      // and a Date cannot survive that round trip. databaseAdapter.js:169-171
+      // states it outright, which is why IT writes its own timestamps as
+      // `.toISOString()`. So this threw `toISOString is not a function` and
+      // the controller turned it into a 500 — on EVERY audit report whose
+      // period contained at least one entry. An empty period succeeded, so the
+      // endpoint worked exactly when there was nothing to report.
+      //
+      // The giveaway was three lines up: every other field in this same
+      // forEach is read defensively (`entry.actor?.userId?.toString() ||
+      // 'unknown'`, `entry.documentId?.toString() || 'unknown'`). This line was
+      // the exception, written against a Date-shaped fixture rather than a
+      // real row — and the unit suite's fixtures supply exactly that shape and
+      // never assert `dailyActivity`, so code and tests agreed on a false
+      // premise (the #1873/#1945 shape).
+      //
+      // Degrades rather than throws: per #1189 nothing upstream validates this
+      // field, and one malformed row must not take down an entire compliance
+      // report. An undatable entry lands in a VISIBLE 'unknown' bucket rather
+      // than being silently dropped, so an operator can see that some entries
+      // could not be dated. A Date is still accepted, so in-process callers
+      // and existing fixtures are unaffected.
+      //
+      // NOT changed, deliberately: the lexicographic `<`/`>` comparisons in
+      // getDocumentActionStats below. Measured rather than assumed — logAction
+      // is the only live writer, models/DocumentAuditTrail.js has zero
+      // requires anywhere and writes `.toISOString()` where it sets one, so
+      // this table is uniformly ISO-8601 strings, which sort lexicographically.
+      // Those comparisons are sound, and coercing them would be churn on
+      // speculation — which is the assumption that produced this defect.
+      // Only a Date or a non-empty STRING is accepted as a timestamp, and that
+      // narrowness is deliberate. `new Date()` is far too permissive to use as
+      // a validity test here:
+      //
+      //   new Date(null)        -> 1970-01-01   (epoch, NOT NaN)
+      //   new Date(0)           -> 1970-01-01
+      //   new Date(1234567890)  -> 1970-01-15   (read as epoch MILLIseconds)
+      //
+      // So a null or numeric field would have bucketed as a confident 1970
+      // date rather than being flagged. On a compliance report that is worse
+      // than 'unknown': a plausible-looking wrong answer is the thing nobody
+      // notices, which is the whole lesson of the #1811 numeric family. Caught
+      // here by a test that expected 'unknown' for both and failed.
+      const raw = entry.timestamp;
+      const ts = raw instanceof Date
+        ? raw
+        : (typeof raw === 'string' && raw !== '' ? new Date(raw) : null);
+      const dateKey = ts && !Number.isNaN(ts.getTime())
+        ? ts.toISOString().split('T')[0]
+        : 'unknown';
       dailyActivity[dateKey] = (dailyActivity[dateKey] || 0) + 1;
     });
 
