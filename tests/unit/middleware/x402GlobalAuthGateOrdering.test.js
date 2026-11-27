@@ -36,6 +36,24 @@
  * catches a fourth global gate being added without the same /exports review.
  */
 
+/**
+ * Issue #1652: this suite exercises the x402 CHALLENGE, which presupposes a
+ * receivable wallet.
+ *
+ * `requirePaymentOrAuth` now answers 503 instead of a 402 when no platform
+ * wallet is configured, because production was serving a live challenge naming
+ * the PLACEHOLDER address — an agent that correctly honoured it sent 1 USDC to
+ * a null address with no refund path. A 402 with nowhere to pay is the bug, so
+ * a test asserting one must configure a wallet rather than assert the old
+ * behaviour.
+ *
+ * Set before `app.js` is required: the middleware reads
+ * `isPlatformWalletConfigured()` per request, but the app is built at import.
+ */
+process.env.X402_PLATFORM_WALLET_ADDRESS =
+  process.env.X402_PLATFORM_WALLET_ADDRESS
+  || '0x00000000000000000000000000000000000000A1';
+
 const express = require('express');
 const request = require('supertest');
 const fs = require('fs');

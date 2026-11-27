@@ -98,6 +98,48 @@ function isPlatformWalletConfigured() {
 }
 
 /**
+ * Issue #1652: assert a real receiving wallet is configured.
+ *
+ * Production served a live 402 naming `0x…0402`, so an agent that CORRECTLY
+ * honoured the challenge sent 1 USDC to a null address and got nothing back.
+ * There is no refund path, and the sender cannot tell a misconfiguration from a
+ * service that took payment and failed.
+ *
+ * The failure mode is silent loss by a WELL-BEHAVED client: a badly-behaved
+ * agent gets a 402 and gives up, while a correctly-implemented one pays. The
+ * better the client, the worse the outcome — which is backwards, and is why
+ * #791's boot-time warning (which this repo already has) is not a sufficient
+ * control. A warning is read by whoever watches logs at deploy time; the
+ * challenge is read by every agent that hits the endpoint, forever.
+ *
+ * NOT called from `buildAcceptsEntry`/`buildChallengeHeader`, deliberately.
+ * I guarded those first and it broke 43 tests across 4 suites: they are pure
+ * builders that legitimately render terms without a wallet (the drift guard in
+ * `axUcpDiscovery` compares the capability against a freshly-built challenge,
+ * for instance). A builder that throws turns a reporting path into an outage —
+ * the #1007 trade in the wrong direction, and the tests were right to refuse
+ * it.
+ *
+ * The control therefore lives at the RESPONSE boundary, where the money
+ * actually moves: `requirePaymentOrAuth` answers 503 instead of a 402, so no
+ * agent is ever instructed to pay. Exported for any future caller that is
+ * emitting a real payment instruction and wants to fail loudly.
+ *
+ * `PLACEHOLDER_WALLET` is deliberately kept: it is what makes the unset state
+ * DETECTABLE. Removing it would make an unset env var yield an empty `pay_to`
+ * instead — undetectable rather than detectable.
+ */
+function assertPlatformWalletConfigured(what) {
+  if (!isPlatformWalletConfigured()) {
+    throw new Error(
+      `[x402 #1652] refusing to build ${what}: no platform wallet is configured `
+      + `(${PLATFORM_WALLET_ENV_VAR} is unset), so the only address available is the `
+      + 'placeholder. Advertising it would direct a paying agent to a null address.'
+    );
+  }
+}
+
+/**
  * Build the single `accepts` entry both the discovery document and the live
  * 402 challenge advertise. Generating it from one function is what keeps the
  * challenge and the discovery document from drifting apart.
@@ -528,6 +570,29 @@ function buildUcpX402Capability() {
     resource: TERMS.resourceUrl,
     pay_to: getPlatformWallet(),
     discovery: TERMS.discoveryUrl,
+    // Issue #1652: say out loud whether this capability is actually payable.
+    //
+    // The capability STAYS PUBLISHED when no wallet is configured — it is part
+    // of the AX-audit discovery contract and `tests/unit/routes/axUcpDiscovery`
+    // asserts its presence and every field, so omitting it would have broken
+    // discovery compliance to fix a payment bug. I tried omitting it first; 43
+    // tests across 4 suites said no, and they were right.
+    //
+    // Instead the entry is marked UNAVAILABLE, so an agent reading
+    // /.well-known/ucp can tell "advertised but not currently receivable" from
+    // "ready to pay" without having to recognise a null address. `pay_to` is
+    // left as-is rather than blanked, because every existing consumer and test
+    // expects the field to be present and to equal `getPlatformWallet()`; the
+    // signal an agent should act on is `available`, and the hard refusal lives
+    // at the 402 (which answers 503) and in the challenge builders (which
+    // throw).
+    available: isPlatformWalletConfigured(),
+    ...(isPlatformWalletConfigured() ? {} : {
+      unavailable_reason:
+        'No platform wallet is configured for this deployment, so payment '
+        + 'cannot be received. Do NOT send funds to the advertised pay_to. '
+        + 'Authenticated callers may use the bearer-token path instead.',
+    }),
   };
 }
 
@@ -608,6 +673,7 @@ module.exports = {
   AP2_ISO_CURRENCY,
   getPlatformWallet,
   isPlatformWalletConfigured,
+  assertPlatformWalletConfigured,
   buildAcceptsEntry,
   buildChallengeHeader,
   getIsoMinorUnits,

@@ -109,6 +109,41 @@ function requirePaymentOrAuth() {
     // cost or an RPC dependency.
     if (hasAnyCredential(req)) return next();
 
+    // Issue #1652: FAIL CLOSED before building any challenge.
+    //
+    // Production served a live 402 naming the PLACEHOLDER wallet, so an agent
+    // that correctly honoured it sent 1 USDC to a null address and got nothing
+    // back — unrecoverable, with no way for the sender to tell a
+    // misconfiguration from a service that took payment and failed.
+    //
+    // A 503 is the honest answer: the metered path genuinely IS unavailable.
+    // And it stands down LOUDLY to the party who would otherwise lose money,
+    // which #791's boot-time warning cannot do — that warning is read once by
+    // whoever watches deploy logs, while the challenge is read by every agent
+    // that hits this endpoint, forever.
+    //
+    // No availability cost: `hasAnyCredential` above already returned `next()`
+    // for every credential-bearing request, so the authenticated
+    // `authenticateToken + authorizeCapTableExport` chain is untouched. Only
+    // the pay-to-access route stands down. (Checked rather than assumed —
+    // #1007 is this repo's precedent for fail-closed being the wrong trade when
+    // a real path depends on it.)
+    if (!x402Config.isPlatformWalletConfigured()) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(503).json({
+        x402_version: 1,
+        error: {
+          code: 'PAYMENT_NOT_CONFIGURED',
+          message: 'Payment is not configured for this deployment',
+          status: 503,
+        },
+        details:
+          'No platform wallet is set, so this endpoint cannot accept payment. '
+          + 'Authenticated company members holding an allowed role may call it '
+          + 'with a bearer token instead.',
+      });
+    }
+
     const acceptsEntry = x402Config.buildAcceptsEntry();
 
     /** 402 with the full terms, so an agent can correct and retry. */
