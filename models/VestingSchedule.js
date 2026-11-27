@@ -236,7 +236,43 @@ const VestingSchedule = {
    * @returns {boolean} True if fully vested
    */
   isFullyVested(schedule) {
-    return schedule.vestedShares >= schedule.totalShares;
+    // Issue #2054: `>=` on two ZeroDB string fields compares LEXICOGRAPHICALLY,
+    // not numerically. ZeroDB returns declared-numeric fields as strings for
+    // real rows — measured live in #1220 — and `'250000' >= '1000000'` is TRUE
+    // because '2' sorts after '1'. So a schedule a quarter vested reported
+    // itself FULLY vested, and the bias is systematic rather than random:
+    // a shorter numeric string with a higher leading digit always wins.
+    //
+    // THE COERCION IS NOT ENOUGH ON ITS OWN, and the naive version of this fix
+    // is fail-OPEN. Writing it as
+    //
+    //   (Number(vestedShares) || 0) >= (Number(totalShares) || 0)
+    //
+    // collapses an UNREADABLE `totalShares` to 0, and every share count is
+    // `>= 0` — so a schedule with a corrupt or absent total reports itself
+    // FULLY VESTED. Measured against the original on the same inputs, that
+    // flips two cases from false to true:
+    //
+    //   (undefined, undefined)   old false -> naive true
+    //   (250000, 'garbage')      old false -> naive true
+    //
+    // "Fully vested" is a release decision: it is the direction that hands
+    // over shares. So a fix that only coerced would have introduced a worse
+    // bug than the one being fixed — the #1973 shape, where a coercion sweep
+    // makes an unreadable field into a confident zero. `totalShares` is
+    // therefore required to be a POSITIVE, readable number before any
+    // comparison happens; anything else reports not-fully-vested, withholding
+    // shares pending a human look.
+    //
+    // `Number(x)` + an explicit finite check rather than `numericField`,
+    // matching #1428's hardened siblings in this same file (:351, :408, :473,
+    // :544, :579) — and #1973 records that `numericField`'s own fallback
+    // argument is the trap, since `Number(null)` is finite.
+    const total = Number(schedule?.totalShares);
+    if (!Number.isFinite(total) || total <= 0) return false;
+    const vested = Number(schedule?.vestedShares);
+    if (!Number.isFinite(vested)) return false;
+    return vested >= total;
   },
 
   /**
@@ -252,16 +288,72 @@ const VestingSchedule = {
     }
 
     const vestingHistory = schedule.vestingHistory || [];
+
+    // Issue #2054: `+` on two ZeroDB string fields CONCATENATES. ZeroDB
+    // returns declared-numeric fields as strings for real rows (#1220,
+    // measured live), so with `vestedShares: '250000'` and
+    // `sharesVested: '50000'` this produced the string "25000050000" — and
+    // the `-` on the next line then coerced that monster, writing
+    // `unvestedShares: -24999050000`. Both went straight to the row via
+    // `$set`, so a single vesting event could corrupt a schedule's share
+    // counts beyond any arithmetic recovery.
+    //
+    // Same two failure modes as #1772/#1779/#1811, in a file whose NEWER
+    // methods (#1428's four guarded lifecycle writes below) already coerce
+    // correctly at :351/:408/:473/:544/:579. These three older methods predate
+    // that hardening and its sweep did not reach them.
+    //
+    // REFUSE rather than coerce-to-zero on an unreadable input, which is the
+    // part a `Number(x) || 0` fix would have got wrong. This is a WRITE to a
+    // share ledger: silently treating a corrupt `vestedShares` as 0 would
+    // persist a schedule claiming the employee has vested nothing, and
+    // `unvestedShares` would be recomputed to match — a confident wrong
+    // ledger, which is strictly worse than the concatenation it replaces
+    // because it looks arithmetically consistent. #1973 is the standing record
+    // of a coercion sweep turning an unreadable field into a confident zero
+    // and introducing #1962 that way.
+    //
+    // Throwing is the right failure here specifically because this method has
+    // NO CALLERS (verified: zero references across controllers/ and services/
+    // outside tests). There is no live traffic to break, and a future caller
+    // wiring it up gets told its data is bad rather than inheriting a silent
+    // corruption. A live path would warrant a 4xx at the boundary instead.
+    const currentVested = Number(schedule.vestedShares);
+    const eventShares = Number(event.sharesVested);
+    const totalShares = Number(schedule.totalShares);
+    if (!Number.isFinite(currentVested) || !Number.isFinite(eventShares) || !Number.isFinite(totalShares)) {
+      throw new Error(
+        `Cannot add vesting event to ${scheduleId}: non-numeric share counts ` +
+        `(vestedShares=${JSON.stringify(schedule.vestedShares)}, ` +
+        `sharesVested=${JSON.stringify(event.sharesVested)}, ` +
+        `totalShares=${JSON.stringify(schedule.totalShares)})`
+      );
+    }
+
+    const newVestedShares = currentVested + eventShares;
+    const newUnvestedShares = totalShares - newVestedShares;
+
+    // The history entry is built AFTER validation, and from the coerced
+    // numbers. Previously it was pushed first and recorded
+    // `sharesVested: event.sharesVested` and
+    // `cumulativeVested: event.cumulativeVested || schedule.vestedShares`
+    // verbatim — so the audit trail preserved the same raw strings, and
+    // `|| schedule.vestedShares` meant a legitimate `cumulativeVested: 0` fell
+    // through to the stale pre-event figure (the truthiness-vs-presence
+    // distinction #1565 records on this codebase's other derived fields).
+    //
+    // `cumulativeVested` now defaults to the POST-event total, which is what
+    // "cumulative" means at the point an event is recorded; the pre-event
+    // figure it used to store was off by exactly this event. A caller-supplied
+    // value is still honoured, but only when it is a readable number.
+    const suppliedCumulative = Number(event.cumulativeVested);
     vestingHistory.push({
       eventDate: event.eventDate || new Date().toISOString(),
       eventType: event.eventType,
-      sharesVested: event.sharesVested,
-      cumulativeVested: event.cumulativeVested || schedule.vestedShares,
+      sharesVested: eventShares,
+      cumulativeVested: Number.isFinite(suppliedCumulative) ? suppliedCumulative : newVestedShares,
       notes: event.notes
     });
-
-    const newVestedShares = schedule.vestedShares + event.sharesVested;
-    const newUnvestedShares = schedule.totalShares - newVestedShares;
 
     return baseModel.updateOne.call(baseModel,
       { scheduleId },

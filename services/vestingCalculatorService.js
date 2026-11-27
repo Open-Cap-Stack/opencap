@@ -438,7 +438,25 @@ class VestingCalculatorService {
    * @returns {Object} Processed event result
    */
   static processVestingEvent(schedule, eventDate = new Date()) {
-    const previousVestedShares = schedule.vestedShares || 0;
+    // Issue #2054: `schedule.vestedShares || 0` does NOT normalise a stored
+    // ZeroDB string. ZeroDB returns declared-numeric fields as strings (#1220,
+    // measured live), and the string `"0"` is TRUTHY — so `|| 0` passes it
+    // through unchanged and the strict `=== 0` test below is then false for a
+    // schedule that has genuinely vested nothing. The result is a CLIFF event
+    // misclassified as `periodic`: the single most significant event in a
+    // vesting schedule, silently relabelled.
+    //
+    // `|| 0` looks like it covers this and does cover `undefined`/`null`; what
+    // it cannot do is change the TYPE of a value that is present. That is the
+    // gap, and it is near-invisible in review because the guard sits right
+    // beside the comparison it fails to protect. The `Number()` has to happen
+    // before the `||`, not instead of it.
+    //
+    // Bounded with `|| 0` rather than refused, unlike the write-side
+    // counterpart in `models/VestingSchedule.js`: this is a read-side
+    // PROJECTION of what an event would be, not a ledger write, so degrading
+    // is better than throwing. The model refuses for the reason recorded there.
+    const previousVestedShares = Number(schedule.vestedShares) || 0;
     const vestingResult = this.calculateVestedShares(schedule, eventDate);
 
     const newVestedShares = vestingResult.vestedShares;
@@ -452,6 +470,26 @@ class VestingCalculatorService {
       eventType = 'cliff';
     }
 
+    // #2054: `totalShares` coerced for CLARITY, not to fix a bug — stated
+    // plainly because the tempting claim here is false and I checked it.
+    //
+    // The lexicographic hazard needs BOTH operands to be strings: `>=` with
+    // one numeric operand coerces the other numerically. `newVestedShares`
+    // comes from `calculateVestedShares`, which always returns a computed
+    // number, so `newVestedShares >= schedule.totalShares` was evaluating
+    // numerically all along. Measured: with a stored total of '1000000' and
+    // 270833 vested, the old expression gives false, which is correct; with an
+    // unreadable total it gives false too, because `NaN >= 'garbage'` is
+    // false.
+    //
+    // So unlike the model's `isFullyVested` — where both sides come straight
+    // off the row and the comparison genuinely inverted — this site was sound.
+    // It is coerced anyway so the two reads of `totalShares` cannot disagree
+    // about type, and so a future edit that compares it against another
+    // row-sourced field does not silently acquire the bug. The `>= 0` guard
+    // below is likewise belt-and-braces rather than a fix.
+    const totalShares = Number(schedule.totalShares) || 0;
+
     return {
       scheduleId: schedule.scheduleId,
       eventDate,
@@ -459,9 +497,16 @@ class VestingCalculatorService {
       previousVestedShares,
       newVestedShares,
       sharesVestedInEvent,
-      unvestedShares: schedule.totalShares - newVestedShares,
+      unvestedShares: totalShares - newVestedShares,
       vestingPercentage: vestingResult.vestingPercentage,
-      isComplete: newVestedShares >= schedule.totalShares
+      // The `totalShares > 0` term is REQUIRED BY the coercion above, not by
+      // the original code — which is the #1973 shape in miniature and worth
+      // naming. Before, an unreadable total left `newVestedShares >= 'garbage'`
+      // as false, so a corrupt schedule read as incomplete. After `|| 0` it
+      // would become `anything >= 0`, i.e. TRUE, reporting every corrupt
+      // schedule as fully vested. The guard exists so that tidying the type
+      // does not introduce the fail-open the tidy-up would otherwise create.
+      isComplete: totalShares > 0 && newVestedShares >= totalShares
     };
   }
 
