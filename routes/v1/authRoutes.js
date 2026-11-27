@@ -33,8 +33,26 @@ router.post('/exchange-token', createEndpointRateLimiter('/api/v1/auth/login'), 
 // AINative credential login: authenticate directly with AINative email/password (rate-limited)
 router.post('/ainative-login', createEndpointRateLimiter('/api/v1/auth/login'), auditAction('login', 'auth'), authController.ainativeLogin);
 
-// AINative OAuth callback: handles redirect from AINative after user authorizes
-router.get('/callback/ainative', authController.ainativeOAuthCallback);
+// AINative OAuth initiation: mints a SIGNED, time-limited state and returns the
+// authorize URL for the browser. Issue #1751 — there was no server-side
+// initiation at all, which is why the callback had no state to verify against.
+// Rate-limited like every other unauthenticated auth route here.
+router.get(
+  '/oauth/ainative/start',
+  createEndpointRateLimiter('/api/v1/auth/login'),
+  authController.ainativeOAuthStart
+);
+
+// AINative OAuth callback: handles redirect from AINative after user authorizes.
+//
+// Issue #1751: this route had NO rate limiter, unlike '/exchange-token' and
+// '/ainative-login' above — while being the one that mints a real 24h access
+// token plus a 7d refresh token. Least protected, highest value.
+router.get(
+  '/callback/ainative',
+  createEndpointRateLimiter('/api/v1/auth/login'),
+  authController.ainativeOAuthCallback
+);
 
 // New routes for OCAE-203
 // Token management

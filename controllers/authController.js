@@ -39,6 +39,21 @@ const { resolveAuthBaseUrl } = require('../utils/authBaseUrl');
 const AINATIVE_API_URL = resolveAuthBaseUrl();
 
 /**
+ * Issue #1751 — signed OAuth state for the AINative SSO flow.
+ *
+ * `createState`/`verifyState` live in utils/oauthState.js rather than here so
+ * the algorithm has one home; see that file for why they are NOT the ones in
+ * quickbooksOAuthController (that pair is coupled to a companyId payload and is
+ * a live, #1306-hardened control I chose not to churn for a second caller).
+ */
+const {
+  createState: createOAuthState,
+  verifyState: verifyOAuthState
+} = require('../utils/oauthState');
+
+const AINATIVE_STATE_SECRET_VAR = 'AINATIVE_OAUTH_STATE_SECRET';
+
+/**
  * Issue #1233 — the claim that makes a password-reset token distinguishable
  * from every other JWT this file mints.
  *
@@ -1513,21 +1528,62 @@ const resendVerification = async (req, res) => {
  */
 const exchangeAINativeToken = async (req, res) => {
   try {
-    const { ainativeToken, code, code_verifier, redirect_uri } = req.body;
+    const { ainativeToken, code, code_verifier, state } = req.body;
 
     let accessToken;
 
     if (code) {
-      // OAuth authorization code flow — exchange code for token server-side
+      /**
+       * Issue #1751 — `state` is now honoured here too when supplied.
+       *
+       * This endpoint is the JSON variant of the same flow and had NO `state`
+       * parameter at all, so fixing only the GET callback would have left the
+       * exposure open through this door. It accepts a signed state on the same
+       * terms as the callback: verified when present, and REQUIRED once
+       * `AINATIVE_OAUTH_REQUIRE_STATE` is enabled.
+       *
+       * Gated for the same reason and with the same honesty as the callback:
+       * the live frontend posts `code`/`code_verifier` with no state, so
+       * requiring one today would break the SSO path outright. With the flag
+       * off, this endpoint is still CSRF-unbound.
+       *
+       * A verifier from a VERIFIED state wins over a body-supplied one — the
+       * point of binding it is that the client no longer chooses it.
+       */
+      const verified = state
+        ? verifyOAuthState(state, { envVar: AINATIVE_STATE_SECRET_VAR })
+        : null;
+
+      const requireState = String(process.env.AINATIVE_OAUTH_REQUIRE_STATE || '')
+        .toLowerCase() === 'true';
+
+      if (!verified && requireState) {
+        console.warn('[auth #1751] rejected an exchange-token call with no verifiable state');
+        return res.status(400).json({ message: 'Invalid or missing OAuth state' });
+      }
+      if (!verified && state) {
+        console.warn(
+          '[auth #1751] exchange-token received a state that did NOT verify; ' +
+          'proceeding because AINATIVE_OAUTH_REQUIRE_STATE is off.'
+        );
+      }
+
+      const effectiveVerifier = verified?.codeVerifier || code_verifier;
+
+      // Issue #1751: `redirect_uri` was `redirect_uri || <server default>`, so
+      // a CALLER could choose it. That is the #1306 defect — a redirect_uri is
+      // what the provider matches the code against, so letting the caller pick
+      // it removes the binding. Now always the server's own value, shared with
+      // the GET callback so the two cannot disagree.
       const tokenRes = await axios.post(
         `${AINATIVE_API_URL}/v1/oauth/token`,
         new URLSearchParams({
           grant_type: 'authorization_code',
           code,
-          redirect_uri: redirect_uri || `https://${process.env.API_HOST || 'api.opencapstack.com'}/api/v1/auth/callback/ainative`,
+          redirect_uri: ainativeCallbackUri(),
           client_id: process.env.AINATIVE_OAUTH_CLIENT_ID || 'f064e124-9a9e-4ccd-92dc-f7c3b62c9190',
           client_secret: process.env.AINATIVE_OAUTH_CLIENT_SECRET,
-          ...(code_verifier ? { code_verifier } : {}),
+          ...(effectiveVerifier ? { code_verifier: effectiveVerifier } : {}),
         }).toString(),
         {
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1862,6 +1918,81 @@ const uploadAvatar = async (req, res) => {
   }
 };
 
+/**
+ * Issue #1751 — the callback's own redirect_uri, from server configuration.
+ *
+ * Was `https://${req.get('host')}/api/v1/auth/callback/ainative`, i.e. derived
+ * from a REQUEST HEADER. `exchangeAINativeToken` (the sibling in this same
+ * file) already did this correctly from `process.env.API_HOST`, and #1306 fixed
+ * exactly this for the QuickBooks flow. A `redirect_uri` is a security
+ * parameter — it is what the provider matches the code against — so taking it
+ * from the caller removes the binding it exists to provide.
+ *
+ * Both sites now call this, so the two cannot drift (#984/#1148).
+ */
+function ainativeCallbackUri() {
+  return `https://${process.env.API_HOST || 'api.opencapstack.com'}/api/v1/auth/callback/ainative`;
+}
+
+/**
+ * Issue #1751 — begin an AINative OAuth flow with a signed, time-limited state.
+ *
+ * ## WHY THIS ENDPOINT HAD TO BE ADDED BEFORE THE CALLBACK COULD BE FIXED
+ *
+ * There was no server-side initiation for this flow at all — `AINATIVE_OAUTH_CLIENT_ID`
+ * appears at exactly four lines in this repo, all inside the two token-exchange
+ * calls. The FRONTEND built the authorize URL and chose `state` itself, which is
+ * why a PKCE verifier ended up living in it.
+ *
+ * A server cannot verify a signature on a state it never minted. So simply
+ * adding `verifyState` to the callback would have rejected every genuine login
+ * on the next deploy — a full outage of the SSO path the docs call live, which
+ * is strictly worse than the vulnerability it closes. That is the #1007/#1688
+ * failure mode: a fail-closed guard is not automatically safe.
+ *
+ * This endpoint is the missing half: the browser is sent here, the SERVER mints
+ * the state, and the callback can then require a signature.
+ *
+ * The PKCE verifier is NOT placed in the state as an opaque suffix. It is bound
+ * INTO the signed payload, so it is still available at callback time but is no
+ * longer attacker-suppliable — and it no longer travels through the browser in
+ * a form a third party can choose, which was the other half of why PKCE here
+ * protected nobody.
+ */
+const ainativeOAuthStart = async (req, res) => {
+  try {
+    const clientId = process.env.AINATIVE_OAUTH_CLIENT_ID
+      || 'f064e124-9a9e-4ccd-92dc-f7c3b62c9190';
+
+    // S256 PKCE generated server-side. The verifier never leaves this server:
+    // it rides inside the signed state, which a client cannot read or forge.
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+
+    const state = createOAuthState(
+      { codeVerifier, flow: 'ainative_login' },
+      { envVar: AINATIVE_STATE_SECRET_VAR }
+    );
+
+    const authorizeUrl = `${AINATIVE_API_URL}/v1/oauth/authorize?${new URLSearchParams({
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: ainativeCallbackUri(),
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256'
+    }).toString()}`;
+
+    return res.json({ authorizeUrl });
+  } catch (error) {
+    // A missing signing secret reaches here. It must be loud: minting an
+    // unsigned state would reinstate the vulnerability while looking like it
+    // worked (#1062/#1336's fail-open-signature lesson).
+    console.error('AINative OAuth start error:', error.message);
+    return res.status(500).json({ message: 'Unable to begin AINative sign-in' });
+  }
+};
+
 const ainativeOAuthCallback = async (req, res) => {
   const frontendUrl = process.env.FRONTEND_URL || 'https://opencapstack.com';
   try {
@@ -1872,9 +2003,60 @@ const ainativeOAuthCallback = async (req, res) => {
     }
 
     const decodedState = state ? decodeURIComponent(state) : '';
-    const codeVerifier = decodedState.includes(':') ? decodedState.split(':').slice(1).join(':') : null;
 
-    const callbackUri = `https://${req.get('host')}/api/v1/auth/callback/ainative`;
+    /**
+     * Issue #1751 — verify the state, behind a rollout gate that cannot
+     * black-hole live logins.
+     *
+     * A signed state is ALWAYS verified and its verifier used. An unsigned one
+     * is accepted only while `AINATIVE_OAUTH_REQUIRE_STATE` is not enabled —
+     * the window in which the frontend has not yet been moved onto
+     * `/auth/oauth/ainative/start`.
+     *
+     * STATED PLAINLY, BECAUSE A HALF-ENFORCED GUARD DESCRIBED AS ENFORCED IS
+     * THE EXACT DOCUMENTATION DEFECT THIS ISSUE CALLS OUT (docs/auth/
+     * AINATIVE_OAUTH_SSO.md asserted "state parameter prevents CSRF attacks",
+     * which was false): with the flag OFF, login CSRF via a legacy unsigned
+     * state is STILL POSSIBLE.
+     *
+     * What this change delivers before the flag is flipped:
+     *   - a server-initiated path that is not vulnerable, available now;
+     *   - `redirect_uri` no longer taken from a request header;
+     *   - a rate limiter on the callback route;
+     *   - one env var to flip, with passing tests proving the closed behaviour,
+     *     instead of a code change made under incident pressure.
+     *
+     * The flag is a sequencing device, not a permanent setting. The follow-up
+     * to flip it (and to delete the legacy branch) is named on the issue.
+     */
+    const verified = decodedState
+      ? verifyOAuthState(decodedState, { envVar: AINATIVE_STATE_SECRET_VAR })
+      : null;
+
+    const requireState = String(process.env.AINATIVE_OAUTH_REQUIRE_STATE || '')
+      .toLowerCase() === 'true';
+
+    if (!verified && requireState) {
+      console.warn(
+        '[auth #1751] rejected an AINative callback with an absent or unverifiable state'
+      );
+      return res.redirect(`${frontendUrl}/login?error=invalid_state`);
+    }
+
+    if (!verified && decodedState) {
+      // Loud on every legacy call, so flipping `requireState` is a decision
+      // made against evidence of real traffic rather than a guess.
+      console.warn(
+        '[auth #1751] accepting an UNSIGNED AINative OAuth state — this request ' +
+        'is NOT CSRF-protected. Move the client to /auth/oauth/ainative/start.'
+      );
+    }
+
+    const codeVerifier = verified
+      ? (verified.codeVerifier || null)
+      : (decodedState.includes(':') ? decodedState.split(':').slice(1).join(':') : null);
+
+    const callbackUri = ainativeCallbackUri();
     const tokenParams = {
       grant_type: 'authorization_code',
       code,
@@ -2005,7 +2187,11 @@ module.exports = {
   resendVerification,
   exchangeAINativeToken,
   ainativeLogin,
+  ainativeOAuthStart,
   ainativeOAuthCallback,
+  // Issue #1751: exported for the tests that pin redirect_uri is not taken
+  // from a request header, and the state-gate behaviour.
+  _internal: { ainativeCallbackUri, AINATIVE_STATE_SECRET_VAR },
   adminToken,
   adminForcePassword,
   changePassword,

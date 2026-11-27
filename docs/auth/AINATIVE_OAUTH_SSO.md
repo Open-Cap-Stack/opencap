@@ -94,10 +94,42 @@ Frontend stores tokens, redirects:
 ## Security
 
 - **client_secret** never touches the browser — token exchange is server-side only
-- **PKCE** (S256) protects against authorization code interception
-- **state** parameter prevents CSRF attacks
+- **redirect_uri** comes from `API_HOST` server configuration, never from the
+  request's `Host` header (issue #1751; #1306 is the same fix for QuickBooks)
 - Auto-provisioned users get a random 32-byte password (unusable for direct login)
-- Rate-limited: same limits as `/auth/login`
+- Rate-limited: `/exchange-token`, `/ainative-login`, `/oauth/ainative/start`
+  and `/callback/ainative` all use the `/auth/login` limits
+
+### CSRF protection — read this before relying on it
+
+**This section previously read "state parameter prevents CSRF attacks". That
+was false**, and issue #1751 reproduced the consequence: an attacker-chosen
+`state` was accepted and acted on, and `GET /auth/callback/ainative` minted a
+real 24h access token plus a 7d refresh token for the **attacker's** identity
+into the victim's browser. A reviewer checking this flow for CSRF protection
+found a written claim that it existed. #1702's lesson applies — a document that
+misdescribes a control is worse than one that is silent, because it stops the
+next person looking.
+
+Accurate current state:
+
+| path | CSRF-bound? |
+|---|---|
+| `GET /auth/oauth/ainative/start` → `/callback/ainative` | **Yes.** The server mints an HMAC-SHA256-signed, 10-minute state and the callback verifies it. |
+| `/callback/ainative` with a legacy unsigned state | **No**, while `AINATIVE_OAUTH_REQUIRE_STATE` is unset. Accepted for compatibility, logged loudly. |
+| `POST /auth/exchange-token` with no `state` | **No**, same flag, same reason. |
+
+**`AINATIVE_OAUTH_REQUIRE_STATE=true` is what closes it.** Until it is set, only
+the server-initiated path is protected. The flag exists because there was no
+server-side initiation endpoint when #1751 was filed — the frontend chose
+`state` itself, so requiring a signature in one step would have rejected every
+genuine login. Flip it once clients use `/oauth/ainative/start`.
+
+**PKCE is not a substitute, and was not one here.** PKCE binds an authorization
+code to the client that began the flow — in this attack the attacker *is* that
+client and supplies both the challenge and the verifier. The verifier also used
+to travel inside `state` through the victim's browser, where a third party could
+choose it; it is now generated server-side and carried inside the signed state.
 
 ## Files
 
