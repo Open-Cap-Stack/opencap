@@ -29,12 +29,19 @@
  * `tests/unit/models/boardResolutionVoteRace.test.js` asserts the adapter's
  * resolved name and this model's name are the same string.
  *
- * The plural is deliberately NOT written out as a literal `createModel(...)`
- * call anywhere in this file. `tests/security/modelTableNameConsistency.test.js`
- * extracts each model's table by matching the FIRST `createModel('…')` in the
- * source, so a cautionary example in a comment is read as the real declaration
- * and reported as a mismatch — which is exactly what happened while writing
- * this, and the guard was right to complain. Worth knowing before adding one.
+ * DO NOT WRITE A SECOND MODEL-DECLARATION CALL IN THIS FILE, not even inside a
+ * comment as a cautionary example. TWO separate guards —
+ * `tests/security/modelTableNameConsistency.test.js` and
+ * `tests/unit/services/tableNameDriftGuard.test.js` — recover each model's
+ * table by regex-matching the FIRST such call in the source, and the second
+ * one's capture class accepts any character. So a quoted example in prose is
+ * read as the real declaration and reported as drift.
+ *
+ * Both guards did exactly that while this file was being written, and both were
+ * right to complain: the file genuinely did contain a declaration-shaped string
+ * that disagreed with the real one. That is why the table name appears exactly
+ * once below, and why this paragraph describes the hazard instead of
+ * demonstrating it.
  *
  * Correcting the plural belongs to #1023's table-name work together with a
  * migration of the existing rows. Changing it here alone would strand the data.

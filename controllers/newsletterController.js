@@ -1,5 +1,10 @@
 const zerodbService = require('../services/zerodbService');
 const { isPlatformRole } = require('../middleware/companyScope');
+// Issue #1583: was a hand-rolled copy of the permissive #1440 regex (local part
+// "anything but whitespace and @"), and one its sweep never listed — found by the
+// scanning ratchet in tests/security/emailFormatValidation.test.js rather than
+// by enumeration, which is the whole argument for scanning.
+const { isValidEmailFormat } = require('../utils/emailFormat');
 
 const TABLE = 'newsletter_subscribers';
 
@@ -11,7 +16,7 @@ const subscribe = async (req, res) => {
   }
 
   const normalized = email.trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+  if (!isValidEmailFormat(normalized)) {
     return res.status(400).json({ error: 'Invalid email address' });
   }
 

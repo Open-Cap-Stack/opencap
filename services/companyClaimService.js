@@ -36,6 +36,10 @@
  */
 
 const crypto = require('crypto');
+// Issue #1583: aliased because this module exports a function of the same name
+// (kept for its callers) which now delegates here. Importing it unaliased would
+// shadow — or be shadowed by — the local declaration.
+const { isValidEmailFormat: sharedIsValidEmailFormat } = require('../utils/emailFormat');
 
 /** Claim link lifetime. Longer than the 72h invite — see module docblock. */
 const CLAIM_TOKEN_TTL_DAYS = 7;
@@ -44,12 +48,20 @@ const CLAIM_TOKEN_TTL_MS = CLAIM_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000;
 /** A claim token is exactly 32 random bytes, hex encoded. */
 const CLAIM_TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 
-/**
- * Deliberately permissive-but-real email format check. Rejects the shapes that
- * cannot be an address (no @, no domain, no TLD, whitespace, double @, trailing
- * dot) without pretending to verify deliverability.
- */
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
+// Issue #1583: the local EMAIL_PATTERN is removed in favour of the shared
+// validator.
+//
+// #1440's closing notes recorded this copy as "currently safe by accident".
+// That was WRONG, and the correction matters because it is the reason this file
+// was left alone: the pattern constrained only the DOMAIN — its dot-separated
+// labels excluded dots, so `example..com` and `.example.com` were refused —
+// while the local part stayed "anything but whitespace and @". So all three
+// local-part defects #1440 reported —
+// `user..name@`, `.user@`, `user.@` — passed here. Measured, not inferred.
+//
+// It was the strictest of the ten copies on the domain and equally broken on
+// the local part, which is exactly how a copy survives a sweep: it looks
+// different enough from the reported regex to seem like a different rule.
 
 /**
  * Generate a new claim token.
@@ -84,10 +96,11 @@ function isWellFormedClaimToken(token) {
  * @returns {boolean}
  */
 function isValidEmailFormat(email) {
-  if (typeof email !== 'string') return false;
-  const trimmed = email.trim();
-  if (trimmed.length === 0 || trimmed.length > 254) return false;
-  return EMAIL_PATTERN.test(trimmed);
+  // Issue #1583: delegates to utils/emailFormat. Kept as a named export
+  // (module.exports lists it) so any caller holding a reference keeps working
+  // and now gets the correct answer; the shared validator already covers the
+  // trim, the type check and the RFC 5321 length limits this used to do by hand.
+  return sharedIsValidEmailFormat(email);
 }
 
 /**

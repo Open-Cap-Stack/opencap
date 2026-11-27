@@ -7,9 +7,24 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { isValidEmailFormat } = require('../utils/emailFormat');
 
-// Email validation regex
-const EMAIL_REGEX = /^\S+@\S+\.\S+$/;
+// Issue #1583: was a bare non-whitespace-at-non-whitespace-dot-non-whitespace
+// pattern — the loosest of the ten #1440 copies, and one its sweep named but
+// did not convert. It accepted `user..name@x.com`,
+// `.user@x.com` and `user.@x.com` on employee create.
+//
+// EMAIL_REGEX is still exported as `Employee.EMAIL_REGEX` because it is part of
+// this model's public surface ("Export email regex for external use" below) and
+// an unknown caller may hold a reference. Removing it would be a silent
+// breaking change in a fix about validation, so it is kept and corrected
+// rather than deleted: anything still testing against it now gets the right
+// answer instead of the old permissive one.
+//
+// It is deliberately a *delegating* predicate rather than a literal regex,
+// because the rule has cases a single regex cannot express (RFC 5321 length
+// limits, exactly-one-@). Call isValidEmailFormat directly in new code.
+const EMAIL_REGEX = { test: (value) => isValidEmailFormat(value) };
 
 // Schema definition for documentation and validation
 const employeeSchema = {

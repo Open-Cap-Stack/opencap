@@ -168,6 +168,16 @@ describe('#1440 every hand-rolled copy must use the shared validator', () => {
     'services/reportSchedulingService.js',
     'services/reportLibraryService.js',
     'services/stakeholderReportService.js',
+    // Issue #1583: these were named in #1440's own header as part of the same
+    // sweep and were NOT converted. Adding them here is what turns this block
+    // from a list of successes into a list of obligations.
+    'models/SPVInvestor.js',
+    'models/employeeModel.js',
+    'services/companyClaimService.js',
+    // Issue #1583: a 10th copy #1440 never listed at all. It was found by the
+    // scanning ratchet below, not by enumeration — which is the argument for
+    // scanning in one line.
+    'controllers/newsletterController.js',
   ];
 
   SITES.forEach((rel) => {
@@ -181,5 +191,132 @@ describe('#1440 every hand-rolled copy must use the shared validator', () => {
       const src = fs.readFileSync(path.join(__dirname, '../..', rel), 'utf8');
       expect(src).toMatch(/emailFormat/);
     });
+  });
+
+  // Issue #1583: `controllers/SPVInvestor.js` is deliberately NOT in the list
+  // above. It never hand-rolled a regex — it calls
+  // `SPVInvestor.validators.isValidEmail`, so it was already fixed the moment
+  // the model was, and requiring it to import `utils/emailFormat` directly
+  // would be asking for a redundant second path to the same rule.
+  //
+  // Asserting the delegation is the right check instead: it is what makes the
+  // bulk-invite path inherit the fix, and it is exactly the kind of link that
+  // a later "tidy-up" could sever without any test noticing.
+  it('controllers/SPVInvestor.js reaches the shared rule by delegating to the model', () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, '../..', 'controllers/SPVInvestor.js'), 'utf8'
+    );
+    expect(src).toMatch(/SPVInvestor\.validators\.isValidEmail/);
+    // And it must not grow its own copy later.
+    expect(src).not.toMatch(/\[\^\\s@\]\+@\[\^\\s@\]\+\\\./);
+  });
+
+  it('the bulk-invite path actually rejects an RFC-invalid address end to end', () => {
+    // The delegation above is structural. This is behavioural: it proves the
+    // model's validator — as reached through the model's public surface, the
+    // way the controller reaches it — refuses what #1440 reported.
+    // eslint-disable-next-line global-require
+    const SPVInvestor = require('../../models/SPVInvestor');
+    expect(SPVInvestor.validators.isValidEmail('user..name@example.com')).toBe(false);
+    expect(SPVInvestor.validators.isValidEmail('.user@example.com')).toBe(false);
+    expect(SPVInvestor.validators.isValidEmail('user.@example.com')).toBe(false);
+    // And still accepts the addresses people really use.
+    expect(SPVInvestor.validators.isValidEmail('user+tag@example.co.uk')).toBe(true);
+  });
+});
+
+/**
+ * Issue #1583 — the ratchet #1440 needed and did not have.
+ *
+ * ## Why the previous block could not catch this
+ *
+ * The list above was hardcoded, and it contained exactly the five files that
+ * HAD been converted. So it passed while the four files #1440's own header
+ * named as part of the same sweep kept the vulnerable regex on live write
+ * paths. A guard enumerating its successes cannot fail; it reassures without
+ * covering, which is worse than no guard because `utils/emailFormat.js`
+ * existing reads as "this is handled now".
+ *
+ * That is why this block SCANS instead of listing. A tenth copy added
+ * tomorrow in a file nobody thought to enumerate fails here immediately.
+ *
+ * ## Why an allowlist rather than a flat ban
+ *
+ * `utils/emailFormat.js` itself must contain the pattern, and some files
+ * legitimately mention a loose pattern inside a COMMENT explaining the bug
+ * (this very suite does). So the scan looks for a regex literal being
+ * constructed, and keeps a small, explicitly-justified allowlist. Anything
+ * else is an offender.
+ */
+describe('#1583 no new hand-rolled email validator can be added anywhere', () => {
+  const fs = require('fs');
+  const path = require('path');
+
+  const ROOT = path.join(__dirname, '../..');
+  const DIRS = ['controllers', 'services', 'models', 'middleware', 'routes', 'utils'];
+
+  // Every permissive shape actually found in this codebase, as a REGEX LITERAL
+  // (leading `/`), so a mention inside a comment or a string does not trip it.
+  const BAD_PATTERNS = [
+    // /^[^\s@]+@[^\s@]+\.[^\s@]+$/  and the {2,} variant
+    /\/\^\[\^\\s@\]\+@\[\^\\s@\]/,
+    // /^\S+@\S+\.\S+$/
+    /\/\^\\S\+@\\S\+\\\.\\S\+\$\//,
+    // /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/  — domain-strict, local-part-broken
+    /\/\^\[\^\\s@\]\+@\[\^\\s@\.\]\+/,
+  ];
+
+  // The ONE file allowed to define the rule. Nothing else needs an exception;
+  // if a file genuinely does, the justification belongs here in writing.
+  const ALLOWED = new Set(['utils/emailFormat.js']);
+
+  const walk = (dir) => {
+    const out = [];
+    const abs = path.join(ROOT, dir);
+    if (!fs.existsSync(abs)) return out;
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+      const rel = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...walk(rel));
+      } else if (entry.name.endsWith('.js')) {
+        out.push(rel);
+      }
+    }
+    return out;
+  };
+
+  const files = DIRS.flatMap(walk);
+
+  it('scans a real set of files, so this ratchet cannot pass vacuously', () => {
+    // Without this, a broken path or a renamed directory would make the guard
+    // check nothing and report success — the exact failure mode it exists to
+    // prevent, and the one that let #1440's sweep stop at 5 of 9.
+    expect(files.length).toBeGreaterThan(100);
+    expect(files).toContain(path.join('utils', 'emailFormat.js'));
+  });
+
+  it('finds no hand-rolled email regex outside utils/emailFormat.js', () => {
+    const offenders = [];
+
+    for (const rel of files) {
+      if (ALLOWED.has(rel.split(path.sep).join('/'))) continue;
+      const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      for (const pattern of BAD_PATTERNS) {
+        if (pattern.test(src)) {
+          offenders.push(`${rel} matches ${pattern}`);
+          break;
+        }
+      }
+    }
+
+    expect(offenders).toEqual([]);
+  });
+
+  it('the allowlist stays minimal and every entry still exists', () => {
+    // An allowlist that accumulates entries silently re-authorises the bug.
+    expect(ALLOWED.size).toBe(1);
+    for (const rel of ALLOWED) {
+      expect(fs.existsSync(path.join(ROOT, rel))).toBe(true);
+    }
   });
 });

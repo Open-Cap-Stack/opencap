@@ -9,16 +9,25 @@
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
 const crypto = require('crypto');
+const { isValidEmailFormat } = require('../utils/emailFormat');
 
 // Valid investor statuses (lifecycle)
 const VALID_STATUSES = ['invited', 'applied', 'committed', 'wired', 'declined'];
 
 const validators = {
   isValidStatus: (status) => VALID_STATUSES.includes(status),
-  isValidEmail: (email) => {
-    if (!email || typeof email !== 'string') return false;
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  }
+  // Issue #1583: this was #1440's original regex verbatim. #1440's header named
+  // this file as part of its sweep and never converted it, so it stayed live on
+  // the create path below — and on the BULK-INVITE path in
+  // controllers/SPVInvestor.js, which calls this validator directly and so
+  // admitted a whole uploaded list of undeliverable addresses in one request.
+  //
+  // Kept as a named validator delegating to the shared one, rather than
+  // inlining isValidEmailFormat at each call site: this function is part of the
+  // model's public surface (`SPVInvestor.validators.isValidEmail`) and the
+  // controller depends on it, so delegating here is what makes the single
+  // definition reach both callers.
+  isValidEmail: (email) => isValidEmailFormat(email)
 };
 
 // Schema definition for documentation and validation
