@@ -48,9 +48,68 @@ const REQUIRED_DOCUMENT_TYPES = [
   'board_consents'
 ];
 
-// Required stakeholder fields for OCTA compliance
-const OCTA_STAKEHOLDER_FIELDS = ['stakeholderId', 'name', 'email', 'role', 'sharesOwned', 'shareClass'];
-const STAKEHOLDER_PROFILE_FIELDS = ['name', 'email', 'role', 'address', 'taxId'];
+/**
+ * Issue #1922: these lists are scored by PRESENCE, so a field name that no
+ * model declares is indistinguishable from a genuinely blank value — and five
+ * of the names here were never stored by any write path.
+ *
+ * `sharesOwned` / `shareClass` / `taxId` are absent from models/Stakeholder.js,
+ * and `investor` / `amount` from models/SAFE.js (which stores `investorName`
+ * and `investmentAmount`). So 2 of 6 OCTA fields, 1 of 5 profile fields and 2
+ * of 5 SAFE fields could never be present, capping a FLAWLESS cap table at
+ * 86/grade B — measured, with all five required documents, a current 409A, a
+ * clean share class, a complete stakeholder and a fully-specified funded SAFE.
+ * 100/A was unreachable for every tenant, permanently.
+ *
+ * Each entry is now a list of accepted spellings rather than one name, scored
+ * as "present if ANY spelling carries a value". Aliases rather than a straight
+ * rename because the legacy spellings are what the pre-existing fixtures and
+ * any caller-supplied payload still use, and because `shares` vs
+ * `totalGrantedShares` is a real either/or on live rows — a stakeholder whose
+ * equity is recorded as a grant total should not score as missing its shares.
+ *
+ * `shareClass` and `taxId` are DROPPED rather than re-spelled, because neither
+ * is a renaming: Stakeholder models no stakeholder-to-share-class relationship
+ * at all (the same non-existent link as #1920's `grant.shareClassId`), and it
+ * declares no tax id field in any spelling. Scoring a company down for a
+ * relationship the schema cannot express is not a bug that a correct field name
+ * fixes. Whether Stakeholder SHOULD carry a tax id — encrypted, as
+ * `Company.ein` is — is a product question left open on #1922; adding it here
+ * would silently re-cap every score the moment it was declared but unpopulated.
+ *
+ * Dropping two fields changes the denominators, so a company that was scoring
+ * 77 on OCTA now scores 100 on the same data. That is the point: the previous
+ * number was not a measurement of anything.
+ */
+const OCTA_STAKEHOLDER_FIELDS = [
+  ['stakeholderId'],
+  ['name'],
+  ['email'],
+  ['role'],
+  ['shares', 'totalGrantedShares', 'sharesOwned']
+];
+const STAKEHOLDER_PROFILE_FIELDS = [
+  ['name'],
+  ['email'],
+  ['role'],
+  ['address']
+];
+
+/**
+ * Issue #1922: present if ANY accepted spelling carries a usable value.
+ *
+ * The emptiness test is the one the three scorers already shared — undefined,
+ * null and '' are absent, and everything else counts. Deliberately NOT
+ * extended to reject 0 or an empty object: 0 is a legitimate share count, and
+ * Stakeholder.address is a nested object whose partial completion is not
+ * something this scorecard claims to measure.
+ */
+function anyFieldPresent(row, spellings) {
+  return spellings.some((f) => {
+    const v = row?.[f];
+    return v !== undefined && v !== null && v !== '';
+  });
+}
 
 /**
  * Issue #1411: map a document's `category` onto a REQUIRED_DOCUMENT_TYPES value.
@@ -149,7 +208,8 @@ function scoreOctaCompliance({ stakeholders = [], shareClasses = [] } = {}) {
 
   let totalFieldScore = 0;
   for (const sh of stakeholders) {
-    const present = OCTA_STAKEHOLDER_FIELDS.filter(f => sh[f] !== undefined && sh[f] !== null && sh[f] !== '').length;
+    // Issue #1922: scored across accepted spellings — see anyFieldPresent.
+    const present = OCTA_STAKEHOLDER_FIELDS.filter(sp => anyFieldPresent(sh, sp)).length;
     totalFieldScore += present / OCTA_STAKEHOLDER_FIELDS.length;
   }
 
@@ -196,7 +256,8 @@ function scoreStakeholderCompleteness(stakeholders) {
 
   let totalScore = 0;
   for (const sh of stakeholders) {
-    const present = STAKEHOLDER_PROFILE_FIELDS.filter(f => sh[f] !== undefined && sh[f] !== null && sh[f] !== '').length;
+    // Issue #1922: scored across accepted spellings — see anyFieldPresent.
+    const present = STAKEHOLDER_PROFILE_FIELDS.filter(sp => anyFieldPresent(sh, sp)).length;
     totalScore += present / STAKEHOLDER_PROFILE_FIELDS.length;
   }
 
@@ -250,17 +311,37 @@ function scoreSafeNoteStatus(safes) {
     return { score: 100, count: 0, issues: [] };
   }
 
-  const SAFE_REQUIRED = ['investor', 'amount', 'valuationCap', 'discountRate', 'status'];
+  // Issue #1922: `investor` and `amount` are not SAFE fields. models/SAFE.js
+  // stores `investorName`/`investorId` and `investmentAmount`, so both were
+  // always absent — two of five, capping this dimension at 60 for every SAFE
+  // ever written. Each entry is the accepted spellings; the first is the label
+  // used when reporting the field as missing.
+  const SAFE_REQUIRED = [
+    ['investorName', 'investorId', 'investor'],
+    ['investmentAmount', 'amount'],
+    ['valuationCap'],
+    ['discountRate'],
+    ['status']
+  ];
   const issues = [];
   let totalScore = 0;
 
   for (const safe of safes) {
-    const present = SAFE_REQUIRED.filter(f => safe[f] !== undefined && safe[f] !== null).length;
+    const present = SAFE_REQUIRED.filter(sp => anyFieldPresent(safe, sp)).length;
     const completeness = present / SAFE_REQUIRED.length;
     totalScore += completeness;
     if (completeness < 1) {
-      const missing = SAFE_REQUIRED.filter(f => safe[f] === undefined || safe[f] === null);
-      issues.push(`SAFE for ${safe.investor || 'unknown'}: missing ${missing.join(', ')}`);
+      const missing = SAFE_REQUIRED
+        .filter(sp => !anyFieldPresent(safe, sp))
+        .map(sp => sp[0]);
+      // Issue #1922: this read `safe.investor`, so a SAFE whose investorName is
+      // "Acme Ventures" was reported to the founder as `SAFE for unknown:
+      // missing investor, amount` — naming a present investor as unknown and
+      // telling them to fill in two fields that were already filled in. False
+      // remediation advice is the #1411 failure mode: worse than a blank,
+      // because a specific claim invites action on a non-problem.
+      const label = safe.investorName || safe.investorId || safe.investor || 'unknown';
+      issues.push(`SAFE for ${label}: missing ${missing.join(', ')}`);
     }
   }
 
