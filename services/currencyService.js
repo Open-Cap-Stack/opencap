@@ -9,6 +9,15 @@
  */
 
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1661: adapter-created rows carry row_id, NOT _id — in PRODUCTION.
+// zerodbService's local fallback invents an _id (zerodbService.js:520-523); the
+// remote branch stores row_data verbatim (:531-535) and the fallback is gated out
+// of production (:382-384). So `doc._id` is defined in every test and undefined on
+// the real API, and the by-id writers throw on a falsy id
+// (databaseAdapter.js:412-414). Shared resolver, not a local copy: this class has
+// been fixed four times one subsystem at a time (#818, #1618, #1629, #1661).
+const { rowKey } = require('../utils/rowKey');
+
 
 class CurrencyService {
   constructor() {
@@ -171,7 +180,7 @@ class CurrencyService {
         // Update existing
         savedRate = await databaseAdapter.findByIdAndUpdate(
           'ExchangeRate',
-          existingRate._id,
+          rowKey(existingRate),
           {
             rates: externalData.rates,
             updatedAt: new Date()

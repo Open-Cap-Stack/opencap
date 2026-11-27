@@ -6,6 +6,15 @@
  * template processing, and delivery tracking.
  */
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1661: adapter-created rows carry row_id, NOT _id — in PRODUCTION.
+// zerodbService's local fallback invents an _id (zerodbService.js:520-523); the
+// remote branch stores row_data verbatim (:531-535) and the fallback is gated out
+// of production (:382-384). So `doc._id` is defined in every test and undefined on
+// the real API, and the by-id writers throw on a falsy id
+// (databaseAdapter.js:412-414). Shared resolver, not a local copy: this class has
+// been fixed four times one subsystem at a time (#818, #1618, #1629, #1661).
+const { rowKey } = require('../utils/rowKey');
+
 
 /**
  * Get recipients based on filter criteria, confined to one company.
@@ -230,7 +239,7 @@ async function sendBulkMessage(message) {
   }
 
   // Update status to processing
-  await databaseAdapter.findByIdAndUpdate('BulkMessage', message._id, {
+  await databaseAdapter.findByIdAndUpdate('BulkMessage', rowKey(message), {
     status: 'processing',
     sentAt: new Date()
   }, { new: true });
@@ -296,7 +305,7 @@ async function sendBulkMessage(message) {
     results.sent === 0 ? 'failed' : 'partially_sent';
 
   // Update message with results
-  await databaseAdapter.findByIdAndUpdate('BulkMessage', message._id, {
+  await databaseAdapter.findByIdAndUpdate('BulkMessage', rowKey(message), {
     status: finalStatus,
     completedAt: new Date(),
     recipients: results.recipients,
@@ -344,7 +353,7 @@ async function processScheduledMessages() {
   for (const message of scheduledMessages) {
     try {
       // Update status to processing
-      await databaseAdapter.findByIdAndUpdate('BulkMessage', message._id, {
+      await databaseAdapter.findByIdAndUpdate('BulkMessage', rowKey(message), {
         status: 'processing'
       }, { new: true });
 
@@ -353,7 +362,7 @@ async function processScheduledMessages() {
       results.succeeded++;
     } catch (error) {
       console.error(`Failed to process scheduled message ${message._id}:`, error);
-      await databaseAdapter.findByIdAndUpdate('BulkMessage', message._id, {
+      await databaseAdapter.findByIdAndUpdate('BulkMessage', rowKey(message), {
         status: 'failed',
         errorMessage: error.message
       }, { new: true });
@@ -446,7 +455,7 @@ async function retryFailedRecipients(message) {
 
     const currentSent = message.deliveryStats?.sent || 0;
     const currentFailed = message.deliveryStats?.failed || 0;
-    await databaseAdapter.findByIdAndUpdate('BulkMessage', message._id, {
+    await databaseAdapter.findByIdAndUpdate('BulkMessage', rowKey(message), {
       recipients: updatedRecipients,
       'deliveryStats.sent': currentSent + results.succeeded,
       'deliveryStats.failed': Math.max(0, currentFailed - results.succeeded)

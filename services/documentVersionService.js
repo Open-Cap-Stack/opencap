@@ -14,6 +14,16 @@ const crypto = require('crypto');
 const databaseAdapter = require('./databaseAdapter');
 const fileStorageService = require('./fileStorageService');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1661: adapter-created rows carry row_id, NOT _id — in production.
+// zerodbService's LOCAL FALLBACK invents an _id (zerodbService.js:520-523) but
+// the REMOTE branch stores row_data verbatim (:531-535), and the fallback is
+// gated out of production (:382-384). So `doc._id` is defined in every test and
+// undefined on the real API, and findByIdAndUpdate throws on a falsy id
+// (databaseAdapter.js:412-414) — correctly, since #818 was a data-loss incident
+// from a null id matching every row. Shared resolver rather than a local copy:
+// this bug class has been fixed four times one subsystem at a time (#818,
+// #1618, #1629, this), and #1629's own comment names that drift as the reason.
+const { rowKey } = require('../utils/rowKey');
 
 class DocumentVersionService {
   /**
@@ -110,7 +120,7 @@ class DocumentVersionService {
       mimeType: mimeType || 'application/octet-stream',
       fileSize: fileBuffer.length,
       fileHash,
-      previousVersion: latestVersion ? latestVersion._id : null,
+      previousVersion: latestVersion ? rowKey(latestVersion) : null,
       nextVersion: null,
       status: 'draft',
       metadata,
@@ -124,8 +134,8 @@ class DocumentVersionService {
     if (latestVersion) {
       await databaseAdapter.findByIdAndUpdate(
         'DocumentVersion',
-        latestVersion._id,
-        { nextVersion: savedVersion._id },
+        rowKey(latestVersion),
+        { nextVersion: rowKey(savedVersion) },
         { new: true }
       );
     }
@@ -321,7 +331,7 @@ class DocumentVersionService {
       mimeType: versionToRestore.mimeType,
       fileSize: versionToRestore.fileSize,
       fileHash: versionToRestore.fileHash,
-      previousVersion: latestVersion ? latestVersion._id : null,
+      previousVersion: latestVersion ? rowKey(latestVersion) : null,
       nextVersion: null,
       status: 'draft',
       metadata: {
@@ -338,8 +348,8 @@ class DocumentVersionService {
     if (latestVersion) {
       await databaseAdapter.findByIdAndUpdate(
         'DocumentVersion',
-        latestVersion._id,
-        { nextVersion: savedVersion._id },
+        rowKey(latestVersion),
+        { nextVersion: rowKey(savedVersion) },
         { new: true }
       );
     }
@@ -396,7 +406,7 @@ class DocumentVersionService {
     for (const version of versionsToArchive) {
       await databaseAdapter.findByIdAndUpdate(
         'DocumentVersion',
-        version._id,
+        rowKey(version),
         { status: 'archived' },
         { new: true }
       );

@@ -4,6 +4,16 @@
  */
 const databaseAdapter = require('./databaseAdapter');
 const crypto = require('crypto');
+// Issue #1661: adapter-created rows carry row_id, NOT _id — in production.
+// zerodbService's LOCAL FALLBACK invents an _id (zerodbService.js:520-523); the
+// REMOTE branch stores row_data verbatim (:531-535) and the fallback is gated
+// out of production (:382-384). So `doc._id` is defined in every test and
+// undefined on the real API, and the by-id writers throw on a falsy id
+// (databaseAdapter.js:412-414). Every handler below was therefore broken in
+// production and green in CI: install left an InstalledIntegration row and
+// reported failure, uninstall could delete nothing at all, and installCount was
+// never maintained.
+const { rowKey } = require('../utils/rowKey');
 
 const INTEGRATION_CATEGORIES = [
   { id: 'payments', name: 'Payments', description: 'Payment processing and billing integrations' },
@@ -58,19 +68,19 @@ async function installIntegration(integrationId, data) {
       throw error;
     }
   }
-  const installationData = { companyId, integrationId: integration.integrationId || integrationId, integrationRef: integration._id, status: 'pending', configuration: configuration || {}, permissions: permissions || integration.permissions || [], installedBy, installedAt: new Date(), webhookSecret: generateWebhookSecret(), syncSettings: { enabled: true, frequency: 'realtime' }, usageMetrics: { apiCallsTotal: 0, apiCallsThisMonth: 0, errorCount: 0, successRate: 100 } };
+  const installationData = { companyId, integrationId: integration.integrationId || integrationId, integrationRef: rowKey(integration), status: 'pending', configuration: configuration || {}, permissions: permissions || integration.permissions || [], installedBy, installedAt: new Date(), webhookSecret: generateWebhookSecret(), syncSettings: { enabled: true, frequency: 'realtime' }, usageMetrics: { apiCallsTotal: 0, apiCallsThisMonth: 0, errorCount: 0, successRate: 100 } };
   const installedIntegration = await databaseAdapter.create('InstalledIntegration', installationData);
-  await databaseAdapter.findByIdAndUpdate('IntegrationMarketplaceItem', integration._id, { $inc: { installCount: 1 } });
+  await databaseAdapter.findByIdAndUpdate('IntegrationMarketplaceItem', rowKey(integration), { $inc: { installCount: 1 } });
   return installedIntegration;
 }
 
 async function uninstallIntegration(integrationId, companyId) {
   const installation = await databaseAdapter.findOne('InstalledIntegration', { integrationId, companyId });
   if (!installation) return null;
-  await databaseAdapter.findByIdAndDelete('InstalledIntegration', installation._id);
+  await databaseAdapter.findByIdAndDelete('InstalledIntegration', rowKey(installation));
   const integration = await databaseAdapter.findOne('IntegrationMarketplaceItem', { integrationId });
   if (integration && integration.installCount > 0) {
-    await databaseAdapter.findByIdAndUpdate('IntegrationMarketplaceItem', integration._id, { $inc: { installCount: -1 } });
+    await databaseAdapter.findByIdAndUpdate('IntegrationMarketplaceItem', rowKey(integration), { $inc: { installCount: -1 } });
   }
   return { success: true, message: 'Integration uninstalled successfully', integrationId, companyId };
 }
@@ -88,7 +98,7 @@ async function updateConfiguration(integrationId, companyId, configuration, user
       throw error;
     }
   }
-  const updated = await databaseAdapter.findByIdAndUpdate('InstalledIntegration', installation._id, { configuration, configuredBy: userId, configuredAt: new Date(), updatedBy: userId }, { new: true });
+  const updated = await databaseAdapter.findByIdAndUpdate('InstalledIntegration', rowKey(installation), { configuration, configuredBy: userId, configuredAt: new Date(), updatedBy: userId }, { new: true });
   return updated;
 }
 
@@ -99,7 +109,7 @@ async function testConnection(integrationId, companyId) {
   const startTime = Date.now();
   const hasRequiredConfig = integration && integration.configurationSchema ? Object.entries(integration.configurationSchema).every(([key, schema]) => { if (schema.required) { const value = installation.configuration && installation.configuration.get ? installation.configuration.get(key) : (installation.configuration && installation.configuration[key]); return value !== undefined && value !== null && value !== ''; } return true; }) : true;
   const testResult = hasRequiredConfig ? { success: true, message: 'Connection successful', responseTime: Date.now() - startTime, details: { version: integration && integration.version ? integration.version : 'unknown', status: 'connected' } } : { success: false, message: 'Connection failed', responseTime: Date.now() - startTime, error: 'Missing required configuration' };
-  await databaseAdapter.findByIdAndUpdate('InstalledIntegration', installation._id, { lastConnectionTest: { timestamp: new Date(), success: testResult.success, responseTime: testResult.responseTime, error: testResult.error }, status: testResult.success ? 'active' : installation.status });
+  await databaseAdapter.findByIdAndUpdate('InstalledIntegration', rowKey(installation), { lastConnectionTest: { timestamp: new Date(), success: testResult.success, responseTime: testResult.responseTime, error: testResult.error }, status: testResult.success ? 'active' : installation.status });
   return testResult;
 }
 

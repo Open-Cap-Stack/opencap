@@ -12,6 +12,15 @@
 const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1661: adapter-created rows carry row_id, NOT _id — in PRODUCTION.
+// zerodbService's local fallback invents an _id (zerodbService.js:520-523); the
+// remote branch stores row_data verbatim (:531-535) and the fallback is gated out
+// of production (:382-384). So `doc._id` is defined in every test and undefined on
+// the real API, and the by-id writers throw on a falsy id
+// (databaseAdapter.js:412-414). Shared resolver, not a local copy: this class has
+// been fixed four times one subsystem at a time (#818, #1618, #1629, #1661).
+const { rowKey } = require('../utils/rowKey');
+
 
 /**
  * Generate a cryptographically secure random string
@@ -88,11 +97,20 @@ const resolveOwnedApiKey = async (apiKeyId, expectedCompanyId = null) => {
   return apiKey;
 };
 
-/**
- * ZeroDB rows carry `row_id`, not `_id`. Every write here addressed
- * `apiKey._id`, so under ZeroDB they were addressing undefined.
+/*
+ * Issue #1661: this file's local `rowKey` was
+ *
+ *     const rowKey = (apiKey) => apiKey._id || apiKey.row_id || apiKey.id;
+ *
+ * — the right idea with the PRECEDENCE INVERTED. Its own comment says "ZeroDB
+ * rows carry `row_id`, not `_id`", and it then tries `_id` first. It happened
+ * to work only because `_id` is undefined on an adapter-created row so `||`
+ * fell through; the moment a row carried both (a model-created row does) it
+ * would have preferred the wrong key. It was also the FIFTH local copy of this
+ * expression in the repo. Replaced by the shared resolver, which prefers
+ * row_id, keeps `_id` for genuinely model-created rows, and uses explicit
+ * nullish checks so a legitimate 0 cannot fall through.
  */
-const rowKey = (apiKey) => apiKey._id || apiKey.row_id || apiKey.id;
 
 /**
  * Strip the hashes before anything leaves the service.
@@ -215,7 +233,7 @@ const validateApiKey = async (key, secret) => {
     // Update last used timestamp
     await databaseAdapter.findByIdAndUpdate(
       'ApiKey',
-      apiKey._id,
+      rowKey(apiKey),
       { lastUsedAt: new Date() },
       { new: true }
     );
@@ -585,7 +603,7 @@ const recordApiUsage = async (apiKeyId) => {
 
   await databaseAdapter.findByIdAndUpdate(
     'ApiKey',
-    apiKey._id,
+    rowKey(apiKey),
     {
       usageCount: (apiKey.usageCount || 0) + 1,
       usageHistory,

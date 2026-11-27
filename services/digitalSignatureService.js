@@ -9,6 +9,15 @@
  * - Signing link generation
  */
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1661: adapter-created rows carry row_id, NOT _id — in PRODUCTION.
+// zerodbService's local fallback invents an _id (zerodbService.js:520-523); the
+// remote branch stores row_data verbatim (:531-535) and the fallback is gated out
+// of production (:382-384). So `doc._id` is defined in every test and undefined on
+// the real API, and the by-id writers throw on a falsy id
+// (databaseAdapter.js:412-414). Shared resolver, not a local copy: this class has
+// been fixed four times one subsystem at a time (#818, #1618, #1629, #1661).
+const { rowKey } = require('../utils/rowKey');
+
 const { v4: uuidv4 } = require('uuid');
 const DigitalSignature = require('../models/DigitalSignature');
 const { guardedMerge } = require('../models/base/guardedTransition');
@@ -611,7 +620,7 @@ class DigitalSignatureService {
         }
       ];
 
-      await databaseAdapter.findByIdAndUpdate('DigitalSignature', request._id, {
+      await databaseAdapter.findByIdAndUpdate('DigitalSignature', rowKey(request), {
         status: 'expired',
         signers: updatedSigners,
         auditTrail
@@ -930,7 +939,7 @@ class DigitalSignatureService {
       case 'envelope_completed':
       case 'all_signed':
         // All signers have completed - mark as completed
-        await databaseAdapter.findByIdAndUpdate('DigitalSignature', request._id, {
+        await databaseAdapter.findByIdAndUpdate('DigitalSignature', rowKey(request), {
           status: 'completed',
           completedAt: new Date()
         });
@@ -938,7 +947,7 @@ class DigitalSignatureService {
 
       case 'envelope_voided':
       case 'request_cancelled':
-        await databaseAdapter.findByIdAndUpdate('DigitalSignature', request._id, {
+        await databaseAdapter.findByIdAndUpdate('DigitalSignature', rowKey(request), {
           status: 'voided',
           voidedAt: new Date()
         });
