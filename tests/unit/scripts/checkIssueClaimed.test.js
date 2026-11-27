@@ -26,6 +26,10 @@ const {
   resolveTargetRemote,
   collectInProgressNames,
   parseIssueArg,
+  // #2052
+  liveInProgress,
+  decideVerdict,
+  STALE_AFTER_SECONDS,
   TARGET_SLUG,
   MAX_RANGE_SPAN,
   EXIT_CLEAR,
@@ -469,5 +473,188 @@ describe('#2006 the documented command stays wired to the script', () => {
     // 13.9%-blind grep with no indication anything changed.
     const claudeMd = fs.readFileSync(path.join(repoRoot, 'CLAUDE.md'), 'utf8');
     expect(claudeMd).toMatch(/npm run check:issue/);
+  });
+});
+
+describe('#2052 the in-progress signal reports liveness, not mere existence', () => {
+  /**
+   * MEASURED on main before this change: of the 40 most recently CLOSED issues,
+   * 38 (95%) were still reported as "in progress locally". The branch and
+   * worktree namespace grows monotonically — 226 worktrees, 173 of them clean
+   * with no commits in over two hours — and nothing prunes it, so a merged,
+   * closed, upstream-deleted branch keeps naming its issue forever.
+   *
+   * WHY THAT IS NOT MERELY NOISY. Splitting those 38 by whether the history
+   * signal also fired: for 34 it did, so the in-progress line was redundant
+   * beside a correct answer. For FOUR — #2023, #1952, #1939, #1909, all closed
+   * the same day — history found nothing, so the stale name was the SOLE reason
+   * the tool answered BLOCKED. Those four are closed because their fixes
+   * merged under subjects that do not name them (#1952's landed as `0a0ceb99`
+   * under PR #1976), which is exactly the case the history parse cannot see. So
+   * both signals failed together and the output was pure residue.
+   *
+   * Note the shape: this is the INVERSE of #1853's defect. There the recipe
+   * said CLEAR on fixed work; here the tool says BLOCKED on finished work.
+   * Both end in a wrong claim decision.
+   *
+   * THE FIX IS LIVENESS, not a closed-issue filter. Filtering on issue state
+   * would reintroduce the staleness Rule 6 is built around ("the median time an
+   * issue stays observably open is 17 seconds") and would make a deliberately
+   * offline, non-racing signal depend on the GitHub API. Recency of work is
+   * local, cheap, and is the thing actually being claimed.
+   */
+  const DAY = 24 * 60 * 60;
+  const now = Math.floor(Date.now() / 1000);
+  const ago = (minutes) => now - minutes * 60;
+
+  it('exports a liveness filter, so this guard cannot pass vacuously', () => {
+    expect(typeof liveInProgress).toBe('function');
+  });
+
+  it('keeps a branch with a recent commit', () => {
+    const live = liveInProgress(
+      [{ name: 'bug/issue-2052-x', lastCommit: ago(5), dirty: false }],
+      now
+    );
+    expect(live.map((e) => e.name)).toEqual(['bug/issue-2052-x']);
+  });
+
+  it('drops a clean branch whose last commit is old — the measured case', () => {
+    const live = liveInProgress(
+      [{ name: 'bug/issue-1952-withholding-coercion', lastCommit: ago(600), dirty: false }],
+      now
+    );
+    expect(live).toEqual([]);
+  });
+
+  it('KEEPS an old branch that has uncommitted work', () => {
+    // A crashed agent's unpushed work is the single most important thing this
+    // signal protects — recovering it is why the fleet reads this output at all.
+    // Age alone must never discard it.
+    const live = liveInProgress(
+      [{ name: 'bug/issue-1952-x', lastCommit: ago(600), dirty: true }],
+      now
+    );
+    expect(live.map((e) => e.name)).toEqual(['bug/issue-1952-x']);
+  });
+
+  it('keeps an entry whose liveness could not be determined', () => {
+    // An unknown last-commit time (a bare worktree directory, an unreadable
+    // ref) must not be silently treated as stale. Failing OPEN here is correct:
+    // a false BLOCKED costs reading one line, a false CLEAR costs a duplicated
+    // fix cycle — the same asymmetry #1853 records for its parse.
+    const live = liveInProgress([{ name: 'odd-2052', lastCommit: null, dirty: false }], now);
+    expect(live.map((e) => e.name)).toEqual(['odd-2052']);
+  });
+
+  it('treats the staleness threshold as hours, not days', () => {
+    // Deliberately short. At ~36 merges/hour a branch idle for two hours is
+    // residue, not work in flight; a day-long window would keep reporting the
+    // whole day's finished work.
+    const justInside = liveInProgress(
+      [{ name: 'a-2052', lastCommit: ago(100), dirty: false }],
+      now
+    );
+    const wellOutside = liveInProgress(
+      [{ name: 'b-2052', lastCommit: ago(60 * 24), dirty: false }],
+      now
+    );
+    expect(justInside).toHaveLength(1);
+    expect(wellOutside).toHaveLength(0);
+    expect(STALE_AFTER_SECONDS).toBeLessThan(DAY);
+    expect(STALE_AFTER_SECONDS).toBeGreaterThan(30 * 60);
+  });
+
+  it('does not treat a future commit date as stale', () => {
+    // Clock skew between the host and a worktree's committer date is real and
+    // would otherwise compute a negative age.
+    const live = liveInProgress([{ name: 'c-2052', lastCommit: now + 600, dirty: false }], now);
+    expect(live).toHaveLength(1);
+  });
+});
+
+describe('#2052 a stale namespace alone does not answer BLOCKED', () => {
+  /**
+   * The verdict change, separate from the filter. Before this, history and
+   * namespace were collapsed into one BLOCKED, so residue could outvote an
+   * empty history — which is precisely what happened for the four measured
+   * issues. A name with no live work and no history is not a reason to refuse
+   * to start; it is a reason to mention the name.
+   */
+  it('exports the verdict helper', () => {
+    expect(typeof decideVerdict).toBe('function');
+  });
+
+  it('BLOCKS when history has a fix, regardless of namespace', () => {
+    expect(decideVerdict({ fixes: ['abc123 fix: thing (#1)'], live: [], stale: [] }).exit)
+      .toBe(1);
+  });
+
+  it('BLOCKS when work is genuinely live', () => {
+    expect(decideVerdict({ fixes: [], live: [{ name: 'bug/issue-1-x' }], stale: [] }).exit)
+      .toBe(1);
+  });
+
+  it('is CLEAR when the only evidence is a stale name — the four measured cases', () => {
+    const verdict = decideVerdict({
+      fixes: [],
+      live: [],
+      stale: [{ name: 'bug/issue-1952-withholding-coercion' }],
+    });
+    expect(verdict.exit).toBe(0);
+  });
+
+  it('still MENTIONS the stale names it declined to block on', () => {
+    // Downgrading the verdict must not hide the evidence. A stale branch is
+    // often where a crashed agent's context lives, and #1853's whole purpose is
+    // to put that in front of the next agent — so it is reported, as a note
+    // rather than as a refusal.
+    const verdict = decideVerdict({
+      fixes: [],
+      live: [],
+      stale: [{ name: 'bug/issue-1952-withholding-coercion' }],
+    });
+    expect(verdict.notes.join('\n')).toMatch(/1952-withholding-coercion/);
+  });
+
+  it('is CLEAR with no evidence at all', () => {
+    expect(decideVerdict({ fixes: [], live: [], stale: [] }).exit).toBe(0);
+  });
+
+  it('emits no notes when there is nothing stale to mention', () => {
+    expect(decideVerdict({ fixes: [], live: [], stale: [] }).notes).toEqual([]);
+  });
+
+  it('names the threshold in the note, so the reader can judge it', () => {
+    // "stale" is a claim with a number behind it. Printing the number lets an
+    // agent decide whether 2h is the right call for their situation instead of
+    // trusting the verdict blindly.
+    const verdict = decideVerdict({ fixes: [], live: [], stale: [{ name: 'x-1' }] });
+    expect(verdict.notes.join('\n')).toMatch(/2h/);
+  });
+});
+
+describe('#2052 the CLEAR line does not contradict its own notes', () => {
+  /**
+   * A CLEAR result can now coexist with stale names printed below it. The
+   * original wording said "no local branch or worktree is named for it", which
+   * would be false in exactly that case — self-contradicting output is how a
+   * tool teaches agents to stop reading it, and this one exists to be read.
+   */
+  const fs = require('fs');
+  const src = fs.readFileSync(
+    path.resolve(__dirname, '../../../scripts/check-issue-claimed.js'),
+    'utf8'
+  );
+
+  it('picks the namespace clause conditionally on stale names', () => {
+    expect(src).toMatch(/stale\.length\s*\n?\s*\?/);
+  });
+
+  it('keeps the unconditional wording only for the genuinely-empty case', () => {
+    // Both phrasings must still exist: the strong claim when nothing is named,
+    // the weaker one when something is named but idle.
+    expect(src).toContain('no local branch or worktree is named for it');
+    expect(src).toContain('nothing is actively being worked on it');
   });
 });

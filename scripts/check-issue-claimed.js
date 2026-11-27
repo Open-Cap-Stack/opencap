@@ -238,6 +238,148 @@ function collectInProgressNames(runGit) {
   return names;
 }
 
+/**
+ * Issue #2052: the liveness metadata for each matched name.
+ *
+ * Collected ONLY for the handful of names that already matched the issue
+ * number, never for the whole namespace — on this host that is 226 worktrees
+ * and ~900 branches, and shelling out per entry would make the common case
+ * slow enough that agents skip the check, which is worse than a noisy signal.
+ *
+ * Every lookup is individually guarded. A branch whose ref cannot be read, or a
+ * worktree path that no longer exists, yields `lastCommit: null`, which
+ * `liveInProgress` deliberately treats as live — see its note on failing open.
+ */
+function describeLiveness(matches, runGit, worktreePaths) {
+  return matches.map((name) => {
+    let lastCommit = null;
+    let dirty = false;
+
+    try {
+      const out = runGit(['log', '-1', '--format=%ct', name]).trim();
+      if (/^\d+$/.test(out)) lastCommit = Number(out);
+    } catch (_) {
+      // Not a readable ref — a worktree basename rather than a branch, say.
+    }
+
+    const wt = worktreePaths.get(name);
+    if (wt) {
+      try {
+        dirty = runGit(['-C', wt, 'status', '--porcelain']).trim().length > 0;
+      } catch (_) {
+        // Path gone or not a worktree any more; leave dirty false and let the
+        // commit-time branch decide.
+      }
+      if (lastCommit === null) {
+        try {
+          const out = runGit(['-C', wt, 'log', '-1', '--format=%ct']).trim();
+          if (/^\d+$/.test(out)) lastCommit = Number(out);
+        } catch (_) {
+          // Leave null: unknown, therefore treated as live.
+        }
+      }
+    }
+
+    return { name, lastCommit, dirty };
+  });
+}
+
+/** Worktree basename -> absolute path, for the dirty check above. */
+function worktreePathsByBasename(runGit) {
+  const map = new Map();
+  try {
+    for (const line of runGit(['worktree', 'list', '--porcelain']).split('\n')) {
+      const match = /^worktree\s+(.*)$/.exec(line.trim());
+      if (match) {
+        const full = match[1];
+        map.set(full.split('/').filter(Boolean).pop(), full);
+      }
+    }
+  } catch (_) {
+    // Non-fatal: without paths every entry simply has dirty=false, and the
+    // commit-time check still applies.
+  }
+  return map;
+}
+
+/**
+ * Issue #2052: how long a clean branch may sit before it is residue, not work.
+ *
+ * TWO HOURS, deliberately short. At the fleet's observed ~36 merges/hour a
+ * branch idle this long is finished work whose name nobody removed; a day-long
+ * window would keep reporting the whole day's completed issues, which is the
+ * state that made the signal fire on 38 of 40 closed issues.
+ */
+const STALE_AFTER_SECONDS = 2 * 60 * 60;
+
+/**
+ * Issue #2052: keep only the in-progress entries that show signs of LIFE.
+ *
+ * Measured before this existed: the namespace grows monotonically and nothing
+ * prunes it, so 38 of the 40 most recently closed issues were still reported as
+ * "in progress". For four of them the stale name was the only reason the tool
+ * answered BLOCKED.
+ *
+ * LIVENESS, NOT ISSUE STATE. Filtering on whether the issue is closed would
+ * reintroduce exactly the staleness Rule 6 is built around — an issue's
+ * observable open time has a median of seconds — and would make a deliberately
+ * offline, non-racing signal depend on the GitHub API. Recency of work is
+ * local, free, and is the thing the signal actually claims.
+ *
+ * THREE WAYS AN ENTRY SURVIVES, and the second two are the important ones:
+ *   - a recent commit: work is moving.
+ *   - UNCOMMITTED CHANGES AT ANY AGE: a crashed agent's unpushed work is the
+ *     single most valuable thing this signal surfaces, and age must never
+ *     discard it.
+ *   - an UNKNOWN last-commit time: fail open. A false BLOCKED costs reading one
+ *     line; a false CLEAR costs a duplicated fix cycle. Same asymmetry #1853
+ *     records for its parse.
+ *
+ * @param {{name: string, lastCommit: number|null, dirty: boolean}[]} entries
+ * @param {number} nowSeconds injected so tests need no clock control
+ */
+function liveInProgress(entries, nowSeconds) {
+  return entries.filter((entry) => {
+    if (entry.dirty) return true;
+    if (entry.lastCommit === null || entry.lastCommit === undefined) return true;
+    // `Math.max(0, ...)` so clock skew between the host and a worktree's
+    // committer date cannot produce a negative age and read as fresh-by-accident
+    // — it reads as fresh on purpose, which is the fail-open direction.
+    const age = Math.max(0, nowSeconds - entry.lastCommit);
+    return age < STALE_AFTER_SECONDS;
+  });
+}
+
+/**
+ * Issue #2052: decide the verdict from the three kinds of evidence separately.
+ *
+ * Previously history and namespace were collapsed into one BLOCKED, so residue
+ * could outvote an empty history — which is what happened for #2023, #1952,
+ * #1939 and #1909: all closed, no referencing commit subject, and a stale
+ * branch as the sole evidence.
+ *
+ * A stale name with no live work and no history is not a reason to refuse to
+ * start. It IS worth printing, because a stale branch is often where a crashed
+ * agent's context lives and putting that in front of the next agent is #1853's
+ * whole purpose — so it becomes a NOTE on a clear result rather than a refusal.
+ */
+function decideVerdict({ fixes, live, stale }) {
+  const notes = [];
+  if (stale.length) {
+    notes.push(
+      `  not blocking on ${stale.length} stale name(s) — no commits in ` +
+        `${Math.round(STALE_AFTER_SECONDS / 3600)}h and nothing uncommitted:`
+    );
+    stale.forEach((entry) => notes.push(`    ${entry.name}`));
+    notes.push(
+      '    Residue from finished work, most likely (#2052). Worth a look if you\n' +
+        '    expected this issue to be untouched — it may hold a crashed run.'
+    );
+  }
+  const blocked = fixes.length > 0 || live.length > 0;
+  return { exit: blocked ? EXIT_BLOCKED : EXIT_CLEAR, notes };
+}
+
 function parseIssueArg(argv) {
   const raw = argv.find((arg) => /^#?\d+$/.test(arg));
   if (!raw) return null;
@@ -298,9 +440,17 @@ function main(argv = process.argv.slice(2)) {
 
   const fixes = findFixes(onelines, issueNumber);
 
-  let inProgress = [];
+  // Issue #2052: match, then split by liveness. A name alone is no longer
+  // evidence of work in progress — the namespace is never pruned, so after a
+  // day of fleet work it names almost every finished issue too.
+  let live = [];
+  let stale = [];
   try {
-    inProgress = namesMentioningIssue(collectInProgressNames(runGit), issueNumber);
+    const matched = namesMentioningIssue(collectInProgressNames(runGit), issueNumber);
+    const described = describeLiveness(matched, runGit, worktreePathsByBasename(runGit));
+    live = liveInProgress(described, Math.floor(Date.now() / 1000));
+    const liveNames = new Set(live.map((entry) => entry.name));
+    stale = described.filter((entry) => !liveNames.has(entry.name));
   } catch (err) {
     // Non-fatal: history is the primary signal. Say so rather than imply clear.
     console.error(
@@ -309,12 +459,21 @@ function main(argv = process.argv.slice(2)) {
     );
   }
 
-  if (fixes.length === 0 && inProgress.length === 0) {
+  const verdict = decideVerdict({ fixes, live, stale });
+
+  if (verdict.exit === EXIT_CLEAR) {
+    // Issue #2052: the namespace clause is conditional, because a CLEAR result
+    // can now coexist with stale names listed in the notes below. Claiming
+    // "no local branch is named for it" while printing two of them is the kind
+    // of self-contradicting output that teaches agents to stop reading it.
+    const namespaceClause = stale.length
+      ? 'and nothing is actively being worked on it'
+      : 'and no local branch or worktree is named for it';
     console.log(
       `[check:issue] #${issueNumber}: CLEAR — no subject in the last ${onelines.length} ` +
-        `commits on ${remote}/${TARGET_BRANCH} references it, and no local branch or ` +
-        'worktree is named for it.'
+        `commits on ${remote}/${TARGET_BRANCH} references it, ${namespaceClause}.`
     );
+    verdict.notes.forEach((line) => console.log(line));
     console.log('  Run this again immediately before opening the PR (CLAUDE.md rule 6).');
     return process.exit(EXIT_CLEAR);
   }
@@ -328,13 +487,15 @@ function main(argv = process.argv.slice(2)) {
         '    issue or merely cite it — but read them, do not assume.\n'
     );
   }
-  if (inProgress.length) {
-    console.error(`  in progress locally (${inProgress.length}):`);
-    inProgress.forEach((name) => console.error(`    ${name}`));
+  if (live.length) {
+    console.error(`  in progress locally (${live.length}):`);
+    live.forEach((entry) => console.error(`    ${entry.name}`));
     console.error(
-      '    A branch or worktree named for the issue means someone started it.\n'
+      '    Named for the issue AND showing recent commits or uncommitted work,\n' +
+        '    so someone is on it right now (#2052).\n'
     );
   }
+  verdict.notes.forEach((line) => console.error(line));
   return process.exit(EXIT_BLOCKED);
 }
 
@@ -350,6 +511,10 @@ module.exports = {
   resolveTargetRemote,
   collectInProgressNames,
   parseIssueArg,
+  // Issue #2052
+  liveInProgress,
+  decideVerdict,
+  STALE_AFTER_SECONDS,
   main,
   TARGET_SLUG,
   TARGET_BRANCH,
