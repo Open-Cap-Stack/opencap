@@ -6,7 +6,92 @@
  * - Vested share calculations based on cliff and frequency
  * - Acceleration clause calculations
  * - Timeline generation for visualization
+ *
+ * ---------------------------------------------------------------------------
+ * Issue #2069: every numeric field here arrives as a STRING.
+ *
+ * ZeroDB returns numeric fields as strings for real rows (#1220, measured
+ * against live production data), and `models/VestingSchedule.js` declares
+ * `totalShares`, `cliffPeriodMonths` and `vestingPeriodMonths` as
+ * `type: 'number'` without enforcing it (#1189 — the base model never applies
+ * declared types). The schema saying "number" is exactly what let this survive
+ * review for so long.
+ *
+ * THREE DEFECTS CAME FROM THAT, and they are worth distinguishing because the
+ * first is not a wrong-answer bug at all:
+ *
+ *   1. `generateVestingTimeline` NEVER TERMINATED. Its loop variable started
+ *      as `cliffPeriodMonths + periodMonths` -> `"12" + 1` = `"121"`, a
+ *      string. `month <= vestingPeriodMonths` then compared two strings, and
+ *      `"121" <= "48"` is TRUE lexicographically. `month += periodMonths`
+ *      concatenated, so `month` only ever grew a digit and never escaped. Two
+ *      live routes (`/vesting-schedules/:id/timeline` and `/visualization`)
+ *      pinned a worker core forever. It did not even OOM — the growing string
+ *      is the only real allocation — so there was no crash to restart from.
+ *
+ *   2. The CLIFF DATE landed decades late, via a sub-family worth naming:
+ *      `setMonth(getMonth() + storedField)`. `getMonth()` is a number, so
+ *      `number + string` concatenates, and `setMonth` then ACCEPTS the numeric
+ *      string instead of rejecting it:
+ *
+ *        start 2026-01-01  getMonth()=0  0 + "12" = "012" -> month 12  -> 2117-10
+ *        start 2026-06-15  getMonth()=5  5 + "12" = "512" -> month 512 -> 2068-09
+ *
+ *      No throw, no NaN, just a confident wrong date. January is the MILD
+ *      case; every other start month is worse. This is the same sub-family as
+ *      #2046 (`equityPlanReportService`), fixed there independently.
+ *
+ *   3. `unvestedShares` was a STRING on the two early-return branches and a
+ *      number after the cliff, and the controller spreads the result straight
+ *      into its JSON response. `services/terminationService.js:242` already
+ *      carried `numericField(vestingResult.unvestedShares, 0)` as a
+ *      consumer-side workaround — the #1973 shape, a downstream patch standing
+ *      in for an upstream fix.
+ *
+ * WHY A NORMALISER RATHER THAN `numericField` AT EACH SITE. There are a dozen
+ * read sites across six methods, five of which re-destructure the same three
+ * fields, and four of which call each other. Coercing per site means the next
+ * method added to this class is unprotected by default, which is precisely how
+ * #1811's family reached a fifth recurrence. Normalising once at each public
+ * entry point makes the invariant "inside this class the three fields are
+ * numbers" hold by construction.
+ *
+ * THE DEFAULTS ARE LOAD-BEARING. `cliffPeriodMonths` keeps 12 and
+ * `vestingPeriodMonths` keeps 48, matching the destructuring defaults they
+ * replace. These are defaults for an ABSENT field, so the fallback must not be
+ * 0: `numericField(x)` with no second argument returns 0 for null/''/absent
+ * (#1973), and a 0-month vesting period would divide by zero while a 0-month
+ * cliff would vest everything immediately. Passing the real default explicitly
+ * is the whole point of `numericField`'s two-argument form.
+ *
+ * SCOPE HONESTY. Only defects 1-3 above are live. Several `totalShares` reads
+ * are consumed solely by `-`, `/` and `*`, which coerce, so normalising them
+ * is consistency rather than a fix — and `calculateAcceleration` was verified
+ * CORRECT on string input before any change here (measured: identical output
+ * for numeric and string rows), because it only ever uses `-` and `*`. Stated
+ * plainly so a later reader does not mistake the whole diff for bug-fixing.
  */
+
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Issue #2069: the three numeric fields of a VestingSchedule, as numbers.
+ *
+ * Returns a shallow copy rather than mutating, because callers pass rows they
+ * do not own — `vestingScheduleController.createVestingSchedule` hands in the
+ * object it is about to persist, and coercing in place would silently rewrite
+ * what gets written to the database. That may well be desirable, but it is a
+ * separate decision from fixing the arithmetic, and making it here by accident
+ * is how a read-side fix turns into an unreviewed write-side migration.
+ */
+function withNumericPeriods(schedule) {
+  return {
+    ...schedule,
+    totalShares: numericField(schedule.totalShares, 0),
+    cliffPeriodMonths: numericField(schedule.cliffPeriodMonths, 12),
+    vestingPeriodMonths: numericField(schedule.vestingPeriodMonths, 48)
+  };
+}
 
 class VestingCalculatorService {
   /**
@@ -15,12 +100,16 @@ class VestingCalculatorService {
    * @param {Date} calculationDate - Date to calculate vesting as of
    * @returns {Object} Vesting calculation result
    */
-  static calculateVestedShares(schedule, calculationDate = new Date()) {
+  static calculateVestedShares(rawSchedule, calculationDate = new Date()) {
+    // Issue #2069: see withNumericPeriods. Without this, `unvestedShares` was
+    // returned as the RAW `totalShares` on the two early-return branches below
+    // — a string — while the post-cliff branch returned a number.
+    const schedule = withNumericPeriods(rawSchedule);
     const {
       totalShares,
       vestingStartDate,
-      cliffPeriodMonths = 12,
-      vestingPeriodMonths = 48,
+      cliffPeriodMonths,
+      vestingPeriodMonths,
       vestingFrequency = 'monthly'
     } = schedule;
 
@@ -104,7 +193,13 @@ class VestingCalculatorService {
    * @param {Object} accelerationEvent - Acceleration event details
    * @returns {Object} Acceleration calculation result
    */
-  static calculateAcceleration(schedule, calculationDate, accelerationEvent) {
+  static calculateAcceleration(rawSchedule, calculationDate, accelerationEvent) {
+    // Issue #2069: normalised for consistency, NOT because this method was
+    // broken. Verified by measurement before changing anything: on a
+    // string-field row it already returned output identical to the numeric
+    // row, because every use of `totalShares` here is `-` or `*`, both of
+    // which coerce. Recorded so a reader does not infer a defect from a diff.
+    const schedule = withNumericPeriods(rawSchedule);
     const { accelerationTerms, totalShares } = schedule;
     const { type, changeOfControlDate, terminationDate, terminationType } = accelerationEvent;
 
@@ -176,12 +271,18 @@ class VestingCalculatorService {
    * @param {Date} fromDate - Date to calculate next event from
    * @returns {Object|null} Next vesting event or null if fully vested
    */
-  static getNextVestingEvent(schedule, fromDate = new Date()) {
+  static getNextVestingEvent(rawSchedule, fromDate = new Date()) {
+    // Issue #2069: DEFECT 2 lives below, at the `cliffDate.setMonth(...)` call.
+    // A string `cliffPeriodMonths` put the cliff 42 years out (2068 for a
+    // June start, 2117 for January), and this method's result is both returned
+    // by GET /vesting-schedules/:id/calculate and PERSISTED as
+    // `nextVestingDate` by createVestingSchedule.
+    const schedule = withNumericPeriods(rawSchedule);
     const {
       totalShares,
       vestingStartDate,
-      cliffPeriodMonths = 12,
-      vestingPeriodMonths = 48,
+      cliffPeriodMonths,
+      vestingPeriodMonths,
       vestingFrequency = 'monthly'
     } = schedule;
 
@@ -270,12 +371,18 @@ class VestingCalculatorService {
    * @param {Object} schedule - Vesting schedule object
    * @returns {Array} Array of vesting events
    */
-  static generateVestingTimeline(schedule) {
+  static generateVestingTimeline(rawSchedule) {
+    // Issue #2069: DEFECT 1 lives below, in the `for` loop header. With string
+    // fields the loop variable was a string, `month <= vestingPeriodMonths`
+    // was a LEXICOGRAPHIC comparison ("121" <= "48" is true), and `month +=`
+    // concatenated — so the loop never terminated and never OOMed. Both
+    // /timeline and /visualization hung a worker core indefinitely.
+    const schedule = withNumericPeriods(rawSchedule);
     const {
       totalShares,
       vestingStartDate,
-      cliffPeriodMonths = 12,
-      vestingPeriodMonths = 48,
+      cliffPeriodMonths,
+      vestingPeriodMonths,
       vestingFrequency = 'monthly'
     } = schedule;
 
@@ -347,9 +454,14 @@ class VestingCalculatorService {
    * @param {Object} schedule - Vesting schedule object
    * @returns {Object} Visualization data
    */
-  static getVisualizationData(schedule) {
+  static getVisualizationData(rawSchedule) {
+    // Issue #2069: this method hung too, because generateVestingTimeline is
+    // its first statement. Normalising here as well rather than relying on
+    // that call doing it: the destructuring below reads the same three fields
+    // directly, so a future reordering must not reintroduce raw reads.
+    const schedule = withNumericPeriods(rawSchedule);
     const timeline = this.generateVestingTimeline(schedule);
-    const { totalShares, vestingStartDate, cliffPeriodMonths = 12, vestingPeriodMonths = 48 } = schedule;
+    const { totalShares, vestingStartDate, cliffPeriodMonths, vestingPeriodMonths } = schedule;
 
     const labels = [];
     const vestedData = [];
@@ -413,7 +525,13 @@ class VestingCalculatorService {
    * @param {number} count - Number of events to return (default: 10)
    * @returns {Array} Array of upcoming vesting events
    */
-  static getUpcomingVestingEvents(schedule, fromDate = new Date(), count = 10) {
+  static getUpcomingVestingEvents(rawSchedule, fromDate = new Date(), count = 10) {
+    // Issue #2069: normalised once here rather than letting each loop
+    // iteration re-coerce inside getNextVestingEvent. The `count` bound meant
+    // this method could not hang the way generateVestingTimeline did, but it
+    // returned events dated decades out, since every one came from the
+    // defective cliff calculation.
+    const schedule = withNumericPeriods(rawSchedule);
     const events = [];
     let currentDate = new Date(fromDate);
 
@@ -438,6 +556,11 @@ class VestingCalculatorService {
    * @returns {Object} Processed event result
    */
   static processVestingEvent(schedule, eventDate = new Date()) {
+    // Issue #2069 deliberately leaves this method to #2054, which fixes it in
+    // this same file and found more here than I had — see below. My own change
+    // is upstream of it anyway: `calculateVestedShares` now normalises, so
+    // `vestingResult` arrives with numeric fields either way.
+    //
     // Issue #2054: `schedule.vestedShares || 0` does NOT normalise a stored
     // ZeroDB string. ZeroDB returns declared-numeric fields as strings (#1220,
     // measured live), and the string `"0"` is TRUTHY — so `|| 0` passes it
@@ -516,9 +639,15 @@ class VestingCalculatorService {
    * @param {Object} triggerData - Acceleration trigger data
    * @returns {Object} Acceleration result
    */
-  static handleAcceleration(schedule, triggerData) {
+  static handleAcceleration(rawSchedule, triggerData) {
+    // Issue #2069: consistency, not a fix. Every use of `totalShares` in this
+    // method is `-` or `* `, which coerce, so the arithmetic was already
+    // correct on string rows. Normalised so the class holds one invariant
+    // throughout rather than requiring a reader to re-derive safety per method.
+    const schedule = withNumericPeriods(rawSchedule);
     const { triggerType, event, effectiveDate, changeOfControlDate, terminationDate, terminationType } = triggerData;
-    const { accelerationTerms, totalShares, vestedShares = 0 } = schedule;
+    const { accelerationTerms, totalShares } = schedule;
+    const vestedShares = numericField(schedule.vestedShares, 0);
 
     // Check if acceleration terms exist
     if (!accelerationTerms) {
