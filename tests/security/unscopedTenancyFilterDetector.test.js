@@ -217,3 +217,107 @@ describe('#1033 the detector is reached by an actual adapter read', () => {
     expect(databaseAdapter._unscopedTenancyFilterCount).toBe(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// count() is the read entry point that does NOT go through _findInZeroDB
+// ---------------------------------------------------------------------------
+
+/**
+ * The detector was installed in `_findInZeroDB`, which `find`, `findOne`,
+ * `findById` and `aggregate`'s `$match` stage all funnel through — so one call
+ * covered four entry points and the suite above proves it.
+ *
+ * `count` does not. It calls `_countInZeroDB`, a sibling that builds its own
+ * `queryTable({ filter, countOnly: true })` request and never touches
+ * `_findInZeroDB`. So `count(MODEL, { companyId })` with an undefined
+ * `companyId` sends `'{}'` on the wire exactly like `find` did, counts every
+ * tenant's rows, and is INVISIBLE to the #1033 runtime inventory the detector
+ * exists to build.
+ *
+ * WHY THIS IS NOT A COSMETIC HOLE IN THE INVENTORY
+ *
+ * The real callers of this precise shape are the subscription and billing
+ * quota reads:
+ *
+ *   services/billingService.js:212     count('User', { companyId })
+ *   services/subscriptionService.js:544 count(modelMap[limitType], { companyId })
+ *   controllers/bulkMessageController.js:558 count('BulkMessage', { companyId })
+ *
+ * An unscoped count there does not leak row CONTENT, so it reads as the mild
+ * end of the family — but it inflates a tenant's measured usage to the
+ * platform-wide total, which is how a tenant gets told they are at their plan
+ * limit on the strength of everybody else's rows. A wrong number that gates an
+ * action is not a lesser bug than a wrong list; it is a harder one to notice,
+ * because there is no row to trace back to the wrong tenant.
+ *
+ * And because `count` is the one entry point the detector misses, an operator
+ * reading the #1033 logs to decide whether hard refusal is now safe (the second
+ * step the issue asks for, gated on this measurement) would be reading an
+ * inventory with a known blind spot while believing it complete. That is the
+ * specific failure this closes.
+ */
+describe('#1033 count() reaches the detector too', () => {
+  const zerodbService = require('../../services/zerodbService');
+
+  beforeEach(() => {
+    databaseAdapter._unscopedTenancyFilterCount = 0;
+    jest.spyOn(databaseAdapter, '_ensureInitialized').mockResolvedValue(undefined);
+    zerodbService.queryTable = jest.fn(async () => ({ total: 7, data: [] }));
+  });
+
+  test('count() with an undefined companyId trips it', async () => {
+    // The premise, pinned here as well as above, because this is the path that
+    // was missed: the key evaporates identically regardless of countOnly.
+    expect(JSON.stringify({ companyId: undefined })).toBe('{}');
+
+    await databaseAdapter.count('User', { companyId: undefined });
+
+    expect(databaseAdapter._unscopedTenancyFilterCount).toBe(1);
+  });
+
+  test('the count warning names the resolved TABLE, so the inventory stays usable', async () => {
+    await databaseAdapter.count('User', { companyId: undefined });
+
+    const msg = warnSpy.mock.calls.find((c) => String(c[0]).includes('#1033'))[0];
+    // The detector is given the name AFTER `_modelToTableName`, so the log says
+    // `users`, not `User`. Pinned deliberately rather than loosened: an
+    // operator assembling the #1033 inventory is grouping by what went on the
+    // wire, and the find path reports the same resolved name — a divergence
+    // between the two paths would split one table across two log identities.
+    expect(msg).toContain('users');
+    expect(msg).toContain('companyId');
+  });
+
+  test('a correctly scoped count() does not trip it', async () => {
+    await databaseAdapter.count('User', { companyId: 'COMP-1' });
+
+    expect(databaseAdapter._unscopedTenancyFilterCount).toBe(0);
+  });
+
+  test('a count() that names no company at all does not trip it', async () => {
+    // Same scoping decision as the find path: an explicitly unscoped read is a
+    // decision made elsewhere, not a failure to resolve one.
+    await databaseAdapter.count('Invoice', {});
+
+    expect(databaseAdapter._unscopedTenancyFilterCount).toBe(0);
+  });
+
+  test('detection is observation only — the count is unchanged', async () => {
+    const n = await databaseAdapter.count('User', { companyId: undefined });
+
+    // Still answers what it always did. This stage observes; it does not refuse.
+    expect(n).toBe(7);
+    expect(zerodbService.queryTable).toHaveBeenCalled();
+    expect(databaseAdapter._unscopedTenancyFilterCount).toBe(1);
+  });
+
+  test('the #970 tenancy aliases are covered on the count path as well', async () => {
+    // The detector shares one key list across both paths, so this guards
+    // against a future divergence where count is given its own narrower list.
+    for (const alias of COMPANY_ID_ALIASES) {
+      databaseAdapter._unscopedTenancyFilterCount = 0;
+      await databaseAdapter.count('Payment', { [alias]: undefined });
+      expect(databaseAdapter._unscopedTenancyFilterCount).toBe(1);
+    }
+  });
+});

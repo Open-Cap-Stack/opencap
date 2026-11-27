@@ -1477,6 +1477,25 @@ class DatabaseAdapter {
    * @returns {number} Count of matching documents
    */
   async _countInZeroDB(tableName, query) {
+    // Issue #1033: `count` is the one read entry point that does NOT funnel
+    // through _findInZeroDB, so installing the detector there covered `find`,
+    // `findOne`, `findById` and `aggregate`'s $match stage — and missed this.
+    //
+    // The key evaporates here identically: `{ companyId: undefined }`
+    // serialises to `'{}'` whether or not `countOnly` is set, so
+    // `count(MODEL, { companyId })` with an unresolved companyId counts every
+    // tenant's rows. The real callers of that exact shape are the quota reads
+    // (billingService's `count('User', { companyId })`, subscriptionService's
+    // plan-limit check, bulkMessageController's total), where an unscoped
+    // count does not leak row content but DOES report a tenant's usage as the
+    // platform-wide total — which is how a tenant gets refused an action for
+    // being at a limit they are nowhere near.
+    //
+    // It also matters for the measurement itself: #1033 gates hard refusal on
+    // this runtime inventory, so a blind spot here would make the logs look
+    // complete while silently omitting a whole entry point.
+    this._warnOnEvaporatingTenancyFilter(tableName, query);
+
     try {
       const results = await zerodbService.queryTable(tableName, {
         filter: query,
