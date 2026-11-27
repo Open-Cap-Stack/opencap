@@ -519,10 +519,49 @@ async function submitSelfCertification(investorId, companyId, certData, options 
    * Logged rather than swallowed silently, because a failure here on an
    * investor who DOES have a row is a real inconsistency worth seeing.
    */
+  /**
+   * Issue #1609 (residual): `accreditationMethod` was populated from
+   * `certData.investorType`, and those are two unrelated vocabularies:
+   *
+   *   KYC payload `investorType`     individual | entity
+   *   `accreditationMethod`          income | net_worth | professional |
+   *                                  entity    (models/Investor.js:34)
+   *
+   * They intersect only at `entity`, which is why it reads as correct and is
+   * not. `individual` is not in the enum, so `updateByInvestorId` THREW for
+   * every individual self-certifier. Measured in production on four fresh
+   * accounts — one log line per otherwise-successful 201:
+   *
+   *     [kyc #1609] denormalized Investor update skipped for …:
+   *       Invalid accreditationMethod: individual.
+   *
+   * So the whole denormalization was a no-op, including for a real investor
+   * who DOES have a row — the case the comment above explicitly calls "a real
+   * inconsistency worth seeing". A catch added for one cause (#1619's missing
+   * row) was quietly absorbing a second, unrelated one.
+   *
+   * NOT RENAMED TO A CORRECT FIELD, BECAUSE THERE IS NO VALUE TO RENAME IT TO.
+   * This function validates `investorType`, `legalName` and
+   * `attestationAgreed` only; the accreditation BASIS is never captured —
+   * `attestations` is freeform and KYCVerification declares no basis field.
+   * The basis is genuinely unknown here, and synthesising one would record a
+   * compliance fact nobody asserted.
+   *
+   * Dropping the field is safe, checked rather than assumed:
+   * `accreditationMethod` was written in exactly one place (here) and is read
+   * NOWHERE — grepped across controllers/, services/, routes/ and models/.
+   * `checkAccreditationStatus` derives accreditation from `accreditedInvestor`
+   * plus the expiry (#879). Collecting a real, validated basis is a schema and
+   * API change belonging to the compliance decision still open on #1609, not
+   * to this one-field correctness fix.
+   *
+   * `investorType` is deliberately not written either: Investor's own
+   * `investorType` is a THIRD vocabulary (angel | venture_capital | …), so
+   * putting the KYC value there would throw the same way under another name.
+   */
   try {
     await Investor.updateByInvestorId(investorId, {
       accreditedInvestor: true,
-      accreditationMethod: certData.investorType,
       accreditationVerifiedDate: now.toISOString(),
       accreditationExpiryDate: expiresAt.toISOString(),
       kycVerificationId: verification.verificationId

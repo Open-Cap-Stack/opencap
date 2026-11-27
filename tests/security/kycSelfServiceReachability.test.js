@@ -66,8 +66,23 @@ function mockRes() {
   return res;
 }
 
+/**
+ * #1609 residual: this fixture used to pass `investorType: 'income'`, and that
+ * value is the reason this suite stayed green while production failed on every
+ * self-certification.
+ *
+ * `income` is not an `investorType` at all — the real values a caller submits
+ * are `individual` / `entity`. It IS a valid `accreditationMethod`
+ * (models/Investor.js:34), so the old code's
+ * `accreditationMethod: certData.investorType` happened to pass validation for
+ * this one fixture and threw for every real `individual` caller.
+ *
+ * A fixture carrying a value from the wrong vocabulary that is coincidentally
+ * valid in the target vocabulary is worse than a wrong one: it makes the clash
+ * structurally invisible. Corrected to what the API actually receives.
+ */
 const SELF_CERT_BODY = {
-  investorType: 'income',
+  investorType: 'individual',
   legalName: 'QA Probe',
   attestationAgreed: true,
   attestations: ['income_over_200k'],
@@ -444,8 +459,30 @@ describe('#1609 the denormalized Investor write must not fail the certification'
 
     expect(spy).toHaveBeenCalledWith('INV-HASROW', expect.objectContaining({
       accreditedInvestor: true,
-      accreditationMethod: 'income',
+      kycVerificationId: expect.any(String),
     }));
+  });
+
+  it('does not send accreditationMethod at all (#1609 residual)', async () => {
+    /**
+     * This assertion used to be `accreditationMethod: 'income'`, which only
+     * held because the fixture above carried a cross-vocabulary value. The
+     * field was populated from `certData.investorType` — `individual` /
+     * `entity` — and `individual` is not in ACCREDITATION_METHODS, so the real
+     * model threw for every individual self-certifier and the whole
+     * denormalization silently no-opped behind the best-effort catch.
+     *
+     * There is no correct value to send: the accreditation BASIS is never
+     * captured by this API, and nothing reads the field. So it is now omitted
+     * rather than guessed. See tests/security/kycAccreditationMethodVocabulary
+     * for the real-model proof.
+     */
+    const spy = jest.spyOn(Investor, 'updateByInvestorId').mockResolvedValue({});
+
+    await kycService.submitSelfCertification('INV-HASROW', 'COMP-A', SELF_CERT_BODY, { selfOnly: false });
+
+    expect(spy.mock.calls[0][1]).not.toHaveProperty('accreditationMethod');
+    expect(spy.mock.calls[0][1]).not.toHaveProperty('investorType');
   });
 
   it('the verification is written BEFORE the best-effort update', async () => {
