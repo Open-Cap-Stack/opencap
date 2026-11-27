@@ -20,6 +20,15 @@ const equityPlanSchema = {
     startDate: { type: 'date', required: true },
     endDate: { type: 'date' },
     allocation: { type: 'number', required: true },
+    // Issue #1869: the real, live write path for equity plans (the MCP
+    // create-equity-plan tool, packages/opencap-mcp/dist/tools/equityPlans.js)
+    // stores `sharesReserved`, and real production rows carry it — but this
+    // schema never declared it. optionPoolCalculatorService reads it (it is
+    // the only correct field read in that function); declaring it here is
+    // what makes it visible to schema-driven tooling like #1811's numeric
+    // field ledger, which derives its coverage by reading `type: 'number'`
+    // declarations and silently excluded this real field as a result.
+    sharesReserved: { type: 'number' },
     participants: { type: 'array' },
     VestingTerms: { type: 'object' },
     VestingStartDate: { type: 'date' },

@@ -9,6 +9,16 @@
 const DilutionCalculation = require('../models/DilutionCalculation');
 const databaseAdapter = require('./databaseAdapter');
 const { numericField } = require('../utils/numericField');
+// Issue #1869: equityGrantService.calculateVestedShares (not
+// VestingCalculatorService's module-level one) is the function that knows
+// how to read a GRANT's shape — `grant.numberOfShares` plus the embedded
+// `vestingSchedule.cliffMonths`/`vestingPeriodMonths`. VestingCalculatorService
+// expects a standalone VestingSchedule row (`totalShares`/`cliffPeriodMonths`),
+// a different field-name convention; calling it directly on `grant.vestingSchedule`
+// would silently read undefined fields and return 0 unvested-but-never-vested,
+// reintroducing this same issue's bug one level down. It already applies
+// #1800's numeric coercion internally.
+const equityGrantService = require('./equityGrantService');
 
 /**
  * Issue #1859: this file had never been touched since #203 created it, and
@@ -297,43 +307,49 @@ class OptionPoolCalculatorService {
     let totalVested = 0;
     let totalExercised = 0;
 
-    // Issue #1859: these four sums read rows straight off `databaseAdapter`,
-    // so they are the live case for `GET /api/v1/dilution/option-pool-summary
-    // /:companyId`. They are also the only sites in this file that #1811's
-    // ledger CAN see (it reports `totalGranted += grant.quantity`), which is
-    // worth noting: a ledger finding and a ledger blind spot sat four lines
-    // apart in the same function, and only one of them was visible to any
-    // guard in the repo.
-    //
-    // `|| 0` was already here and does nothing for this bug — it guards
-    // absence, not type, and `'1000000' || 0` is the string. This is the
-    // identical shape as #1811's own headline finding: a 100%-consumed option
-    // pool reported as 50% utilised.
-    //
-    // THIS FUNCTION IS STILL WRONG, and the coercion does not fix it. Three of
-    // these four field names do not exist on an equity grant: the write path
-    // stores `numberOfShares` and `exercisedShares` (models/EquityGrant.js:59
-    // and :73), and there is no `quantity`, `vestedQuantity` or
-    // `exercisedQuantity` anywhere in that schema. So those three reads are
-    // `undefined` for every real grant and the sums are 0 regardless of type.
-    // `plan.sharesReserved` IS correct — verified live against real
-    // `equity_plans` rows on ainative-studio.
-    //
-    // Filed as #1869 rather than fixed here: renaming the fields changes which
-    // data this endpoint reports, which is a behaviour change needing its own
-    // review, not a rider on a coercion fix. Flagged in place so nobody reads
-    // the `numericField` calls above as evidence this function is now right.
+    // Issue #1859: these sums read rows straight off `databaseAdapter`, so
+    // they are the live case for `GET /api/v1/dilution/option-pool-summary
+    // /:companyId`. #1859 coerced the ZeroDB string-typed numerics here;
+    // #1869 (below) fixed the separate, worse defect in the same function —
+    // three of the four field names being read did not exist on an equity
+    // grant at all (`quantity`/`vestedQuantity`/`exercisedQuantity` vs. the
+    // real `numberOfShares`/`exercisedShares`, with vested shares derived
+    // from `vestingSchedule` rather than stored). That is why a type coercion
+    // alone could not have fixed this function: `numericField(undefined)` is
+    // still `0`. Kept as two issues/fixes rather than one, because a field
+    // rename is a behaviour change distinct from a type fix and deserved its
+    // own review.
     for (const plan of equityPlans) {
+      // Issue #1869: field name is correct (sharesReserved is real and
+      // present on live equity_plans rows); the bug here was only the
+      // uncoerced ZeroDB string, which #1859 already fixed above.
       totalReserved += numericField(plan.sharesReserved, 0);
     }
 
     for (const grant of equityGrants) {
-      totalGranted += numericField(grant.quantity, 0);
-      if (grant.vestedQuantity) {
-        totalVested += numericField(grant.vestedQuantity, 0);
-      }
-      if (grant.exercisedQuantity) {
-        totalExercised += numericField(grant.exercisedQuantity, 0);
+      // Issue #1869: the grant model has no `quantity`, `vestedQuantity` or
+      // `exercisedQuantity` field — it never did (see models/EquityGrant.js).
+      // The write path stores `numberOfShares` and `exercisedShares`, so the
+      // old reads were always undefined -> 0, and every company's pool
+      // reported 0 granted / 0% utilised regardless of real usage.
+      totalGranted += numericField(grant.numberOfShares, 0);
+      totalExercised += numericField(grant.exercisedShares, 0);
+
+      // `vestedQuantity` was never a stored field on any grant — vested
+      // shares are not a counter the write path maintains, they are derived
+      // from the grant's `numberOfShares` + embedded `vestingSchedule` as of
+      // a point in time. `equityGrantService.calculateVestedShares(grant)` is
+      // the authoritative reader of that shape elsewhere in this codebase
+      // (#1800 coerces its numeric fields internally); it also handles "no
+      // vestingSchedule" itself by treating the grant as fully vested, which
+      // is this service's own established convention for an unscheduled
+      // grant (see calculateASC718Expense's fallback above).
+      try {
+        const vesting = equityGrantService.calculateVestedShares(grant);
+        totalVested += numericField(vesting?.vestedShares, 0);
+      } catch (err) {
+        // A malformed schedule on one grant should not fail the whole
+        // company summary; it contributes 0 vested.
       }
     }
 
