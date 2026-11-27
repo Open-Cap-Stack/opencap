@@ -10,6 +10,32 @@
  * - Vector-based predictions
  * - Time-series analysis
  * - Cohort analysis
+ *
+ * ---------------------------------------------------------------------------
+ * Issue #1942: the stakeholder fixtures here used to carry `equityHoldings`,
+ * expressed as a PERCENTAGE (25, 15, 80, 95...).
+ *
+ * `models/Stakeholder.js` declares 41 fields and `equityHoldings` is not one of
+ * them; no write path in the repo ever set it. So these fixtures described rows
+ * the database cannot produce, and that is precisely why the defect survived:
+ * this suite asserted an HHI above 0.5 and a firing key-person risk, while the
+ * live endpoint returned `concentrationIndex: 0`, `concentrationLevel: "low"`
+ * and `risks: []` for every company on the platform.
+ *
+ * A fixture is evidence about the CODE's expectations, never about the DATA —
+ * the lesson already recorded at
+ * `tests/security/undeclaredFieldReadLedger.test.js:375-391`. Only a write site
+ * or a production row is evidence of storage.
+ *
+ * Migrated to the declared `totalGrantedShares`, which is a share COUNT rather
+ * than a percentage (it is what `controllers/stakeholderController.js:53`
+ * exposes as `sharesHeld`). The old percentages were scaled by 1e6 so each
+ * fixture's intended proportions — and therefore each original assertion about
+ * concentration and ranking — stay intact; only the absolute totals changed.
+ *
+ * Full coverage of the share reading, the HHI, the percentage-based key-person
+ * threshold and the ranking lives in
+ * `tests/security/stakeholderInsightsOwnership.test.js`.
  */
 
 const advancedAnalyticsService = require('../../../services/advancedAnalyticsService');
@@ -54,8 +80,8 @@ describe('Advanced Analytics Service', () => {
         ]);
 
         Stakeholder.find = jest.fn().mockResolvedValue([
-          { stakeholderId: 'SH001', name: 'Founder 1', role: 'Founder', equityHoldings: 25 },
-          { stakeholderId: 'SH002', name: 'Employee 1', role: 'Employee', equityHoldings: 15 }
+          { stakeholderId: 'SH001', name: 'Founder 1', role: 'Founder', totalGrantedShares: 25000000 },
+          { stakeholderId: 'SH002', name: 'Employee 1', role: 'Employee', totalGrantedShares: 15000000 }
         ]);
 
         const result = await advancedAnalyticsService.getCapTableSummary(companyId);
@@ -233,19 +259,19 @@ describe('Advanced Analytics Service', () => {
         const companyId = 'COMP001';
 
         Stakeholder.find = jest.fn().mockResolvedValue([
-          { stakeholderId: 'SH001', name: 'Founder 1', role: 'Founder', equityHoldings: 40 },
-          { stakeholderId: 'SH002', name: 'Founder 2', role: 'Founder', equityHoldings: 30 },
-          { stakeholderId: 'SH003', name: 'Investor 1', role: 'Investor', equityHoldings: 15 },
-          { stakeholderId: 'SH004', name: 'Employee 1', role: 'Employee', equityHoldings: 5 },
-          { stakeholderId: 'SH005', name: 'Advisor 1', role: 'Advisor', equityHoldings: 2 }
+          { stakeholderId: 'SH001', name: 'Founder 1', role: 'Founder', totalGrantedShares: 40000000 },
+          { stakeholderId: 'SH002', name: 'Founder 2', role: 'Founder', totalGrantedShares: 30000000 },
+          { stakeholderId: 'SH003', name: 'Investor 1', role: 'Investor', totalGrantedShares: 15000000 },
+          { stakeholderId: 'SH004', name: 'Employee 1', role: 'Employee', totalGrantedShares: 5000000 },
+          { stakeholderId: 'SH005', name: 'Advisor 1', role: 'Advisor', totalGrantedShares: 2000000 }
         ]);
 
         const result = await advancedAnalyticsService.getStakeholderInsights(companyId);
 
         expect(result).toBeDefined();
         expect(result.roleDistribution).toBeDefined();
-        expect(result.roleDistribution.Founder).toBe(70);
-        expect(result.roleDistribution.Investor).toBe(15);
+        expect(result.roleDistribution.Founder).toBe(70000000);
+        expect(result.roleDistribution.Investor).toBe(15000000);
         expect(result.topStakeholders).toHaveLength(3);
       });
 
@@ -253,8 +279,8 @@ describe('Advanced Analytics Service', () => {
         const companyId = 'COMP002';
 
         Stakeholder.find = jest.fn().mockResolvedValue([
-          { stakeholderId: 'SH001', name: 'Major Holder', role: 'Founder', equityHoldings: 80 },
-          { stakeholderId: 'SH002', name: 'Minor Holder', role: 'Investor', equityHoldings: 20 }
+          { stakeholderId: 'SH001', name: 'Major Holder', role: 'Founder', totalGrantedShares: 80000000 },
+          { stakeholderId: 'SH002', name: 'Minor Holder', role: 'Investor', totalGrantedShares: 20000000 }
         ]);
 
         const result = await advancedAnalyticsService.getStakeholderInsights(companyId);
@@ -268,7 +294,7 @@ describe('Advanced Analytics Service', () => {
         const companyId = 'COMP003';
 
         Stakeholder.find = jest.fn().mockResolvedValue([
-          { stakeholderId: 'SH001', name: 'Single Founder', role: 'Founder', equityHoldings: 95 }
+          { stakeholderId: 'SH001', name: 'Single Founder', role: 'Founder', totalGrantedShares: 95000000 }
         ]);
 
         const result = await advancedAnalyticsService.getStakeholderInsights(companyId);
@@ -505,10 +531,10 @@ describe('Advanced Analytics Service', () => {
         const companyId = 'COMP001';
 
         Stakeholder.find = jest.fn().mockResolvedValue([
-          { stakeholderId: 'SH001', name: 'Early Bird 1', role: 'Founder', createdAt: new Date('2020-01-15'), equityHoldings: 30 },
-          { stakeholderId: 'SH002', name: 'Early Bird 2', role: 'Founder', createdAt: new Date('2020-02-15'), equityHoldings: 25 },
-          { stakeholderId: 'SH003', name: 'Series A Investor', role: 'Investor', createdAt: new Date('2021-06-15'), equityHoldings: 15 },
-          { stakeholderId: 'SH004', name: 'Late Employee', role: 'Employee', createdAt: new Date('2023-01-15'), equityHoldings: 2 }
+          { stakeholderId: 'SH001', name: 'Early Bird 1', role: 'Founder', createdAt: new Date('2020-01-15'), totalGrantedShares: 30000000 },
+          { stakeholderId: 'SH002', name: 'Early Bird 2', role: 'Founder', createdAt: new Date('2020-02-15'), totalGrantedShares: 25000000 },
+          { stakeholderId: 'SH003', name: 'Series A Investor', role: 'Investor', createdAt: new Date('2021-06-15'), totalGrantedShares: 15000000 },
+          { stakeholderId: 'SH004', name: 'Late Employee', role: 'Employee', createdAt: new Date('2023-01-15'), totalGrantedShares: 2000000 }
         ]);
 
         const result = await advancedAnalyticsService.getStakeholderCohorts(companyId);
@@ -517,16 +543,16 @@ describe('Advanced Analytics Service', () => {
         expect(result.cohorts).toBeDefined();
         expect(result.cohorts['2020']).toBeDefined();
         expect(result.cohorts['2020'].count).toBe(2);
-        expect(result.cohorts['2020'].totalEquity).toBe(55);
+        expect(result.cohorts['2020'].totalEquity).toBe(55000000);
       });
 
       it('should analyze cohort retention', async () => {
         const companyId = 'COMP002';
 
         Stakeholder.find = jest.fn().mockResolvedValue([
-          { stakeholderId: 'SH001', name: 'Active Founder', role: 'Founder', createdAt: new Date('2020-01-15'), status: 'active', equityHoldings: 30 },
-          { stakeholderId: 'SH002', name: 'Former Employee', role: 'Employee', createdAt: new Date('2020-06-15'), status: 'inactive', equityHoldings: 0 },
-          { stakeholderId: 'SH003', name: 'Active Investor', role: 'Investor', createdAt: new Date('2021-01-15'), status: 'active', equityHoldings: 15 }
+          { stakeholderId: 'SH001', name: 'Active Founder', role: 'Founder', createdAt: new Date('2020-01-15'), status: 'active', totalGrantedShares: 30000000 },
+          { stakeholderId: 'SH002', name: 'Former Employee', role: 'Employee', createdAt: new Date('2020-06-15'), status: 'inactive', totalGrantedShares: 0 },
+          { stakeholderId: 'SH003', name: 'Active Investor', role: 'Investor', createdAt: new Date('2021-01-15'), status: 'active', totalGrantedShares: 15000000 }
         ]);
 
         const result = await advancedAnalyticsService.getStakeholderCohorts(companyId);
@@ -571,7 +597,7 @@ describe('Advanced Analytics Service', () => {
         ]);
 
         Stakeholder.find = jest.fn().mockResolvedValue([
-          { stakeholderId: 'SH001', name: 'Founder', role: 'Founder', equityHoldings: 50 }
+          { stakeholderId: 'SH001', name: 'Founder', role: 'Founder', totalGrantedShares: 50000000 }
         ]);
 
         FinancialReport.find = jest.fn().mockResolvedValue([

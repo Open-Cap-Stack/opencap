@@ -18,6 +18,11 @@ const FinancialReport = require('../models/financialReport');
 const ShareClass = require('../models/ShareClass');
 const Stakeholder = require('../models/Stakeholder');
 const Company = require('../models/Company');
+const {
+  sharesHeld,
+  totalShares,
+  ownershipPercentage,
+} = require('../utils/stakeholderShares');
 
 class AdvancedAnalyticsService {
   constructor() {
@@ -52,15 +57,26 @@ class AdvancedAnalyticsService {
 
     // Exclude investor-role stakeholders from the ownership chart — they are
     // platform-wide investor directory entries, not company equity holders.
-    // Also require actual equity position: totalGrantedShares > 0, non-empty
-    // equityGrantIds, or non-zero equityHoldings (legacy field).
+    // Also require an actual equity position: shares held, or at least one
+    // equity grant.
+    //
+    // Issue #1942: there was a third disjunct here,
+    // `(sh.equityHoldings || 0) > 0`, annotated "legacy field". It was
+    // permanently FALSE — no schema declares that name and no write path sets
+    // it — so it contributed nothing, and was benign only because the other two
+    // disjuncts carried the test. Removed rather than left in place, so a
+    // reader cannot mistake a dead term for working coverage.
+    //
+    // `sharesHeld` also brings the legacy aliases (`sharesHeld`,
+    // `currentSharesHeld`, `shares`) that exportController already read, so an
+    // older row carrying one of those is no longer filtered out of its own
+    // company's ownership chart.
     const stakeholders = allStakeholders.filter(sh => {
       const role = (sh.role || '').toLowerCase();
       if (role === 'investor') return false;
-      const hasGrantedShares = (sh.totalGrantedShares || 0) > 0;
+      const hasGrantedShares = sharesHeld(sh) > 0;
       const hasEquityGrants = Array.isArray(sh.equityGrantIds) && sh.equityGrantIds.length > 0;
-      const hasEquityHoldings = (sh.equityHoldings || 0) > 0;
-      return hasGrantedShares || hasEquityGrants || hasEquityHoldings;
+      return hasGrantedShares || hasEquityGrants;
     });
 
     const totalAuthorizedShares = shareClasses.reduce(
@@ -288,24 +304,41 @@ class AdvancedAnalyticsService {
 
     const stakeholders = await Stakeholder.find({ companyId });
 
+    // Issue #1942: every figure below used to be read from
+    // `stakeholder.equityHoldings` — a field models/Stakeholder.js does not
+    // declare among its 41 and that NO write path in the repo sets. Every
+    // occurrence was a read; there were zero assignments. So `totalEquity` was
+    // always 0, the `> 0` guard never opened, the HHI stayed at its
+    // initialiser, 'high'/'moderate' were dead branches, and the key-person
+    // risk was `undefined > 80` — permanently unreachable.
+    //
+    // Now read through utils/stakeholderShares, which resolves the DECLARED
+    // `totalGrantedShares` (with the legacy aliases exportController already
+    // knew about) and coerces ZeroDB's string numerics (#1220).
+    const totalEquity = totalShares(stakeholders);
+
     // Calculate role distribution
     const roleDistribution = {};
     stakeholders.forEach(sh => {
       const role = sh.role || 'Other';
-      roleDistribution[role] = (roleDistribution[role] || 0) + (sh.equityHoldings || 0);
+      roleDistribution[role] = (roleDistribution[role] || 0) + sharesHeld(sh);
     });
 
-    // Get top stakeholders
+    // Get top stakeholders.
+    //
+    // Issue #1942: this sorted on the undeclared field, so every comparison was
+    // `undefined - undefined` -> NaN, a no-op comparator returning NaN/0. The
+    // list was therefore STORAGE ORDER presented as a ranking — the subtlest
+    // half of this defect, because unlike the zeros there is no zero to notice.
     const topStakeholders = [...stakeholders]
-      .sort((a, b) => (b.equityHoldings || 0) - (a.equityHoldings || 0))
+      .sort((a, b) => sharesHeld(b) - sharesHeld(a))
       .slice(0, 3);
 
     // Calculate concentration index (Herfindahl-Hirschman Index)
-    const totalEquity = stakeholders.reduce((sum, sh) => sum + (sh.equityHoldings || 0), 0);
     let concentrationIndex = 0;
     if (totalEquity > 0) {
       concentrationIndex = stakeholders.reduce((sum, sh) => {
-        const share = (sh.equityHoldings || 0) / totalEquity;
+        const share = sharesHeld(sh) / totalEquity;
         return sum + (share * share);
       }, 0);
     }
@@ -316,9 +349,17 @@ class AdvancedAnalyticsService {
     else if (concentrationIndex > 0.25) concentrationLevel = 'moderate';
 
     // Identify risks
+    //
+    // Issue #1942: the threshold is 80 PERCENT, so it is compared against a
+    // derived percentage rather than against a share count. The old
+    // `maxHolder.equityHoldings > 80` read the same field the HHI divided by
+    // `totalEquity` two lines above — i.e. one field carrying two different
+    // units, so even a populated `equityHoldings` would have made one of the
+    // two consumers wrong by construction. `ownershipPercentage` is the
+    // explicit conversion that keeps those apart.
     const risks = [];
     const maxHolder = topStakeholders[0];
-    if (maxHolder && maxHolder.equityHoldings > 80) {
+    if (maxHolder && ownershipPercentage(maxHolder, totalEquity) > 80) {
       risks.push({
         type: 'key_person_dependency',
         description: 'Single stakeholder holds more than 80% of equity',
@@ -737,7 +778,9 @@ class AdvancedAnalyticsService {
       }
 
       cohorts[year].count++;
-      cohorts[year].totalEquity += sh.equityHoldings || 0;
+      // Issue #1942: was `sh.equityHoldings || 0`, so every cohort reported a
+      // totalEquity of 0 regardless of holdings.
+      cohorts[year].totalEquity += sharesHeld(sh);
       if (sh.status !== 'inactive') {
         cohorts[year].active++;
       }
