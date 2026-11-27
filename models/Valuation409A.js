@@ -281,8 +281,31 @@ const Valuation409A = {
         return baseModel.deleteOne.call(baseModel, query);
     },
 
+    /**
+     * Issue #1636 follow-up: counted via the GUARDED read, not baseModel's
+     * count.
+     *
+     * #1649 guarded find/findOne/findById but left this a bare passthrough, and
+     * a count is the one read that CANNOT be post-filtered — the transport hands
+     * back a number, so there are no rows left to discriminate. Measured on a
+     * mixed table (one 409A row, one partner row, same company):
+     *
+     *   findByCompany('COMP-X')                 -> 1 row  (guarded, correct)
+     *   countDocuments({ companyId: 'COMP-X' }) -> 2      (unguarded)
+     *
+     * That is worse than the pre-#1649 state rather than merely leftover: before
+     * the fix both numbers were wrong CONSISTENTLY, whereas now
+     * controllers/valuation409AController.js:180 sets `pagination.total` from
+     * this count while `data` comes from the guarded read — so the total
+     * disagrees with the number of rows the page can actually show, and a client
+     * paginating on it asks for a page that comes back empty.
+     *
+     * Fetching rows in order to count them is the cost, accepted deliberately:
+     * the figure is user-visible, and this model's reads are already
+     * per-company rather than whole-table.
+     */
     async countDocuments(query) {
-        return baseModel.countDocuments.call(baseModel, query);
+        return (await this.find(query)).length;
     },
 
     /**

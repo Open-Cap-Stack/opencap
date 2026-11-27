@@ -202,6 +202,22 @@ const ValuationPartner = {
     },
 
     /**
+     * Issue #1636 follow-up: this model declared no countDocuments at all, so
+     * it inherited baseModel's unguarded one through the spread and returned 2
+     * on a mixed table where the guarded `find` above correctly returns 1.
+     *
+     * No caller reads it today — I grepped. Added anyway for the same reason
+     * the read guards were added to this side of the table while it was already
+     * behaving correctly: the asymmetry is the trap. A guarded `find` next to an
+     * unguarded count is exactly the shape that produced the 409A pagination
+     * mismatch, and leaving one of the pair unguarded invites the next caller
+     * to pick the wrong one.
+     */
+    async countDocuments(query) {
+        return (await this.find(query)).length;
+    },
+
+    /**
      * Create a new valuation partner with generated partnerId
      * @param {Object} data - Partner data
      * @returns {Object} Created partner

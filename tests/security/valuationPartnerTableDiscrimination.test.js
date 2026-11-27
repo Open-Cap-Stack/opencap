@@ -244,4 +244,74 @@ describe('Issue #1636 item 2 — valuations table discrimination', () => {
       expect(result.valuationId).toBe('val_real_1');
     });
   });
+
+  /**
+   * Issue #1636 follow-up: countDocuments was left an unguarded baseModel
+   * passthrough when the reads above were fixed, and a count is the one read
+   * that CANNOT be post-filtered — the transport returns a number, so there are
+   * nothing left to discriminate.
+   *
+   * That makes it worse than the pre-fix state rather than merely leftover:
+   * before, both the rows and the total were wrong CONSISTENTLY. After, with
+   * `find` guarded and the count not, `pagination.total` at
+   * controllers/valuation409AController.js:180 disagrees with the number of rows
+   * the page can actually show, so a client paginating on it asks for a page
+   * that comes back empty.
+   */
+  describe('#1636 follow-up: countDocuments must agree with the guarded read', () => {
+    it('Valuation409A.countDocuments excludes partner rows', async () => {
+      const { result } = await withCapturedQueries(
+        [valuationRow(), partnerRow()],
+        async ({ Valuation409A }) => Valuation409A.countDocuments({ companyId: 'COMP-TEST' })
+      );
+
+      expect(result).toBe(1);
+    });
+
+    it('the count AGREES with what findByCompany returns, which is the real defect', async () => {
+      // Asserting the two against each other rather than against a literal:
+      // a total that disagrees with its own page is the user-visible symptom,
+      // and it would survive a fix that made both wrong in the same direction.
+      const rows = [valuationRow(), partnerRow()];
+      const { result: listed } = await withCapturedQueries(
+        rows,
+        async ({ Valuation409A }) => Valuation409A.findByCompany('COMP-TEST')
+      );
+      const { result: counted } = await withCapturedQueries(
+        rows,
+        async ({ Valuation409A }) => Valuation409A.countDocuments({ companyId: 'COMP-TEST' })
+      );
+
+      expect(counted).toBe(listed.length);
+    });
+
+    it('ValuationPartner.countDocuments excludes 409A rows', async () => {
+      // This model declared no countDocuments at all and inherited the
+      // unguarded one through the spread. No caller reads it today (grepped;
+      // valuationPartnerController:219 computes its total from the guarded
+      // find), but a guarded find beside an unguarded count is the asymmetry
+      // that produced the 409A mismatch.
+      const { result } = await withCapturedQueries(
+        [valuationRow(), partnerRow()],
+        async ({ ValuationPartner }) => ValuationPartner.countDocuments({ companyId: 'COMP-TEST' })
+      );
+
+      expect(result).toBe(1);
+    });
+
+    it('anti-vacuity: the fixture really contains both row types', async () => {
+      // Without this, every count above could read 1 because the transport
+      // returned a single row — the #1355 failure mode.
+      const { result } = await withCapturedQueries(
+        [valuationRow(), partnerRow()],
+        async ({ Valuation409A }) => Valuation409A.countDocuments({ companyId: 'COMP-TEST' })
+      );
+      const rows = [valuationRow(), partnerRow()];
+
+      expect(rows).toHaveLength(2);
+      expect(rows.filter((r) => r.valuationId)).toHaveLength(1);
+      expect(rows.filter((r) => r.partnerId)).toHaveLength(1);
+      expect(result).toBe(1);
+    });
+  });
 });
