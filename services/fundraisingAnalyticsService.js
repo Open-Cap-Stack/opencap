@@ -11,6 +11,7 @@
  */
 
 const databaseAdapter = require('./databaseAdapter');
+const { numericField } = require('../utils/numericField');
 
 /**
  * Issue #1080 — why these reads filter on companyId ALONE.
@@ -67,6 +68,120 @@ class FundraisingAnalyticsService {
       averageDilutionSeriesB: 15,
       timeToSeriesAMonths: 18,
       timeToSeriesBMonths: 24
+    };
+  }
+
+  /**
+   * Issue #1940: resolve burn and runway from the fields that actually exist.
+   *
+   * THE BUG THIS REPLACES. Both call sites read two field names that
+   * `models/financialReport.js` does not declare and that nothing in the repo
+   * ever writes:
+   *
+   *   burnRate = financials.monthlyBurnRate || 0;
+   *   const currentCash = financials.currentCash || 0;
+   *   runwayMonths = burnRate > 0 ? Math.floor(currentCash / burnRate) : 0;
+   *
+   * A write-site grep over controllers/ services/ models/ utils/ middleware/
+   * jobs/ routes/ scripts/ packages/ finds ZERO hits for either. The only other
+   * `monthlyBurnRate` in the repo is models/MaterialEvent.js:890, where it is a
+   * destructured FUNCTION PARAMETER — caller-supplied, never stored. So
+   * `burnRate` was always 0, the ternary always took its else branch, and
+   * `runwayMonths` was always 0, for every company. This is the #1906 family,
+   * the fourth instance after #1873/#1869/#1913.
+   *
+   * WHAT IS RECOVERABLE AND WHAT IS NOT — the whole point of this helper.
+   *
+   * BURN is derivable: `totalExpenses - totalRevenue`, normalised to a month by
+   * `reportType`. Those three fields ARE declared and ARE written.
+   *
+   * CASH IS NOT. No field in the entire FinancialReport schema represents a
+   * cash balance — there is revenue, expenses and net income, but no balance
+   * sheet. So the runway is genuinely unknowable from stored data, and this
+   * returns `null` for it rather than 0.
+   *
+   * Returning 0 for an unknown cash balance is what created the original bug.
+   * Substituting a differently-fabricated number would be the
+   * `numericField(x, null) -> 0` trap of #1809 in a new place: a confident
+   * wrong answer is worse than an admitted gap, and worst of all when the
+   * consumer turns it into a priority-high instruction to go raise money.
+   *
+   * `currentCash` is therefore accepted as an explicit CALLER-SUPPLIED figure
+   * (the MaterialEvent.js pattern) so the feature can work for a caller that
+   * knows it, while never inventing one.
+   *
+   * @param {string} companyId
+   * @param {Object} [options]
+   * @param {number} [options.currentCash] - caller-supplied cash balance; no
+   *   stored field holds this, so omitting it yields an unavailable runway
+   *   rather than a zero.
+   * @returns {Object} { burnRate, currentCash, runwayMonths,
+   *   runwayUnavailableReason } where an unknowable figure is `null`.
+   */
+  async _resolveBurnAndRunway(companyId, options = {}) {
+    // Issue #1940 defect 3: `databaseAdapter.findOne` resolves to
+    // `_findInZeroDB(table, query, { limit: 1 })` with NO sort
+    // (services/databaseAdapter.js:253), so it returned whichever row storage
+    // happened to yield first. Runway is a point-in-time measure, so it has to
+    // come from the LATEST period — otherwise fixing the field names alone
+    // would still derive burn from a random historical quarter.
+    const reports = await databaseAdapter.find('FinancialReport', { companyId });
+
+    const latest = (reports || [])
+      .slice()
+      .sort((a, b) => new Date(b.reportDate) - new Date(a.reportDate))[0];
+
+    // No report at all: burn is unavailable too, not zero. "I have no data" and
+    // "this company spends nothing" are different answers.
+    if (!latest) {
+      return {
+        burnRate: null,
+        currentCash: null,
+        runwayMonths: null,
+        runwayUnavailableReason:
+          'No financial report on file, so the monthly burn rate cannot be derived.'
+      };
+    }
+
+    // #1220: ZeroDB returns stored numerics as STRINGS for real rows, so these
+    // are coerced rather than trusted. `-` would coerce two strings by luck,
+    // but an absent field would make the result NaN and poison every
+    // comparison downstream.
+    const totalExpenses = numericField(latest.totalExpenses);
+    const totalRevenue = numericField(latest.totalRevenue);
+
+    const MONTHS_PER_PERIOD = { monthly: 1, quarterly: 3, annual: 12 };
+    const months = MONTHS_PER_PERIOD[latest.reportType] || 3;
+
+    // A profitable company burns nothing, rather than a negative amount.
+    const netBurnForPeriod = Math.max(0, totalExpenses - totalRevenue);
+    const burnRate = netBurnForPeriod / months;
+
+    const suppliedCash = options.currentCash;
+    const hasCash = suppliedCash !== undefined && suppliedCash !== null
+      && Number.isFinite(Number(suppliedCash));
+
+    if (!hasCash) {
+      return {
+        burnRate,
+        currentCash: null,
+        runwayMonths: null,
+        runwayUnavailableReason:
+          'No cash balance is available: the financial report schema records '
+          + 'revenue, expenses and net income but no cash or bank balance, so '
+          + 'runway cannot be computed from stored data.'
+      };
+    }
+
+    const currentCash = numericField(suppliedCash);
+
+    return {
+      burnRate,
+      currentCash,
+      runwayMonths: burnRate > 0 ? Math.floor(currentCash / burnRate) : null,
+      runwayUnavailableReason: burnRate > 0
+        ? null
+        : 'The company is not burning cash, so a runway in months is undefined.'
     };
   }
 
@@ -144,17 +259,10 @@ class FundraisingAnalyticsService {
     const totalEquityGiven = rounds.reduce((sum, r) => sum + (r.equityGiven || 0), 0);
     const averageDilution = rounds.length > 0 ? totalEquityGiven / rounds.length : 0;
 
-    // Get financial data for runway calculation
-    const financials = await databaseAdapter.findOne('FinancialReport', { companyId });
-
-    let runwayMonths = 0;
-    let burnRate = 0;
-
-    if (financials) {
-      burnRate = financials.monthlyBurnRate || 0;
-      const currentCash = financials.currentCash || 0;
-      runwayMonths = burnRate > 0 ? Math.floor(currentCash / burnRate) : 0;
-    }
+    // Issue #1940: burn derived from declared fields, runway reported as
+    // unavailable rather than fabricated as 0. See _resolveBurnAndRunway.
+    const { burnRate, runwayMonths, runwayUnavailableReason } =
+      await this._resolveBurnAndRunway(companyId, options);
 
     return {
       companyId,
@@ -162,6 +270,7 @@ class FundraisingAnalyticsService {
       postMoneyValuation,
       averageDilution,
       runwayMonths,
+      runwayUnavailableReason,
       burnRate,
       totalRaised: rounds.reduce((sum, r) => sum + (r.amountRaised || 0), 0),
       roundCount: rounds.length,
@@ -417,19 +526,11 @@ class FundraisingAnalyticsService {
     // Fetch fundraising rounds
     const rounds = await databaseAdapter.find('FundraisingRound', { companyId });
 
-    // Fetch financial data
-    const financials = await databaseAdapter.findOne('FinancialReport', { companyId });
-
-    // Calculate current runway
-    let runwayMonths = 0;
-    let burnRate = 0;
-    let currentCash = 0;
-
-    if (financials) {
-      burnRate = financials.monthlyBurnRate || 0;
-      currentCash = financials.currentCash || 0;
-      runwayMonths = burnRate > 0 ? Math.floor(currentCash / burnRate) : 0;
-    }
+    // Issue #1940: burn derived from declared fields; runway is `null` when no
+    // cash balance is available, because no stored field holds one. See
+    // _resolveBurnAndRunway for why a 0 here was the whole defect.
+    const { burnRate, currentCash, runwayMonths, runwayUnavailableReason } =
+      await this._resolveBurnAndRunway(companyId, options);
 
     // Determine next round type based on history
     const sortedRounds = [...rounds].sort((a, b) => new Date(b.date) - new Date(a.date));
@@ -454,12 +555,19 @@ class FundraisingAnalyticsService {
     return {
       companyId,
       runwayMonths,
+      runwayUnavailableReason,
       burnRate,
       currentCash,
       nextRoundType,
       nextRoundEstimate,
       projectedValuation,
-      optimalRaiseTimeframe: runwayMonths > 6 ? 'within 3 months' : 'immediately',
+      // Issue #1940: pre-fix this read `runwayMonths > 6 ? ... : 'immediately'`
+      // against a runway that was always 0, so it was ALWAYS 'immediately'. An
+      // unknown runway must not imply urgency — `null > 6` is false, so the
+      // old expression would have kept telling every company to raise now.
+      optimalRaiseTimeframe: runwayMonths === null
+        ? 'unknown: no cash balance on file'
+        : (runwayMonths > 6 ? 'within 3 months' : 'immediately'),
       recommendations,
       generatedAt: new Date()
     };
@@ -675,7 +783,33 @@ class FundraisingAnalyticsService {
     const { runwayMonths, burnRate, rounds, currentCash, nextRoundType } = data;
 
     // Runway-based recommendations
-    if (runwayMonths < 6) {
+    //
+    // Issue #1940: gated on AVAILABILITY before value. Pre-fix `runwayMonths`
+    // was structurally 0 for every company (it was computed from two field
+    // names no schema declares), so `0 < 6` was always true and this endpoint
+    // told EVERY founder, unconditionally, that they had under six months of
+    // runway and should begin fundraising immediately. The `< 12` and `else`
+    // branches below were dead code, unreachable for every possible input.
+    //
+    // This gate is the half that makes the defect stop being dangerous, and it
+    // is deliberately separate from the burn derivation in
+    // _resolveBurnAndRunway: a `null` check here is what prevents the next
+    // unavailable figure from becoming priority-high financial advice,
+    // regardless of why it is unavailable. Mutation-tested independently
+    // (#1898 — a producer fix masks a consumer gap).
+    //
+    // Note `null < 6` is TRUE in JS (null coerces to 0), so an explicit
+    // null-check is required; reordering these branches would silently
+    // reinstate the bug.
+    if (runwayMonths === null || runwayMonths === undefined) {
+      recommendations.push({
+        priority: 'medium',
+        category: 'runway',
+        message: 'Runway is unknown: no cash balance is on file, so months of '
+          + 'runway cannot be computed from the stored financial reports.',
+        action: 'Record a current cash balance to enable runway and burn analysis'
+      });
+    } else if (runwayMonths < 6) {
       recommendations.push({
         priority: 'high',
         category: 'runway',

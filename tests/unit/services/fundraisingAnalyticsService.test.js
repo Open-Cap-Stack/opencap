@@ -279,20 +279,76 @@ describe('FundraisingAnalyticsService', () => {
       expect(result).toHaveProperty('recommendations');
     });
 
-    it('should calculate runway correctly based on burn rate', async () => {
+    /**
+     * Issue #1940: this test used to build a fixture carrying
+     * `monthlyBurnRate: 100000` and `currentCash: 500000` and assert
+     * `runwayMonths === 5`.
+     *
+     * Those two keys are declared by NO schema and written by NO code path in
+     * the repo — `models/financialReport.js` records revenue, expenses and net
+     * income but has no cash balance at all. So the fixture asserted a data
+     * shape that cannot exist in production, which is exactly why the defect
+     * survived: the test pinned the arithmetic while describing rows the
+     * database never produces. The real endpoint answered `runwayMonths: 0`
+     * for every company, and then told every founder to raise immediately.
+     *
+     * That is the lesson already recorded in
+     * `tests/security/undeclaredFieldReadLedger.test.js:375-391` — a fixture is
+     * evidence about the CODE's expectations, never about the DATA. Only a
+     * write site or a production row is evidence of storage.
+     *
+     * Rewritten against the fields that actually exist. Full coverage of the
+     * derivation, the unavailable-runway contract and the recommendation gate
+     * lives in `tests/security/fundraisingRunwayUnavailable.test.js`.
+     */
+    it('derives burn from declared fields and reports an unknown runway as null', async () => {
       const companyId = 'company-123';
       const mockRounds = [
         { roundId: 'round-1', amountRaised: 1000000, date: new Date('2024-01-01'), RoundType: 'Seed', equityGiven: 10 }
       ];
-      const mockFinancials = {
-        monthlyBurnRate: 100000,
-        currentCash: 500000
-      };
+      // A schema-legal quarterly report: $300k of expenses against $0 revenue
+      // is $300k/quarter, i.e. $100,000/month of burn.
+      const mockFinancials = [{
+        companyId,
+        reportType: 'quarterly',
+        reportDate: '2026-09-30',
+        totalRevenue: 0,
+        totalExpenses: 300000,
+        netIncome: -300000
+      }];
 
-      databaseAdapter.find.mockResolvedValue(mockRounds);
-      databaseAdapter.findOne.mockResolvedValue(mockFinancials);
+      databaseAdapter.find.mockImplementation(async (model) =>
+        (model === 'FinancialReport' ? mockFinancials : mockRounds));
+      databaseAdapter.findOne.mockResolvedValue(mockFinancials[0]);
 
       const result = await fundraisingAnalyticsService.getProjections(companyId);
+
+      expect(result.burnRate).toBeCloseTo(100000, 2);
+      // No stored field holds a cash balance, so the runway is unavailable
+      // rather than 0 — a fabricated 0 is what produced the bug.
+      expect(result.runwayMonths).toBeNull();
+      expect(result.runwayUnavailableReason).toMatch(/cash/i);
+    });
+
+    it('computes the runway when a cash balance is supplied by the caller', async () => {
+      const companyId = 'company-123';
+      const mockFinancials = [{
+        companyId,
+        reportType: 'quarterly',
+        reportDate: '2026-09-30',
+        totalRevenue: 0,
+        totalExpenses: 300000,
+        netIncome: -300000
+      }];
+
+      databaseAdapter.find.mockImplementation(async (model) =>
+        (model === 'FinancialReport' ? mockFinancials : []));
+      databaseAdapter.findOne.mockResolvedValue(mockFinancials[0]);
+
+      // $500,000 at $100,000/month is the 5 months the old fixture intended.
+      const result = await fundraisingAnalyticsService.getProjections(companyId, {
+        currentCash: 500000
+      });
 
       expect(result.runwayMonths).toBe(5);
     });
