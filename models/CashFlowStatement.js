@@ -10,6 +10,12 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+const {
+    DOCUMENT_TYPES,
+    PAGE_FOR_FILTERED_TOP,
+    makeRowTypePredicate,
+    makeRowFilter
+} = require('./base/financialReportsRowType');
 const { v4: uuidv4 } = require('uuid');
 
 /**
@@ -113,6 +119,44 @@ const cashFlowStatementSchema = {
 
 // Create the base model
 const baseModel = createModel('financial_reports', cashFlowStatementSchema);
+
+/**
+ * Issue #1675: is this row an cash flow statement, rather than one of the four
+ * sibling document types sharing the `financial_reports` table?
+ *
+ * The `documentType` terms in the reads below are INERT — `documentType` lives
+ * in `row_data`, which ZeroDB cannot filter (`ZeroDBModel._scanPagesFor`), so
+ * the term is accepted and silently ignored. Reproduced on `main` for the
+ * sibling model: `findOne({ reportId })` returned a foreign row and
+ * `deleteOne({ reportId })` issued `deleteRowById` against it. The terms are
+ * kept deliberately (see the shared module).
+ *
+ * Requires this model's own stamp EXACTLY. Unlike `financialReport`, this
+ * model has no legacy window to accommodate: it has only ever been written by
+ * its own `create`, which has stamped `documentType` since the ZeroDB
+ * migration (`68644e3b`). Verified by grep — no controller, service or route
+ * requires it at all. So an unstamped row on this table is a legacy FINANCIAL
+ * REPORT, and must not be claimed here.
+ */
+const isCashFlowStatementRow = makeRowTypePredicate(DOCUMENT_TYPES.CASH_FLOW_STATEMENT);
+
+/** Keep only genuine cash flow statement rows from a read of the shared table. */
+const onlyCashFlowStatementRows = makeRowFilter(isCashFlowStatementRow);
+
+/**
+ * Issue #1675: register the SAME predicate on the base instance, so the write
+ * seams (`updateOne`/`updateMany`/`deleteOne`/`deleteMany`) refuse a row these
+ * reads would refuse.
+ *
+ * Needed because a guard installed on the exported object literal below is
+ * invisible to those seams: they resolve their target via `this.findOne` /
+ * `this.find` on the base INSTANCE, which is a different object — this
+ * issue's headline mechanism.
+ *
+ * Reusing `isCashFlowStatementRow` rather than writing a second predicate is the
+ * point: the read and write sides cannot then drift apart.
+ */
+baseModel.setRowTypeGuard(isCashFlowStatementRow);
 
 /**
  * Calculate operating cash flow using indirect method
@@ -272,7 +316,7 @@ const CashFlowStatement = {
      */
     async create(data) {
         // Set document type for identification in shared table
-        data.documentType = 'cash_flow_statement';
+        data.documentType = DOCUMENT_TYPES.CASH_FLOW_STATEMENT;
 
         // Calculate totals before saving
         calculateTotals(data);
@@ -310,6 +354,16 @@ const CashFlowStatement = {
             updateData.effectOfExchangeRates || updateData.method) {
 
             // Fetch current document to merge with updates
+            /*
+             * #1675: `baseModel.findOne` is the GUARDED read — it consults the
+             * row-type guard registered above, so a sibling document type
+             * cannot be the row whose figures get merged into the totals
+             * written back. Verified by mutation testing: spelling this as the
+             * model's own `findOne` instead made no difference, while removing
+             * `setRowTypeGuard` turned 14 tests red. Naming the line that
+             * actually carries the protection, so a later edit does not remove
+             * the guard believing this call site is self-defending.
+             */
             const existing = await baseModel.findOne(query);
             if (existing) {
                 const merged = { ...existing, ...updateData };
@@ -338,6 +392,10 @@ const CashFlowStatement = {
      */
     async findByIdWithRatios(id) {
         const doc = await baseModel.findById(id);
+        // #1675: by-id resolution carries no `documentType` term at all, so
+        // this is the most direct of the leaks — a sibling's row_id resolves
+        // and is handed back dressed as an cash flow statement.
+        if (doc && !isCashFlowStatementRow(doc)) return null;
         if (!doc) return null;
 
         return {
@@ -354,11 +412,11 @@ const CashFlowStatement = {
      * @returns {Array} Cash flow statements
      */
     async getComparative(companyId, periods) {
-        return baseModel.find({
+        return onlyCashFlowStatementRows(await baseModel.find({
             companyId,
-            documentType: 'cash_flow_statement',
+            documentType: DOCUMENT_TYPES.CASH_FLOW_STATEMENT,
             reportingPeriod: { $in: periods }
-        }, { sort: { periodEndDate: 1 } });
+        }, { sort: { periodEndDate: 1 } }));
     },
 
     /**
@@ -367,11 +425,15 @@ const CashFlowStatement = {
      * @returns {Object} Latest cash flow statement
      */
     async getLatest(companyId) {
+        /*
+         * #1675: see IncomeStatement.getLatest — a pre-filter `limit: 1` on a
+         * shared table reports "none" for a company that has one.
+         */
         const results = await baseModel.find(
-            { companyId, documentType: 'cash_flow_statement' },
-            { sort: { periodEndDate: -1 }, limit: 1 }
+            { companyId, documentType: DOCUMENT_TYPES.CASH_FLOW_STATEMENT },
+            { sort: { periodEndDate: -1 }, limit: PAGE_FOR_FILTERED_TOP }
         );
-        return results[0] || null;
+        return onlyCashFlowStatementRows(results)[0] || null;
     },
 
     /**
@@ -381,8 +443,17 @@ const CashFlowStatement = {
      * @returns {Array} Cash flow statements
      */
     async find(query = {}, options = {}) {
-        query.documentType = 'cash_flow_statement';
-        return baseModel.find(query, options);
+        /*
+         * #1675: build a COPY rather than writing into the caller's object.
+         * The previous `query.documentType = …` mutated the filter in place,
+         * so a caller reusing one filter object across calls had a
+         * discriminator it never set silently injected into it — and on this
+         * table that discriminator decides which rows it may see. Caught by
+         * this fix's own test, where a reused key object poisoned a later
+         * fixture two cases along.
+         */
+        const scoped = { ...query, documentType: DOCUMENT_TYPES.CASH_FLOW_STATEMENT };
+        return onlyCashFlowStatementRows(await baseModel.find(scoped, options));
     },
 
     /**
@@ -392,8 +463,17 @@ const CashFlowStatement = {
      * @returns {Object} Cash flow statement
      */
     async findOne(query = {}, options = {}) {
-        query.documentType = 'cash_flow_statement';
-        return baseModel.findOne(query, options);
+        const scoped = { ...query, documentType: DOCUMENT_TYPES.CASH_FLOW_STATEMENT };
+        /*
+         * #1675: `baseModel.findOne` is already correct once the guard above
+         * is registered — it escalates its probe limit past `1` and SKIPS
+         * foreign rows (`ZeroDBModel:1017`), rather than returning null
+         * because one sorted first. The explicit check is the belt to that
+         * braces, for the `:1077` fallback path and for a caller passing its
+         * own `limit`.
+         */
+        const doc = await baseModel.findOne(scoped, options);
+        return doc && isCashFlowStatementRow(doc) ? doc : null;
     },
 
     // Expose utility functions

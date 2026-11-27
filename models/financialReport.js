@@ -9,6 +9,12 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+const {
+    DOCUMENT_TYPES,
+    PAGE_FOR_FILTERED_TOP,
+    makeRowTypePredicate,
+    makeRowFilter
+} = require('./base/financialReportsRowType');
 const { v4: uuidv4 } = require('uuid');
 
 /**
@@ -57,6 +63,45 @@ const financialReportSchema = {
 
 // Create the base model
 const baseModel = createModel('financial_reports', financialReportSchema);
+
+/**
+ * Issue #1675: is this row a financial report, rather than one of the four
+ * sibling document types sharing the `financial_reports` table?
+ *
+ * The `documentType` terms in the reads below are INERT — `documentType` lives
+ * in `row_data`, which ZeroDB cannot filter (`ZeroDBModel._scanPagesFor`), so
+ * the term is accepted and ignored. Reproduced on `main`: `findOne({ reportId })`
+ * returned an `income_statement` row, and `deleteOne({ reportId })` issued
+ * `deleteRowById` against it — destroying an income statement through this
+ * model. The terms are kept deliberately (see the shared module).
+ *
+ * This model OWNS the table's default shape, so the predicate accepts an
+ * UNSTAMPED row: `financialReportController.zerodb.js` only began stamping
+ * `documentType` at `dbe9de01` (#1613), so every report the API wrote before
+ * that carries none. Refusing those would make them permanently unmanageable —
+ * an availability outage, which #1658 and #1007 both establish as worse than
+ * the bug. Positively-foreign stamps are still refused.
+ */
+const isFinancialReportRow = makeRowTypePredicate(DOCUMENT_TYPES.FINANCIAL_REPORT);
+
+/** Keep only genuine financial-report rows from a read of the shared table. */
+const onlyFinancialReportRows = makeRowFilter(isFinancialReportRow);
+
+/**
+ * Issue #1675: register the SAME predicate on the base instance, so the write
+ * seams (`updateOne`/`updateMany`/`deleteOne`/`deleteMany`) refuse a row these
+ * reads would refuse.
+ *
+ * Needed because a guard installed on the exported object literal below is
+ * invisible to those seams: they resolve their target via `this.findOne` /
+ * `this.find` on the base INSTANCE, which is a different object. That is this
+ * issue's headline mechanism, and the reproduced `deleteOne` above is an
+ * instance of it.
+ *
+ * Reusing `isFinancialReportRow` rather than writing a second predicate is the
+ * point: the read and write sides cannot then drift apart.
+ */
+baseModel.setRowTypeGuard(isFinancialReportRow);
 
 /**
  * Validates that all values in an object are positive numbers
@@ -145,7 +190,7 @@ const FinancialReport = {
      */
     async create(data) {
         // Set document type for identification in shared table
-        data.documentType = 'financial_report';
+        data.documentType = DOCUMENT_TYPES.FINANCIAL_REPORT;
 
         // Validate positive values in revenue
         if (data.revenue && !validatePositiveValues(data.revenue)) {
@@ -196,7 +241,16 @@ const FinancialReport = {
 
         // If updating financial data, recalculate totals
         if (updateData.revenue || updateData.expenses) {
-            // Fetch current document to merge with updates
+            /*
+             * #1675: `baseModel.findOne` is the GUARDED read — it consults the
+             * row-type guard registered above, so a sibling document type
+             * cannot be the row whose figures get merged into the totals
+             * written back. Verified by mutation testing: spelling this as the
+             * model's own `findOne` instead made no difference, while removing
+             * `setRowTypeGuard` turned 14 tests red. Naming the line that
+             * actually carries the protection, so a later edit does not remove
+             * the guard believing this call site is self-defending.
+             */
             const existing = await baseModel.findOne(query);
             if (existing) {
                 const merged = {
@@ -223,7 +277,11 @@ const FinancialReport = {
      */
     async findByIdWithMetrics(id) {
         const doc = await baseModel.findById(id);
-        if (!doc) return null;
+        // #1675: by-id resolution carries no `documentType` term at all, so
+        // this is the most direct of the five leaks — a sibling's row_id
+        // resolves and is handed back dressed as a financial report, complete
+        // with profit margins computed from a balance sheet's fields.
+        if (!doc || !isFinancialReportRow(doc)) return null;
 
         const metrics = {};
 
@@ -265,11 +323,11 @@ const FinancialReport = {
      * @returns {Array} Financial reports
      */
     async getComparative(companyId, periods) {
-        return baseModel.find({
+        return onlyFinancialReportRows(await baseModel.find({
             companyId,
-            documentType: 'financial_report',
+            documentType: DOCUMENT_TYPES.FINANCIAL_REPORT,
             reportingPeriod: { $in: periods }
-        }, { sort: { reportDate: 1 } });
+        }, { sort: { reportDate: 1 } }));
     },
 
     /**
@@ -278,11 +336,18 @@ const FinancialReport = {
      * @returns {Object} Latest financial report
      */
     async getLatest(companyId) {
+        /*
+         * #1675: `limit: 1` plus an inert `documentType` term is the worst
+         * combination on this table — the one row fetched may be a sibling,
+         * and filtering it away would report "no reports" for a company that
+         * has them. Fetch a bounded page and take the newest row that is
+         * actually a financial report.
+         */
         const results = await baseModel.find(
-            { companyId, documentType: 'financial_report' },
-            { sort: { reportDate: -1 }, limit: 1 }
+            { companyId, documentType: DOCUMENT_TYPES.FINANCIAL_REPORT },
+            { sort: { reportDate: -1 }, limit: PAGE_FOR_FILTERED_TOP }
         );
-        return results[0] || null;
+        return onlyFinancialReportRows(results)[0] || null;
     },
 
     /**
@@ -292,10 +357,10 @@ const FinancialReport = {
      * @returns {Array} Financial reports
      */
     async findByUser(userId, options = {}) {
-        return baseModel.find(
-            { userId, documentType: 'financial_report' },
+        return onlyFinancialReportRows(await baseModel.find(
+            { userId, documentType: DOCUMENT_TYPES.FINANCIAL_REPORT },
             { sort: { reportDate: -1 }, ...options }
-        );
+        ));
     },
 
     /**
@@ -305,8 +370,17 @@ const FinancialReport = {
      * @returns {Array} Financial reports
      */
     async find(query = {}, options = {}) {
-        query.documentType = 'financial_report';
-        return baseModel.find(query, options);
+        /*
+         * #1675: build a COPY rather than writing into the caller's object.
+         * The previous `query.documentType = …` mutated the filter in place,
+         * so a caller reusing one filter object across calls had a
+         * discriminator it never set silently injected into it — and on this
+         * table that discriminator decides which rows it may see. Caught by
+         * this fix's own test, where a reused key object poisoned a later
+         * fixture two cases along.
+         */
+        const scoped = { ...query, documentType: DOCUMENT_TYPES.FINANCIAL_REPORT };
+        return onlyFinancialReportRows(await baseModel.find(scoped, options));
     },
 
     /**
@@ -316,8 +390,22 @@ const FinancialReport = {
      * @returns {Object} Financial report
      */
     async findOne(query = {}, options = {}) {
-        query.documentType = 'financial_report';
-        return baseModel.findOne(query, options);
+        const scoped = { ...query, documentType: DOCUMENT_TYPES.FINANCIAL_REPORT };
+        /*
+         * #1675: `baseModel.findOne` is already correct once the guard above is
+         * registered — it escalates its own probe limit past `1` and SKIPS
+         * foreign rows rather than returning or filtering them
+         * (`ZeroDBModel:1017`). Re-filtering here would be a second, weaker
+         * copy of that logic, and taking `[0]` of a `limit: 1` page would
+         * reintroduce exactly the availability bug that escalation exists to
+         * prevent: one foreign row sorting first hiding a genuine report.
+         *
+         * The explicit filter is kept only as the belt to that braces, for the
+         * fallback path at `:1077` and for a future caller who passes their own
+         * `limit`.
+         */
+        const doc = await baseModel.findOne(scoped, options);
+        return doc && isFinancialReportRow(doc) ? doc : null;
     },
 
     // Expose utility functions

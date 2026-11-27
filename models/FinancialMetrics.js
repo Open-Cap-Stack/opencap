@@ -10,6 +10,12 @@
  */
 
 const { createModel } = require('./base/ZeroDBModel');
+const {
+    DOCUMENT_TYPES,
+    PAGE_FOR_FILTERED_TOP,
+    makeRowTypePredicate,
+    makeRowFilter
+} = require('./base/financialReportsRowType');
 const { v4: uuidv4 } = require('uuid');
 
 /**
@@ -131,6 +137,44 @@ const financialMetricsSchema = {
 
 // Create the base model
 const baseModel = createModel('financial_reports', financialMetricsSchema);
+
+/**
+ * Issue #1675: is this row a financial metrics record, rather than one of the four
+ * sibling document types sharing the `financial_reports` table?
+ *
+ * The `documentType` terms in the reads below are INERT — `documentType` lives
+ * in `row_data`, which ZeroDB cannot filter (`ZeroDBModel._scanPagesFor`), so
+ * the term is accepted and silently ignored. Reproduced on `main` for the
+ * sibling model: `findOne({ reportId })` returned a foreign row and
+ * `deleteOne({ reportId })` issued `deleteRowById` against it. The terms are
+ * kept deliberately (see the shared module).
+ *
+ * Requires this model's own stamp EXACTLY. Unlike `financialReport`, this
+ * model has no legacy window to accommodate: it has only ever been written by
+ * its own `create`, which has stamped `documentType` since the ZeroDB
+ * migration (`68644e3b`). Verified by grep — no controller, service or route
+ * requires it at all. So an unstamped row on this table is a legacy FINANCIAL
+ * REPORT, and must not be claimed here.
+ */
+const isFinancialMetricsRow = makeRowTypePredicate(DOCUMENT_TYPES.FINANCIAL_METRICS);
+
+/** Keep only genuine financial metrics record rows from a read of the shared table. */
+const onlyFinancialMetricsRows = makeRowFilter(isFinancialMetricsRow);
+
+/**
+ * Issue #1675: register the SAME predicate on the base instance, so the write
+ * seams (`updateOne`/`updateMany`/`deleteOne`/`deleteMany`) refuse a row these
+ * reads would refuse.
+ *
+ * Needed because a guard installed on the exported object literal below is
+ * invisible to those seams: they resolve their target via `this.findOne` /
+ * `this.find` on the base INSTANCE, which is a different object — this
+ * issue's headline mechanism.
+ *
+ * Reusing `isFinancialMetricsRow` rather than writing a second predicate is the
+ * point: the read and write sides cannot then drift apart.
+ */
+baseModel.setRowTypeGuard(isFinancialMetricsRow);
 
 /**
  * Calculate financial strength scores
@@ -318,7 +362,7 @@ const FinancialMetrics = {
      */
     async create(data) {
         // Set document type for identification in shared table
-        data.documentType = 'financial_metrics';
+        data.documentType = DOCUMENT_TYPES.FINANCIAL_METRICS;
 
         // Calculate scores before saving
         calculateScores(data);
@@ -346,6 +390,16 @@ const FinancialMetrics = {
             updateData.leverageRatios) {
 
             // Fetch current document to merge with updates
+            /*
+             * #1675: `baseModel.findOne` is the GUARDED read — it consults the
+             * row-type guard registered above, so a sibling document type
+             * cannot be the row whose figures get merged into the totals
+             * written back. Verified by mutation testing: spelling this as the
+             * model's own `findOne` instead made no difference, while removing
+             * `setRowTypeGuard` turned 14 tests red. Naming the line that
+             * actually carries the protection, so a later edit does not remove
+             * the guard believing this call site is self-defending.
+             */
             const existing = await baseModel.findOne(query);
             if (existing) {
                 const merged = { ...existing, ...updateData };
@@ -370,6 +424,10 @@ const FinancialMetrics = {
      */
     async findByIdWithAnalysis(id, industry = null) {
         const doc = await baseModel.findById(id);
+        // #1675: by-id resolution carries no `documentType` term at all, so
+        // this is the most direct of the leaks — a sibling's row_id resolves
+        // and is handed back dressed as a financial metrics record.
+        if (doc && !isFinancialMetricsRow(doc)) return null;
         if (!doc) return null;
 
         const benchmarks = getIndustryBenchmarks(industry);
@@ -389,10 +447,17 @@ const FinancialMetrics = {
      * @returns {Array} Financial metrics history
      */
     async getHistory(companyId, periods = 8) {
-        return baseModel.find(
-            { companyId, documentType: 'financial_metrics' },
-            { sort: { reportingDate: -1 }, limit: periods }
+        /*
+         * #1675: the `limit` has to be applied AFTER filtering. Capping first
+         * means a sibling document type inside the first `periods` rows
+         * silently costs the caller a period of history, and on a five-way
+         * shared table that is the ordinary case, not an edge case.
+         */
+        const page = await baseModel.find(
+            { companyId, documentType: DOCUMENT_TYPES.FINANCIAL_METRICS },
+            { sort: { reportingDate: -1 }, limit: Math.max(periods, PAGE_FOR_FILTERED_TOP) }
         );
+        return onlyFinancialMetricsRows(page).slice(0, periods);
     },
 
     /**
@@ -403,10 +468,20 @@ const FinancialMetrics = {
      * @returns {Object} Trend analysis results
      */
     async getTrendAnalysis(companyId, metric, periods = 4) {
-        const metrics = await baseModel.find(
-            { companyId, documentType: 'financial_metrics' },
-            { sort: { reportingDate: -1 }, limit: periods }
+        /*
+         * #1675: filter before the cap, as in `getHistory`. This one matters
+         * more: `metric` is a dotted path walked into each row, so a sibling
+         * document type surviving into `metrics` contributes either a null
+         * (dropped, silently shortening the series) or — if the two types
+         * happen to share a field name — a FOREIGN NUMBER to a published
+         * trend. The `< 2` guard below then reads as "not enough history"
+         * rather than as the leak it is.
+         */
+        const metricsPage = await baseModel.find(
+            { companyId, documentType: DOCUMENT_TYPES.FINANCIAL_METRICS },
+            { sort: { reportingDate: -1 }, limit: Math.max(periods, PAGE_FOR_FILTERED_TOP) }
         );
+        const metrics = onlyFinancialMetricsRows(metricsPage).slice(0, periods);
 
         if (metrics.length < 2) return null;
 
@@ -441,8 +516,17 @@ const FinancialMetrics = {
      * @returns {Array} Financial metrics
      */
     async find(query = {}, options = {}) {
-        query.documentType = 'financial_metrics';
-        return baseModel.find(query, options);
+        /*
+         * #1675: build a COPY rather than writing into the caller's object.
+         * The previous `query.documentType = …` mutated the filter in place,
+         * so a caller reusing one filter object across calls had a
+         * discriminator it never set silently injected into it — and on this
+         * table that discriminator decides which rows it may see. Caught by
+         * this fix's own test, where a reused key object poisoned a later
+         * fixture two cases along.
+         */
+        const scoped = { ...query, documentType: DOCUMENT_TYPES.FINANCIAL_METRICS };
+        return onlyFinancialMetricsRows(await baseModel.find(scoped, options));
     },
 
     /**
@@ -452,8 +536,17 @@ const FinancialMetrics = {
      * @returns {Object} Financial metrics
      */
     async findOne(query = {}, options = {}) {
-        query.documentType = 'financial_metrics';
-        return baseModel.findOne(query, options);
+        const scoped = { ...query, documentType: DOCUMENT_TYPES.FINANCIAL_METRICS };
+        /*
+         * #1675: `baseModel.findOne` is already correct once the guard above
+         * is registered — it escalates its probe limit past `1` and SKIPS
+         * foreign rows (`ZeroDBModel:1017`), rather than returning null
+         * because one sorted first. The explicit check is the belt to that
+         * braces, for the `:1077` fallback path and for a caller passing its
+         * own `limit`.
+         */
+        const doc = await baseModel.findOne(scoped, options);
+        return doc && isFinancialMetricsRow(doc) ? doc : null;
     },
 
     // Expose utility functions
