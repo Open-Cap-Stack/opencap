@@ -1269,11 +1269,52 @@ class StakeholderReportService {
       throw new Error('Report is not ready for download');
     }
 
+    /**
+     * Issue #2067 part 2: the `fileUrl` here is a guaranteed 404.
+     *
+     * `/files` is not served by this app — `grep -c "'/files'" app.js` is 0,
+     * there is no static mount, and `public/` has no `reports/` directory. No
+     * PDF is generated on this path either: `format` claims `'pdf'` while
+     * `data` holds JSON.
+     *
+     * As with part 1, generating and serving the artifact is a feature and
+     * dropping `fileUrl`/`format` is a breaking API change, so the choice
+     * belongs on the issue. What does not need a decision is that handing back
+     * an unlabelled dead link is worse than either: a customer clicks Download
+     * and gets a 404 with nothing explaining why.
+     *
+     * So the URL is still returned when a row genuinely carries one — a real
+     * `report.fileUrl` is passed through untouched, so this cannot regress a
+     * working download if one is ever implemented — and the SYNTHESISED
+     * fallback is labelled instead of presented as a live link.
+     */
+    const hasStoredFile = typeof report.fileUrl === 'string' && report.fileUrl.trim() !== '';
+
+    if (hasStoredFile) {
+      return {
+        reportId: report.reportId,
+        fileUrl: report.fileUrl,
+        format: report.format,
+        generatedAt: report.generatedAt
+      };
+    }
+
+    console.warn(
+      `[#2067] downloadReport ${reportId}: no stored fileUrl and no artifact `
+      + 'generator — returning downloadAvailable:false rather than a dead /files URL.'
+    );
+
     return {
       reportId: report.reportId,
-      fileUrl: report.fileUrl || `/files/reports/${reportId}.${report.format}`,
+      // Null, not a fabricated path. The previous value pointed at an unmounted
+      // route, so every caller that followed it got a 404.
+      fileUrl: null,
       format: report.format,
-      generatedAt: report.generatedAt
+      generatedAt: report.generatedAt,
+      downloadAvailable: false,
+      downloadUnavailableReason:
+        'No report artifact was generated and no file store is served, so there '
+        + 'is nothing to download (issue #2067).'
     };
   }
 
@@ -1326,30 +1367,78 @@ class StakeholderReportService {
       parameters: scheduleData
     });
 
+    /**
+     * Issue #2067 part 1: this response used to carry
+     *
+     *     nextDeliveryAt: this._calculateNextDelivery(schedule)
+     *
+     * a precise ISO timestamp computed from NOTHING. Measured — three
+     * materially different crons produced one identical answer:
+     *
+     *     "0 9 1 1 *"    -> 2026-11-27T14:00:00.000Z   (annual, Jan 1 09:00)
+     *     "0 0 * * 0"    -> 2026-11-27T14:00:00.000Z   (weekly, Sun midnight)
+     *     "30 14 * * *"  -> 2026-11-27T14:00:00.000Z   (daily 14:30)
+     *
+     * It was persisted nowhere (the `create` above omits it; the only other
+     * mention in the repo is the schema line), and NO SCHEDULER EXISTS —
+     * `grep -rln StakeholderReport jobs/` finds no files. Nothing can ever
+     * deliver a scheduled report.
+     *
+     * WHY THE FIELD IS NULLED AND LABELLED RATHER THAN FIXED OR REMOVED
+     *
+     * Building a cron parser plus a worker is a feature; deleting `status:
+     * 'scheduled'` and the delivery fields is a breaking API change. Both are
+     * product decisions (#2067, and #1931 is open on the identical pattern for
+     * GeneratedReport), and an agent should not pick either.
+     *
+     * The CURRENT behaviour is worse than either outcome, though, and that
+     * part is not a judgement call. A customer schedules a quarterly investor
+     * report, reads a precise timestamp, and learns it was fiction one quarter
+     * later — with no error, no log and no event to point at. That is #1900's
+     * property exactly (`verificationEmailSent: true`): the reason that
+     * incident was invisible rather than the reason it was wrong.
+     *
+     * Nothing in this repo or the frontend reads these fields — verified, the
+     * only consumer was a test asserting `toBeDefined()` — so removal would be
+     * safe. It is still the decision above, so the shape is kept and only the
+     * false claim is withdrawn.
+     */
+    console.warn(
+      `[#2067] Scheduled report ${report.reportId} stored, but NO SCHEDULER EXISTS — `
+      + 'no recurring delivery will occur. See issue #2067.'
+    );
+
     return {
       reportId: report.reportId,
       stakeholderId,
       schedule,
       status: 'scheduled',
-      nextDeliveryAt: this._calculateNextDelivery(schedule)
+      // Explicitly null rather than fabricated. A null reads as "not known";
+      // a precise ISO string read as a promise.
+      nextDeliveryAt: null,
+      // Names the gap in the payload, so a caller need not read the issue to
+      // discover the endpoint does not deliver.
+      deliveryScheduled: false,
+      deliveryUnavailableReason:
+        'No delivery scheduler is implemented, so this report will not be sent '
+        + 'automatically (issue #2067).'
     };
   }
 
   /**
-   * Calculate next delivery time from cron expression
-   * @param {string} cronExpression - Cron expression
-   * @returns {string} ISO timestamp of next delivery
-   * @private
+   * Issue #2067: `_calculateNextDelivery(cronExpression)` was REMOVED here.
+   *
+   * It accepted a cron expression and ignored it, always returning the top of
+   * the next hour. A function whose parameter cannot affect its output is a
+   * trap for the next reader, who reasonably assumes the cron is honoured —
+   * and the only test covering it asserted `toBeDefined()`, which passes for
+   * any value and so certified the behaviour instead of checking it.
+   *
+   * Deleted rather than corrected: a real implementation needs a cron parser
+   * AND a scheduler to consume it, which is the feature #2067 leaves to a
+   * product decision. Leaving a plausible-looking stub is how the fabricated
+   * timestamp survived in the first place.
    */
-  _calculateNextDelivery(cronExpression) {
-    // Simplified calculation - return next hour for demo
-    const next = new Date();
-    next.setHours(next.getHours() + 1);
-    next.setMinutes(0);
-    next.setSeconds(0);
-    next.setMilliseconds(0);
-    return next.toISOString();
-  }
 }
 
 const instance = new StakeholderReportService();

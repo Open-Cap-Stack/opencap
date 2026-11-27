@@ -658,7 +658,27 @@ describe('StakeholderReportService', () => {
       expect(result.status).toBe('scheduled');
     });
 
-    it('should calculate next delivery time', async () => {
+    /**
+     * Issue #2067 rewrote this test, and the way it was wrong is the point.
+     *
+     * It was titled "should calculate next delivery time" and asserted only
+     *
+     *     expect(result.nextDeliveryAt).toBeDefined();
+     *
+     * which passes for ANY value — including the hardcoded "top of the next
+     * hour" that `_calculateNextDelivery` returned while ignoring its cron
+     * argument entirely. Three materially different crons produced one
+     * identical timestamp, and this test stayed green throughout. The name
+     * claimed a behaviour the assertion could not check, so coverage existed,
+     * read as green, and certified the bug — #1635's vacuity shape.
+     *
+     * There is no scheduler (`grep -rln StakeholderReport jobs/` is empty) and
+     * `nextDeliveryAt` was persisted nowhere, so the honest assertion is that
+     * no delivery time is claimed. Whether to BUILD the scheduler is #2067's
+     * open product decision; the full contract is pinned in
+     * tests/security/stakeholderReportHonestDelivery.test.js.
+     */
+    it('does not claim a next delivery time, because nothing delivers', async () => {
       const scheduleData = {
         stakeholderId: 'STK-001',
         companyId: 'COMP-001',
@@ -669,7 +689,12 @@ describe('StakeholderReportService', () => {
 
       const result = await stakeholderReportService.scheduleAutomatedDelivery(scheduleData);
 
-      expect(result.nextDeliveryAt).toBeDefined();
+      expect(result.nextDeliveryAt).toBeNull();
+      expect(result.deliveryScheduled).toBe(false);
+      expect(result.deliveryUnavailableReason).toMatch(/scheduler/i);
+      // The schedule itself is still recorded, so withdrawing or implementing
+      // the endpoint both remain open.
+      expect(result.schedule).toBe('0 9 1 * *');
     });
   });
 
