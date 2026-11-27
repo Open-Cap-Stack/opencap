@@ -447,11 +447,31 @@ describe('SubscriptionService', () => {
       quantity: 1
     };
 
+    /**
+     * Issue #1990: the `stakeholders` limit no longer derives usage from
+     * `databaseAdapter.count`. `stakeholders` is a shared physical table — the
+     * adapter maps both `Stakeholder` and `Investor` onto it and applies no
+     * row-type predicate — so a bare count returned stakeholders + investors
+     * and reported a company inside its plan as over it. Usage is now the rows
+     * at this company minus the ones `Investor.isInvestorRow` identifies.
+     *
+     * These fixtures therefore drive `find`, not `count`. They stake out n
+     * rows carrying `stakeholderId`, which is what `Stakeholder.create`
+     * writes, so the number under test is reached through the real predicate
+     * rather than handed over as a literal.
+     */
+    const stakeholderRows = (n) =>
+      Array.from({ length: n }, (_, i) => ({
+        row_id: `zrow_stk_${i}`,
+        stakeholderId: `STK-${i}`,
+        companyId: 'COMPANY-001'
+      }));
+
     it('should return within limit when usage is below limit', async () => {
       databaseAdapter.findOne
         .mockResolvedValueOnce(mockSubscription)
         .mockResolvedValueOnce(mockPlan);
-      databaseAdapter.count.mockResolvedValue(50);
+      databaseAdapter.find.mockResolvedValue(stakeholderRows(50));
 
       const result = await SubscriptionService.checkUsageLimit('COMPANY-001', 'stakeholders');
 
@@ -465,7 +485,7 @@ describe('SubscriptionService', () => {
       databaseAdapter.findOne
         .mockResolvedValueOnce(mockSubscription)
         .mockResolvedValueOnce(mockPlan);
-      databaseAdapter.count.mockResolvedValue(100);
+      databaseAdapter.find.mockResolvedValue(stakeholderRows(100));
 
       const result = await SubscriptionService.checkUsageLimit('COMPANY-001', 'stakeholders');
 
@@ -477,11 +497,39 @@ describe('SubscriptionService', () => {
       databaseAdapter.findOne
         .mockResolvedValueOnce({ ...mockSubscription, quantity: 2 })
         .mockResolvedValueOnce(mockPlan);
-      databaseAdapter.count.mockResolvedValue(150);
+      databaseAdapter.find.mockResolvedValue(stakeholderRows(150));
 
       const result = await SubscriptionService.checkUsageLimit('COMPANY-001', 'stakeholders');
 
       expect(result.limit).toBe(200); // 100 * 2
+      expect(result.withinLimit).toBe(true);
+      // Issue #1990: `currentUsage` asserted too. Without it this case was
+      // vacuous on the usage figure — `withinLimit` is true for any usage
+      // under 200, so it stayed green even when the count collapsed to 0.
+      expect(result.currentUsage).toBe(150);
+    });
+
+    it('excludes investor rows on the shared table from the stakeholder count', async () => {
+      // Issue #1990 in this suite's own terms. These are the shapes the shared
+      // `stakeholders` table actually holds: stakeholders, investors
+      // (`investorId` + `_type`, as `Investor.create` writes them) and a
+      // legacy row predating the discriminator carrying neither key field.
+      databaseAdapter.findOne
+        .mockResolvedValueOnce(mockSubscription)
+        .mockResolvedValueOnce(mockPlan);
+      databaseAdapter.find.mockResolvedValue([
+        ...stakeholderRows(2),
+        { row_id: 'zrow_inv_1', investorId: 'INV-1', _type: 'investor', companyId: 'COMPANY-001' },
+        { row_id: 'zrow_inv_2', investorId: 'INV-2', _type: 'investor', companyId: 'COMPANY-001' },
+        { row_id: 'zrow_legacy', companyId: 'COMPANY-001', name: 'Legacy Holder' }
+      ]);
+
+      const result = await SubscriptionService.checkUsageLimit('COMPANY-001', 'stakeholders');
+
+      // 2 stakeholders + 1 legacy row = 3. The legacy row stays counted: a
+      // predicate keyed on `stakeholderId` presence would drop it and
+      // undercount, which is the fail-open direction.
+      expect(result.currentUsage).toBe(3);
       expect(result.withinLimit).toBe(true);
     });
 

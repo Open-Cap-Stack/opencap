@@ -459,14 +459,88 @@ class SubscriptionService {
     const actualLimit = cap * (Number(subscription.quantity) || 1);
 
     // Get current usage
+    //
+    // Issue #1990: `stakeholders` is a SHARED physical table. The adapter maps
+    // both `'Stakeholder'` and `'Investor'` onto it (databaseAdapter.js:928/951,
+    // #1626/#1302) and applies NO row-type predicate at any point — the only
+    // two `_type` mentions in that file are comments inside
+    // `_modelToTableName` explaining the discriminator it then does not apply.
+    // So `databaseAdapter.count('Stakeholder', { companyId })` returned
+    // stakeholders + investors, and a company with 3 stakeholders on a 5-seat
+    // plan was told `withinLimit: false, currentUsage: 6, remaining: 0`.
+    //
+    // WHY THIS WAS INVISIBLE. #1658 guarded `Stakeholder.countDocuments` —
+    // the model-layer counterpart of exactly this bug — and #1626/#1675
+    // guarded that model's reads and writes. All of it lives in `models/`;
+    // this line never touched `models/Stakeholder`, so none of those guards
+    // were on the path. #1894 is the same shape one layer out and recorded
+    // this adapter remainder as deliberately out of its scope.
+    //
+    // WHY #921 AND #1949 DID NOT CATCH IT. Both hardened this very function —
+    // #921 scoped `companyId`, #1949 fixed the `-1` sentinel and the `|| -1`
+    // fail-open. Those ask WHICH company and WHAT CAP; neither asks what KIND
+    // of row is counted. The company filter genuinely passes: an investor at
+    // this company does belong to this company, it is simply not a
+    // stakeholder — #1894's tenancy note exactly.
+    //
+    // THE PREDICATE IS EXCLUSION-OF-INVESTORS, NOT `isStakeholderRow`, and
+    // that distinction is the whole subtlety of this fix.
+    //
+    // `Stakeholder.countDocuments` is the obvious choice and is WRONG here. It
+    // counts through `Stakeholder.find`, which post-filters `isStakeholderRow`
+    // — presence of `stakeholderId`. That predicate is correct for its own
+    // purpose (resolving a row to read or mutate: #1626/#1658) but it is not a
+    // census. A row predating the discriminator carries NEITHER key field, is
+    // a real stakeholder in production, and `isStakeholderRow` drops it — so
+    // routing this count through the model UNDERCOUNTS, which is the fail-open
+    // direction and strictly worse than the over-count being fixed. Caught by
+    // the legacy-row control in the test, not by reasoning, so it is written
+    // down here: a count and a lookup want different predicates on a shared
+    // table, and the guarded model method is the trap rather than the answer.
+    //
+    // So: count every row at this company EXCEPT the ones positively
+    // identified as investors. `Investor.isInvestorRow` is imported rather
+    // than reimplemented — #1626 records `isStakeholderRow` and
+    // `isInvestorRow` as the same idea written twice already, #1894 exported
+    // the latter for exactly this reason, and #984/#1148 are the standing
+    // lesson about a rule with more than one definition.
+    //
+    // DOCUMENTS AND USERS ARE LEFT ON THE ADAPTER, deliberately. `documents`
+    // is declared by two models, but `models/documentModel.js` has zero
+    // consumers in controllers/services/routes so nothing writes the second
+    // shape; no second model declares `users`. `stakeholders` is the only
+    // table the adapter aliases two model names onto. Teaching the adapter
+    // `_type` would fix all three at once and is NOT done here: ~122 models
+    // share that path, which is why #1636/#1658/#1675 each took one table.
     let currentUsage = 0;
     const modelMap = {
-      stakeholders: 'Stakeholder',
       documents: 'Document',
       users: 'User'
     };
 
-    if (modelMap[limitType]) {
+    if (limitType === 'stakeholders') {
+      // Not `_type === 'investor'`: production investor rows predate the
+      // discriminator too, so `isInvestorRow` keys on `investorId` presence
+      // (#1626/#1894). An unlabelled row is counted — it is far more likely a
+      // legacy stakeholder than a legacy investor, and erring toward counting
+      // keeps the limit enforcing rather than failing open.
+      //
+      // COST, stated rather than hidden: `count` used `countOnly: true`, a
+      // server-side total with no row transfer; this fetches the rows, because
+      // the predicate cannot be expressed server-side — ZeroDB cannot filter
+      // inside `row_data` (ZeroDBModel.js:59), which is the whole reason this
+      // family post-filters in memory. Accepted here because `stakeholders` is
+      // cap-table sized and this read is scoped to one company, and because a
+      // cheap wrong number is worse than a correct one. No `limit` is passed,
+      // so nothing is truncated — `_findInZeroDB` caps only when the caller
+      // asks. If this table ever outgrows a single fetch the answer is paging,
+      // not a return to the unguarded count.
+      const { isInvestorRow } = require('../models/Investor');
+      const rows = await databaseAdapter.find('Stakeholder', { companyId });
+      currentUsage = (Array.isArray(rows) ? rows : []).filter(
+        (r) => !isInvestorRow(r)
+      ).length;
+    } else if (modelMap[limitType]) {
       currentUsage = await databaseAdapter.count(modelMap[limitType], { companyId });
     }
     // For storage and API calls, would need different logic (not implemented in this example)
