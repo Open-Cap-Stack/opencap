@@ -6,11 +6,18 @@ const SAFE = require('../models/SAFE');
 const SignatureRequest = require('../models/SignatureRequest');
 const SAFEConversion = require('../models/SAFEConversion');
 const SAFEConversionService = require('../services/safeConversionService');
+// Issue #1771: both read through their MODELS, not databaseAdapter — see
+// assertShareClassInCompany's note (1) on #1026's share_classes/securities
+// table split, which makes the adapter route read a different table than the
+// live API writes.
+const ShareClass = require('../models/ShareClass');
+const FundraisingRound = require('../models/FundraisingRoundModel');
 const { assertCompanyOwnership,
   PLATFORM_ROLES,
   resolveTargetCompanyId,
   isPlatformRole,
   stripTenancyFields,
+  isCompanyScopeSatisfied,
 } = require('../middleware/companyScope');
 
 // Issue #1161/#1162: stripTenancyFields (the write-side counterpart to the
@@ -55,6 +62,144 @@ function assertRequestedCompany(req, res, requestedCompanyId) {
     res.status(403).json({
       success: false,
       error: 'Access denied: resource belongs to another company'
+    });
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Issue #1771: `conversion/create` carries THREE caller-supplied identifiers
+ * and #898 validated one.
+ *
+ * `shareClassId` and `fundingRoundId` were stored verbatim on every
+ * SAFEConversion row and then copied onto the SAFE's permanent conversion
+ * record by `SAFE.recordConversion` at execution. So an id belonging to
+ * another company — or to no record at all — became the durable statement of
+ * WHAT EQUITY a SAFE converted into, on a cap table, with nothing downstream
+ * joining it back to validate it. Both fields are `required: true` in
+ * models/SAFEConversion.js (:18, :65), so the schema asserted they matter while
+ * nothing checked what they pointed at.
+ *
+ * THREE THINGS THAT MAKE THE OBVIOUS IMPLEMENTATION WRONG, each verified
+ * rather than assumed:
+ *
+ * 1. GO THROUGH THE MODEL, NOT THE ADAPTER. models/ShareClass.js:111 resolves
+ *    to `tableName: 'securities'` — NOT `share_classes`. A
+ *    `databaseAdapter.findOne('ShareClass', …)` would route through the
+ *    adapter's own table mapping and can read a different table than the live
+ *    API writes, which is #1026's entire complaint. Validating against the
+ *    wrong table would reject legitimate ids — a confidentiality fix becoming
+ *    an availability bug (#1146).
+ *
+ * 2. `ShareClass.findByShareClassId` DOES NOT CARRY THE #1398 SHARED-TABLE
+ *    GUARD that its sibling `findByCompany` does. `findByCompany` wraps its
+ *    result in `onlyShareClasses(...)` because `companyId` alone also matches
+ *    SAFE, SAFEConversion and equity-plan rows in that shared table;
+ *    `findByShareClassId` is a bare `findOne({ shareClassId })`. So a truthy
+ *    result is NOT proof a share class was found, and a validation built on
+ *    truthiness alone would happily "confirm" a shareClassId that is really a
+ *    SAFE. Hence the explicit `row.shareClassId` assertion below — the #1636
+ *    family's lesson.
+ *
+ * 3. TENANCY VIA `isCompanyScopeSatisfied` (#984), not a field comparison, so
+ *    it inherits the #970 alias list and the deny-when-tenancy-is-undeterminable
+ *    rule. A share class row with no determinable company is refused, not
+ *    allowed — the correct direction when the consequence is a wrong cap-table
+ *    entry.
+ *
+ *    NOTE the deliberate omission: it is called with `{ companyId }` and NO
+ *    `role`. `isCompanyScopeSatisfied` short-circuits to `true` for a platform
+ *    role (companyScope.js:312), which is right for an AUTHORIZATION check and
+ *    wrong for this one. This is a CONSISTENCY check — "does this id name a
+ *    share class belonging to the company these conversions are being filed
+ *    under?" — and that question has the same answer regardless of who is
+ *    asking. Passing the real role would let a super_admin store a
+ *    shareClassId from a different company than the conversions it stamps,
+ *    which is the exact corruption being fixed, merely by a more privileged
+ *    caller. #898 already decided WHO may write to this company via
+ *    assertRequestedCompany above; these two checks decide WHETHER THE PAYLOAD
+ *    IS COHERENT, and the `companyId` they compare against is the one #898
+ *    just authorised — so an admin legitimately targeting another company
+ *    validates against THAT company, not their own.
+ *
+ * 400 rather than 403/404: unlike the record-ownership checks elsewhere in this
+ * file, these ids are *inputs to a write the caller is otherwise entitled to
+ * make*, so the honest answer is "that id is not valid for this company"
+ * — the same shape as the `roundTerms` validation beside it. Both failures are
+ * reported identically so a foreign id is not distinguishable from a
+ * nonexistent one.
+ *
+ * Returns true when allowed; otherwise the response has already been sent.
+ */
+async function assertShareClassInCompany(req, res, shareClassId, companyId) {
+  if (!shareClassId) {
+    res.status(400).json({ success: false, error: 'shareClassId is required' });
+    return false;
+  }
+
+  const row = await ShareClass.findByShareClassId(shareClassId);
+
+  // See (2) above: `findByShareClassId` has no `_type`/shape guard, so confirm
+  // this is actually a share class and not a SAFE sharing the table.
+  if (!row || !row.shareClassId) {
+    res.status(400).json({
+      success: false,
+      error: 'shareClassId is not a valid share class for this company'
+    });
+    return false;
+  }
+
+  if (!isCompanyScopeSatisfied(row, { companyId })) {
+    res.status(400).json({
+      success: false,
+      error: 'shareClassId is not a valid share class for this company'
+    });
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Issue #1771: the `fundingRoundId` half. See assertShareClassInCompany above
+ * for the reasoning; this one differs in two ways worth naming.
+ *
+ * `FundraisingRound.findByRoundId` DOES filter `_type: 'fundraising_round'`
+ * (models/FundraisingRoundModel.js:294), so it needs no shape assertion of its
+ * own — stated explicitly because the asymmetry with ShareClass above looks
+ * like an oversight otherwise.
+ *
+ * This id is ALSO the grouping key that four currently-dead round-level
+ * functions use as a cross-tenant selector (`findByFundingRound`,
+ * `getPendingForRound`, `approveRoundConversions`, `executeRoundConversions` —
+ * none of which filters by company, and none of which has a caller). Validating
+ * it here means a caller cannot pre-position rows under a foreign round key
+ * against the day that workflow is wired up. Those four still need scoping in
+ * their own right; that is a decision about an unfinished feature and is left
+ * on the issue rather than taken here.
+ */
+async function assertFundingRoundInCompany(req, res, fundingRoundId, companyId) {
+  if (!fundingRoundId) {
+    res.status(400).json({ success: false, error: 'fundingRoundId is required' });
+    return false;
+  }
+
+  const row = await FundraisingRound.findByRoundId(fundingRoundId);
+
+  if (!row) {
+    res.status(400).json({
+      success: false,
+      error: 'fundingRoundId is not a valid funding round for this company'
+    });
+    return false;
+  }
+
+  if (!isCompanyScopeSatisfied(row, { companyId })) {
+    res.status(400).json({
+      success: false,
+      error: 'fundingRoundId is not a valid funding round for this company'
     });
     return false;
   }
@@ -886,6 +1031,18 @@ exports.createConversions = async (req, res) => {
     // the named company. Unchecked, a caller could manufacture pending
     // conversions inside another company's cap table.
     if (!assertRequestedCompany(req, res, companyId)) return undefined;
+
+    // Issue #1771: #898 proved `companyId`, and the TWO OTHER caller-supplied
+    // identifiers in the same body went through unvalidated — neither for
+    // tenancy nor for existence. Both are stored verbatim on every
+    // SAFEConversion row and then copied onto the SAFE's permanent conversion
+    // record by `SAFE.recordConversion` at execution, so a wrong value outlives
+    // the conversion row and nothing reconciles it afterwards.
+    //
+    // `shareClassId` is the field saying WHAT EQUITY was created, on a
+    // cap-table write — the one most worth being strict about.
+    if (!await assertShareClassInCompany(req, res, shareClassId, companyId)) return undefined;
+    if (!await assertFundingRoundInCompany(req, res, fundingRoundId, companyId)) return undefined;
 
     const result = await SAFEConversionService.createRoundConversions(
       companyId,
