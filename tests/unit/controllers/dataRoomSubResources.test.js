@@ -50,6 +50,28 @@ const room = (overrides = {}) => ({
   ...overrides,
 });
 
+/**
+ * Issue #1876: a `documents` row as the real create path stores it — carrying
+ * a `companyId`.
+ *
+ * These fixtures previously had no tenancy at all, which made them model a row
+ * that `documentController.getDocuments` would not return either: that handler
+ * pins `filter.companyId = resolvedCompanyId` (`documentController.js:364`)
+ * and refuses outright when no scope resolves, so a document with no company
+ * is ALREADY invisible to the main documents list. Hydration here now applies
+ * the same rule, so the fixtures are corrected to real rows rather than the
+ * labelling assertions being weakened to accept untenanted ones.
+ *
+ * These tests are about LABELLING (#828's finding: generated documents carry
+ * `title`/`fileName` and no `name`, so the UI showed raw UUIDs). Tenancy is
+ * covered separately in
+ * tests/security/dataRoomDocumentHydrationScope.test.js.
+ */
+const doc = (rowId, fields) => ({
+  row_id: rowId,
+  row_data: { id: rowId, companyId: COMPANY, ...fields },
+});
+
 describe('issue #828 — data room sub-resource endpoints', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -69,7 +91,7 @@ describe('issue #828 — data room sub-resource endpoints', () => {
         documents: [{ documentId: 'doc-1', addedBy: 'user-123', addedAt: '2026-11-25' }],
       }));
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: 'doc-1', row_data: { id: 'doc-1', name: 'Term Sheet.pdf', category: 'legal' } }],
+        data: [doc('doc-1', { name: 'Term Sheet.pdf', category: 'legal' })],
       });
 
       const res = makeRes();
@@ -96,7 +118,7 @@ describe('issue #828 — data room sub-resource endpoints', () => {
         documents: [{ documentId: 'doc-1' }],
       }));
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: 'doc-1', row_data: { id: 'doc-1', ...fields } }],
+        data: [doc('doc-1', fields)],
       });
 
       const res = makeRes();
@@ -110,7 +132,7 @@ describe('issue #828 — data room sub-resource endpoints', () => {
         documents: [{ documentId: 'doc-1' }],
       }));
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: 'doc-1', row_data: { id: 'doc-1', status: 'active' } }],
+        data: [doc('doc-1', { status: 'active' })],
       });
 
       const res = makeRes();
@@ -124,7 +146,11 @@ describe('issue #828 — data room sub-resource endpoints', () => {
         documents: [{ documentId: 'row-abc' }],
       }));
       zerodbService.queryTable.mockResolvedValue({
-        data: [{ row_id: 'row-abc', row_data: { name: 'Cap Table.xlsx' } }],
+        // No `id` inside row_data on purpose — addressable ONLY by row_id is
+        // the point of this case, so the `doc()` helper is not used here.
+        // `companyId` is #1876's addition: a raw-inserted row still carries
+        // tenancy, and a row without it is correctly unhydratable now.
+        data: [{ row_id: 'row-abc', row_data: { name: 'Cap Table.xlsx', companyId: COMPANY } }],
       });
 
       const res = makeRes();

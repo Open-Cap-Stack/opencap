@@ -10,6 +10,11 @@ const {
   PLATFORM_ROLES,
   isPlatformRole,
   isCompanyScopeSatisfied,
+  // Issue #1876: reads a row's tenancy under the full #970 alias list. Needed
+  // because data_rooms store theirs as `ownerCompany` while documents rows
+  // write `companyId`, so the hydration below compares two tables that spell
+  // the same thing differently.
+  resourceCompanyId,
 } = require('../middleware/companyScope');
 
 exports.createDataRoom = async (req, res) => {
@@ -245,12 +250,83 @@ exports.getDataRoomById = async (req, res) => {
 };
 
 /**
+ * Issue #1876: fields that must never leave a documents row through a LIST
+ * projection, even for the caller's own document.
+ *
+ * `fileContentBase64` is the file itself. `controllers/documentController.js`
+ * writes it at `:212` (`fileMetadata.fileContentBase64 = fileBuffer.toString('base64')`)
+ * — on this product a document record IS the storage — and that controller
+ * already strips it from its own single-document response at `:1991`
+ * (`delete responseDoc.fileContentBase64;`). So stripping is the established
+ * house rule and this hydration path was the exception, not the precedent.
+ *
+ * Defence in depth, deliberately independent of the tenancy fix below. A list
+ * endpoint has no business returning file bytes at all, so this holds even if
+ * the scoping is later refactored or regressed. #1764 flagged the same field
+ * being broadcast over websockets; that one was filed as a landmine only
+ * because the websocket server never starts. This route is live and mounted.
+ */
+const DOCUMENT_CONTENT_FIELDS = Object.freeze([
+  'fileContentBase64',
+  'content',
+  'fileBuffer',
+  'fileData',
+]);
+
+const stripDocumentContent = (doc) => {
+  const safe = { ...doc };
+  for (const field of DOCUMENT_CONTENT_FIELDS) delete safe[field];
+  return safe;
+};
+
+/**
  * GET /data-rooms/:id/documents
  * Returns the room's documents as a bare array (the shape the data rooms UI
  * consumes). The room record stores only documentId references, so each one is
  * hydrated from the documents table to get the name/type the UI displays.
  * A reference whose document no longer exists is returned in its stored form
  * rather than dropped, so the room still accounts for it.
+ *
+ * ## Issue #1876: this hydration was a live cross-tenant file-content leak
+ *
+ * Reproduced end to end. The room was authorized; the DOCUMENTS it hydrated
+ * were not, and the query that fetched them was unscoped:
+ *
+ *     queryTable('documents', { limit: 1000 })   // the WHOLE table
+ *     ...
+ *     byId.get(ref.documentId)                   // trusted because the ROOM passed
+ *     return { ...doc, ... }                     // spread the whole row
+ *
+ * So a `documentId` stored on the room — and `addDocument` validated none, see
+ * the #1876 note there — hydrated to another tenant's row and published its
+ * filename, its `companyId`, and its `fileContentBase64`.
+ *
+ * WHY THREE SEPARATE FIXES, not one. The leak needs all three faults, so any
+ * one of them left in place is sufficient to reopen it, and each can mask the
+ * others in testing:
+ *
+ *   1. the query was unscoped, so foreign rows entered the map at all;
+ *   2. nothing checked the hydrated row's tenancy, only the room's;
+ *   3. the projection spread the entire row, content fields included.
+ *
+ * WHY THE COMPOSITION HID FROM BOTH SWEEPS THAT SHOULD HAVE FOUND IT. Each
+ * half is defensible alone — storing a reference the user named is fine IF it
+ * is validated, and one query instead of N is fine IF it is scoped. #1852's
+ * detector looks for unguarded body ids on WRITE handlers and would not read
+ * this; a scope sweep on this handler sees `canViewDataRoom` directly above
+ * the hydration and calls it guarded. This controller had already been
+ * hardened three times (#1081/#1090, #1126/#1135, #1130/#1186) and all three
+ * were about authorizing the ROOM.
+ *
+ * THE OVER-DENIAL RISK IS THE REAL HAZARD OF THIS FIX, and it is larger than
+ * the bug. If the tenancy comparison is wrong in the strict direction, every
+ * data room in the product renders as a list of raw uuids — #1688's own first
+ * revision shipped that class of mistake, and #1764 is a standing example of a
+ * fail-closed resolver that denied everyone. So a foreign or unresolvable
+ * reference falls through to the SAME "stored form" branch that already
+ * existed for dangling references: the room keeps accounting for it, and the
+ * caller cannot tell "not yours" from "no longer exists" — which is also what
+ * stops this being an oracle for which documentIds exist elsewhere.
  */
 exports.getDataRoomDocuments = async (req, res) => {
   try {
@@ -261,17 +337,40 @@ exports.getDataRoomDocuments = async (req, res) => {
     const refs = dataRoom.documents || [];
     if (refs.length === 0) return res.status(200).json([]);
 
-    // One query for the whole documents table, then match in JS. ZeroDB has no
-    // $in operator, and this avoids N round trips per room expansion.
+    // Issue #1876 fix 1+2: the room's OWN company is what a hydrated document
+    // must belong to — not the caller's. `canViewDataRoom` above admits a
+    // platform role and an explicitly-permissioned external user, neither of
+    // whose `companyId` is the room's, so comparing against the caller would
+    // both over-deny those and under-deny a platform caller. Read through
+    // `resourceCompanyId` so the `ownerCompany` spelling this table actually
+    // uses is resolved via the #970 alias list rather than assumed — the same
+    // assumption that left 19 real spacetime-industries rooms readable at
+    // `:460`.
+    const roomCompanyId = resourceCompanyId(dataRoom);
+
+    // One query, then match in JS. ZeroDB has no $in operator, and this avoids
+    // N round trips per room expansion.
+    //
+    // The filter is passed but NOT relied on: ZeroDB cannot filter inside
+    // `row_data`, so a server-side `companyId` filter matches nothing and
+    // would silently return an empty map (measured on this codebase in
+    // #1863). Hence the per-row check below is the actual boundary, and the
+    // filter is left off rather than pretending to be the guard.
     const byId = new Map();
     try {
       const result = await zerodbService.queryTable('documents', { limit: 1000 });
       for (const row of (result?.data || result?.rows || [])) {
         const data = row.row_data || row;
         const rowId = row.row_id;
+        // Issue #1876: a row from another tenant never enters the map, so no
+        // later lookup can resolve it however the reference was obtained.
+        // Undeterminable tenancy is excluded too (#970's deny rule): a row
+        // with no company under any alias cannot be shown to belong here.
+        if (!roomCompanyId || !isCompanyScopeSatisfied(data, { companyId: roomCompanyId })) continue;
+        const safe = stripDocumentContent(data);
         // A document is addressable by its stored id or by its ZeroDB row_id.
-        if (data.id) byId.set(data.id, { ...data, id: data.id, _id: data.id, row_id: rowId });
-        if (rowId) byId.set(rowId, { ...data, id: rowId, _id: rowId, row_id: rowId });
+        if (data.id) byId.set(data.id, { ...safe, id: data.id, _id: data.id, row_id: rowId });
+        if (rowId) byId.set(rowId, { ...safe, id: rowId, _id: rowId, row_id: rowId });
       }
     } catch (e) {
       // Hydration is best-effort — fall back to the stored references below.
@@ -287,18 +386,25 @@ exports.getDataRoomDocuments = async (req, res) => {
         addedAt: ref.addedAt
       };
       const doc = byId.get(ref.documentId);
-      // A reference whose document no longer resolves is still returned, so the
-      // room accounts for it instead of silently dropping it.
+      // A reference that no longer resolves — or that resolves to another
+      // company and so never entered the map (#1876) — is still returned in
+      // its stored form, so the room accounts for it instead of silently
+      // dropping it, and the two cases are indistinguishable to the caller.
       if (!doc) return { ...base, name: ref.documentName || ref.documentId };
       // Document rows are not uniform: generated documents carry `title` +
       // `fileName` and no `name` at all, while uploads carry `name`. Fall
       // through every real label before giving up and showing the raw id.
-      return {
+      //
+      // Issue #1876 fix 3: stripped again here rather than trusting the map.
+      // The spread is what published the bytes, and a future edit that adds
+      // another source into this object should not be able to reintroduce
+      // them.
+      return stripDocumentContent({
         ...doc,
         ...base,
         name: doc.name || doc.title || doc.documentName || doc.fileName
           || doc.originalFilename || ref.documentName || ref.documentId
-      };
+      });
     });
 
     res.status(200).json(documents);
@@ -399,6 +505,86 @@ exports.deleteDataRoom = async (req, res) => {
   } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
+/**
+ * Issue #1876 — resolve the caller-supplied `documentId` and require it to
+ * belong to the ROOM's company before it is stored as one of the room's
+ * documents.
+ *
+ * This is the WRITE half of #1876. It is not what closed the disclosure — the
+ * hydration fix in `getDataRoomDocuments` did that, and a scoped reader is
+ * safe even against references already stored. This stops new unreconcilable
+ * references accumulating, which is #1852's actual finding: a compliance or
+ * sharing record citing a document that may not exist or may belong to someone
+ * else, with nothing reconciling it (#1026/#1533/#1064 are three live examples
+ * of the class). Fixing only the reader would be the #1763/#1748 shape.
+ *
+ * RESOLUTION, NOT `findByDocumentId`. The live documents API writes the
+ * generated id under `id`/`_id` and never under a `documentId` key
+ * (`documentController.js:229-243`), and hands clients `id = row_id ||
+ * row_data.id`. So `Document.findByDocumentId` matches nothing a real upload
+ * created, and a guard built on it would refuse every legitimate request
+ * fail-closed — which reads as a working control. Same resolution order as
+ * #1861/#1798 therefore: `id`, `row_id`, `_id`, with the legacy
+ * `documentId` lookup LAST rather than dropped so a row that does carry one
+ * still resolves.
+ *
+ * Compared against the ROOM's company, not the caller's, matching the
+ * hydration above: `hasPermission` admits an explicitly-permissioned external
+ * user and `isPlatformRole` admits a platform caller, neither of whose
+ * companyId is the room's. Called with only a companyId and no role, so
+ * `isCompanyScopeSatisfied` does not short-circuit on a platform role — a
+ * super_admin adding a document still needs it to belong to the room's
+ * company, or the room is simply inconsistent. Consistency check, not an
+ * access check.
+ *
+ * 404 with the same body for "no such document" and "another company's", so
+ * this is not an oracle for which documentIds exist elsewhere.
+ *
+ * A failed or throwing lookup REFUSES. "Could not disprove ownership, so
+ * allow" would turn an outage in the documents table into an unvalidated
+ * reference on a sharing record.
+ *
+ * @returns {Promise<boolean>} true if allowed; false once a response was sent
+ */
+const assertDocumentInRoomCompany = async (req, res, documentId, dataRoom) => {
+  // Required lazily (#1821): a new guard on ONE handler should not oblige
+  // every suite that loads this controller for an unrelated handler to satisfy
+  // a model it never calls.
+  // eslint-disable-next-line global-require
+  const Document = require('../models/Document');
+
+  const notFound = () => {
+    res.status(404).json({ message: 'Document not found' });
+    return false;
+  };
+
+  const roomCompanyId = resourceCompanyId(dataRoom);
+  if (!roomCompanyId) return notFound();
+
+  let threw = false;
+  const tryFind = async (filter) => Promise.resolve(Document.findOne(filter))
+    .catch(() => { threw = true; return null; });
+
+  const document = await tryFind({ id: documentId })
+    || await tryFind({ row_id: documentId })
+    || await tryFind({ _id: documentId })
+    || (typeof Document.findByDocumentId === 'function'
+      ? await Promise.resolve(Document.findByDocumentId(documentId))
+        .catch(() => { threw = true; return null; })
+      : null);
+
+  if (threw) {
+    res.status(503).json({ message: 'Could not verify the document; please try again' });
+    return false;
+  }
+
+  if (!document || !isCompanyScopeSatisfied(document, { companyId: roomCompanyId })) {
+    return notFound();
+  }
+
+  return true;
+};
+
 exports.addDocument = async (req, res) => {
   try {
     const { documentId } = req.body;
@@ -406,6 +592,11 @@ exports.addDocument = async (req, res) => {
     const dataRoom = await DataRoom.findByDataRoomId(req.params.id);
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
     if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'upload') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Upload permission required' });
+    // Issue #1876: ...and then the OTHER caller-supplied id. Ordered after the
+    // room's permission check so a caller with no access to the room learns
+    // nothing about which documents exist, and before the write so no
+    // unvalidated reference is ever persisted.
+    if (!await assertDocumentInRoomCompany(req, res, documentId, dataRoom)) return undefined;
     await DataRoom.addDocument(req.params.id, documentId, req.user?.userId);
     try { await DataRoom.logActivity(req.params.id, { action: 'document_added', userId: req.user?.userId, details: { documentId } }); } catch (e) {}
     res.status(201).json({ message: 'Document added successfully', documentId });

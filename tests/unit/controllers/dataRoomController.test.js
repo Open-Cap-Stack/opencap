@@ -7,6 +7,19 @@ const DataRoom = require('../../../models/DataRoom');
 jest.mock('../../../models/DataRoom');
 jest.mock('../../../services/zerodbService', () => ({ queryTable: jest.fn(), insertRow: jest.fn(), updateRows: jest.fn(), deleteRows: jest.fn() }));
 
+// Issue #1876: addDocument now resolves the caller-supplied `documentId` and
+// requires it to belong to the ROOM's company before storing it. That makes
+// Document a real dependency of that one handler, so the happy-path case below
+// must supply a document that actually resolves — otherwise it silently
+// asserts the guard's REFUSAL while reading as a passing happy path.
+// Tenancy and resolution cases live in
+// tests/security/dataRoomDocumentHydrationScope.test.js.
+jest.mock('../../../models/Document', () => ({
+  findOne: jest.fn(),
+  findByDocumentId: jest.fn(),
+}));
+const Document = require('../../../models/Document');
+
 DataRoom.permissionLevels = ['view', 'download', 'upload', 'admin'];
 DataRoom.dataRoomStatuses = ['active', 'archived', 'deleted'];
 
@@ -103,7 +116,18 @@ describe('DataRoom Controller', () => {
     it('should add a document to the data room', async () => {
       mockReq.params = { id: 'dr-123' };
       mockReq.body = { documentId: 'doc-456' };
-      DataRoom.findByDataRoomId.mockResolvedValue({ dataRoomId: 'dr-123', createdBy: 'user-123' });
+      // Issue #1876: the room needs an ownerCompany and the document needs to
+      // resolve to it. Previously the room had no tenancy at all and no
+      // document existed, which is the state the guard now refuses — keeping
+      // this a genuine happy path rather than a disguised refusal.
+      DataRoom.findByDataRoomId.mockResolvedValue({
+        dataRoomId: 'dr-123', createdBy: 'user-123', ownerCompany: 'company-456'
+      });
+      Document.findOne.mockImplementation(async (filter) => (
+        filter && filter.id === 'doc-456'
+          ? { id: 'doc-456', companyId: 'company-456' }
+          : null
+      ));
       DataRoom.hasPermission = jest.fn().mockReturnValue(true);
       DataRoom.addDocument.mockResolvedValue({ modifiedCount: 1 });
       DataRoom.logActivity = jest.fn().mockResolvedValue({});
