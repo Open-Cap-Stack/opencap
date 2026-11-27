@@ -96,7 +96,7 @@
  *
  * MEASURED PRECISION, AND THE FALSE POSITIVES IT STILL HAS
  *
- * Of the 142 findings this guard reports, 13 are known false positives, all of
+ * Of the 137 findings this guard reports, 13 are known false positives, all of
  * one kind: a NAME COLLISION between a schema-declared field and an unrelated
  * in-process value.
  *
@@ -111,11 +111,11 @@
  * They are left IN rather than excepted, deliberately. Excluding them needs
  * either a hand-written name exception (which goes stale, #1748) or dataflow
  * analysis of where each binding came from (which is a much larger change than
- * this bug family warrants). 13 known-benign entries in a 142-entry ceiling is
- * a cost worth paying for a guard that walks the tree; a guard that excused
- * them by name would be the start of the #1235 drift.
+ * this bug family warrants). 13 known-benign entries out of 137 is a cost worth
+ * paying for a guard that walks the tree; a guard that excused them by name
+ * would be the start of the #1235 drift.
  *
- * So: ~91% of findings are real. Anyone fixing from this list should expect to
+ * So: ~90% of findings are real. Anyone fixing from this list should expect to
  * look at `duration` and conclude "in-process, skip" — and that conclusion is
  * recorded here so each person does not have to re-derive it.
  */
@@ -382,20 +382,38 @@ const FILES = listFiles();
 const NUMERIC_FIELDS = declaredNumericFields();
 
 /**
- * The ceiling the ledger may not exceed, so the list can only SHRINK — the
- * enforcing form #1235 part (1) established, rather than the tautology it
- * replaced.
+ * The EXACT live count, not a ceiling — so the list can only shrink, and so a
+ * shrink that is not recorded here fails loudly.
  *
- * Set to the count measured against the tree this landed on, with NO headroom.
- * That matters more than it sounds: I first set it to 150, the count on my base
- * commit, and by the time I rebased, concurrent work had taken the real figure
- * to 142. A ceiling eight above the truth would have let eight new sites land
- * green, which is precisely the slack that made #1235's ratchet meaningless.
- * So re-measure before changing it, and never round up for comfort.
+ * THIS STARTED AS A CEILING AND THE CEILING WENT STALE TWICE IN ONE NIGHT.
  *
- * Lower it when you fix sites. Raising it needs a reason on the issue.
+ * First: I set 150, the count on my base commit. By the time I rebased,
+ * concurrent work had taken the real figure to 142. Caught that one only by
+ * re-measuring before merge, and wrote "re-measure before changing it, and
+ * never round up for comfort" into this comment.
+ *
+ * Then, within two hours of merging, #1829/#1835 fixed the SPV model sums and
+ * the real figure became 137. Five units of slack — in the guard whose own
+ * header warns about this, written by the person who had just fixed #1826 for
+ * being stale by nineteen units over four months.
+ *
+ * So the lesson is NOT "re-measure more carefully". That instruction was
+ * followed and was still not enough. A single number maintained by hand, in a
+ * repo merging ~36 commits an hour (#1838 measured it), goes stale between the
+ * measurement and the merge — reliably, regardless of attention.
+ *
+ * Hence EXACT MATCH, the mechanism #1826 applied to
+ * bareAdminRoleComparisonGuard after the same failure. Fixing sites now fails
+ * this test until the number is lowered in the same change, which is the only
+ * moment anyone reliably knows the new figure.
+ *
+ * THE FRICTION IS THE MECHANISM, and it is worth naming the objection: this
+ * makes the guard fail on good news. A ledger whose sole purpose is to reach
+ * zero should make recording progress part of making progress; the alternative
+ * is a guard that silently tolerates its own staleness, which is decorative.
+ * Five units of allowance is five regressions that land green.
  */
-const CEILING = 142;
+const EXPECTED = 137;
 
 function currentFindings() {
   const out = [];
@@ -446,22 +464,49 @@ describe('#1811 the numeric-accumulation ledger', () => {
     expect(unparseable).toEqual([]);
   });
 
-  it('the ledger only shrinks', () => {
+  it('no NEW uncoerced accumulation is introduced', () => {
     const { out } = currentFindings();
     // The message carries the whole list, so a failure tells you what to fix
     // rather than only that a number moved.
-    if (out.length > CEILING) {
+    if (out.length > EXPECTED) {
       throw new Error(
-        `${out.length} uncoerced accumulations over schema-declared numeric fields `
-        + `(ceiling ${CEILING}). New sites must use utils/numericField.\n\n`
+        `${out.length} uncoerced accumulations over schema-declared numeric `
+        + `fields, up from ${EXPECTED}. New sites must use utils/numericField.\n\n`
         + out.join('\n')
       );
     }
-    expect(out.length).toBeLessThanOrEqual(CEILING);
+    expect(out.length).toBeLessThanOrEqual(EXPECTED);
+  });
+
+  /**
+   * The counterpart, and the reason EXPECTED is exact rather than a ceiling.
+   *
+   * Kept as a SEPARATE assertion from the one above even though exact match
+   * subsumes both directions, because they fail for different reasons and a
+   * reader has to tell them apart instantly: the test above failing means a
+   * regression was introduced; this one failing means progress was made and
+   * not recorded. Collapsing them into one `toBe(EXPECTED)` would make a new
+   * cross-tenant-arithmetic bug and a bookkeeping lapse indistinguishable in
+   * CI output — the same argument #1826 made for keeping both there.
+   */
+  it('EXPECTED is not stale — sites fixed must be recorded here', () => {
+    const { out } = currentFindings();
+    if (out.length < EXPECTED) {
+      throw new Error(
+        `Only ${out.length} uncoerced accumulations remain, but EXPECTED says `
+        + `${EXPECTED}. ${EXPECTED - out.length} site(s) were fixed without `
+        + 'lowering it.\n\n'
+        + `Set EXPECTED = ${out.length} and note in a comment which file was `
+        + 'fixed. Slack here is not harmless: a regression must exceed EXPECTED, '
+        + `so right now ${EXPECTED - out.length} new site(s) would land green.\n\n`
+        + 'Remaining:\n' + out.join('\n')
+      );
+    }
+    expect(out.length).toBe(EXPECTED);
   });
 
   it('the files fixed for #1811, #1800, #1772 and #1779 stay fixed', () => {
-    // The ceiling alone would let a fixed file regress as long as something
+    // EXPECTED alone would let a fixed file regress as long as something
     // else was fixed in the same change. These four are pinned at zero.
     const { out } = currentFindings();
     const fixed = [
