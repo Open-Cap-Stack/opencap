@@ -110,15 +110,33 @@ describe('#1222 findOne finds a row beyond the first page', () => {
     expect(await model.findOne({ email: 'nobody@test.example' })).toBeNull();
   });
 
-  test('scanning stops at a short page rather than requesting past the end', async () => {
-    // 250 rows = one full page + one short page. A third request could only
-    // come back empty, so it must not be made.
+  test('scanning stops at a short page rather than running to the bound', async () => {
+    /**
+     * 250 rows = one full page + one short page, so the scan must stop there
+     * and must NOT keep requesting toward MAX_SCAN_PAGES.
+     *
+     * #1752 relaxed this from an exact count of 3 to a bound. The scan now
+     * fetches pages in a RAMPED concurrent window (1, then 2, 4, 8, …) because
+     * 50 sequential round-trips measured 57 seconds in production. The first
+     * page is still fetched alone, so a hit or a short page on page 1 still
+     * costs exactly one request — but when page 1 is full, the next round
+     * issues two pages together and one of them can land past the end.
+     *
+     * That speculative page is the irreducible cost of parallelism: deciding
+     * whether page 3 is needed requires having already read page 2. The
+     * property worth protecting is that the scan TERMINATES at the short page
+     * rather than continuing — a bounded constant, not zero overshoot. Pinning
+     * the exact count instead would forbid any concurrency at all, which is
+     * the bug this issue is about.
+     */
     const model = makeModel(Array.from({ length: 250 }, (_, i) => row(i)));
 
     await model.findOne({ email: 'nobody@test.example' });
 
-    // 1 filtered + 2 unfiltered pages.
-    expect(model.find).toHaveBeenCalledTimes(3);
+    // 1 filtered probe + the pages covering the table + at most one
+    // speculative page. Decisively below the 50-page bound either way.
+    expect(model.find.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(model.find.mock.calls.length).toBeLessThanOrEqual(4);
   });
 
   test('an empty table is handled without a second request', async () => {

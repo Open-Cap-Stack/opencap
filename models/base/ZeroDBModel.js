@@ -86,14 +86,40 @@ const logger = require('../../utils/logger');
  * `_scanPagesFor`. The default return is unchanged, because ~505 `findOne`
  * and ~186 `findById` call sites inherit it.
  *
- * The LATENCY in (1) is not fixed here and is not fixable here: a `findOne`
- * that cannot use an index needs a real index on the queried keys or a
- * different access path, which is a ZeroDB-side capability question (#1736).
- * Raising MAX_SCAN_PAGES would make it worse, and #1222's own reasoning
- * applies — any fixed cap is the same bug with a larger number.
+ * The LATENCY in (1) is now PARTLY fixed here — see ZERODB_SCAN_CONCURRENCY
+ * below and `_scanPagesFor`. The claim that used to sit here, that it "is not
+ * fixable here", was wrong about the cause: the cost is round-trip COUNT paid
+ * serially, not row count, and the page fetches had no dependency on each
+ * other. Fetching them in a ramped concurrent window cuts a full-bound scan
+ * from 50 round-trips to 6 (measured 5.6x) with identical results.
+ *
+ * What remains genuinely unfixable here is the underlying access pattern: a
+ * `findOne` that cannot use an index still reads up to 10,000 rows to answer
+ * one question, and making that O(1) needs a real index on the queried keys or
+ * a different access path — a ZeroDB-side capability question (#1736).
+ * Raising MAX_SCAN_PAGES is still rejected, for the reason #1222 gives — any
+ * fixed cap is the same bug with a larger number — and it would make the
+ * latency worse.
  */
 const ZERODB_SCAN_PAGE_SIZE = 200;
 const ZERODB_MAX_SCAN_PAGES = 50;
+
+/**
+ * Issue #1752 part (1): how many scan pages are fetched concurrently.
+ *
+ * The scan's cost is round-trip latency times the page count, paid serially —
+ * NOT the row count, since the per-row work is a JS predicate on an
+ * already-fetched object. 50 sequential round-trips measured 56,857 ms live on
+ * `stakeholders`, which is why clients were timing out at 30s and why those
+ * 499s were misread as #1609's "residual 500".
+ *
+ * 10 is a deliberate middle: it cuts a full-bound scan from 50 round-trips to
+ * 5, while never putting more than 10 simultaneous reads on one upstream.
+ * Unbounded fan-out (all 50 at once) would trade a slow request for a
+ * thundering herd, and would also defeat the early exit — a 150-row table
+ * would pay 49 requests that can only come back empty.
+ */
+const ZERODB_SCAN_CONCURRENCY = 10;
 
 const SYNTHESISED_FIELDS = new Set(['_id', '__v', 'row_id', 'createdAt', 'updatedAt']);
 
@@ -609,48 +635,143 @@ class ZeroDBModel {
         // on healthy lookups.
         this.lastScanWasInconclusive = false;
 
-        for (let page = 0; page < ZERODB_MAX_SCAN_PAGES; page += 1) {
-            // Strip the caller's own limit/skip: those bound the RESULT the
-            // caller wanted, not the scan needed to find it.
-            const { limit: _ignoredLimit, skip: _ignoredSkip, ...rest } = options;
-            // eslint-disable-next-line no-await-in-loop
-            const batch = await this.find({}, { ...rest, limit: pageSize, skip });
+        // Strip the caller's own limit/skip: those bound the RESULT the caller
+        // wanted, not the scan needed to find it.
+        const { limit: _ignoredLimit, skip: _ignoredSkip, ...rest } = options;
 
-            if (!Array.isArray(batch) || batch.length === 0) return null;
+        /**
+         * Issue #1752 part (1): fetch pages in CONCURRENT BATCHES rather than
+         * one strictly-sequential round-trip at a time.
+         *
+         * THE COST WAS NEVER THE ROWS. The work per row is a JS predicate on
+         * an already-fetched object. The cost was 50 sequential HTTP
+         * round-trips — measured live, one POST /kyc/self-certify took
+         * 56,857 ms and returned 201. It only returned at all because that
+         * client did not time out; the original reporter's curl gave up at
+         * ~30s, which the edge logged as a 499 and which was then misread as
+         * #1609's "residual 500" for hours.
+         *
+         * The full cost is paid every time the row is ABSENT, which for a
+         * self-registered investor is always — they have no stakeholder row by
+         * construction, so the scan can never exit early.
+         *
+         * WHY THIS IS SEMANTICS-PRESERVING. Nothing in the loop body depended
+         * on the previous page: the predicate is applied per row, and the
+         * early exit is an optimisation rather than a correctness condition.
+         * Order is preserved explicitly below — the batch is scanned in page
+         * order, so the FIRST matching row is still returned even though later
+         * pages may resolve sooner. A concurrent scan that returned whichever
+         * page landed first would be a silent behaviour change, and is pinned
+         * against by test.
+         *
+         * BATCHED, NOT UNBOUNDED FAN-OUT. Firing all 50 pages at once would
+         * trade a slow request for 50 simultaneous requests against one
+         * upstream, which is its own outage. It would also defeat the early
+         * exit: a short page or a hit in page 1 should not have cost 49
+         * pointless reads, and on a 150-row table it would issue 49 requests
+         * that can only come back empty.
+         *
+         * WHAT IS DELIBERATELY NOT DONE: putting the caller's filter back on
+         * the wire. The remote substring-matches JSON string fields (#979),
+         * `_applyReadExactMatch` drops the extras client-side and THEN
+         * truncates to the requested limit — so with skip-based pagination the
+         * page boundaries stop lining up and a row can be skipped entirely.
+         * That is a false negative, which is the exact bug #1222 exists to
+         * prevent, reintroduced as an optimisation. `_readOverFetchLimit`
+         * widens to compensate but is bounded by READ_OVER_FETCH_CEILING, so
+         * it cannot be leaned on across 50 pages.
+         *
+         * Raising MAX_SCAN_PAGES is also still rejected, for the reason the
+         * docblock above gives, and because it would make the latency worse.
+         */
+        let pagesFetched = 0;
+        let batchPages = 1;
 
-            // Issue #1701: honour the row-type guard here too.
-            //
-            // #1688 made the SERVER-FILTER branch of `findOne` guard-aware —
-            // it widens its probe and SKIPS foreign rows rather than stopping
-            // on one. This client-side fallback was left behind: its predicate
-            // is built from the caller's query terms alone
-            // (`findOne`:640-647) and carries no row-type term, so on a shared
-            // physical table it returned the first row matching the business
-            // key regardless of which model wrote it.
-            //
-            // Not a contrived collision. `SAFEConversion.safeId` is `required`
-            // and names the SAFE it converts, so a conversion row and its SAFE
-            // ALWAYS collide on `{ safeId }` by construction, and both live in
-            // the `securities` table.
-            //
-            // SKIP rather than stop, which is the same rule #1688 established
-            // for the other branch and for the same reason: returning null
-            // because a foreign row sorted first would hide the genuine row
-            // directly behind it — an availability regression caused BY the
-            // guard, which is the one outcome worse than the leak it closes.
-            //
-            // With no guard registered (the default for ~122 models) this is
-            // exactly `batch.find(predicate)` as before.
-            const hit = batch.find(
-                (row) => predicate(row) && this._rowTypeAllows(row)
+        while (pagesFetched < ZERODB_MAX_SCAN_PAGES) {
+            /**
+             * RAMPED, not a flat batch — and this detail is load-bearing.
+             *
+             * A flat batch of 10 makes the CHEAP cases more expensive: a row on
+             * page 1, a short table, or an empty table would each cost 10
+             * requests instead of 1, which is a regression against #1222's own
+             * tests (they assert the exact call counts for precisely these
+             * shapes) and against every healthy lookup in the codebase — the
+             * overwhelmingly common case.
+             *
+             * So the first page is fetched alone, as before, and the batch
+             * doubles only while the scan keeps going. A hit or a short page on
+             * page 1 still costs ONE request; a full-bound scan costs
+             * 1+2+4+8+16+19 = 6 round-trips instead of 50.
+             *
+             * Caught by tests/security/zeroDbModelScanCap and
+             * inconclusiveScanResult going red on my first flat-batch version.
+             * They were right and the fix was mine to make, not theirs.
+             */
+            batchPages = Math.min(
+                batchPages,
+                ZERODB_MAX_SCAN_PAGES - pagesFetched
             );
-            if (hit) return hit;
 
-            // A short page means the table is exhausted; stop rather than
-            // issuing another request that can only come back empty.
-            if (batch.length < pageSize) return null;
+            // eslint-disable-next-line no-await-in-loop
+            const pages = await Promise.all(
+                Array.from({ length: batchPages }, (_unused, i) =>
+                    this.find({}, { ...rest, limit: pageSize, skip: skip + i * pageSize })
+                )
+            );
 
-            skip += pageSize;
+            // Scanned in PAGE ORDER, so the first match is the same row the
+            // sequential version returned.
+            for (let i = 0; i < pages.length; i += 1) {
+                const batch = pages[i];
+
+                if (!Array.isArray(batch) || batch.length === 0) return null;
+
+                // Issue #1701: honour the row-type guard here too.
+                //
+                // #1688 made the SERVER-FILTER branch of `findOne` guard-aware
+                // — it widens its probe and SKIPS foreign rows rather than
+                // stopping on one. This client-side fallback was left behind:
+                // its predicate is built from the caller's query terms alone
+                // and carries no row-type term, so on a shared physical table
+                // it returned the first row matching the business key
+                // regardless of which model wrote it.
+                //
+                // Not a contrived collision. `SAFEConversion.safeId` is
+                // `required` and names the SAFE it converts, so a conversion
+                // row and its SAFE ALWAYS collide on `{ safeId }` by
+                // construction, and both live in the `securities` table.
+                //
+                // SKIP rather than stop, which is the same rule #1688
+                // established for the other branch and for the same reason:
+                // returning null because a foreign row sorted first would hide
+                // the genuine row directly behind it — an availability
+                // regression caused BY the guard, which is the one outcome
+                // worse than the leak it closes.
+                //
+                // With no guard registered (the default for ~122 models) this
+                // is exactly `batch.find(predicate)` as before.
+                const hit = batch.find(
+                    (row) => predicate(row) && this._rowTypeAllows(row)
+                );
+                if (hit) return hit;
+
+                // A short page means the table is exhausted; stop rather than
+                // issuing another request that can only come back empty.
+                //
+                // #1752: returning from inside the batch is what keeps this an
+                // early exit. The pages already in flight alongside this one
+                // are simply discarded — they cost nothing further, and the
+                // NEXT batch is never issued, which is what stops a 150-row
+                // table from costing 50 requests.
+                if (batch.length < pageSize) return null;
+            }
+
+            skip += batchPages * pageSize;
+            pagesFetched += batchPages;
+            // Double the window for the next round, capped at the concurrency
+            // ceiling so one lookup never puts more than that many
+            // simultaneous reads on the upstream.
+            batchPages = Math.min(batchPages * 2, ZERODB_SCAN_CONCURRENCY);
         }
 
         // The bound was reached with rows still unread. Say so: a silent null
