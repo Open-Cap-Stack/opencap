@@ -127,7 +127,25 @@ describe('ZeroDB Security Tests', () => {
       });
 
       test('When using invalid token, Then operations should fail', async () => {
-        const invalidService = new (require('../../services/zerodbService').constructor)();
+        // Issue #1602: this used to build the client as
+        //
+        //     new (require('../../services/zerodbService').constructor)()
+        //
+        // which only works while the module export is a real instance. Under
+        // tests/setup.js's repo-wide mock the export is a plain object
+        // literal, so `.constructor` is `Object`, `new Object()` carries none
+        // of the service's methods, and the call failed with
+        // `TypeError: invalidService.listTables is not a function` — a
+        // test-construction problem that read as a missing implementation.
+        //
+        // Ask for the class BY NAME from the real module instead. The rest of
+        // this suite legitimately depends on the global mock — verified:
+        // unmocking the whole file takes it from 8 failures to 22 — so only
+        // this case reaches past it, and only for the class.
+        const { ZeroDBService } = jest.requireActual('../../services/zerodbService');
+        expect(typeof ZeroDBService).toBe('function');
+
+        const invalidService = new ZeroDBService();
         invalidService.token = 'invalid_token_12345';
         invalidService.projectId = 'fake_project';
 

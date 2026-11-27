@@ -2148,5 +2148,24 @@ instance.normalizeBaseURL = normalizeBaseURL;
 // nothing. #979's four hand-written copies of the exact-match predicate — one
 // of which had already drifted into reintroducing #970 — are the argument.
 instance.resolveFilterPath = resolveFilterPath;
+// Issue #1602: expose the CLASS, not just the singleton.
+//
+// tests/security/zerodb-security.test.js needs a second, differently-
+// credentialed client to assert that an invalid token is refused, and reached
+// for it as
+//
+//     new (require('./zerodbService').constructor)()
+//
+// which works only while the export is a real instance. Under
+// tests/setup.js's repo-wide mock the export is a plain object literal, so
+// `.constructor` is `Object` and `new Object()` yields something carrying none
+// of the service's methods — producing
+// `TypeError: invalidService.listTables is not a function`, which reads as a
+// missing implementation rather than a test-construction problem.
+//
+// Naming the class makes the intent explicit and survives whatever the module
+// export is replaced with, so a caller asking for the class by name gets the
+// class rather than whatever `.constructor` happens to resolve to.
+instance.ZeroDBService = ZeroDBService;
 
 module.exports = instance;
