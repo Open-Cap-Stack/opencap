@@ -17,6 +17,7 @@ const { v4: uuidv4 } = require('uuid');
 // which the document quota needs because Document is written with both
 // `companyId` and `ownerCompany`.
 const { COMPANY_ID_ALIASES, resourceCompanyId } = require('../middleware/companyScope');
+const { numericField } = require('../utils/numericField');
 
 // Status transition map for invoices
 const statusTransitions = {
@@ -642,8 +643,13 @@ class BillingService {
 
     payments.forEach(payment => {
       if (payment.status === 'succeeded') {
-        totalPaid += payment.amount;
-        totalRefunded += payment.refundedAmount || 0;
+        // Issue #1941: ZeroDB returns declared numeric fields as strings for
+        // real rows (#1220). `totalPaid`/`totalRefunded` start as JS numbers,
+        // but `+=` against a string operand concatenates, and once the
+        // accumulator itself turns into a string every later `+=` concatenates
+        // too — same shape #1901/#1939 fixed one service over.
+        totalPaid += numericField(payment.amount);
+        totalRefunded += numericField(payment.refundedAmount);
       }
     });
 

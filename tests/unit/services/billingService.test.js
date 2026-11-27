@@ -426,6 +426,29 @@ describe('BillingService', () => {
       expect(result.summary.totalRefunded).toBe(50);
       expect(result.summary.netAmount).toBe(148);
     });
+
+    /**
+     * Issue #1941: ZeroDB returns declared numeric fields as STRINGS for real
+     * rows (#1220, measured against live data). The previous test's fixture
+     * used real JS numbers, which passes against the broken `+=` code
+     * regardless of whether the fix is applied — this one uses the real
+     * round-trip shape so a regression here actually fails.
+     */
+    it('sums string-numeric amount/refundedAmount fields without concatenating (#1941)', async () => {
+      const mockPayments = [
+        { paymentId: 'PAY-001', amount: '10000', status: 'succeeded', refundedAmount: '2000' },
+        { paymentId: 'PAY-002', amount: '5000', status: 'succeeded', refundedAmount: 0 }
+      ];
+
+      databaseAdapter.find.mockResolvedValueOnce(mockPayments);
+      databaseAdapter.count.mockResolvedValueOnce(2);
+
+      const result = await BillingService.getPaymentHistory('company-123', { page: 1, limit: 10 });
+
+      expect(result.summary.totalPaid).toBe(15000);
+      expect(result.summary.totalRefunded).toBe(2000);
+      expect(result.summary.netAmount).toBe(13000);
+    });
   });
 
   describe('upgradePlan', () => {
