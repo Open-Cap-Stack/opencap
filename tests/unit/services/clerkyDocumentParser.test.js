@@ -290,6 +290,54 @@ describe('clerkyDocumentParser', () => {
       expect(createArg.metadata.source).toBe('clerky');
     });
 
+    // ── Issue #1996 ─────────────────────────────────────────────────────────
+    //
+    // `clerkyWebhookController.handleDocumentSigned` called this function with
+    // a single OBJECT against its four-positional signature, so the object
+    // landed in `documentText` and `detectDocumentType` died on
+    // `TypeError: documentText.toLowerCase is not a function`. The controller
+    // caught that and logged it as "clerkyDocumentParser not available", so no
+    // signed Clerky document was ever parsed and the log named the one cause
+    // that was false.
+    //
+    // The call-shape contract is asserted at the call site
+    // (tests/unit/controllers/clerkyWebhookController.test.js). What belongs
+    // here is the function's own half of that contract: it must reject the
+    // wrong shape loudly rather than appear to work, and its return type must
+    // stay the array the caller now counts.
+
+    it('rejects an object where documentText belongs (#1996)', async () => {
+      // The exact shape the controller used to pass.
+      await expect(
+        parseAndQueueForReview({
+          dataRoomId: 'dr_1',
+          companyId: 'co_1',
+          documentName: 'safe.pdf',
+          documentText: SAFE_TEXT,
+        })
+      ).rejects.toThrow();
+
+      // And it must not have queued anything on the way to failing.
+      expect(PendingExtraction.create).not.toHaveBeenCalled();
+    });
+
+    it('returns an ARRAY, never a { recordsQueued } object (#1996)', async () => {
+      // The caller previously read `result?.recordsQueued`, which is undefined
+      // on an array, so `|| 0` reported 0 even once parsing worked. Pinning
+      // the return type here keeps the caller's `queued.length` correct.
+      ainativeChatWithRetry.mockResolvedValueOnce({
+        content: JSON.stringify(SAFE_PARSED),
+        parsed: SAFE_PARSED,
+      });
+      PendingExtraction.create.mockResolvedValueOnce({ extractionId: 'ext_1' });
+
+      const result = await parseAndQueueForReview(SAFE_TEXT, 'safe.pdf', 'co_1', 'dr_1');
+
+      expect(Array.isArray(result)).toBe(true);
+      expect(result).toHaveLength(1);
+      expect(result.recordsQueued).toBeUndefined();
+    });
+
     it('handles board consent with correct record type mapping', async () => {
       ainativeChatWithRetry.mockResolvedValueOnce({
         content: JSON.stringify(BOARD_PARSED),

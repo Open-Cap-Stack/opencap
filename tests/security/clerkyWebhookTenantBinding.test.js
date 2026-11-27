@@ -208,7 +208,24 @@ describe('#1718 document.signed cannot be aimed at another tenant', () => {
 
     expect(res.statusCode).toBe(200);
     expect(parser.parseAndQueueForReview).toHaveBeenCalledTimes(1);
-    expect(parser.parseAndQueueForReview.mock.calls[0][0].companyId).toBe(VICTIM);
+
+    // Issue #1996: this read `mock.calls[0][0].companyId`, i.e. a key on the
+    // OBJECT the handler used to pass — against a parser whose signature is
+    // four POSITIONAL parameters (documentText, documentName, companyId,
+    // dataRoomId). The company is argument [2], not a key on argument [0].
+    //
+    // That spelling is also why this suite could not notice extraction was
+    // totally broken: on the real path `detectDocumentType` threw on the
+    // object and nothing was ever parsed, while here the mock echoed the
+    // object back so `.companyId` resolved and the assertion passed. Reading
+    // the positional slot keeps this positive control load-bearing and still
+    // pins the company binding the suite exists to prove.
+    const args = parser.parseAndQueueForReview.mock.calls[0];
+    expect(args[2]).toBe(VICTIM);
+    // And the first argument must be the document TEXT. A reversion to the
+    // object shape makes args[2] undefined (failing above) and args[0] an
+    // object (failing here), so neither direction passes silently.
+    expect(typeof args[0]).toBe('string');
   });
 
   test('the safe.executed and grant.issued aliases are gated too', async () => {

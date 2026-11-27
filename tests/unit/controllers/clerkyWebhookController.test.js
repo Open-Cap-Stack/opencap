@@ -195,17 +195,29 @@ describe('clerkyWebhookController', () => {
     expect(zerodbService.insertRow).not.toHaveBeenCalled();
   });
 
-  // ── 6. document.signed creates PendingExtraction records ────────────────────
-  test('document.signed event creates PendingExtraction records via parser', async () => {
-    let parserModule;
-    try {
-      parserModule = require('../../../services/clerkyDocumentParser');
-    } catch {
-      // virtual mock
-      parserModule = { parseAndQueueForReview: jest.fn() };
-    }
-    parserModule.parseAndQueueForReview = parserModule.parseAndQueueForReview || jest.fn();
-    parserModule.parseAndQueueForReview.mockResolvedValue({ recordsQueued: 3 });
+  // ── 6. document.signed calls the parser with the real signature ─────────────
+  //
+  // Issue #1996: this test used to mock `parseAndQueueForReview` to resolve
+  // `{ recordsQueued: 3 }` — a shape the real parser NEVER returns (it returns
+  // an array of created records) — and then assert only `status(200)`. The
+  // webhook answers 200 whether or not extraction happened, so it asserted
+  // nothing about extraction at all while its name claimed it created
+  // PendingExtraction records. It passed for the whole period during which no
+  // signed Clerky document was ever parsed.
+  //
+  // The end-to-end positive control now lives in
+  // tests/unit/controllers/clerkyDocumentSignedExtraction.test.js, driving the
+  // REAL parser. What is kept here is the call-shape contract, asserted
+  // against the real four-positional signature, plus the record count derived
+  // from the real array return — so a reversion to either the object argument
+  // or the `result.recordsQueued` read fails here too.
+  test('document.signed event calls the parser positionally and counts the array it returns', async () => {
+    const parserModule = require('../../../services/clerkyDocumentParser');
+    parserModule.parseAndQueueForReview = jest.fn().mockResolvedValue([
+      { extractionId: 'ext_a' },
+      { extractionId: 'ext_b' },
+      { extractionId: 'ext_c' },
+    ]);
 
     // Mock finding data room
     zerodbService.queryTable.mockImplementation(withClerkyConnection((table) => {
@@ -221,6 +233,68 @@ describe('clerkyWebhookController', () => {
     await controller.handleWebhook(req, res);
 
     expect(res.status).toHaveBeenCalledWith(200);
+
+    // Four positional arguments, in the parser's declared order
+    // (documentText, documentName, companyId, dataRoomId) — not one object.
+    expect(parserModule.parseAndQueueForReview).toHaveBeenCalledWith(
+      'Some text content',
+      'CoI.pdf',
+      'co_1',
+      'dr_1'
+    );
+
+    // And the count reaches the notification from the array's length.
+    expect(emailService.sendClerkyDocumentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ recordsQueued: 3 })
+    );
+  });
+
+  // ── 6b. a parse failure is reported honestly (#1996) ────────────────────────
+  //
+  // The third part of #1996, and the reason it stayed hidden for so long: the
+  // catch around extraction logged every failure — including the TypeError
+  // from the wrong call shape — as "clerkyDocumentParser not available", at
+  // console.LOG. The parser was present; it threw. That message named the one
+  // explanation that was false, so readers concluded #663 was unimplemented
+  // and moved on.
+  test('a parser failure is logged at error level and does not claim the parser is absent', async () => {
+    const parserModule = require('../../../services/clerkyDocumentParser');
+    parserModule.parseAndQueueForReview = jest
+      .fn()
+      .mockRejectedValue(new Error('parser exploded'));
+
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+
+    zerodbService.queryTable.mockImplementation(withClerkyConnection((table) => {
+      if (table === 'data_rooms') return Promise.resolve({ data: [{ row_data: { dataRoomId: 'dr_1', companyId: 'co_1' } }] });
+      if (table === 'users') return Promise.resolve({ data: [{ row_data: { email: 'admin@co.com', role: 'admin' } }] });
+      return Promise.resolve({ data: [] });
+    }));
+
+    const payload = { eventId: 'evt_signed_006b', eventType: 'document.signed', companyId: 'co_1', orgId: TEST_ORG_ID, documentType: 'cert', documentName: 'CoI.pdf', documentText: 'Some text content', signedAt: '2026-05-26T00:00:00Z' };
+
+    const res = buildRes();
+    await controller.handleWebhook(buildReq(payload, WEBHOOK_SECRET), res);
+
+    const errorText = errorSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+    const logText = logSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+
+    // Surfaced at error, carrying the real reason.
+    expect(errorText).toContain('parser exploded');
+    // And never misattributed to the module being missing, at either level.
+    expect(errorText).not.toMatch(/not available/i);
+    expect(logText).not.toMatch(/not available/i);
+
+    // Extraction stays best-effort: a parse failure must not fail the webhook,
+    // or Clerky retries a document that will never parse.
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(emailService.sendClerkyDocumentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ recordsQueued: 0 })
+    );
+
+    errorSpy.mockRestore();
+    logSpy.mockRestore();
   });
 
   // ── 7. document.voided marks extractions as rejected ────────────────────────

@@ -324,28 +324,62 @@ async function findCompanyAdminEmail(companyId) {
  * Finds or creates a data room, queues extraction, sends notification.
  */
 async function handleDocumentSigned(payload) {
-  const { companyId, documentType, documentName, documentText, signedAt } = payload;
+  const { companyId, documentName, documentText, signedAt } = payload;
 
   const dataRoom = await findOrCreateDataRoom(companyId);
 
-  // Attempt to call clerkyDocumentParser if available (issue #663)
+  // Queue the signed document for extraction review (issue #663).
+  //
+  // Issue #1996: this block called `parseAndQueueForReview` with a single
+  // OBJECT, but the function takes FOUR POSITIONAL parameters
+  // (documentText, documentName, companyId, dataRoomId). So the object landed
+  // in `documentText`, and `detectDocumentType(documentText)` died on
+  // `TypeError: documentText.toLowerCase is not a function` — meaning no
+  // signed Clerky document was ever parsed, and no PendingExtraction row was
+  // ever created from one.
+  //
+  // Three things kept that invisible, all fixed here:
+  //
+  //  1. The catch logged the TypeError as "clerkyDocumentParser not
+  //     available", which is the one explanation that was NOT true: the
+  //     parser is present, it threw. That misattribution sent readers to
+  //     "#663 is unimplemented" instead of to this call.
+  //  2. It logged at console.LOG, so a total feature outage was indentured to
+  //     the same level as routine chatter.
+  //  3. The `typeof parser.parseAndQueueForReview === 'function'` guard. The
+  //     method exists; a guard over it buys nothing and actively hides the
+  //     next signature change, which is how this survived. Removed — if the
+  //     module stops exporting it, that should be a loud failure, and the
+  //     catch below still keeps the webhook answering 200.
+  //
+  // `documentType` from the payload is deliberately NOT passed: the parser
+  // derives its own via `detectDocumentType(documentText)` and ignores any
+  // supplied value, and content-derived is the right precedence here — the
+  // payload's `documentType` arrives on a webhook body and is attacker-
+  // adjacent, while the derived one is a property of the document itself.
+  // Passing it would imply it were authoritative when it is not.
   let recordsQueued = 0;
   try {
     const parser = require('../services/clerkyDocumentParser');
-    if (parser && typeof parser.parseAndQueueForReview === 'function') {
-      const result = await parser.parseAndQueueForReview({
-        dataRoomId: dataRoom.dataRoomId,
-        companyId,
-        documentType,
-        documentName,
-        documentText,
-        signedAt,
-      });
-      recordsQueued = result?.recordsQueued || 0;
-    }
+    const queued = await parser.parseAndQueueForReview(
+      documentText,
+      documentName,
+      companyId,
+      dataRoom.dataRoomId
+    );
+    // #1996 second half: the parser returns an ARRAY of created records
+    // (`[pendingRecord]`). This read `result?.recordsQueued`, which is
+    // undefined on an array, so `|| 0` reported 0 even once parsing worked —
+    // both halves had to be fixed together or the fix looks like a no-op.
+    recordsQueued = Array.isArray(queued) ? queued.length : 0;
   } catch (err) {
-    // Parser not yet implemented (issue #663) — log and continue
-    console.log('clerkyDocumentParser not available — skipping extraction:', err.message);
+    // Extraction is best-effort: a parse failure must not fail the webhook,
+    // or Clerky retries a document that will never parse. But it is reported
+    // at ERROR and says what actually happened.
+    console.error(
+      `clerkyDocumentParser threw while extracting "${documentName}" `
+      + `for company ${companyId}: ${err.message}`
+    );
   }
 
   // Send email notification (fire-and-forget)
