@@ -255,7 +255,12 @@ describe('InvestorController', () => {
       };
 
       // #1071: the handler resolves and authorizes the row BEFORE writing.
-      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-TEST-001' });
+      // Issue #1894: the resolved row needs an `investorId`. These handlers now
+      // require the row to be a genuine INVESTOR row, not any row sharing the
+      // `stakeholders` table — a fixture without one models exactly the row the
+      // guard refuses, so it would silently assert the REFUSAL while reading as a
+      // happy path. Row-type cases live in tests/security/investorRowTypeGuard.test.js.
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', investorId: 'INV-001', companyId: 'COMP-TEST-001' });
       databaseAdapter.findByIdAndUpdate.mockResolvedValue(mockUpdatedInvestor);
 
       await investorController.updateInvestor(req, res);
@@ -327,7 +332,7 @@ describe('InvestorController', () => {
       req.params = { id: 'mongo_123' };
 
       // #1071: the handler resolves and authorizes the row BEFORE deleting.
-      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', companyId: 'COMP-TEST-001' });
+      databaseAdapter.findById.mockResolvedValue({ _id: 'mongo_123', investorId: 'INV-001', companyId: 'COMP-TEST-001' });
       databaseAdapter.findByIdAndDelete.mockResolvedValue({ _id: 'mongo_123' });
 
       await investorController.deleteInvestor(req, res);

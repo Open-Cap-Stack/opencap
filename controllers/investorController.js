@@ -11,6 +11,14 @@ const databaseAdapter = require('../services/databaseAdapter');
 const { errorResponse } = require('../middleware/errorResponse');
 const { getPlanById } = require('../config/stripe');
 const { isPlatformRole, resolveTargetCompanyId } = require('../middleware/companyScope');
+// Issue #1894: the ONE definition of "is this row actually an investor?"
+// (#1626). Needed HERE because this controller resolves through
+// databaseAdapter, which maps `Investor` to the shared `stakeholders` table
+// and applies no `_type` predicate — so every row-type guard inside
+// models/Investor.js was bypassed on these paths. Imported rather than
+// reimplemented: a second copy of this predicate is how the shared-table
+// family keeps recurring (#984/#1148's standing lesson).
+const { isInvestorRow } = require('../models/Investor');
 
 // Investor types surfaced in SPV co-investor signals (VC funds & angel syndicates only)
 const SPV_SIGNAL_TYPES = ['venture_capital', 'angel', 'Venture Capital', 'Angel'];
@@ -105,6 +113,71 @@ const canWriteInvestor = (investor, user) => {
 const denyInvestorAccess = (res) =>
   !!errorResponse(res, 404, 'Investor not found');
 
+/**
+ * Issue #1894: resolve a caller-supplied id to an INVESTOR row, never to some
+ * other row that merely shares the table.
+ *
+ * ## The bug this exists to close, reproduced before fixing
+ *
+ * `DELETE /api/v1/investors/<a stakeholder's row_id>` answered
+ * `200 {"message":"Investor deleted"}` and deleted a real `stakeholders` row.
+ * On a cap-table product that is irreversible loss of a shareholder record.
+ * `GET` likewise returned the stakeholder's name and share count as an
+ * "investor".
+ *
+ * ## Why every existing guard missed it
+ *
+ * `models/Investor` and `models/Stakeholder` share one physical `stakeholders`
+ * table (#1626). #1626 guarded Stakeholder's reads, #1658 its writes, #1675
+ * made row-type guards reach base write paths — and ALL of those live in
+ * `models/`. This controller never touches `models/Investor`: all four
+ * single-record sites go through `databaseAdapter`, which maps `Investor` to
+ * `stakeholders` and has **no `_type` predicate whatever**
+ * (`grep -n "_type" services/databaseAdapter.js` returns only two comment
+ * lines, both in `_modelToTableName` explaining the discriminator it then does
+ * not apply). So `findById('Investor', x)` is an untyped lookup by row_id.
+ *
+ * That is #1675's lesson one layer out: a clean model-level row-type suite is
+ * not evidence this path is safe, because the whole controller resolves past
+ * it — the same false-clean shape #1764 describes.
+ *
+ * ## Why the tenancy check did not help, and reads as though it does
+ *
+ * `canReadInvestor`/`canWriteInvestor` compare the resolved row's `companyId`
+ * to the caller's. A same-company stakeholder row PASSES, because the row
+ * genuinely belongs to that company — it is simply not an investor. Those
+ * checks answer "may this caller touch this row?" correctly and never ask "is
+ * this row the KIND of thing this endpoint operates on?". Two different
+ * questions, and a correct answer to the first is exactly what made the
+ * handler read as finished.
+ *
+ * ## The predicate, and why this one
+ *
+ * `isInvestorRow` from `models/Investor` — keyed on `investorId` PRESENCE, not
+ * on `_type`. That choice is #1626's and its reasoning is worth not
+ * re-litigating: `investorId` is `required: true` on this model and is never
+ * written by `Stakeholder`. `_type: 'investor'` would also work — #1626
+ * verified it has been stamped since the ZeroDB migration (`68644e3b`), so
+ * there is no window of legacy rows lacking it — but the shared predicate is
+ * the one already used by the model's own reads, and importing it keeps one
+ * definition rather than adding a second.
+ *
+ * Refuses through `denyInvestorAccess`, so a wrong-type row is byte-identical
+ * to a nonexistent one and this cannot be used to probe which stakeholder ids
+ * exist (#1071's choice, inherited rather than re-decided).
+ *
+ * @returns {Promise<Object|null>} the investor row, or null once a 404 was sent
+ */
+const resolveInvestorRow = async (req, res, id) => {
+  const row = await databaseAdapter.findById('Investor', id);
+  // One refusal for "no such row" and "not an investor row", deliberately.
+  if (!row || !isInvestorRow(row)) {
+    denyInvestorAccess(res);
+    return null;
+  }
+  return row;
+};
+
 async function getCompanyPlanId(companyId) {
   if (!companyId) return 'free';
   try {
@@ -175,14 +248,20 @@ exports.createInvestor = async (req, res) => {
  */
 exports.getInvestorById = async (req, res) => {
   try {
-    const investor = await databaseAdapter.findById('Investor', req.params.id);
-    if (!investor) {
-      return errorResponse(res, 404, 'Investor not found');
-    }
+    // Issue #1894: resolve to an INVESTOR row, not to any row sharing the
+    // `stakeholders` table. This returned a stakeholder's name and share count
+    // as an "investor", which is also the enumeration step that made the
+    // delete below targetable.
+    const investor = await resolveInvestorRow(req, res, req.params.id);
+    if (!investor) return undefined;
     // Issue #1071: the resolved row must be the caller's own company, or the
     // shared platform-tier directory. See canReadInvestor for why the tier
     // matters — scoping to req.user.companyId alone would break the paid
     // investor-database feature.
+    //
+    // Ordered AFTER the type check, and the order is not arbitrary: tenancy
+    // passes for a same-company stakeholder row, so checking it first would
+    // have admitted exactly the row this fix exists to refuse.
     if (!canReadInvestor(investor, req.user)) {
       return denyInvestorAccess(res);
     }
@@ -225,7 +304,16 @@ exports.getAllInvestors = async (req, res) => {
     // ZeroDB substring-matches JSON fields on reads and queryTable has no
     // exact-match post-filter, so `filter: { companyId: 'ainative-studio' }`
     // also matches 'ainative-studio-team', a real sibling tenant here.
-    const visible = rows.filter((inv) => canReadInvestor(inv, req.user));
+    //
+    // Issue #1894: `isInvestorRow` FIRST, because `databaseAdapter.find` reads
+    // the shared `stakeholders` table with no `_type` predicate — this listing
+    // returned Stakeholder rows as investors. That is a within-tenant
+    // correctness bug on its own, and it was also the step that handed a
+    // caller the row_ids needed to target the delete above, in a response they
+    // are entitled to.
+    const visible = rows
+      .filter(isInvestorRow)
+      .filter((inv) => canReadInvestor(inv, req.user));
 
     res.status(200).json({ investors: visible });
   } catch (error) {
@@ -262,10 +350,15 @@ exports.updateInvestor = async (req, res) => {
     // call findByIdAndUpdate on the raw path param and decide the 404 from its
     // return value, so the write had already landed by the time anything was
     // checked — a refusal after the mutation is not a refusal.
-    const existing = await databaseAdapter.findById('Investor', req.params.id);
-    if (!existing) {
-      return errorResponse(res, 404, 'Investor not found');
-    }
+    //
+    // Issue #1894: ...and resolve to an INVESTOR row specifically. The field
+    // validators above happen to reject most stakeholder-shaped payloads, so
+    // this path was bounded by validation rather than by a type check — which
+    // is not a guarantee: a payload satisfying the investor validators would
+    // have reached findByIdAndUpdate on the same untyped resolution and
+    // overwritten a stakeholder's row.
+    const existing = await resolveInvestorRow(req, res, req.params.id);
+    if (!existing) return undefined;
     // canWriteInvestor, not canReadInvestor: a tenant may READ the shared
     // platform directory but must never MUTATE it, since those rows are served
     // to every other tenant.
@@ -306,15 +399,28 @@ exports.deleteInvestor = async (req, res) => {
     // Issue #1071: resolve and authorize BEFORE deleting, for the same reason
     // as updateInvestor — the old code deleted on the raw path param and
     // decided the 404 from the return value, so the row was already gone.
-    const existing = await databaseAdapter.findById('Investor', req.params.id);
-    if (!existing) {
-      return errorResponse(res, 404, 'Investor not found');
-    }
+    //
+    // Issue #1894: this is the destructive one. Given a stakeholder's row_id
+    // this answered 200 "Investor deleted" and deleted a real cap-table
+    // shareholder record. It also bypasses #1678's guard — which refuses a
+    // stakeholder delete that would orphan live equity — because it never goes
+    // through the stakeholder delete handler at all.
+    const existing = await resolveInvestorRow(req, res, req.params.id);
+    if (!existing) return undefined;
     if (!canWriteInvestor(existing, req.user)) {
       return denyInvestorAccess(res);
     }
 
-    const investor = await databaseAdapter.findByIdAndDelete('Investor', req.params.id);
+    // Issue #1894: delete by the key of the row we RESOLVED and type-checked,
+    // not by the raw path param. `findByIdAndDelete` re-resolves internally
+    // (`_id`, then `row_id`, then the business-id field), so passing the param
+    // again means the delete can land on a different row than the one that was
+    // checked — the "resolved by one id, written by another" shape this
+    // session has hit repeatedly (#1550, #905, #1821). Bounded in practice
+    // today because the resolution is deterministic, but the guard above is
+    // worthless if the write does not target the same row it approved.
+    const resolvedKey = existing.row_id || existing._id || req.params.id;
+    const investor = await databaseAdapter.findByIdAndDelete('Investor', resolvedKey);
 
     if (!investor) {
       return errorResponse(res, 404, 'Investor not found');
@@ -364,7 +470,18 @@ exports.searchInvestors = async (req, res) => {
     //
     // canReadInvestor keeps the platform tier visible, which is the feature,
     // while confining the per-company tier to the caller's own rows.
-    const visibleInvestors = investors.filter((inv) => canReadInvestor(inv, req.user));
+    //
+    // Issue #1894: `isInvestorRow` first, for the same reason as
+    // getAllInvestors — this is another untyped read of the shared
+    // `stakeholders` table. This endpoint happens to be bounded already by the
+    // `SPV_SIGNAL_TYPES` filter below, which no Stakeholder row satisfies, but
+    // that is incidental and not a type control: it is a product filter on
+    // `investorType`, and the next person to widen or remove it would silently
+    // reopen a stakeholder leak here. Made explicit rather than left resting
+    // on a coincidence.
+    const visibleInvestors = investors
+      .filter(isInvestorRow)
+      .filter((inv) => canReadInvestor(inv, req.user));
 
     const signalInvestors = visibleInvestors.filter((inv) =>
       SPV_SIGNAL_TYPES.includes(inv.investorType)

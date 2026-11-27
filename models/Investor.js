@@ -497,4 +497,23 @@ const Investor = {
     }
 };
 
+/**
+ * Issue #1894: export the row-type predicate, so a caller that resolves a row
+ * WITHOUT going through this model can still ask "is this actually an
+ * investor?" against the one definition.
+ *
+ * `controllers/investorController` is such a caller: all four of its
+ * single-record sites go through `databaseAdapter`, which maps `Investor` to
+ * the shared `stakeholders` table and has no `_type` predicate at all. So
+ * every guard #1626/#1658/#1675 added inside this file was bypassed, and a
+ * stakeholder's row_id resolved as an "investor" — deletably.
+ *
+ * Exported rather than reimplemented there, because a second copy of this
+ * predicate is how the shared-table family keeps recurring: #1626 already
+ * records that `Stakeholder.isStakeholderRow` and this function are the same
+ * idea written twice, and #984/#1148 are this codebase's standing lesson about
+ * what happens when a rule has more than one definition.
+ */
 module.exports = Investor;
+module.exports.isInvestorRow = isInvestorRow;
+module.exports.onlyInvestors = onlyInvestors;
