@@ -576,12 +576,18 @@ describe('Financial Report Controller (ZeroDB)', () => {
 
       await financialReportController.updateFinancialReport(mockReq, mockRes);
 
-      const update = zerodbService.updateRows.mock.calls[0][1].update;
-      expect(update.reportingPeriod).toBe('FY2025 restated');
-      // The income statement's own netIncome must not be clobbered with 0.
-      expect(update.netIncome).toBeUndefined();
-      expect(update.totalRevenue).toBeUndefined();
-      expect(update.totalExpenses).toBeUndefined();
+      // Issue #1613 supersedes this and makes it STRICTER. #1603's fix made
+      // the totals write safe on a foreign document type; #1613 refuses the
+      // write entirely, because the deeper bug is that a sibling type in this
+      // shared table should never be addressable through the financial-report
+      // endpoints at all (DELETE on one actually destroyed it).
+      //
+      // So the original assertions — write proceeds, derived totals absent —
+      // are replaced by the stronger guarantee they were approximating. The
+      // #1603 property still holds a fortiori: no write means no clobbered
+      // netIncome.
+      expect(mockRes.status).toHaveBeenCalledWith(404);
+      expect(zerodbService.updateRows).not.toHaveBeenCalled();
     });
 
     it('should handle ZeroDB errors gracefully', async () => {

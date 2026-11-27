@@ -252,6 +252,13 @@ const createFinancialReport = async (req, res) => {
     // and this reduces to "compute from the breakdown you sent".
     const reportData = deriveTotalsFor({}, {
       ...body,
+      // Issue #1613: stamp the discriminator the shared table relies on.
+      // models/financialReport.js:148 always set it; this controller never
+      // did, so API-created rows carried NO documentType — invisible to the
+      // model-layer reads that filter on `documentType = 'financial_report'`.
+      // Placed AFTER the body spread so a client cannot label its row as a
+      // balance sheet and reach the other handlers through this endpoint.
+      documentType: FINANCIAL_REPORT_DOCUMENT_TYPE,
       userId: req.user?.userId,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -343,6 +350,51 @@ const getAllFinancialReports = async (req, res) => {
 /**
  * Get a single financial report by ID
  */
+/**
+ * Issue #1613: the `financial_reports` table hosts FIVE document types,
+ * discriminated by `documentType` — financial_report, income_statement,
+ * balance_sheet, cash_flow_statement and FinancialMetrics. Every MODEL filters
+ * on it (models/BalanceSheet.js:344 `query.documentType = 'balance_sheet'`,
+ * models/financialReport.js:308, and so on); this controller never did.
+ *
+ * So its by-id handlers resolved purely on row_id/_id: a balance sheet's id
+ * resolved here, passed the company check (it IS the caller's company), and
+ * was then acted on as a financial report. Measured against the real handlers:
+ *
+ *   DELETE /financial-reports/<income-statement-id> -> 200, deleteRows called
+ *   GET    /financial-reports/<income-statement-id> -> 200, contents returned
+ *
+ * DELETE is the serious one — a sibling document is destroyed through an
+ * endpoint unrelated to it, and the caller gets a success. Same-company only,
+ * so this is wrong-object addressing rather than cross-tenant, which is why
+ * #1124/#1207's tenancy work did not catch it.
+ *
+ * One shared predicate rather than three inline copies, deliberately: this
+ * codebase's recurring failure is the same rule written out N times and
+ * corrected in one place (#984's six controllers, #1007/#1008's ADMIN_ROLES,
+ * #972's three unwraps). Three by-id handlers is exactly the N where that
+ * starts.
+ *
+ * Rows predating this fix carry NO documentType (see createFinancialReport —
+ * it never stamped one, while the model always did), so an ABSENT value is
+ * accepted: refusing it would make every legacy report unreachable through its
+ * own endpoints. Only a row explicitly labelled as something else is refused.
+ */
+const FINANCIAL_REPORT_DOCUMENT_TYPE = 'financial_report';
+
+/**
+ * @param {Object} row - the resolved row's data
+ * @returns {boolean} true when this row is a financial report (or unlabelled)
+ */
+const isFinancialReportDocument = (row) => {
+  const documentType = row?.documentType;
+  if (documentType === undefined || documentType === null || documentType === '') {
+    // Legacy row written before the discriminator was stamped.
+    return true;
+  }
+  return documentType === FINANCIAL_REPORT_DOCUMENT_TYPE;
+};
+
 const getFinancialReportById = async (req, res) => {
   try {
     const { id } = req.params;
@@ -366,6 +418,14 @@ const getFinancialReportById = async (req, res) => {
     }
 
     const report = existing.row_data ? { ...existing.row_data, row_id: existing.row_id } : existing;
+
+    // Issue #1613: refuse a sibling document type sharing this table. 404 (not
+    // 403) because the row is genuinely not a financial report — the resource
+    // this endpoint addresses does not exist at that id.
+    if (!isFinancialReportDocument(report)) {
+      return res.status(404).json({ error: 'Financial report not found' });
+    }
+
     // Issue #984: shared decision. The old inline form allowed a falsy report
     // companyId (#970) and a scopeless caller straight through.
     if (!isCompanyScopeSatisfied(report, req.user)) {
@@ -410,6 +470,14 @@ const updateFinancialReport = async (req, res) => {
     }
 
     const existingData = existing.row_data || existing;
+
+    // Issue #1613: refuse a sibling document type sharing this table — see
+    // isFinancialReportDocument. Checked BEFORE the company check and before
+    // any write, so a balance sheet cannot be renamed or destroyed through the
+    // financial-report endpoints.
+    if (!isFinancialReportDocument(existingData)) {
+      return res.status(404).json({ error: 'Financial report not found' });
+    }
     // Issue #984: shared decision (see the read handler above).
     if (!isCompanyScopeSatisfied(existingData, req.user)) {
       return res.status(403).json({ error: 'Access denied: report belongs to another company' });
@@ -499,6 +567,14 @@ const deleteFinancialReport = async (req, res) => {
     }
 
     const existingData = existing.row_data || existing;
+
+    // Issue #1613: refuse a sibling document type sharing this table — see
+    // isFinancialReportDocument. Checked BEFORE the company check and before
+    // any write, so a balance sheet cannot be renamed or destroyed through the
+    // financial-report endpoints.
+    if (!isFinancialReportDocument(existingData)) {
+      return res.status(404).json({ error: 'Financial report not found' });
+    }
     // Issue #984: shared decision (see the read handler above).
     if (!isCompanyScopeSatisfied(existingData, req.user)) {
       return res.status(403).json({ error: 'Access denied: report belongs to another company' });
@@ -753,6 +829,8 @@ const bulkCreateFinancialReports = async (req, res) => {
     // supplied total is discarded here as on the single create.
     const reportsWithUser = req.body.map(report => deriveTotalsFor({}, {
       ...report,
+      // Issue #1613: same stamp on the bulk path — see createFinancialReport.
+      documentType: FINANCIAL_REPORT_DOCUMENT_TYPE,
       userId: req.user.userId,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
