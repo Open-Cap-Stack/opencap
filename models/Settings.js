@@ -323,10 +323,29 @@ const Settings = {
         const mergedSettings = this.deepMerge(existingSettings, updates);
         mergedSettings.updatedAt = new Date().toISOString();
 
+        /**
+         * Issue #2092: `{ new: true }`, or this returns the PRE-update row.
+         *
+         * `ZeroDBModel.findOneAndUpdate` defaults `returnNew = false` — it
+         * snapshots the row BEFORE the write (base/ZeroDBModel.js:1416), writes
+         * (:1441), and returns that snapshot (:1448). The controller sends the
+         * return value straight to the client
+         * (controllers/settingsController.js:161), so a PUT stored the new
+         * settings and responded with the old ones. Measured: stored 'dark',
+         * responded 'light'. A client rendering from its own PUT response showed
+         * the user their change had been ignored.
+         *
+         * FOLLOWING THE CONVENTION, not changing a default. 35 of the 80
+         * `findOneAndUpdate` call sites in this repo already pass `new: true`
+         * (CapitalReconciliation.js:226, SPVWire.js:183, …) and the other 45
+         * rely on the current default, so flipping it repo-wide would be the
+         * #1007 trade in the wrong direction. This was a local omission.
+         */
         return baseUserSettingsModel.findOneAndUpdate.call(
             baseUserSettingsModel,
             { userId },
-            { $set: mergedSettings }
+            { $set: mergedSettings },
+            { new: true }
         );
     },
 
@@ -353,10 +372,13 @@ const Settings = {
         const mergedSettings = this.deepMerge(existingSettings, updates);
         mergedSettings.updatedAt = new Date().toISOString();
 
+        // Issue #2092: same omission as updateUserSettings above, same fix —
+        // see that docblock. Both halves of this endpoint pair had it.
         return baseCompanySettingsModel.findOneAndUpdate.call(
             baseCompanySettingsModel,
             { companyId },
-            { $set: mergedSettings }
+            { $set: mergedSettings },
+            { new: true }
         );
     },
 

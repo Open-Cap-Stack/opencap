@@ -250,10 +250,20 @@ describe('Settings Model', () => {
             const result = await Settings.updateUserSettings(userId, updates);
 
             expect(mockUserSettingsModel.findOne).toHaveBeenCalledWith({ userId });
+            // Issue #2092: `{ new: true }` is part of the call now, and pinning
+            // it here is the point rather than a chore — without it
+            // findOneAndUpdate returns the PRE-update row and the endpoint
+            // responds with the settings it just replaced.
             expect(mockUserSettingsModel.findOneAndUpdate).toHaveBeenCalledWith(
                 { userId },
-                { $set: expect.objectContaining({ updatedAt: expect.any(String) }) }
+                { $set: expect.objectContaining({ updatedAt: expect.any(String) }) },
+                { new: true }
             );
+            // NOTE: this `result` assertion is satisfied by the mock's own
+            // return value, so it could never detect #2092. The real return
+            // contract is pinned in
+            // tests/security/settingsUpdateReturnsNewRow.test.js, which mocks
+            // only the transport.
             expect(result).toEqual(expectedMerged);
         });
 
@@ -337,9 +347,12 @@ describe('Settings Model', () => {
             const result = await Settings.updateCompanySettings(companyId, updates);
 
             expect(mockCompanySettingsModel.findOne).toHaveBeenCalledWith({ companyId });
+            // Issue #2092: see the user-settings case above — same omission,
+            // same fix, and `{ new: true }` is pinned here for the same reason.
             expect(mockCompanySettingsModel.findOneAndUpdate).toHaveBeenCalledWith(
                 { companyId },
-                { $set: expect.objectContaining({ updatedAt: expect.any(String) }) }
+                { $set: expect.objectContaining({ updatedAt: expect.any(String) }) },
+                { new: true }
             );
             expect(result).toEqual(expectedMerged);
         });
