@@ -579,7 +579,10 @@ describe('kycController submission handlers drop the client companyId (#1018)', 
         makeRes()
       );
 
-      expect(svc.submitSelfCertification).toHaveBeenCalledWith('INV-1', OWN, expect.any(Object));
+      // #1609 added a 4th `options` arg carrying `selfOnly`, derived from the
+      // JWT. This test's claim is about arguments 1-2 (the investor and the
+      // JWT's company winning over the body), which are unchanged.
+      expect(svc.submitSelfCertification).toHaveBeenCalledWith('INV-1', OWN, expect.any(Object), { selfOnly: false });
     }
   );
 
@@ -589,11 +592,15 @@ describe('kycController submission handlers drop the client companyId (#1018)', 
       makeRes()
     );
 
+    // #1609 added a 5th `options` arg carrying `selfOnly`, derived from the JWT.
+    // This founder is certifying INV-1, not themselves, so it is false — and
+    // the company is still the JWT's, which is this test's actual claim.
     expect(svc.submitDocumentVerification).toHaveBeenCalledWith(
       'INV-1',
       OWN,
       expect.any(Array),
-      undefined
+      undefined,
+      { selfOnly: false }
     );
   });
 
@@ -606,7 +613,8 @@ describe('kycController submission handlers drop the client companyId (#1018)', 
       makeRes()
     );
 
-    expect(svc.submitSelfCertification).toHaveBeenCalledWith('INV-FOREIGN', OWN, expect.any(Object));
+    // #1609: naming a foreign investor is not self-certification.
+    expect(svc.submitSelfCertification).toHaveBeenCalledWith('INV-FOREIGN', OWN, expect.any(Object), { selfOnly: false });
   });
 
   it('still answers 400 when no company can be resolved at all', async () => {
@@ -632,7 +640,9 @@ describe('kycController submission handlers drop the client companyId (#1018)', 
       makeRes()
     );
 
-    expect(svc.submitSelfCertification).toHaveBeenCalledWith('u-self', OWN, expect.any(Object));
+    // #1609: the caller IS the investor here, so selfOnly is true — though a
+    // company is still resolved from the JWT and still enforced.
+    expect(svc.submitSelfCertification).toHaveBeenCalledWith('u-self', OWN, expect.any(Object), { selfOnly: true });
   });
 });
 

@@ -196,6 +196,23 @@ function resolveReviewerCompanyId(req) {
  * POST /kyc/self-certify
  * Submit a self-certification questionnaire (auto-approves for 506(b))
  */
+/**
+ * Issue #1609: is this caller certifying THEMSELVES?
+ *
+ * The entire relaxation of the company requirement rests on this, so it is
+ * derived from the JWT and compared exactly — never read from the body, and
+ * never inferred from the absence of a companyId.
+ *
+ * `investorId` here is already the resolved value (body-or-token), so an
+ * investor who names someone else in the body is NOT self-certifying and keeps
+ * the full company requirement. That is the case #1018 was about.
+ */
+function isSelfCertifying(req, investorId) {
+  const own = req.user?.userId || req.user?.id || req.user?._id;
+  if (!own || !investorId) return false;
+  return String(own) === String(investorId);
+}
+
 exports.submitSelfCertification = async (req, res) => {
   try {
     const { investorId: bodyInvestorId, investorType, attestations, legalName, attestationAgreed } = req.body;
@@ -216,14 +233,26 @@ exports.submitSelfCertification = async (req, res) => {
     // company, which is the check the gate structurally cannot do: it only knows
     // the key name `companyId` and cannot see a foreign `investorId` at all.
     const effectiveCompanyId = resolveTargetCompanyId(req);
-    if (!effectiveCompanyId) {
+
+    /**
+     * Issue #1609: a self-registered investor has NO companyId (#851), and
+     * #1018 correctly refuses to honour one from the body — so this used to
+     * answer 400 and KYC was unreachable for the only role that needs it.
+     *
+     * An investor certifying THEMSELVES may proceed with a null company. A
+     * caller certifying anyone else still must resolve one, which is the case
+     * the company check actually defends.
+     */
+    const selfOnly = isSelfCertifying(req, investorId);
+    if (!effectiveCompanyId && !selfOnly) {
       return res.status(400).json({ success: false, error: 'companyId is required' });
     }
 
     const verification = await kycService.submitSelfCertification(
       investorId,
-      effectiveCompanyId,
-      { investorType, attestations, legalName, attestationAgreed }
+      effectiveCompanyId || null,
+      { investorType, attestations, legalName, attestationAgreed },
+      { selfOnly }
     );
 
     return res.status(201).json({ success: true, data: verification });
@@ -249,15 +278,19 @@ exports.submitDocuments = async (req, res) => {
     // companyId override is gone, and the service checks that the named investor
     // belongs to the resolved company.
     const effectiveCompanyId = resolveTargetCompanyId(req);
-    if (!effectiveCompanyId) {
+
+    // Issue #1609: same self-service relaxation as submitSelfCertification.
+    const selfOnly = isSelfCertifying(req, investorId);
+    if (!effectiveCompanyId && !selfOnly) {
       return res.status(400).json({ success: false, error: 'companyId is required' });
     }
 
     const verification = await kycService.submitDocumentVerification(
       investorId,
-      effectiveCompanyId,
+      effectiveCompanyId || null,
       documents,
-      offeringType
+      offeringType,
+      { selfOnly }
     );
 
     return res.status(201).json({ success: true, data: verification });

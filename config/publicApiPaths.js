@@ -94,6 +94,31 @@ const UNAUTHENTICATED_PATHS = Object.freeze([
 const COMPANY_SCOPE_EXEMPT_PATHS = Object.freeze([
   ...UNAUTHENTICATED_PATHS,
   '/companies',
+  /**
+   * Issue #1609: KYC SELF-SERVICE only.
+   *
+   * Self-registration grants `role: investor` with no companyId (#851), and
+   * the company-scope gate blocks every non-GET from a caller without one — so
+   * both KYC write endpoints answered 403 and accreditation was unreachable
+   * for the only role that needs it. Confirmed in production.
+   *
+   * These two paths are AUTHENTICATED (they are absent from
+   * UNAUTHENTICATED_PATHS above, and their routes keep their own `hasRole`);
+   * what stands down is only the "must belong to a company" requirement.
+   *
+   * THE PREFIXES ARE DELIBERATELY SPECIFIC — the same trap /spv/join and
+   * /digital-signatures/public document. Listing '/kyc' would take the admin
+   * REVIEW endpoints (/kyc/review/:id, /kyc/pending, /kyc/audit-log) out of
+   * company scoping too, and those decide whose accreditation is approved. A
+   * reviewer with no company must NOT be able to act on another tenant's
+   * verification, so they stay gated.
+   *
+   * The control on these two is `selfOnly` in kycController — the caller
+   * proving from their JWT that they are the investor being certified — not
+   * company membership, which was never what defended this path.
+   */
+  '/kyc/self-certify',
+  '/kyc/documents',
 ]);
 
 /**

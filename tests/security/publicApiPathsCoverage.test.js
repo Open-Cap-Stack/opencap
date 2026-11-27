@@ -93,9 +93,44 @@ describe('#1563 the two lists differ exactly as intended', () => {
     }
   });
 
-  test('/companies is the ONLY difference', () => {
+  test('every scope-exempt-but-authenticated path is accounted for', () => {
+    /**
+     * This asserted `toEqual(['/companies'])`. #1609 added two more, so the
+     * list is now enumerated explicitly rather than counted — each entry is a
+     * deliberate decision that an AUTHENTICATED caller may act without
+     * belonging to a company, and a new one must be added here on purpose.
+     *
+     * - '/companies'        a user creating their first company has none yet
+     *                       (eef2ffc8)
+     * - '/kyc/self-certify' self-registration grants no companyId (#851), so
+     * - '/kyc/documents'    requiring one made KYC unreachable (#1609). The
+     *                       control on these is `selfOnly` in kycController,
+     *                       not company membership.
+     */
     const extra = COMPANY_SCOPE_EXEMPT_PATHS.filter((p) => !UNAUTHENTICATED_PATHS.includes(p));
-    expect(extra).toEqual(['/companies']);
+    expect(extra.slice().sort()).toEqual(
+      ['/companies', '/kyc/documents', '/kyc/self-certify'].sort(),
+    );
+  });
+
+  test('#1609 exempts KYC self-service WITHOUT exempting the admin review endpoints', () => {
+    /**
+     * The prefix trap /spv/join and /digital-signatures/public both document.
+     * Listing '/kyc' would take /kyc/review/:id, /kyc/pending and /kyc/audit-log
+     * out of company scoping — and those decide WHOSE accreditation is
+     * approved, which gates SAFE and SPV money paths via requireAccreditation.
+     */
+    for (const selfService of ['/kyc/self-certify', '/kyc/documents']) {
+      expect(matchesPublicPath(selfService, COMPANY_SCOPE_EXEMPT_PATHS)).toBe(true);
+      // Authenticated, not public.
+      expect(matchesPublicPath(selfService, UNAUTHENTICATED_PATHS)).toBe(false);
+    }
+    for (const adminPath of ['/kyc/review/abc', '/kyc/pending', '/kyc/audit-log', '/kyc/status']) {
+      expect({ adminPath, exempt: matchesPublicPath(adminPath, COMPANY_SCOPE_EXEMPT_PATHS) })
+        .toEqual({ adminPath, exempt: false });
+    }
+    // And the bare prefix must never be listed.
+    expect(COMPANY_SCOPE_EXEMPT_PATHS).not.toContain('/kyc');
   });
 });
 

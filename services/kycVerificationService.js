@@ -39,10 +39,38 @@ const ACCREDITATION_VALIDITY_DAYS = 365;
  * A missing investor and a foreign investor give the same message so investorIds
  * cannot be enumerated across tenants.
  */
-async function assertInvestorInCompany(investorId, companyId) {
+async function assertInvestorInCompany(investorId, companyId, options = {}) {
   if (!investorId) {
     throw new Error('investorId is required');
   }
+
+  /**
+   * Issue #1609: a SELF-certifying investor with no company is allowed through
+   * with companyId null.
+   *
+   * Self-registration is the only way to get an investor account and per #851
+   * it deliberately grants no companyId, so requiring one here made KYC
+   * unreachable for the only role that needs it (both write endpoints 403'd in
+   * production). #1018 correctly stops a non-admin naming their own company,
+   * so there was no path to satisfy this at all.
+   *
+   * This is NOT a weakening, because the company was never the control on this
+   * path. The control is `selfOnly` — the caller proving they are the investor
+   * they are certifying, asserted in the controller from the JWT. What the
+   * company check defends is a COMPANY-SIDE caller certifying somebody else's
+   * investor, and that case still requires and verifies a company below.
+   *
+   * It is also what the rest of the system already assumes: accreditation is a
+   * property of a PERSON under Reg D, `checkAccreditationStatus(investorId)`
+   * takes companyId as an optional filter (`if (companyId && ...)`), and
+   * `requireAccreditation` — the middleware actually gating SAFE and SPV money
+   * paths — calls it with NO company at all. The write path was the only place
+   * treating company as mandatory.
+   */
+  if (options.selfOnly === true && !companyId) {
+    return;
+  }
+
   if (!companyId) {
     throw new Error('companyId is required');
   }
@@ -320,8 +348,10 @@ async function checkAccreditationStatus(investorId, companyId = null) {
  * @param {Object} certData - { investorType, attestations }
  * @returns {Object} Created KYCVerification record
  */
-async function submitSelfCertification(investorId, companyId, certData) {
-  await assertInvestorInCompany(investorId, companyId);
+async function submitSelfCertification(investorId, companyId, certData, options = {}) {
+  // #1609: `selfOnly` is set by the controller ONLY when the JWT's own user id
+  // equals investorId. It is never read from the request body.
+  await assertInvestorInCompany(investorId, companyId, options);
 
   if (!certData || !certData.investorType) {
     throw new Error('Self-certification requires investorType');
@@ -387,8 +417,11 @@ async function submitSelfCertification(investorId, companyId, certData) {
  * @param {string} offeringType - '506b' | '506c' | 'general'
  * @returns {Object} Created KYCVerification record
  */
-async function submitDocumentVerification(investorId, companyId, documents, offeringType = '506c') {
-  await assertInvestorInCompany(investorId, companyId);
+async function submitDocumentVerification(investorId, companyId, documents, offeringType = '506c', options = {}) {
+  // #1609: same `selfOnly` relaxation as submitSelfCertification. Note this
+  // path does NOT auto-approve (it creates a 'submitted' record for human
+  // review), so it is the less sensitive of the two.
+  await assertInvestorInCompany(investorId, companyId, options);
 
   if (!documents || documents.length === 0) {
     throw new Error('At least one document is required for document verification');
