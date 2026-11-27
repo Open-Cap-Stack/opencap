@@ -1485,6 +1485,48 @@ app.get('/health/zerodb', async (req, res) => {
   }
 });
 
+/**
+ * Email health check endpoint (Issue #1923)
+ *
+ * Answers "is email actually working?" without registering a throwaway account
+ * and watching an inbox — which is how #1900 was eventually diagnosed, after
+ * the sender domain was unverified at Resend and mail was accepted and then
+ * silently dropped across multiple real registrations.
+ *
+ * OPERATOR-GATED, unlike /health and /health/zerodb. The body names the sender
+ * address and transport host, which is configuration detail rather than
+ * liveness, so it is restricted to platform/company admins the way
+ * routes/v1/monitoringRoutes.js:36 does. No credential appears in the body
+ * (asserted in tests/security/emailPreflight.test.js) — a nodemailer auth
+ * error can embed the exchange, so the transport result carries a sanitised
+ * message and an error CODE only.
+ *
+ * 503 when unhealthy, mirroring /health/zerodb, so an uptime check can key on
+ * the status rather than parsing the body.
+ */
+app.get(
+  '/health/email',
+  authenticateToken,
+  require('./middleware/rbacMiddleware').hasRole(['super_admin', 'admin']),
+  async (req, res) => {
+    try {
+      const health = await require('./services/emailPreflight').checkEmailHealth();
+      return res.status(health.ok ? 200 : 503).json({
+        status: health.ok ? 'ok' : 'error',
+        ...health,
+      });
+    } catch (error) {
+      // The preflight is documented never to throw; this is belt-and-braces so
+      // a health endpoint can never be the thing that 500s.
+      return res.status(503).json({
+        status: 'error',
+        message: 'Email preflight could not run',
+        details: process.env.NODE_ENV === 'development' ? error.message : undefined,
+      });
+    }
+  }
+);
+
 // Global error handler - must be after all routes (Issue #357)
 const { errorResponse } = require('./middleware/errorResponse');
 app.use((err, req, res, next) => {
@@ -1550,6 +1592,28 @@ if (process.env.NODE_ENV !== 'test') {
     zerodbReady.catch(err => {
       console.error('⚠️  ZeroDB initialization failed (server still running):', err.message);
     });
+
+    /**
+     * Email preflight (Issue #1923) — announced AFTER listen(), never awaited.
+     *
+     * #1900's sender-domain misconfiguration was invisible to every in-process
+     * signal, so this logs the two causes separately at boot. It deliberately
+     * follows the ZeroDB pattern directly above: background, non-fatal, and
+     * unable to delay the port opening.
+     *
+     * It opens a real SMTP socket and does a DNS lookup, so it is bounded
+     * internally (measured: nodemailer's verify honours an explicit timeout and
+     * rejects in ~2s against an unroutable host, whereas its defaults are
+     * minutes). The principle is #1488's: refusing to boot a running revenue
+     * system over a messaging gap is a worse trade than the gap, so this can
+     * only ever warn.
+     */
+    require('./services/emailPreflight')
+      .announceEmailHealthAtBoot()
+      .catch(err => {
+        console.warn('[#1923] Email preflight failed to run (server still running):', err.message);
+      });
+
     return srv;
   };
   const server = startServer().catch(err => {
