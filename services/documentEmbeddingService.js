@@ -12,6 +12,13 @@ const vectorService = require('./vectorService');
 const fs = require('fs').promises;
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1709: an adapter-created Document row carries `row_id` and NEITHER
+// `_id` NOR `id` (databaseAdapter.js:1094-1099 unwraps as
+// `{ ...row_data, row_id }`), so `document._id?.toString() || document.id`
+// resolved to undefined — and this id is the embedding's RETRIEVAL KEY, not
+// merely a reported field. Shared resolver rather than a local chain, per
+// #1661 and the drift argument in utils/rowKey.js.
+const { rowKey } = require('../utils/rowKey');
 
 // Document type to namespace mapping
 const NAMESPACE_MAP = {
@@ -476,13 +483,18 @@ class DocumentEmbeddingService {
           onProgress({
             processed,
             total: documents.length,
-            current: doc.id,
+            // Issue #1709: `doc.id` is undefined on an adapter row, so a
+            // progress callback could not say WHICH document it was on.
+            current: rowKey(doc, ['documentId']),
             percentage: Math.round((processed / documents.length) * 100)
           });
         }
       } catch (error) {
         errors.push({
-          documentId: doc.id,
+          // Issue #1709: same — an error entry naming `undefined` cannot be
+          // reconciled against the input batch, so a partial failure became
+          // unactionable.
+          documentId: rowKey(doc, ['documentId']),
           error: error.message
         });
       }
@@ -588,7 +600,18 @@ class DocumentEmbeddingService {
    * @returns {Object} Processing result
    */
   async processDocument(document) {
-    const documentId = document._id?.toString() || document.id;
+    // Issue #1709: `documentId` is written into the vector's metadata (below)
+    // and passed to storeEmbedding as the embedding's retrieval key, so an
+    // undefined value does not fail — it produces an embedding that is
+    // searchable by content and impossible to trace back to its document.
+    // That is the "written but unreadable" shape of #1379, and worse than a
+    // throw, because the batch reports success for every row.
+    //
+    // `documentId` is passed as the business-id fallback because it is the
+    // Document model's own identifier (models/Document.js:37) and the one the
+    // API hands out, so an embedding keyed on it stays resolvable by a caller
+    // holding only what the API gave them.
+    const documentId = rowKey(document, ['documentId']);
 
     // Check for empty content
     if (!document.content || document.content.trim().length === 0) {
