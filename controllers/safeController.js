@@ -588,8 +588,31 @@ exports.sendSAFE = async (req, res) => {
       createdBy: req.user._id
     });
 
-    // Send signature request to signers
-    await SignatureRequest.send(signatureRequest._id, req.user._id);
+    // Issue #1744: was `signatureRequest._id`. `SignatureRequest.send` resolves
+    // by the BUSINESS id — `findOne({ requestId })`, throwing
+    // 'Signature request not found' on a miss (models/SignatureRequest.js:335-338)
+    // — and the two ids are minted by different functions into different
+    // formats, so they can never coincide:
+    //
+    //   requestId  generateRequestId()           `sig_${uuidv4()}`
+    //   _id        ZeroDBModel._generateId()     bare uuidv4()
+    //
+    // Note this is NOT the "ZeroDB rows have no _id" case (#1700/#1650):
+    // `ZeroDBModel.create` genuinely returns an `_id` (:407, read back at
+    // :424). The `_id` was present and populated — it was simply not the field
+    // the callee looks up. A row_id-vs-_id sweep does not catch this shape,
+    // which is worth knowing because it is the second id mismatch in this file
+    // to present as an unexplainable 400 (#953, then #1560).
+    //
+    // #1560 fixed this handler's SAFE-side key on the line BELOW and left this
+    // line alone, so the 400 moved one layer earlier rather than going away.
+    //
+    // The ordering is why this was worse than a failed request: `create` above
+    // SUCCEEDS, so every attempt wrote another signature request that stayed
+    // in 'draft' with no signer ever emailed, and the SAFE's own transition on
+    // the next line never ran. One orphaned draft per retry, no email, and a
+    // 400 naming a record the handler had just created.
+    await SignatureRequest.send(signatureRequest.requestId, req.user._id);
 
     // Update SAFE status
     const updatedSafe = await SAFE.transitionTo(writeKeyFor(safe, safeId), 'sent', req.user._id, 'Sent for signatures');
