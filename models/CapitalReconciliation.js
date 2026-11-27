@@ -199,13 +199,62 @@ const CapitalReconciliation = {
    * Takes the actor's userId so the audit trail the PRD requires (section 9)
    * has something to record. Refuses an unknown status rather than writing a
    * value the dashboard cannot render.
+   *
+   * ISSUE #2084: THE LINK FIELDS ARE PART OF THE DECISION.
+   *
+   * This destructured `{ status, matchedBy, notes }` while
+   * `capitalReconciliationController.linkMatch` passed five fields. So
+   * `POST /capital-reconciliation/:id/link` — the endpoint whose entire purpose
+   * is attaching a capital record a user located themselves — set the row to
+   * RECONCILED, wrote the note "Manually linked by user", returned 200, and
+   * never persisted the link. Measured on the real model: the `PUT`'s
+   * `row_data` carried status/matchedBy/matchedAt/notes and neither
+   * `capitalRecordType` nor `capitalRecordId`.
+   *
+   * Two consequences, and the second is why this is not merely a dropped field:
+   *
+   *   1. `getSummary` sums a transaction into `reconciledTotal` (and thus
+   *      `openCapTotal`) on `status === 'RECONCILED'` alone, so the money
+   *      counted as capital confirmed against an OpenCap record while pointing
+   *      at no record at all, and `difference` silently closed.
+   *   2. `confirmMatch` guards on exactly these two fields and answers
+   *      "Nothing to confirm ... Use /link to attach one" — the endpoint that
+   *      had just failed. Meanwhile RECONCILED had already removed the row from
+   *      `findPending`, so it left the review queue with no way back.
+   *
+   * ABSENT MEANS UNCHANGED, NOT CLEARED. `/reject` and `/ignore` pass no link
+   * fields, and the engine's suggestion is what the next reviewer reads to
+   * understand why a row was flagged — so a decision that names no record
+   * leaves whatever is there alone. (Deliberately NOT implementing the clearing
+   * `/reject` documents: the base model has no `$unset` at all, so that is a
+   * separate change with its own decision, recorded on #2084.)
+   *
+   * Validated the same way `create` validates them, for the same reasons: an
+   * out-of-enum type cannot be resolved back to a table, and an id with no type
+   * does not say which table to resolve it in. The update path must not be the
+   * hole in an invariant the create path enforces.
    */
-  async recordDecision(reconciliationId, companyId, { status, matchedBy, notes }) {
+  async recordDecision(
+    reconciliationId,
+    companyId,
+    { status, matchedBy, notes, capitalRecordType, capitalRecordId }
+  ) {
     if (!reconciliationId || !companyId) {
       throw new Error('reconciliationId and companyId are required');
     }
     if (!validators.isValidStatus(status)) {
       throw new Error(`Invalid status. Must be one of: ${VALID_STATUSES.join(', ')}`);
+    }
+    if (capitalRecordType !== undefined && !validators.isValidCapitalRecordType(capitalRecordType)) {
+      throw new Error(
+        `Invalid capitalRecordType. Must be one of: ${VALID_CAPITAL_RECORD_TYPES.join(', ')}`
+      );
+    }
+    // Same invariant as `create`: a row naming a record must say which kind, or
+    // the link cannot be resolved back to a table later. Checked BEFORE the
+    // write, so a rejected shape leaves the row as it was rather than half-set.
+    if (capitalRecordId !== undefined && capitalRecordType === undefined) {
+      throw new Error('capitalRecordType is required when capitalRecordId is set');
     }
 
     const update = {
@@ -217,6 +266,8 @@ const CapitalReconciliation = {
       update.matchedAt = new Date().toISOString();
     }
     if (notes !== undefined) update.notes = notes;
+    if (capitalRecordType !== undefined) update.capitalRecordType = capitalRecordType;
+    if (capitalRecordId !== undefined) update.capitalRecordId = capitalRecordId;
 
     return baseModel.findOneAndUpdate.call(
       baseModel,
