@@ -42,6 +42,12 @@
 const quickbooksService = require('./quickbooksService');
 const AccountingConnection = require('../models/AccountingConnection');
 const AccountingTransaction = require('../models/AccountingTransaction');
+// Issue #1682: the matching engine this sync had never invoked. Required at
+// module scope rather than lazily — a lazy require inside the try below would
+// turn a typo in the path into a "matching failed" line in the summary rather
+// than a startup error, which is the quiet-failure shape this fix exists to
+// remove.
+const capitalReconciliationService = require('./capitalReconciliationService');
 
 const PROVIDER = 'quickbooks';
 
@@ -325,6 +331,50 @@ async function syncTransactions(companyId, options = {}) {
       updatedAt: summary.completedAt,
     }
   );
+
+  // Issue #1682: run #764's matching engine. This seam did not exist — #763
+  // and #764 were each built correctly and never connected, and
+  // `capitalReconciliationService.reconcileCompany` is the ONLY code path that
+  // creates CapitalReconciliation rows. It had zero production callers (26
+  // invocations, all in tests), so the engine was thoroughly unit-tested and
+  // completely unreachable, and five of #759's MVP acceptance criteria
+  // returned well-formed empty payloads.
+  //
+  // Criteria 7 and 8 were the dangerous pair: `openCapTotal` is defined as
+  // `reconciledTotal`, so it was always 0 and `difference = quickbooksTotal - 0`
+  // made everything a discrepancy. A dashboard renders that as a complete
+  // reconciliation view showing 100% unreconciled, which reads as a DATA
+  // problem rather than a missing call.
+  //
+  // WHY HERE RATHER THAN IN THE CONTROLLER. #1682 suggested the controller so
+  // a matcher failure could not be mistaken for a sync failure — that goal is
+  // right and is met below, by reporting the outcome separately and never
+  // throwing. But the placement follows this file's sibling controller's own
+  // header: "an ownership or scoping rule that lives only in a controller is
+  // absent from every other caller of the same service." `manualSync` is
+  // already a second caller and a scheduled path is a stated future phase;
+  // wiring the controller would leave both unmatched — which is how this seam
+  // went missing in the first place.
+  //
+  // SAFE TO RE-RUN. reconcileCompany skips any transaction that already has a
+  // row (capitalReconciliationService.js:278-282) precisely so a repeat run
+  // cannot multiply the review queue or revert a RECONCILED/IGNORED human
+  // verdict to a suggestion. Pinned by test rather than assumed.
+  //
+  // NEVER FAILS THE SYNC. The transactions above are durably stored and the
+  // connection is already marked active; throwing here would make a client
+  // retry a sync that genuinely succeeded. Reported rather than swallowed,
+  // because a write path that cannot fail visibly is how this class of bug
+  // survives (#1623) — a silent catch would recreate #1682 in a new form.
+  try {
+    const matching = await capitalReconciliationService.reconcileCompany(companyId);
+    summary.matching = { ok: true, ...matching };
+  } catch (matchErr) {
+    console.error(
+      `QuickBooks sync for company ${companyId} completed, but capital reconciliation failed: ${matchErr.message}`
+    );
+    summary.matching = { ok: false, error: matchErr.message };
+  }
 
   return summary;
 }

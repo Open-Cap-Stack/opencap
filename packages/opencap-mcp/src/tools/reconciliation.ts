@@ -96,6 +96,20 @@ export const reconciliationTools: ToolDefinition[] = [
 
   {
     name: 'sync_quickbooks',
+    // Issue #1682: this description was ASPIRATIONAL until that fix. The sync
+    // endpoint pulled transactions and stopped — nothing re-ran matching,
+    // because #763 and #764 were never connected. So the tool asked a human to
+    // approve a write on the strength of a capability it did not have, and an
+    // LLM caller would report matching as done.
+    //
+    // That is worse than a stale code comment: a comment misleads the next
+    // developer, this misled the model AND the user at the moment of consent,
+    // on a money-adjacent operation (#1532's concern).
+    //
+    // #1682 wired the matcher into quickbooksSyncService.syncTransactions, so
+    // the sentence below is now TRUE. It must not be allowed to drift back into
+    // a promise: if that wiring is ever removed, this description has to change
+    // in the same commit.
     description:
       'Pull new transactions from QuickBooks into OpenCap and re-run capital reconciliation matching. '
       + 'This is a WRITE operation and requires explicit user confirmation: call with confirm: true only '
