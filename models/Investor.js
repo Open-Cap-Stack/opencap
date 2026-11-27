@@ -171,6 +171,48 @@ const isInvestorRow = (row) => Boolean(row && typeof row === 'object' && row.inv
 /** Keep only genuine investor rows from a read of the shared table. */
 const onlyInvestors = (rows) => (Array.isArray(rows) ? rows.filter(isInvestorRow) : []);
 
+/**
+ * Issue #1675: the WRITE seams must refuse what the reads above already refuse.
+ *
+ * The read predicate is installed on the object literal this file EXPORTS,
+ * while `deleteOne`/`updateOne`/`deleteMany`/`updateMany` are bound to the base
+ * INSTANCE and resolve their target through the instance's own `findOne`. Two
+ * different objects, so the guard never applied to a write:
+ *
+ *     Investor.findOne.name    -> 'findOne'          (guarded, on the literal)
+ *     Investor.deleteOne.name  -> 'bound deleteOne'  (unguarded, on the instance)
+ *
+ * So `deleteByInvestorId` below could delete a STAKEHOLDER row — this model
+ * shares the physical `stakeholders` table (#1626) — and the
+ * `_type: 'investor'` term in its filter does not prevent that, because ZeroDB
+ * cannot filter inside `row_data` (documented at
+ * `ZeroDBModel._scanPagesFor`). That term is accepted and ignored, which is
+ * exactly why the read side needed a client-side predicate; see the comment
+ * above `isInvestorRow`.
+ *
+ * Registered with the SAME predicate the reads use, rather than a fresh one.
+ * #1675 makes the guard per-model specifically so the two sides cannot drift
+ * apart — a write guard that disagrees with its own model's reads is a worse
+ * failure than no guard, because it silently refuses legitimate writes.
+ *
+ * GUARDED CALL, unlike the bare `baseModel.setRowTypeGuard(...)` in
+ * `models/Migration.js:82` and `models/SAFE.js:199`. Two existing suites
+ * (`tests/unit/models/Investor.409a.test.js:8`, and the sibling for
+ * SecurityAudit) mock `createModel` with a partial stub that has no
+ * `setRowTypeGuard`, so a bare call makes the MODULE unloadable — `Tests: 0
+ * total`, which reads almost identically to a clean pass in a summary line.
+ * Migration and SAFE have no such suite, which is why their bare calls are
+ * fine and these are not.
+ *
+ * Skipping the registration when the method is absent is the same judgement
+ * `setRowTypeGuard` itself makes for a non-function predicate: a registration
+ * problem must not become an availability problem. A real `createModel` always
+ * provides it, so production always registers.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isInvestorRow);
+}
+
 const Investor = {
     ...baseModel,
     tableName: 'stakeholders',

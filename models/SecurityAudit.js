@@ -168,6 +168,45 @@ const isSecurityAuditRow = (row) => Boolean(row && typeof row === 'object' && ro
 const onlySecurityAudits = (rows) => (Array.isArray(rows) ? rows.filter(isSecurityAuditRow) : []);
 
 /**
+ * Issue #1675: the WRITE seams must refuse what the reads above already refuse.
+ *
+ * `onlySecurityAudits` is applied by `findAudits` on the object literal this
+ * file EXPORTS, while `deleteOne`/`updateOne`/`deleteMany`/`updateMany` are
+ * bound to the base INSTANCE and resolve their target through the instance's
+ * own `findOne`. Two different objects, so the guard never applied to a write.
+ *
+ * WHERE THIS ACTUALLY BITES, stated precisely because the obvious reading
+ * overstates it. `deleteOlderThan` reads via `findAudits`, so the rows it
+ * ITERATES are always genuine audit rows — an `Activity` row sharing
+ * `audit_logs` (#1636) cannot enter that loop. The exposure is one step
+ * further in: for each aged row it calls
+ * `baseModel.deleteOne({ eventId, _type: 'security_audit' })`, and THAT
+ * resolves through the unguarded instance `findOne`. The `_type` term is inert
+ * — ZeroDB cannot filter inside `row_data` (documented at
+ * `ZeroDBModel._scanPagesFor`) — so a foreign row in the shared table carrying
+ * a colliding `eventId` can be deleted instead of the intended one.
+ *
+ * `Activity` and `SecurityAudit` are discriminated by the PRESENCE of
+ * `activityId` vs `eventId`, and #1636 established those are disjoint in both
+ * directions, so the predicate is exact rather than heuristic here.
+ *
+ * Registered with the SAME predicate the reads use, rather than a fresh one.
+ * #1675 makes the guard per-model specifically so the two sides cannot drift
+ * apart — and a retention sweep that silently stopped deleting would be worse
+ * than the bug, since nothing would report it.
+ *
+ * GUARDED CALL, for the reason spelled out in `models/Investor.js`:
+ * `tests/security/securityAuditReadScope.test.js:58` mocks `createModel` with a
+ * partial stub that has no `setRowTypeGuard`, so a bare call makes this module
+ * unloadable and reports `Tests: 0 total` — which reads almost identically to a
+ * clean pass. A real `createModel` always provides the method, so production
+ * always registers.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isSecurityAuditRow);
+}
+
+/**
  * The single guarded read seam every method in this model goes through.
  *
  * Calls `baseModel.find` directly and must NEVER be rewritten to call itself —
