@@ -379,3 +379,95 @@ describe('#1853 check-issue-claimed: end-to-end against real history', () => {
     expect(namesMentioningIssue(names, 1853).length).toBeGreaterThan(0);
   });
 });
+
+describe('#2006 the documented command stays wired to the script', () => {
+  /**
+   * #1853 made `npm run check:issue` CLAUDE.md Critical Rule 6 — every agent is
+   * told to run it at claim time and again before opening a PR. The 40 tests
+   * above all assume that wiring and none of them assert it.
+   *
+   * MEASURED on current main: renaming the `package.json` entry to
+   * `check-issue` breaks `npm run check:issue` outright, and
+   * `tests/unit/scripts` still reports 97 of 97 passing. Repo-wide the only file
+   * mentioning `check:issue` outside package.json was this script's own source.
+   *
+   * WHY IT MATTERS MORE THAN A MISSING COMMAND. Rule 6 still documents the old
+   * shell recipe as the fallback when the script cannot run, and that recipe is
+   * the thing #1853 was filed about — its blind spot is 149 of 1074 references
+   * (13.9%) over 800 commits, because a comma group hides every member. So a
+   * broken wiring does not degrade to "no check"; it degrades to a check that
+   * confidently reports CLEAR on an already-fixed issue, which is precisely the
+   * duplicate-work failure #1853 exists to prevent. A guard whose own
+   * precondition is unguarded — the #1512 shape.
+   *
+   * Recovered from a crashed agent's uncommitted worktree and re-verified
+   * against current main rather than taken on trust.
+   */
+  const fs = require('fs');
+
+  const pkg = () =>
+    JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+
+  it('package.json still exposes a check:issue script', () => {
+    expect(pkg().scripts).toHaveProperty('check:issue');
+  });
+
+  it('that script points at a file which actually exists', () => {
+    // NOT just a string match. A `scripts` entry naming a deleted or moved file
+    // satisfies any "is the name present" assertion and still fails for the
+    // agent who runs it, which is the only thing Rule 6 cares about.
+    const command = pkg().scripts['check:issue'];
+    const scriptPath = (command.match(/\S+\.js\b/) || [])[0];
+
+    expect(scriptPath).toBeTruthy();
+    expect(fs.existsSync(path.join(repoRoot, scriptPath))).toBe(true);
+  });
+
+  it('the wired script is the one this suite tests', () => {
+    // Guards the subtler break: the entry stays valid but is repointed at some
+    // other file, so these 40 tests describe a script nobody runs.
+    expect(pkg().scripts['check:issue']).toContain('scripts/check-issue-claimed.js');
+  });
+
+  it('runs end to end through the package script, not just as a module', () => {
+    // The whole claim is "an agent can run this command". Assert that THROUGH
+    // `npm run`, with the argument-forwarding `--` Rule 6 documents — nothing
+    // else in this file exercises the npm layer, and the npm layer is exactly
+    // where the measured break lived.
+    //
+    // WHICH EXIT CODES COUNT, and why not fewer: 0 and 1 are both successful
+    // runs (clear vs blocked) and which one comes back depends on repository
+    // state, so neither can be pinned. 2 is the script's own "could not tell",
+    // which is the honest answer in a clone with no saas-backend remote — a CI
+    // environment fact, not a regression, handled the same way the end-to-end
+    // block above skips on an unavailable remote. What this pins is that the
+    // command exists, resolves, and reaches its own output; its verdict is
+    // already covered by the 40 tests above.
+    let status = 0;
+    let output = '';
+    try {
+      output = execFileSync('npm', ['run', '--silent', 'check:issue', '--', '1853'], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        maxBuffer: 1 << 24,
+      });
+    } catch (err) {
+      status = err.status;
+      output = `${err.stdout || ''}${err.stderr || ''}`;
+    }
+
+    // The BANNER is the load-bearing assertion, not the exit code: npm's own
+    // "Missing script" failure also exits 1, so a code check alone would pass
+    // on the precise break this test exists to catch.
+    expect(output).toMatch(/\[check:issue\]/);
+    expect([0, 1, 2]).toContain(status);
+  });
+
+  it('CLAUDE.md tells agents to run it', () => {
+    // The other half of the wiring: the rule and the script must agree on the
+    // command's spelling. If the rule stops naming it, agents fall back to the
+    // 13.9%-blind grep with no indication anything changed.
+    const claudeMd = fs.readFileSync(path.join(repoRoot, 'CLAUDE.md'), 'utf8');
+    expect(claudeMd).toMatch(/npm run check:issue/);
+  });
+});
