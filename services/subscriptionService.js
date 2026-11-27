@@ -11,6 +11,10 @@
 
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1949: one definition of "is this plan capped?". See utils/planLimit.js
+// — the `-1` sentinel round-trips out of ZeroDB as a string, so `=== -1` never
+// matched, and the `|| -1` below turned an ABSENT limit into unlimited.
+const { isUnlimited, capOf, UNLIMITED } = require('../utils/planLimit');
 
 /**
  * Issue #921: fetch a subscription and enforce tenancy, in ONE place.
@@ -415,21 +419,44 @@ class SubscriptionService {
       throw new Error('Unknown limit type');
     }
 
-    const planLimit = plan.limits[limitType] || -1;
+    /**
+     * Issue #1949: two defects on the two lines this replaces.
+     *
+     * 1. `=== -1` never matched. The sentinel round-trips out of ZeroDB as the
+     *    string '-1' (#1220), and strict equality does no coercion, so every
+     *    unlimited plan fell through to the arithmetic below — where `*` DOES
+     *    coerce, yielding a negative `actualLimit` and refusing the plan that
+     *    has no cap.
+     *
+     * 2. `|| -1` FAILED OPEN. A limit that is absent, null or 0 is falsy, so it
+     *    became -1, i.e. unlimited. A plan with a genuine cap of 0 — or a row
+     *    missing the field entirely — granted unlimited usage. That is the
+     *    opposite error from (1) and strictly worse: (1) denies a paying
+     *    customer, (2) grants capacity nobody paid for. Note '-1' is truthy, so
+     *    it survived the `||` and then failed the `===` — which is why the two
+     *    bugs coexisted without either masking the other.
+     */
+    const planLimit = plan.limits ? plan.limits[limitType] : undefined;
 
-    // If unlimited (-1), return true
-    if (planLimit === -1) {
+    if (isUnlimited(planLimit)) {
       return {
         withinLimit: true,
         currentUsage: 0,
-        limit: -1,
-        remaining: -1,
+        limit: UNLIMITED,
+        remaining: UNLIMITED,
         unlimited: true
       };
     }
 
+    const cap = capOf(planLimit);
+    if (cap === null) {
+      // An unreadable or absent limit is reported, not guessed in either
+      // direction — see (2) above on why `|| -1` was the dangerous guess.
+      throw new Error(`Plan limit '${limitType}' is not a usable number`);
+    }
+
     // Calculate actual limit (multiply by quantity for seat-based limits)
-    const actualLimit = planLimit * subscription.quantity;
+    const actualLimit = cap * (Number(subscription.quantity) || 1);
 
     // Get current usage
     let currentUsage = 0;

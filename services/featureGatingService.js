@@ -6,6 +6,14 @@
  */
 
 const zerodbService = require('./zerodbService');
+// Issue #1949: one definition of "is this plan capped?". `limit === -1` below
+// was false for every stored plan — the sentinel round-trips out of ZeroDB as
+// the string '-1' — so this fell through to `currentUsage <= limit`, where `<=`
+// DOES coerce. `400 <= '-1'` is false, so an enterprise customer with unlimited
+// stakeholders was told `allowed: false`: the highest-paying tier the most
+// restricted. Reachable only via subscriptionTierRoutes, which app.js does not
+// mount, so this was a landmine rather than a live denial.
+const { isUnlimited, capOf, UNLIMITED } = require('../utils/planLimit');
 
 const TABLE_NAME = 'subscription_tiers';
 const COMPANIES_TABLE = 'companies';
@@ -131,24 +139,46 @@ class FeatureGatingService {
         };
       }
 
-      // -1 indicates unlimited
-      if (limit === -1) {
+      // Issue #1949: -1 indicates unlimited, and the shared predicate coerces
+      // first so the stored string '-1' is recognised.
+      if (isUnlimited(limit)) {
         return {
           allowed: true,
           unlimited: true,
           currentUsage,
-          limit: -1,
-          remaining: Infinity
+          limit: UNLIMITED,
+          // `Infinity` JSON-serialises to null, which a caller reads as "not
+          // computed" rather than "no cap". `unlimited: true` is the signal.
+          remaining: null
         };
       }
 
-      const allowed = currentUsage <= limit;
-      const remaining = Math.max(0, limit - currentUsage);
+      const cap = capOf(limit);
+      if (cap === null) {
+        // A limit this code cannot read is NOT a cap of zero. Denying on an
+        // unreadable plan value would lock out a paying customer over a data
+        // problem; saying so lets the caller decide.
+        return {
+          allowed: false,
+          error: 'Plan limit is not a usable number',
+          limitUnavailable: true,
+          currentUsage,
+          limit: null,
+          remaining: null,
+          tierName
+        };
+      }
+
+      // Numbers on both sides. Previously `<=` coerced a string cap, which
+      // happened to work for real caps and inverted the unlimited sentinel.
+      const used = Number(currentUsage) || 0;
+      const allowed = used <= cap;
+      const remaining = Math.max(0, cap - used);
 
       return {
         allowed,
         currentUsage,
-        limit,
+        limit: cap,
         remaining,
         tierName
       };

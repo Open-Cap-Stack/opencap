@@ -18,6 +18,11 @@ const { v4: uuidv4 } = require('uuid');
 // `companyId` and `ownerCompany`.
 const { COMPANY_ID_ALIASES, resourceCompanyId } = require('../middleware/companyScope');
 const { numericField } = require('../utils/numericField');
+// Issue #1949: one definition of "is this plan capped?". The five metric blocks
+// below each tested `plan.limits.X === -1`, and `'-1' === -1` is false for every
+// stored plan (the sentinel round-trips out of ZeroDB as a string), so the
+// unlimited branch was unreachable and `percentUsed` divided by a negative.
+const { usageMetric } = require('../utils/planLimit');
 
 // Status transition map for invoices
 const statusTransitions = {
@@ -200,84 +205,22 @@ class BillingService {
     const metrics = {};
 
     // Stakeholders
-    if (plan.limits.stakeholders === -1) {
-      metrics.stakeholders = {
-        current: stakeholderCount,
-        limit: -1,
-        unlimited: true
-      };
-    } else {
-      metrics.stakeholders = {
-        current: stakeholderCount,
-        limit: plan.limits.stakeholders,
-        percentUsed: Math.round((stakeholderCount / plan.limits.stakeholders) * 100)
-      };
-    }
+    metrics.stakeholders = usageMetric(stakeholderCount, plan.limits.stakeholders);
 
     // Documents
-    if (plan.limits.documents === -1) {
-      metrics.documents = {
-        current: documentCount,
-        limit: -1,
-        unlimited: true
-      };
-    } else {
-      metrics.documents = {
-        current: documentCount,
-        limit: plan.limits.documents,
-        percentUsed: Math.round((documentCount / plan.limits.documents) * 100)
-      };
-    }
+    metrics.documents = usageMetric(documentCount, plan.limits.documents);
 
     // Users
-    if (plan.limits.users === -1) {
-      metrics.users = {
-        current: userCount,
-        limit: -1,
-        unlimited: true
-      };
-    } else {
-      metrics.users = {
-        current: userCount,
-        limit: plan.limits.users,
-        percentUsed: Math.round((userCount / plan.limits.users) * 100)
-      };
-    }
+    metrics.users = usageMetric(userCount, plan.limits.users);
 
     // API calls (placeholder - would need actual tracking)
     if (plan.limits.apiCallsPerMonth) {
-      if (plan.limits.apiCallsPerMonth === -1) {
-        metrics.apiCalls = {
-          current: 0,
-          limit: -1,
-          unlimited: true
-        };
-      } else {
-        metrics.apiCalls = {
-          current: 0,
-          limit: plan.limits.apiCallsPerMonth,
-          percentUsed: 0
-        };
-      }
+      metrics.apiCalls = usageMetric(0, plan.limits.apiCallsPerMonth);
     }
 
     // Storage (placeholder - would need actual calculation)
     if (plan.limits.storageGB) {
-      if (plan.limits.storageGB === -1) {
-        metrics.storage = {
-          current: 0,
-          limit: -1,
-          unlimited: true,
-          unit: 'GB'
-        };
-      } else {
-        metrics.storage = {
-          current: 0,
-          limit: plan.limits.storageGB,
-          percentUsed: 0,
-          unit: 'GB'
-        };
-      }
+      metrics.storage = usageMetric(0, plan.limits.storageGB, { unit: 'GB' });
     }
 
     return metrics;
