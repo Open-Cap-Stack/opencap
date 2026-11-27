@@ -14,6 +14,121 @@ const databaseAdapter = require('./databaseAdapter');
 const { numericField } = require('../utils/numericField');
 
 /**
+ * Issue #2014: ONE canonical spelling for a RoundType, at the point of
+ * comparison.
+ *
+ * `models/FundraisingRoundModel.js:21-38` declares BOTH spellings as valid and
+ * `RoundType` is client-supplied and validated against the combined list, so
+ * both are really in the table:
+ *
+ *   modern : SEED  SERIES_A  SERIES_B  SERIES_C  SERIES_D_PLUS
+ *   legacy : Seed  'Series A'  'Series B'  'Series C'  'Series D+'
+ *
+ * Four lookups here matched ONLY the legacy set, which that model's own line 33
+ * labels "Legacy types for backwards compatibility" — while
+ * `models/ComparableCompany.js:24,72` and `models/RiskFactors.js:15-17,123-124`
+ * enumerate only the modern one. So this service matched only the spelling its
+ * schema calls legacy and missed the one the rest of the repo treats as
+ * current. Every modern-spelling round fell off the end of every map.
+ *
+ * Normalising here rather than doubling every map key: with four maps, doubling
+ * is four places to forget, and a fifth map added later starts out wrong. This
+ * also fixes `'Series D+'` and `'Pre-Seed'`, which were broken in BOTH
+ * spellings because the maps keyed on `'Series D'` and `'Pre-Seed'` — neither
+ * of which is a declared RoundType at all.
+ *
+ * Separators collapse so `'Series A'`, `'SERIES_A'` and `'series-a'` agree, and
+ * `'+'` becomes `_PLUS` so `SERIES_D_PLUS` keeps its own identity rather than
+ * folding into a `SERIES_D` — the widening #2014 warned a sloppy normalisation
+ * would cause, asserted in the tests.
+ *
+ * @param {*} value - a stored or supplied RoundType
+ * @returns {string|null} the canonical form, or null if it is not a usable type
+ */
+const canonicalRoundType = (value) => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed === '') return null;
+  return trimmed
+    .toUpperCase()
+    // '+' is meaningful (SERIES_D_PLUS vs SERIES_D), so name it before the
+    // separator collapse strips it.
+    .replace(/\+/g, '_PLUS')
+    .replace(/[\s\-_]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '');
+};
+
+/**
+ * Issue #2014: the stage progression, keyed canonically.
+ *
+ * `PRE_SEED` and `SERIES_D_PLUS` are included because they are real stages even
+ * though `PRE_SEED` is not in `ROUND_TYPES` — the old map had a `'Pre-Seed'`
+ * key for the same reason. `SERIES_D_PLUS` terminates at `GROWTH`.
+ *
+ * Instrument types (SAFE, CONVERTIBLE_NOTE, BRIDGE, EXTENSION, SECONDARY,
+ * PRICED_EQUITY) are deliberately ABSENT: they describe how a round was
+ * structured, not which stage the company is at, so no stage can be predicted
+ * from them. That is an unavailable projection, not a Seed.
+ */
+const STAGE_PROGRESSION = {
+  PRE_SEED: 'SEED',
+  SEED: 'SERIES_A',
+  SERIES_A: 'SERIES_B',
+  SERIES_B: 'SERIES_C',
+  SERIES_C: 'SERIES_D_PLUS',
+  SERIES_D_PLUS: 'GROWTH'
+};
+
+/** Typical round sizes, keyed canonically (#2014). */
+const TYPICAL_ROUND_SIZES = {
+  SEED: 1500000,
+  SERIES_A: 10000000,
+  SERIES_B: 30000000,
+  SERIES_C: 75000000,
+  SERIES_D_PLUS: 150000000,
+  GROWTH: 250000000
+};
+
+/** Typical round-to-round valuation step-ups, keyed canonically (#2014). */
+const STAGE_STEP_UPS = {
+  SEED: 2.5,
+  SERIES_A: 3,
+  SERIES_B: 2.5,
+  SERIES_C: 2,
+  SERIES_D_PLUS: 1.5,
+  GROWTH: 1.3
+};
+
+/**
+ * Issue #2014: a human-readable label for a canonical stage.
+ *
+ * The canonical form is for COMPARISON; it should not leak into prose. A
+ * recommendation reading "Typical SERIES_D_PLUS round preparation" is worse
+ * copy than the legacy spelling it replaced, and the recommendation text is
+ * rendered straight to a founder.
+ */
+const ROUND_TYPE_LABELS = {
+  PRE_SEED: 'Pre-Seed',
+  SEED: 'Seed',
+  SERIES_A: 'Series A',
+  SERIES_B: 'Series B',
+  SERIES_C: 'Series C',
+  SERIES_D_PLUS: 'Series D+',
+  GROWTH: 'Growth'
+};
+
+const roundTypeLabel = (value) => {
+  const canonical = canonicalRoundType(value);
+  if (canonical === null) return null;
+  return ROUND_TYPE_LABELS[canonical] ?? canonical;
+};
+
+const UNKNOWN_STAGE_REASON = 'the next round type could not be determined from the latest '
+  + 'round, so stage-based figures are unavailable; an instrument type such as SAFE or '
+  + 'CONVERTIBLE_NOTE does not identify a funding stage';
+
+/**
  * Issue #1080 — why these reads filter on companyId ALONE.
  *
  * Every query in this service used to carry a `_type` discriminator as well:
@@ -479,25 +594,9 @@ class FundraisingAnalyticsService {
     // Use default benchmarks if none found
     const benchmarks = industryBenchmarks?.benchmarks || this.defaultBenchmarks;
 
-    // Calculate company metrics for comparison
-    const seedRounds = rounds.filter(r => r.RoundType === 'Seed');
-    const seriesARounds = rounds.filter(r => r.RoundType === 'Series A');
-    const seriesBRounds = rounds.filter(r => r.RoundType === 'Series B');
-
-    const companyMetrics = {
-      seedRoundSize: seedRounds.length > 0
-        ? seedRounds.reduce((sum, r) => sum + numericField(r.amountRaised), 0) / seedRounds.length
-        : null,
-      seriesARoundSize: seriesARounds.length > 0
-        ? seriesARounds.reduce((sum, r) => sum + numericField(r.amountRaised), 0) / seriesARounds.length
-        : null,
-      seriesBRoundSize: seriesBRounds.length > 0
-        ? seriesBRounds.reduce((sum, r) => sum + numericField(r.amountRaised), 0) / seriesBRounds.length
-        : null,
-      averageDilution: rounds.length > 0
-        ? rounds.reduce((sum, r) => sum + numericField(r.equityGiven), 0) / rounds.length
-        : null
-    };
+    // Issue #2014: extracted so the stage bucketing is directly assertable.
+    // It was the half of this comparison that silently never fired.
+    const companyMetrics = this._computeStageMetrics(rounds);
 
     // Compare with benchmarks
     const comparison = this._compareWithBenchmarks(companyMetrics, benchmarks);
@@ -668,20 +767,72 @@ class FundraisingAnalyticsService {
   }
 
   /**
+   * Issue #2014: normalise a RoundType to one canonical spelling.
+   * Exposed so the normaliser itself is assertable — including that no declared
+   * `ROUND_TYPES` entry falls off the end of it.
+   *
+   * @param {*} value - a stored or supplied RoundType
+   * @returns {string|null} canonical form, or null if not a usable type
+   */
+  _canonicalRoundType(value) {
+    return canonicalRoundType(value);
+  }
+
+  /**
+   * Issue #2014: average round size per STAGE, bucketed canonically.
+   *
+   * Was three `r.RoundType === 'Seed'`-style filters against the legacy
+   * spelling only, so for a modern-spelling company all three figures were
+   * permanently `null` — the stage half of the benchmark comparison, which is
+   * the feature's entire purpose, never fired. `averageDilution` was unaffected
+   * and kept working, because it does not bucket by stage, which is what made
+   * the response look partially alive.
+   *
+   * @param {Array} rounds - the company's fundraising rounds
+   * @returns {Object} per-stage averages, null where the company has no such round
+   */
+  _computeStageMetrics(rounds) {
+    const safeRounds = Array.isArray(rounds) ? rounds : [];
+    const atStage = (stage) => safeRounds.filter(
+      (r) => canonicalRoundType(r?.RoundType) === stage
+    );
+    const averageRaised = (bucket) => (bucket.length > 0
+      ? bucket.reduce((sum, r) => sum + numericField(r.amountRaised), 0) / bucket.length
+      : null);
+
+    return {
+      seedRoundSize: averageRaised(atStage('SEED')),
+      seriesARoundSize: averageRaised(atStage('SERIES_A')),
+      seriesBRoundSize: averageRaised(atStage('SERIES_B')),
+      averageDilution: safeRounds.length > 0
+        ? safeRounds.reduce((sum, r) => sum + numericField(r.equityGiven), 0) / safeRounds.length
+        : null
+    };
+  }
+
+  /**
    * Predict next round type based on history
+   *
+   * Issue #2014: keyed canonically, and the `|| 'Seed'` fallback REMOVED.
+   *
+   * That fallback is what turned a lookup miss into a confident wrong answer
+   * rather than an absence: every modern-spelling company was silently
+   * reclassified as pre-seed, and the size and step-up maps downstream then
+   * priced that misclassification — a Series B company was told its next raise
+   * was a $1.5M Seed, rendered as a priority-tagged instruction.
+   *
+   * Returning null for an unrecognised stage is the #1940 lesson from this same
+   * file: a fabricated figure that looks measured is worse than an admitted
+   * gap. Removing only the spelling mismatch would leave the fallback waiting
+   * for the next unmapped type, so both halves are needed.
+   *
    * @param {string} currentRoundType - Current/latest round type
-   * @returns {string} Predicted next round type
+   * @returns {string|null} Predicted next round type, or null if unknowable
    */
   _predictNextRoundType(currentRoundType) {
-    const progression = {
-      'Pre-Seed': 'Seed',
-      'Seed': 'Series A',
-      'Series A': 'Series B',
-      'Series B': 'Series C',
-      'Series C': 'Series D',
-      'Series D': 'Growth'
-    };
-    return progression[currentRoundType] || 'Seed';
+    const canonical = canonicalRoundType(currentRoundType);
+    if (canonical === null) return null;
+    return STAGE_PROGRESSION[canonical] ?? null;
   }
 
   /**
@@ -691,40 +842,53 @@ class FundraisingAnalyticsService {
    * @returns {Object} Round size estimate
    */
   _estimateNextRoundSize(rounds, nextRoundType) {
-    // Typical round size multipliers
-    const typicalSizes = {
-      'Seed': 1500000,
-      'Series A': 10000000,
-      'Series B': 30000000,
-      'Series C': 75000000,
-      'Series D': 150000000,
-      'Growth': 250000000
-    };
+    /**
+     * Issue #2014: keyed canonically, and the `|| 5000000` fallback removed.
+     *
+     * The stage-based estimate is only meaningful when the stage is known.
+     * Pre-fix, a modern-spelling Series B company reached this with
+     * `nextRoundType: 'Seed'` and got a confident $1.5M mid estimate — the
+     * figure a founder would act on.
+     *
+     * `basedOnGrowth` is kept and still computed when the stage is unknown,
+     * because it is derived from the ACTUAL amounts rather than the type map,
+     * so it is a real measurement. #2014 spotted that it read 48000000 in both
+     * columns of its table, which is exactly the tell that the other figure
+     * was not measuring anything. Reporting the real one alongside nulls is
+     * more useful than suppressing both.
+     */
+    const stage = canonicalRoundType(nextRoundType);
+    const baseEstimate = stage === null ? null : (TYPICAL_ROUND_SIZES[stage] ?? null);
 
-    const baseEstimate = typicalSizes[nextRoundType] || 5000000;
+    // The growth-derived figure needs no stage, so it is computed either way.
+    let basedOnGrowth = null;
+    const safeRounds = Array.isArray(rounds) ? rounds : [];
+    if (safeRounds.length >= 2) {
+      const sortedRounds = [...safeRounds].sort((a, b) => new Date(a.date) - new Date(b.date));
+      const latestRaised = numericField(sortedRounds[sortedRounds.length - 1]?.amountRaised);
+      const previousRaised = numericField(sortedRounds[sortedRounds.length - 2]?.amountRaised);
 
-    // Adjust based on historical growth if available
-    if (rounds.length >= 2) {
-      const sortedRounds = [...rounds].sort((a, b) => new Date(a.date) - new Date(b.date));
-      const latestRound = sortedRounds[sortedRounds.length - 1];
-      const previousRound = sortedRounds[sortedRounds.length - 2];
-
-      if (previousRound.amountRaised > 0) {
-        const growthRate = latestRound.amountRaised / previousRound.amountRaised;
-        return {
-          low: Math.round(baseEstimate * 0.7),
-          mid: Math.round(baseEstimate),
-          high: Math.round(baseEstimate * 1.3),
-          basedOnGrowth: Math.round(latestRound.amountRaised * growthRate)
-        };
+      if (previousRaised > 0) {
+        const growthRate = latestRaised / previousRaised;
+        basedOnGrowth = Math.round(latestRaised * growthRate);
       }
+    }
+
+    if (baseEstimate === null) {
+      return {
+        low: null,
+        mid: null,
+        high: null,
+        basedOnGrowth,
+        unavailableReason: UNKNOWN_STAGE_REASON
+      };
     }
 
     return {
       low: Math.round(baseEstimate * 0.7),
       mid: Math.round(baseEstimate),
       high: Math.round(baseEstimate * 1.3),
-      basedOnGrowth: null
+      basedOnGrowth
     };
   }
 
@@ -752,17 +916,31 @@ class FundraisingAnalyticsService {
       currentValuation = (latestRound.amountRaised / latestRound.equityGiven) * 100;
     }
 
-    // Typical valuation step-ups between rounds
-    const stepUps = {
-      'Seed': 2.5,
-      'Series A': 3,
-      'Series B': 2.5,
-      'Series C': 2,
-      'Series D': 1.5,
-      'Growth': 1.3
-    };
+    /**
+     * Issue #2014: keyed canonically, and the `|| 2` fallback removed.
+     *
+     * Pre-fix a modern-spelling Series B company got Seed's 2.5x step-up
+     * instead of Series C's 2x, projecting $200M where the real answer is
+     * $160M — a 25% overstatement of the company's own next-round valuation,
+     * from nothing but a spelling mismatch.
+     *
+     * `current` stays reported when the stage is unknown: it is derived from
+     * the latest round's own amount and equity, so it is measured. Only the
+     * projection depends on the stage map.
+     */
+    const stage = canonicalRoundType(nextRoundType);
+    const stepUp = stage === null ? null : (STAGE_STEP_UPS[stage] ?? null);
 
-    const stepUp = stepUps[nextRoundType] || 2;
+    if (stepUp === null) {
+      return {
+        current: currentValuation,
+        projected: null,
+        stepUpMultiple: null,
+        methodology: 'Based on typical round-to-round valuation step-ups',
+        unavailableReason: UNKNOWN_STAGE_REASON
+      };
+    }
+
     const projectedValuation = currentValuation * stepUp;
 
     return {
@@ -833,7 +1011,10 @@ class FundraisingAnalyticsService {
     }
 
     // Round-specific recommendations
-    if (nextRoundType === 'Series A' && rounds.length > 0) {
+    // Issue #2014: compares the CANONICAL form. This read `=== 'Series A'`,
+    // the legacy spelling, so the Series A metrics advice never fired for a
+    // modern-spelling company — the same miss as the four maps, in a consumer.
+    if (canonicalRoundType(nextRoundType) === 'SERIES_A' && rounds.length > 0) {
       recommendations.push({
         priority: 'medium',
         category: 'metrics',
@@ -856,10 +1037,19 @@ class FundraisingAnalyticsService {
     }
 
     // General recommendations
+    //
+    // Issue #2014: gated on AVAILABILITY, and rendered with a display label.
+    // Unguarded this would interpolate `null` — "Typical null round
+    // preparation takes 3-6 months." — and pre-fix it said "Typical Seed round
+    // preparation" to every modern-spelling company, which is the fabricated
+    // instruction #2014 measured. When the stage is unknowable the advice is
+    // stage-free rather than invented.
     recommendations.push({
       priority: 'low',
       category: 'general',
-      message: `Typical ${nextRoundType} round preparation takes 3-6 months.`,
+      message: nextRoundType
+        ? `Typical ${roundTypeLabel(nextRoundType)} round preparation takes 3-6 months.`
+        : 'Typical round preparation takes 3-6 months.',
       action: 'Build data room and update pitch materials'
     });
 
