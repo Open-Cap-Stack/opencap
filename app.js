@@ -1081,7 +1081,38 @@ app.use('/api/v1', (req, res, next) => {
   return enforceCompanyScope(req, res, next);
 });
 
-// Mount routes with correct paths
+// Mount routes with correct paths.
+//
+// Issue #1713: mounts are COLLECTED here and registered below in
+// most-specific-prefix-first order, NOT in `routes` declaration order.
+//
+// Express matches layers in registration order, so when one router is mounted
+// at a prefix of another's — `/api/v1/integrations` and
+// `/api/v1/integrations/quickbooks` — whichever registers first wins any URL
+// they both match. Declaration order put the PARENT first, so the parent's
+// `DELETE /:id` swallowed the child's `DELETE /` and QuickBooks disconnect was
+// unreachable for every role: `founder`/`admin` got 403 from the parent's
+// stricter `super_admin` gate, `super_admin` got "Integration not found".
+// Two more routes were lost the same way under `/api/v1/documents`.
+//
+// Only a router's BARE-ROOT and param-shaped routes are at risk; a child route
+// with more segments than the parent's pattern can never collide, which is why
+// `/quickbooks/status` and `/quickbooks/sync` always worked and this stayed
+// invisible. #1683 checked exactly that case for the route it was adding,
+// correctly found it safe, and the bare-root `DELETE /` was simply not in
+// scope — the narrow-probe problem, not a wrong fix.
+//
+// Sorting by depth fixes every instance at once and, more importantly, makes
+// the next sibling mounted under a shared prefix safe by construction instead
+// of by luck. `mercuryRoutes` and `clerkyIntegrationRoutes` sit under the same
+// `/api/v1/integrations` prefix and are unaffected today only because neither
+// declares a bare-root route.
+//
+// Ordering among EQUAL-depth prefixes is left exactly as declared: siblings at
+// the same depth cannot shadow each other, so re-ordering them would be churn
+// with its own risk. tests/security/nestedMountShadowGuard.test.js enumerates
+// every mount pair and fails on any shadowed route.
+const pendingMounts = [];
 Object.entries(routes).forEach(([key, route]) => {
   // Skip if route is null or undefined
   if (!route) {
@@ -1312,12 +1343,21 @@ Object.entries(routes).forEach(([key, route]) => {
     
     // Ensure the route is a function before mounting
     if (typeof route === 'function') {
-      app.use(path, route);
+      pendingMounts.push({ key, path, route });
     } else {
       console.error(`Route ${key} is not a valid middleware function`);
     }
   }
 });
+
+// Register deepest prefix first (see the note above #1713). `sort` is stable in
+// Node >= 11, so equal-depth mounts keep their declaration order.
+pendingMounts
+  .slice()
+  .sort((a, b) => b.path.split('/').filter(Boolean).length - a.path.split('/').filter(Boolean).length)
+  .forEach(({ path: mountPath, route }) => {
+    app.use(mountPath, route);
+  });
 
 // Route aliases for frontend compatibility
 // These map alternative path names the frontend uses to the actual backend routes
