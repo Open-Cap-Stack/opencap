@@ -12,7 +12,26 @@ const Form3921 = require('../models/Form3921');
 const { assertCompanyOwnership, resolveTargetCompanyId,
   PLATFORM_ROLES,
   assertCompanyParam,
+  // Issue #1821: the deny/allow DECISION without a response opinion (#984), so
+  // assertStakeholderInCompany can answer 404 for anti-enumeration while still
+  // sharing one definition of "belongs to this company".
+  isCompanyScopeSatisfied,
 } = require('../middleware/companyScope');
+// Issue #1821: `stakeholderId` arrives from the request body and is stored on
+// the exercise request, so it is resolved and compared rather than trusted.
+//
+// Required LAZILY, inside assertStakeholderInCompany, not here. A top-level
+// require broke 5 tests in tests/security/form3921DuplicateFiling.test.js
+// (#1763): that suite re-requires this controller under partial `createModel`
+// mocks and only exercises `generateForm3921`, so loading `models/Stakeholder`
+// threw `Cannot read properties of undefined (reading 'bind')` at its
+// `findOneAndUpdate: baseModel.findOneAndUpdate.bind(baseModel)` line — a
+// failure with nothing to do with that suite's subject.
+//
+// Fixing the suite's mocks instead would have been the wrong repair: a new
+// guard on ONE handler should not oblige every suite that loads this
+// controller for an unrelated handler to satisfy a model it never calls. The
+// lazy require keeps the dependency where it is actually used.
 // Issue #1761: the shared "what id do I address this row by?" resolver (#1661),
 // rather than a local copy — utils/rowKey's own docblock records that three
 // separate local copies of this expression are how the fifth instance of this
@@ -49,8 +68,16 @@ const isAdminCaller = (req) => ADMIN_ROLES.has(String(req.user?.role || '').toLo
  */
 /**
  * Confirm the caller's company owns the EquityGrant named by the request
- * (issue #909). Three endpoints are keyed purely off a grant id — the grant
- * itself carries the authoritative company, so resolve it and compare.
+ * (issue #909). FOUR endpoints are keyed off a grant id — the grant itself
+ * carries the authoritative company, so resolve it and compare.
+ *
+ * Issue #1821 corrected this docblock: it said "Three endpoints", and that
+ * undercount was the bug. #909 applied this helper to the three READS keyed
+ * off a grantId (getExerciseSummaryByGrant, getExercisesByGrant,
+ * validatePartialExercise) and missed `createExerciseRequest` — the one WRITE,
+ * and the only one whose `equityGrantId` is later handed to
+ * `EquityGrant.recordExercise`. The comment then documented the gap as if it
+ * were the complete set, so the file read as finished.
  *
  * @returns {Promise<boolean>} true if allowed; false once a 404/403 was sent
  */
@@ -62,6 +89,56 @@ const assertGrantOwnership = async (req, res, equityGrantId) => {
     return false;
   }
   return assertCompanyOwnership(req, res, resolved.grant);
+};
+
+/**
+ * Issue #1821 — the THIRD caller-supplied id on `createExerciseRequest`.
+ *
+ * `stakeholderId` was stored verbatim on the exercise request and never
+ * resolved, so a request could name a stakeholder at any company or one that
+ * does not exist. #1064 is this product's live example of an equity record
+ * referencing a nonexistent stakeholder; this was a mechanism for producing
+ * more of them.
+ *
+ * 404, and the SAME message for "not found" and "another company's", so this
+ * check cannot be used as an oracle for which stakeholderIds exist at other
+ * companies.
+ *
+ * Note this does NOT match assertGrantOwnership above, which delegates to the
+ * shared `assertCompanyOwnership` — "only the 403 wrapper" per that helper's
+ * own docblock. So the grant path answers 403 for cross-tenant and 404 for
+ * nonexistent, which IS distinguishable. That asymmetry is pre-existing and
+ * deliberately left alone here: collapsing it means changing a helper used
+ * across 53+ call sites (#1148), which is a repo-wide response-contract change
+ * rather than part of a cross-tenant write fix. Pinned as known in
+ * tests/security/exerciseCreateGrantOwnership.test.js and filed separately.
+ * This new check was free to make the better choice, so it does.
+ *
+ * Delegates to `isCompanyScopeSatisfied` (#984) rather than comparing
+ * `stakeholder.companyId` directly, so it inherits the #970 alias list and
+ * #970's deny-on-undeterminable-tenancy rule. Deliberately called WITHOUT a
+ * role: that helper short-circuits to true for a platform role, which is right
+ * for an authorization check and wrong here — a super_admin creating an
+ * exercise request still needs the stakeholder to actually belong to the
+ * company the request is being filed under, or the row is simply inconsistent.
+ * This is a consistency check, not an access check.
+ *
+ * @returns {Promise<boolean>} true if allowed; false once a 404 was sent
+ */
+const assertStakeholderInCompany = async (req, res, stakeholderId, companyId) => {
+  // Lazy — see the note at the top of this file for why this is not a
+  // module-level require.
+  // eslint-disable-next-line global-require
+  const Stakeholder = require('../models/Stakeholder');
+
+  const stakeholder = await Promise.resolve(Stakeholder.findByStakeholderId(stakeholderId))
+    .catch(() => null);
+
+  if (!stakeholder || !isCompanyScopeSatisfied(stakeholder, { companyId })) {
+    res.status(404).json({ error: 'Stakeholder not found' });
+    return false;
+  }
+  return true;
 };
 
 const resolveOwnedRequest = async (req, res) => {
@@ -122,6 +199,26 @@ exports.createExerciseRequest = async (req, res) => {
     // Issue #909: companyId arrived from the body and was never checked, so a
     // manager could open an exercise request under another tenant.
     if (!assertCompanyParam(req, res, companyId)) return;
+
+    // Issue #1821: the check above proves `companyId` matches the CALLER. It
+    // says nothing about the other two ids in the same body, and
+    // `equityGrantId` is the one `completeExerciseRequest` later hands to
+    // `EquityGrant.recordExercise` (exerciseService.js:609) — advancing the
+    // named grant's `exercisedShares` and flipping it to 'exercised' once used
+    // up. The completion endpoint's own guard (`resolveOwnedRequest`) asserts
+    // ownership of the REQUEST, a row the caller created under their own
+    // companyId, so it passes; nothing downstream ever re-resolves the grant's
+    // company. Reproduced end to end before fixing: an attacker could consume
+    // another tenant's grant and lock its real holder out of their options.
+    //
+    // Ordered BEFORE the service call deliberately. The price and
+    // available-shares checks inside `createExerciseRequest`
+    // (exerciseService.js:232/:254) report another tenant's grant data in their
+    // error text ("Only N shares available"), so guarding after the fact would
+    // still leak it. Same reasoning as #898's note that a post-hoc check on an
+    // equity write is worthless.
+    if (!(await assertGrantOwnership(req, res, equityGrantId))) return;
+    if (!(await assertStakeholderInCompany(req, res, stakeholderId, companyId))) return;
 
     const requestData = {
       companyId,

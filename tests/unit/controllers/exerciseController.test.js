@@ -6,7 +6,17 @@
 // Mock the exercise service
 jest.mock('../../../services/exerciseService');
 
+// Issue #1821: createExerciseRequest now resolves `stakeholderId` and requires
+// it to belong to the named company — it was stored verbatim before, so a
+// request could name a stakeholder at any company or one that does not exist
+// (#1064 is this product's live example of the latter). Mocked here so this
+// suite keeps testing the handler's behaviour rather than incidentally
+// exercising the real Stakeholder model; the scoping decision itself is tested
+// in tests/security/exerciseCreateGrantOwnership.test.js.
+jest.mock('../../../models/Stakeholder', () => ({ findByStakeholderId: jest.fn() }));
+
 const ExerciseService = require('../../../services/exerciseService');
+const Stakeholder = require('../../../models/Stakeholder');
 
 describe('ExerciseController', () => {
   let exerciseController;
@@ -51,6 +61,13 @@ describe('ExerciseController', () => {
       vestedShares: 5000,
       previouslyExercised: 0,
       availableShares: 5000
+    });
+    // Issue #1821: same reasoning as the grant default above — a stakeholder in
+    // the caller's own company, so the behavioural assertions below reach the
+    // post-authorization path.
+    Stakeholder.findByStakeholderId.mockResolvedValue({
+      stakeholderId: 'stakeholder-456',
+      companyId: 'company-123'
     });
   });
 
