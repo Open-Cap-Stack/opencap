@@ -643,9 +643,56 @@ describe('AuthController', () => {
 
       await authController.exchangeAINativeToken(req, res);
 
+      // Issue #1641: this asserted `'Internal server error'`, the generic
+      // message six OTHER handlers in this file use. This handler was
+      // deliberately given a richer contract
+      // (controllers/authController.js:1656-1664) and the test was never
+      // updated — so the test was stale, not the code. Satisfying the old
+      // assertion would have meant discarding both the `detail` passthrough
+      // and the 502-vs-500 mapping covered below.
       expect(res.statusCode).toBe(500);
       const data = JSON.parse(res._getData());
-      expect(data.message).toBe('Internal server error');
+      expect(data.message).toBe('Token exchange failed');
+      // The part worth testing: a local failure surfaces its cause instead of
+      // being flattened into a generic string.
+      expect(data.detail).toBe('Unexpected DB error');
     });
+
+    it('reports an upstream token rejection as 401, not 502 (#1641)', async () => {
+      // Worth pinning because the outer catch LOOKS like it maps an upstream
+      // 4xx to 502:
+      //
+      //     return res.status(status >= 400 && status < 500 ? 502 : 500)
+      //
+      // It does not, for this path. An inner try/catch around the profile
+      // fetch (controllers/authController.js:1614-1616) converts EVERY axios
+      // rejection into `401 Invalid AINative token` before the outer handler
+      // can see it, so that 502 branch is unreachable from `axios.get`.
+      //
+      // I wrote this test the other way round first, asserting 502, and it
+      // returned 401 — the code is right and my reading of it was wrong. The
+      // 401 is arguably the better answer anyway: an upstream rejection of the
+      // caller's token IS an authentication failure, not a gateway fault.
+      req.body = { ainativeToken: 'expired-token' };
+
+      const upstream = new Error('Request failed with status code 401');
+      upstream.response = {
+        status: 401,
+        data: { error: 'invalid_token', error_description: 'Token has expired' }
+      };
+      axios.get.mockRejectedValue(upstream);
+
+      await authController.exchangeAINativeToken(req, res);
+
+      expect(res.statusCode).toBe(401);
+      // 'Could not resolve AINative user profile', not 'Invalid AINative
+      // token': the handler falls back to decoding the token as a JWT when the
+      // profile fetch fails, and only reports the former once that fallback
+      // also yields nothing. I asserted the latter first and was wrong again —
+      // recorded because the two messages are easy to transpose and both are
+      // 401s, so a status-only assertion would hide the difference.
+      expect(JSON.parse(res._getData()).message).toBe('Could not resolve AINative user profile');
+    });
+
   });
 });
