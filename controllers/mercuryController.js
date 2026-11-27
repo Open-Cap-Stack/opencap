@@ -15,6 +15,11 @@ const mercuryService = require('../services/mercuryService');
 const zerodbService = require('../services/zerodbService');
 const SAFE = require('../models/SAFE');
 const { errorResponse } = require('../middleware/errorResponse');
+// Issue #1987: Mercury's JSON is passed through untouched, so a transaction
+// amount can arrive as a string. Used only on those third-party/stored values —
+// the request-body `amount`/`tolerance` are VALIDATED at the boundary instead,
+// never coerced; see parseMoneyInput.
+const { numericField } = require('../utils/numericField');
 const {
   isCompanyScopeSatisfied,
   resolveTargetCompanyId,
@@ -333,16 +338,78 @@ async function resolveSafe(id) {
  * 3. If match found: transition SAFE to 'funded', store fundingVerification object
  * 4. If no match: return verified:false
  */
+/**
+ * Issue #1987: parse a request-body money/tolerance value, or report why not.
+ *
+ * REJECTING RATHER THAN COERCING IS THE POINT. `utils/numericField.js` exists
+ * for exactly this coercion, and its own docblock rules it out here: "do not use
+ * it to paper over a field that should have been validated at the boundary — it
+ * is a read-side adaptation to a store that does not enforce types". Running
+ * `amount: 'abc'` through it yields 0, and this endpoint would then hunt for a
+ * $0 wire; if one matched, a real SAFE would be marked funded on it. A confident
+ * wrong number is worse than the concatenation this replaces.
+ *
+ * Arrays and objects are refused explicitly because `Number([250000])` is 250000
+ * and `Number([])` is 0 — JS coercion makes a container look like a scalar, which
+ * is how a `{$gt:0}`-shaped body reaches arithmetic in the first place.
+ */
+function parseMoneyInput(value, label, { allowZero = false } = {}) {
+  if (value === undefined || value === null || value === '') {
+    return { error: `${label} is required` };
+  }
+  if (typeof value === 'object') {
+    return { error: `${label} must be a number` };
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    return { error: `${label} must be a finite number` };
+  }
+  if (n < 0 || (!allowZero && n === 0)) {
+    return { error: `${label} must be a positive number` };
+  }
+  return { value: n };
+}
+
 exports.verifyFunding = async (req, res) => {
-  const { safeId, amount, tolerance = 1 } = req.body;
+  const { safeId } = req.body;
 
   // Validate required fields
   if (!safeId) {
     return res.status(400).json({ success: false, error: 'safeId is required' });
   }
-  if (amount === undefined || amount === null) {
-    return res.status(400).json({ success: false, error: 'amount is required' });
+
+  /**
+   * Issue #1987: `amount` and `tolerance` are parsed to real numbers HERE,
+   * before any arithmetic. The band below was built as `amount + tolerance`
+   * on these raw body values, and `+` with a string operand CONCATENATES:
+   *
+   *   {"amount":"250000","tolerance":1}  -> maxAmount "2500001"
+   *   {"amount":250000,"tolerance":"1"}  -> maxAmount "2500001"
+   *
+   * Both spellings turn a ±$1 window into a $2,250,002-wide one. The defect is
+   * two-sided — either operand alone reproduces it — so coercing only `amount`
+   * would have left half of it live.
+   *
+   * `minAmount` used `-`, which coerces, so the FLOOR was always correct. That
+   * asymmetry is why this survived review: the band reads as sane from the side
+   * a reviewer checks first.
+   *
+   * A zero `tolerance` is legitimate (an exact-amount match), so only `amount`
+   * requires a positive value.
+   */
+  const parsedAmount = parseMoneyInput(req.body.amount, 'amount');
+  if (parsedAmount.error) {
+    return res.status(400).json({ success: false, error: parsedAmount.error });
   }
+  const parsedTolerance = req.body.tolerance === undefined
+    ? { value: 1 }
+    : parseMoneyInput(req.body.tolerance, 'tolerance', { allowZero: true });
+  if (parsedTolerance.error) {
+    return res.status(400).json({ success: false, error: parsedTolerance.error });
+  }
+
+  const amount = parsedAmount.value;
+  const tolerance = parsedTolerance.value;
 
   // Resolve the SAFE
   let safe;
@@ -406,13 +473,37 @@ exports.verifyFunding = async (req, res) => {
     });
   }
 
-  // Match found — build fundingVerification payload
-  const bestMatch = matchingTxns[0];
+  /**
+   * Issue #1987: the CLOSEST wire to the requested amount, not whichever the
+   * iteration reached first.
+   *
+   * `searchTransactions` walks accounts then transactions and pushes in arrival
+   * order, and this used to take `matchingTxns[0]`. With the tight band restored
+   * above that is usually harmless — but it is the step that turned a wide band
+   * into a WRONG PERSISTED RECORD rather than merely a noisy search: the chosen
+   * transaction's id and amount are written into `fundingVerification`, the
+   * audit record for why this SAFE is funded, and `funded` is the sole
+   * precondition `validTransitions` allows for `converted`. An unrelated $2M
+   * Series A wire could therefore be attested as having funded a $250K SAFE.
+   *
+   * Ranked on `Math.abs`, so a credit recorded with either sign convention
+   * ranks by magnitude, and through `numericField` because Mercury's JSON is
+   * passed through untouched — a string amount must not sort lexicographically.
+   * This is a STORED/third-party value being read, which is what numericField is
+   * for; the request-body validation above is a different job, done differently.
+   */
+  const bestMatch = matchingTxns.reduce((closest, txn) => {
+    const distance = Math.abs(Math.abs(numericField(txn.amount)) - amount);
+    const closestDistance = Math.abs(Math.abs(numericField(closest.amount)) - amount);
+    return distance < closestDistance ? txn : closest;
+  }, matchingTxns[0]);
   const fundingVerification = {
     method: 'mercury_auto',
     mercuryTransactionId: bestMatch.id,
     verifiedAt: new Date().toISOString(),
-    verifiedAmount: Math.abs(bestMatch.amount),
+    // Issue #1987: coerced, so a string Mercury amount is recorded as a number
+    // rather than persisted into the audit record as "250000".
+    verifiedAmount: Math.abs(numericField(bestMatch.amount)),
     wireDate: bestMatch.createdAt,
   };
 
