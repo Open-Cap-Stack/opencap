@@ -927,8 +927,43 @@ class StakeholderReportService {
       generatedAt: new Date().toISOString(),
       fileName: `holdings_Report_${reportId}.${format}`,
       fileSize: JSON.stringify(reportData).length,
-      downloadCount: 0,
-      fileUrl: `/files/reports/${reportId}.${format}`
+      downloadCount: 0
+      /**
+       * Issue #2067 remainder: NO `fileUrl`.
+       *
+       * This wrote `fileUrl: `/files/reports/${reportId}.${format}`` — a path
+       * synthesised from a template string, pointing at a route this app does
+       * not serve. From #2067's measurement: `grep -c "'/files'" app.js` is 0,
+       * there is no static mount, `public/` has no `reports/` directory, and no
+       * PDF is generated on this path (`format` claims 'pdf' while `data` holds
+       * JSON). The field was never a reference to anything.
+       *
+       * WHY REMOVING IT MATTERS MORE THAN IT LOOKS. #2067's earlier fix added a
+       * gate to `downloadReport` (:1350) that returns
+       * `downloadAvailable: false` with a stated reason instead of a dead link:
+       *
+       *     const hasStoredFile = typeof report.fileUrl === 'string'
+       *       && report.fileUrl.trim() !== '';
+       *
+       * That gate is correct — but THIS write made `hasStoredFile` always true
+       * for a holdings report, so the honest branch was unreachable and
+       * `downloadReport` kept handing back the 404. The gate was not wrong; this
+       * upstream writer defeated it.
+       *
+       * ABSENT rather than `null` or `''`: either of those would also satisfy
+       * the gate in the right direction, but they would be a stored value that
+       * means nothing. Absence is the honest representation of "no artifact
+       * exists".
+       *
+       * `fileUrl` stays DECLARED on `models/StakeholderReport` deliberately.
+       * This removes a fabricated write, not the capability — and the gate
+       * already handles the day an artifact is really produced, because a
+       * genuine stored URL passes through untouched. Whether to BUILD that
+       * artifact is #2067's open product question and is untouched here.
+       *
+       * `fileName` and `format` are left alone: they describe what an artifact
+       * WOULD be called, which is not the same claim as "it exists at this URL".
+       */
     };
 
     try {
