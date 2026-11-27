@@ -9,6 +9,9 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+// Issue #2096: the shared coercion helper, not a private copy — see
+// utils/numericField.js's docblock and #1799's ratchet.
+const { numericField } = require('../utils/numericField');
 
 // Valid asset types
 const VALID_ASSET_TYPES = ['Real Estate', 'Financial Instrument'];
@@ -183,7 +186,34 @@ const SPVAsset = {
     async getTotalValueBySPVID(spvId) {
         if (!spvId) return 0;
         const assets = await baseModel.find.call(baseModel, { SPVID: spvId.trim().toUpperCase() });
-        return assets.reduce((total, asset) => total + asset.Value, 0);
+        /**
+         * Issue #2096: `numericField`, not a bare `+`.
+         *
+         * ZeroDB returns numeric fields as STRINGS for real rows (#1220), so
+         * `total + asset.Value` CONCATENATED. Measured on three assets of
+         * $1.5M / $500k / $250k: this returned the string
+         * "01500000500000250000" instead of 2250000, and
+         * `controllers/SPVasset.js:197` assigns it straight into the
+         * `totalValuation` of `GET /api/spvassets/valuation/spv/:spvId`. An
+         * absent `Value` was worse still — "01000000undefined", a figure no
+         * later read can interpret at all.
+         *
+         * A MISSED SITE, TWICE. #1805 fixed this same expression on this same
+         * field 80 lines later in the consuming controller
+         * (`controllers/SPVasset.js:275`, `getAssetTypeValuation`), so one
+         * sibling endpoint was right and the other wrong in the same file. And
+         * #1829 fixed the TWIN model (`models/SPVAssetModel.js:305`) with a
+         * comment naming THIS method as the confusion risk — "check the import
+         * line, not the symbol name". The near-identical pair is why it was
+         * missed both times, which is why the fix ships with a static ratchet
+         * over `models/` rather than only a test for this method.
+         *
+         * The 0 fallback is right for a TOTAL — an unreadable row costs its own
+         * contribution rather than turning the whole figure into "$NaN", which
+         * is indistinguishable from an outage and strictly less useful than a
+         * slightly-low total next to a visible asset count.
+         */
+        return assets.reduce((total, asset) => total + numericField(asset.Value), 0);
     },
 
     /**
