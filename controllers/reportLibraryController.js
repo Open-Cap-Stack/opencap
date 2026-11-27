@@ -47,9 +47,33 @@ const {
  *   template with NO owner is a shared system template: readable by all,
  *   mutable by platform roles only.
  *
- *   REPORTS/SHARES are unambiguously per-company: GeneratedReport rows have
- *   always carried `companyId` (written by bulkReportsService), so there is a
- *   real owner to compare against and the #970 deny-on-absent rule applies.
+ *   REPORTS/SHARES are unambiguously per-company, so the #970 deny-on-absent
+ *   rule applies: an absent owner on a report is missing data, not a shared
+ *   default, and denying is correct.
+ *
+ *   Issue #1931: this used to justify that with "GeneratedReport rows have
+ *   always carried `companyId` (written by bulkReportsService)". That
+ *   parenthetical was FALSE, and it mattered — it read as evidence that the
+ *   table is populated and owner-bearing, which is the premise a future reader
+ *   would reason about tenancy from. The write at `bulkReportsService.js:432`
+ *   is real but UNREACHABLE, severed twice over:
+ *
+ *     create('GeneratedReport')  <- _generateReport  <- processJob
+ *                                <- jobQueueService:89
+ *                                <- JobQueueService.enqueueJob  (ZERO callers)
+ *
+ *   and, independently, nothing anywhere calls `create('BulkReportJob', …)` —
+ *   only reads and updates — while `processJob` opens by looking a job up and
+ *   throws `Job not found` on a miss. So wiring `enqueueJob` alone would still
+ *   not produce a GeneratedReport row.
+ *
+ *   The CONCLUSION above survives: deny-on-absent is right for reports either
+ *   way, and is right a fortiori on a table with no rows. Only the stated
+ *   reason was wrong — the #1669 shape, a comment believed because it is
+ *   specific. `tests/security/generatedReportWritePathReachability.test.js`
+ *   pins the call graph, so if the dead seam is ever wired (#1931's remaining
+ *   half: persist and wire, or delete the four dead functions and their
+ *   routes) that suite fails and brings a reader back here.
  *
  * That last distinction is the subtle one. An absent owner means OPPOSITE
  * things in the two tables: on a template it is a deliberate shared default
