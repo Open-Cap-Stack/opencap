@@ -1,0 +1,102 @@
+{
+  "schema_version": "v1",
+  "name": "OpenCap Stack",
+  "description": "Cap table management for startups: stakeholders, share classes, equity grants, SAFEs, 409A valuations, vesting, dilution modelling, waterfall analysis, tax calculations and financial reporting. Aligned with the Open Cap Table Alliance (OCTA) schema.",
+  "version": "1.0.0",
+  "url": "https://api.opencapstack.com/api/v1",
+  "documentationUrl": "https://api.opencapstack.com/AGENTS.md",
+  "provider": {
+    "organization": "OpenCap Stack",
+    "url": "https://opencapstack.com"
+  },
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": false
+  },
+  "authentication": {
+    "schemes": [
+      "bearer"
+    ],
+    "credentialsUrl": "https://opencapstack.com/settings",
+    "capabilitiesUrl": "https://api.opencapstack.com/api/v1/agents/capabilities"
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "cap-table-read",
+      "name": "Read the cap table",
+      "description": "Stakeholders, share classes, equity plans, grants and securities for one company.",
+      "tags": [
+        "cap-table",
+        "equity"
+      ]
+    },
+    {
+      "id": "dilution",
+      "name": "Model dilution",
+      "description": "Dilution impact of a SAFE, convertible note or priced round, including option-pool effects.",
+      "tags": [
+        "modelling",
+        "fundraising"
+      ]
+    },
+    {
+      "id": "waterfall",
+      "name": "Waterfall analysis",
+      "description": "Exit proceeds distributed across the liquidation preference stack at a given valuation.",
+      "tags": [
+        "modelling",
+        "exit"
+      ]
+    },
+    {
+      "id": "vesting",
+      "name": "Vesting and exercises",
+      "description": "Vesting schedules, vested and unvested counts, exercise validation and history.",
+      "tags": [
+        "equity",
+        "vesting"
+      ]
+    },
+    {
+      "id": "valuations",
+      "name": "409A valuations",
+      "description": "Current fair market value, expiry, and valuation history.",
+      "tags": [
+        "compliance",
+        "valuation"
+      ]
+    },
+    {
+      "id": "compliance",
+      "name": "Compliance deadlines",
+      "description": "83(b) election deadlines, KYC status, and IRS Form 3921 records for ISO exercises.",
+      "tags": [
+        "compliance",
+        "tax"
+      ]
+    },
+    {
+      "id": "documents",
+      "name": "Documents and data rooms",
+      "description": "Upload, search and share cap-table and diligence documents.",
+      "tags": [
+        "documents"
+      ]
+    }
+  ],
+  "tenancy": {
+    "model": "single-company-per-token",
+    "notes": "Every record belongs to exactly one company and a token is scoped to one company. A non-platform role cannot read across companies, and a caller-supplied company id is ignored rather than refused."
+  },
+  "contact": {
+    "support": "support@opencapstack.com",
+    "security": "security@opencap.com"
+  }
+}

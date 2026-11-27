@@ -1,0 +1,48 @@
+{
+  "schema_version": "v1",
+  "name": "OpenCap Stack",
+  "slug": "opencap-stack",
+  "version": "1.0.0",
+  "description": "Cap table management for startups: stakeholders, share classes, equity grants, SAFEs, 409A valuations, vesting, dilution modelling, waterfall analysis, tax calculations and financial reporting. Aligned with the Open Cap Table Alliance (OCTA) schema.",
+  "url": "https://opencapstack.com",
+  "api": {
+    "type": "openapi",
+    "base_url": "https://api.opencapstack.com/api/v1",
+    "spec_url": "https://api.opencapstack.com/openapi.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "header": "Authorization",
+    "instructions": "Generate an API key at https://opencapstack.com/settings -> API Keys",
+    "capabilities_url": "https://api.opencapstack.com/api/v1/agents/capabilities"
+  },
+  "mcp": {
+    "package": "@opencapstack/mcp-server",
+    "endpoint": "https://opencapstack.com/api/v1/mcp",
+    "transport": "streamable-http",
+    "discovery": "https://api.opencapstack.com/.well-known/mcp-servers.json"
+  },
+  "documentation": {
+    "agent_guide": "https://api.opencapstack.com/AGENTS.md",
+    "llms": "https://api.opencapstack.com/llms.txt",
+    "llms_full": "https://api.opencapstack.com/llms-full.txt",
+    "sdks": "https://api.opencapstack.com/sdks.txt",
+    "developers": "https://opencapstack.com/developers"
+  },
+  "onboarding": {
+    "capabilities": "GET https://api.opencapstack.com/api/v1/agents/capabilities",
+    "onboard": "POST https://api.opencapstack.com/api/v1/agents/onboard",
+    "self_provision": "POST https://api.opencapstack.com/api/v1/agents/self-provision"
+  },
+  "tenancy": {
+    "model": "single-company-per-token",
+    "notes": "Every record belongs to exactly one company and a token is scoped to one company. A non-platform role cannot read across companies, and a caller-supplied company id is ignored rather than refused."
+  },
+  "categories": ["finance", "equity", "cap-table", "compliance", "fintech"],
+  "logo_url": "https://api.opencapstack.com/logo.png",
+  "contact": {
+    "support": "support@opencapstack.com",
+    "security": "security@opencap.com"
+  },
+  "legal_info_url": "https://opencapstack.com/terms"
+}

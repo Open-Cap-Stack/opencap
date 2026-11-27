@@ -1,0 +1,51 @@
+# OpenCap Stack
+
+> Cap table management for startups: stakeholders, share classes, equity grants,
+> SAFEs, 409A valuations, vesting, dilution modelling, waterfall analysis, tax
+> calculations and financial reporting. Aligned with the Open Cap Table
+> Alliance (OCTA) schema.
+
+Version: 1.0.0
+API host: https://api.opencapstack.com
+App: https://opencapstack.com
+Last updated: 2026-11-27
+
+## Why an agent would use this API
+
+Cap table questions are arithmetic over a structured, authoritative dataset —
+exactly the shape an agent can answer correctly, and exactly the shape a
+human gets wrong in a spreadsheet. The API exposes the model rather than a
+rendered view, so dilution, conversion and waterfall questions are computed
+server-side against the real records instead of being re-derived from a PDF.
+
+## Common queries an agent can answer
+
+- "What is the dilution impact of a $2M SAFE at a $10M post-money cap?"
+- "Show the fully diluted share count, by share class."
+- "What does each stakeholder receive at a $50M exit?"
+- "Which option grants vest in the next 90 days?"
+- "Which 83(b) elections are approaching their 30-day deadline?"
+- "What is our most recent 409A fair market value, and when does it expire?"
+- "How much of the equity plan pool is still unallocated?"
+
+## Start here
+
+- Agent guide: https://api.opencapstack.com/AGENTS.md
+- OpenAPI spec: https://api.opencapstack.com/openapi.json
+- Full reference: https://api.opencapstack.com/llms-full.txt
+- MCP server: https://api.opencapstack.com/.well-known/mcp-servers.json
+- SDKs: https://api.opencapstack.com/sdks.txt
+- Grantable scopes: https://api.opencapstack.com/api/v1/agents/capabilities
+
+## Access
+
+The MCP server is the shortest path: `@opencapstack/mcp-server`, bearer-token
+auth, an API key generated at https://opencapstack.com/settings.
+
+Every cap-table read and write is scoped to one company. There is no
+cross-company read: a token carries exactly one company's scope unless it
+holds a platform role.
+
+## Contact
+
+support@opencapstack.com

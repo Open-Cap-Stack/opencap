@@ -1,0 +1,27 @@
+# robots.txt for api.opencapstack.com
+#
+# This host serves the OpenCap Stack API, not the marketing site. There are no
+# indexable HTML pages here, so crawling is restricted to the public,
+# machine-readable discovery documents and nothing else.
+#
+# Everything under /api/ requires authentication and must not be crawled: a
+# crawler cannot usefully fetch it, and inviting attempts produces nothing but
+# 401 noise in the logs and rate-limiter pressure.
+
+User-agent: *
+Allow: /robots.txt
+Allow: /sitemap.xml
+Allow: /llms.txt
+Allow: /llms-full.txt
+Allow: /AGENTS.md
+Allow: /agent.json
+Allow: /agent-card.json
+Allow: /mcp-server-card.json
+Allow: /agent-manifest.txt
+Allow: /sdks.txt
+Allow: /openapi.json
+Allow: /logo.png
+Allow: /.well-known/
+Disallow: /api/
+
+Sitemap: https://api.opencapstack.com/sitemap.xml

@@ -1,0 +1,51 @@
+{
+  "schema_version": "v1",
+  "name": "opencap-mcp",
+  "package": "@opencapstack/mcp-server",
+  "description": "OpenCap Stack MCP server \u2014 manage cap tables, equity grants, SAFEs, valuations, and more via Claude Code or any MCP client",
+  "version": "1.0.0",
+  "endpoint": "https://opencapstack.com/api/v1/mcp",
+  "transport": "streamable-http",
+  "install": "npm install -g @opencapstack/mcp-server",
+  "auth": {
+    "type": "bearer",
+    "header": "Authorization",
+    "instructions": "Generate an API key at https://opencapstack.com/settings \u2192 API Keys tab"
+  },
+  "categories": [
+    "finance",
+    "equity",
+    "cap-table",
+    "compliance"
+  ],
+  "documentation": {
+    "agent_guide": "https://api.opencapstack.com/AGENTS.md",
+    "llms": "https://api.opencapstack.com/llms.txt",
+    "openapi": "https://api.opencapstack.com/openapi.json"
+  },
+  "tool_categories": [
+    "stakeholders",
+    "share classes",
+    "equity plans",
+    "equity grants",
+    "SAFEs and convertible notes",
+    "409A valuations",
+    "vesting and exercises",
+    "dilution and waterfall modelling",
+    "documents and data rooms",
+    "board governance",
+    "KYC",
+    "portfolio views",
+    "capital reconciliation"
+  ],
+  "getting_started": "Call `whoami` to confirm which company and role the token holds, then `cap_table_summary` to orient, before any write.",
+  "tenancy": {
+    "model": "single-company-per-token",
+    "notes": "A token is scoped to one company. Only a platform role (super_admin) reads across companies; `admin` is company-scoped."
+  },
+  "write_safety": "Tools that move money or change capitalization require an explicit confirmation flag and will refuse without it.",
+  "contact": {
+    "support": "support@opencapstack.com",
+    "security": "security@opencap.com"
+  }
+}

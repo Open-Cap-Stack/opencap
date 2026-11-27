@@ -1,0 +1,24 @@
+name: OpenCap Stack
+version: 1.0.0
+description: Cap table management for startups — stakeholders, share classes, equity grants, SAFEs, 409A valuations, vesting, dilution, waterfall analysis, tax and reporting.
+api: https://api.opencapstack.com/api/v1
+openapi: https://api.opencapstack.com/openapi.json
+docs: https://opencapstack.com/developers
+agent-guide: https://api.opencapstack.com/AGENTS.md
+llms: https://api.opencapstack.com/llms.txt
+llms-full: https://api.opencapstack.com/llms-full.txt
+sdks: https://api.opencapstack.com/sdks.txt
+mcp: https://api.opencapstack.com/.well-known/mcp-servers.json
+mcp-package: @opencapstack/mcp-server
+mcp-endpoint: https://opencapstack.com/api/v1/mcp
+mcp-transport: streamable-http
+auth: bearer
+auth-header: Authorization
+auth-instructions: Generate an API key at https://opencapstack.com/settings -> API Keys
+capabilities-endpoint: https://api.opencapstack.com/api/v1/agents/capabilities
+onboard-endpoint: https://api.opencapstack.com/api/v1/agents/onboard
+schema: Open Cap Table Alliance (OCTA)
+categories: finance, equity, cap-table, compliance, fintech
+tenancy: single-company-per-token
+support: support@opencapstack.com
+security: security@opencap.com

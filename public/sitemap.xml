@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Sitemap for api.opencapstack.com.
+
+  Deliberately lists ONLY the public discovery documents this host actually
+  serves. It does not advertise application routes: those live on
+  opencapstack.com and have their own sitemap, and listing authenticated /api/
+  paths here would point crawlers at endpoints that can only answer 401.
+-->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://api.opencapstack.com/</loc><changefreq>monthly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/llms.txt</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/llms-full.txt</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/AGENTS.md</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/agent.json</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/agent-card.json</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/mcp-server-card.json</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/agent-manifest.txt</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/sdks.txt</loc><changefreq>monthly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/openapi.json</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/.well-known/ai-plugin.json</loc><changefreq>monthly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/.well-known/mcp-servers.json</loc><changefreq>monthly</changefreq></url>
+  <url><loc>https://api.opencapstack.com/.well-known/agent.json</loc><changefreq>monthly</changefreq></url>
+</urlset>

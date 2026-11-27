@@ -1,0 +1,90 @@
+# OpenCap Stack — full agent reference
+
+Version: 1.0.0
+API host: https://api.opencapstack.com
+Last updated: 2026-11-27
+
+This document is the long-form companion to
+https://api.opencapstack.com/llms.txt. The authoritative, always-current
+machine-readable contract is the OpenAPI document:
+
+    https://api.opencapstack.com/openapi.json
+
+Where this file and the OpenAPI document disagree, the OpenAPI document is
+correct. It is generated from the live route table; this file is prose.
+
+## Access paths, in order of preference
+
+1. MCP server — @opencapstack/mcp-server
+   Transport: streamable-http against https://opencapstack.com/api/v1/mcp
+   Auth: Authorization: Bearer <api key>
+   Best for: Claude Code, Claude Desktop, Cursor, Windsurf, any MCP client.
+   Tools cover stakeholders, share classes, SAFEs, equity plans and grants,
+   valuations, documents and data rooms, dilution, waterfall analysis,
+   board governance, KYC, and portfolio views.
+
+2. REST API — https://api.opencapstack.com/api/v1
+   Auth: Authorization: Bearer <JWT or API key>
+   Spec: https://api.opencapstack.com/openapi.json
+
+3. Agent self-onboarding
+   GET  /api/v1/agents/capabilities    public; lists the grantable scopes
+   POST /api/v1/agents/onboard         authenticated; admin or super_admin
+   POST /api/v1/agents/self-provision  capability-capped
+
+## The tenancy rule, which matters more than any endpoint
+
+Every record belongs to exactly one company, and a token is scoped to one
+company. An agent cannot read across companies unless its principal holds a
+platform role (`super_admin`). A plain `admin` is COMPANY-scoped, not
+platform-wide.
+
+Practical consequence for an agent: do not attempt to infer a company id, and
+do not pass one you were not given. Server-side resolution ignores a
+caller-supplied company for non-platform roles, so a request naming another
+company does not fail loudly — it is simply scoped back to your own.
+
+## Domain model
+
+- Stakeholder — a person or entity holding or entitled to equity.
+- Share class — common, preferred series, with authorized and issued counts,
+  liquidation preference and participation terms.
+- Equity plan — the option pool; grants are allocated from it.
+- Equity grant — ISO, NSO, RSU, RSA, SAR or phantom, with a vesting schedule
+  (cliff, period, frequency) and an exercise history.
+- SAFE / convertible note — pre-priced instruments with caps, discounts and
+  MFN terms; convert at a priced round.
+- 409A valuation — the fair market value that prices option grants, with an
+  expiry.
+- Waterfall analysis — exit proceeds distributed across the preference stack.
+
+## Conventions an agent should know
+
+- Monetary and share values may be returned as JSON strings, not numbers.
+  Coerce before arithmetic: string `+` concatenates, and string comparison is
+  lexicographic. This is a property of the storage layer, not of a particular
+  endpoint.
+- Dates are ISO 8601 strings.
+- Ids are opaque business ids (`grant_...`, `atxn-...`, `exr_...`). Do not
+  construct or guess them; read them from a list response.
+- Errors are JSON with an `error` object carrying a `status` and a `message`.
+  A 404 on a by-id read may mean "absent" or "belongs to another company" —
+  deliberately indistinguishable, so ids cannot be enumerated across tenants.
+
+## Rate limits
+
+Per-endpoint rate limiting applies. A 429 carries standard retry headers;
+honour them rather than retrying immediately.
+
+## Things this API deliberately will not do
+
+- Create a capital record as a side effect of reconciliation. Linking an
+  accounting transaction to a SAFE or note never mints one.
+- Modify a capitalization record on a low-confidence automated match.
+- Return another company's data to a company-scoped token.
+
+## Contact
+
+support@opencapstack.com
+Security: security@opencap.com
+Developer docs: https://opencapstack.com/developers

@@ -1,0 +1,15 @@
+# Security contact for OpenCap Stack (api.opencapstack.com)
+#
+# https://www.rfc-editor.org/rfc/rfc9116
+
+Contact: mailto:security@opencap.com
+Preferred-Languages: en
+Canonical: https://api.opencapstack.com/.well-known/security.txt
+
+# Please report vulnerabilities privately to the address above rather than
+# opening a public issue. This is a cap-table platform: reports touching
+# tenant isolation, authentication, or access to another company's records
+# are treated as highest severity.
+#
+# Please do not test against production tenants. If you need an account to
+# demonstrate an issue, say so in your first message and one will be arranged.
