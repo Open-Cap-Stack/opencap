@@ -59,10 +59,56 @@
  *
  *   - `parseFloat('1e5abc')` is 100000 — it silently accepts trailing garbage,
  *     so a corrupted field becomes a confident wrong number instead of a zero.
- *   - the finite check is what collapses `undefined`/`null`/`''`/`NaN`/
- *     `Infinity` to the fallback instead of letting them poison a sum. `+null`
- *     is 0 and `+''` is 0 already, but `+undefined` is NaN and NaN propagates
- *     through every subsequent operation silently.
+ *   - the finite check is what keeps `undefined`/`NaN`/`Infinity` from
+ *     poisoning a sum. `+undefined` is NaN and NaN propagates through every
+ *     subsequent operation silently.
+ *
+ * WHICH ABSENT VALUES REACH THE FALLBACK — measured, because this docblock
+ * previously said all of them did, and that is the single most consequential
+ * line in this file to get wrong:
+ *
+ *     numericField(undefined, 99)  ->  99     Number(undefined) is NaN
+ *     numericField(NaN,       99)  ->  99     NaN is not finite
+ *     numericField(Infinity,  99)  ->  99     Infinity is not finite
+ *     numericField(null,      99)  ->   0     Number(null) is 0, WHICH IS FINITE
+ *     numericField('',        99)  ->   0     Number('')   is 0, WHICH IS FINITE
+ *     numericField([],        99)  ->   0     Number([])   is 0, WHICH IS FINITE
+ *
+ * So `null`, `''` and `[]` do NOT reach the fallback. They return 0, because
+ * `Number()` maps them to a finite 0 and the finite check therefore accepts
+ * them as genuine values. Only `undefined`, `NaN` and `Infinity` are refused.
+ *
+ * THIS IS THE #1973 TRAP, and this comment was feeding it. An earlier version
+ * of these lines listed `null` and `''` alongside `undefined` as collapsing to
+ * the fallback — which reads as a promise that `numericField(x, 48)` returns 48
+ * for an absent field. It does not. Callers wrote
+ *
+ *     numericField(schedule.vestingPeriodMonths, 48)
+ *
+ * believing that expressed "absent means 48", and got 0 for a stored `null` —
+ * a 0-month vesting period, which divides by zero. #1973 catalogues five such
+ * instances and four different workarounds; #2117 is one where this file's
+ * reasoning was quoted correctly in the calling file and the code still had the
+ * bug, 30 lines below the quote.
+ *
+ * TO GET "ABSENT MEANS N", you need an explicit test, because no argument to
+ * this function can express it:
+ *
+ *     numericField(x, N)        wrong — returns 0 for null/''/[]
+ *     numericField(x, N) || N   right WHEN 0 is not a legitimate value
+ *     an explicit presence check, when 0 IS legitimate and must be kept
+ *
+ * Which of the last two is correct depends on whether a stored 0 means
+ * something. #2117 needed both in one function — a floor on
+ * `vestingPeriodMonths` (a divisor, so 0 is impossible) and none on
+ * `cliffPeriodMonths` (0 legitimately means "no cliff") — and #2113 needed the
+ * presence check, because there 0 and absence have opposite meanings and no
+ * fallback idiom can distinguish them.
+ *
+ * THE SEMANTICS ARE NOT CHANGED HERE, deliberately. Whether this function
+ * SHOULD treat `null`/`''`/`[]` as absent is #1973's open decision, and
+ * changing it would alter behaviour at ~every call site in the repo. This
+ * comment now describes what the code does; #1973 decides what it ought to do.
  *
  * WHAT THIS IS NOT FOR. Do not use it to paper over a field that should have
  * been validated at the boundary — it is a read-side adaptation to a store
@@ -82,9 +128,13 @@
  * distinguishable from "I passed nothing".
  *
  * @param {*} value - a stored field that is supposed to hold a number
- * @param {number} [fallback=0] - what to return when it does not hold one;
- *   pass `undefined` explicitly to have a non-numeric field stay `undefined`
- *   rather than becoming 0
+ * @param {number} [fallback=0] - what to return when `Number(value)` is NOT
+ *   FINITE, i.e. for `undefined`, `NaN` and `Infinity` only. `null`, `''` and
+ *   `[]` return 0 rather than this fallback, because `Number()` maps them to a
+ *   finite 0 — see "WHICH ABSENT VALUES REACH THE FALLBACK" above. This is NOT
+ *   an "absent means N" parameter, and treating it as one is #1973's trap.
+ *   Pass `undefined` explicitly to have a non-finite field stay `undefined`
+ *   rather than becoming 0.
  * @returns {number|*} a finite number, or the fallback
  */
 function numericField(value, fallback) {
