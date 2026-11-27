@@ -40,14 +40,46 @@
 process.env.NODE_ENV = 'test';
 process.env.SKIP_DB_SETUP = 'true';
 
+/**
+ * Issue #1825: `registerUser` needs a signing key to reach a 201. Without one
+ * `jwt.sign` throws `secretOrPrivateKey must have a value`, the outer catch
+ * converts it to a 500, and the positive-path test below could never have
+ * exercised a successful registration — one of THREE independent reasons it
+ * could not (see the mock notes immediately below).
+ */
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret-issue-1825';
+
 jest.mock('../../models/User');
+
+/**
+ * Issue #1825: these mock names must match `services/emailService`'s REAL
+ * exports, and previously none of them did.
+ *
+ * The factory declared `sendVerificationEmail`, `sendPasswordResetEmail` and
+ * `sendEmail`. `authController` calls `sendWelcome`, `sendEmailVerification`
+ * and `sendPasswordReset` — three for three wrong. A mock factory replaces the
+ * module wholesale, so every real method became `undefined`, and
+ * `emailService.sendWelcome(...)` at `authController.js:469` threw
+ * `emailService.sendWelcome is not a function`.
+ *
+ * That call sits OUTSIDE any inner try/catch (unlike the verification send
+ * above it, which is deliberately guarded per #1488), so it reaches the
+ * handler's outer catch and becomes a 500. Worth naming the exact line: the
+ * obvious suspect is the verification send, and it is not the culprit.
+ *
+ * Wrong mock names are invisible in a suite that only asserts an endpoint
+ * returns a 4xx, because a 500-vs-4xx test and a crash both "fail loudly
+ * enough" to look intentional. They only surface when something asserts
+ * SUCCESS.
+ */
 jest.mock('../../services/emailService', () => ({
-  sendVerificationEmail: jest.fn().mockResolvedValue(true),
-  sendPasswordResetEmail: jest.fn().mockResolvedValue(true),
-  sendEmail: jest.fn().mockResolvedValue(true)
+  sendWelcome: jest.fn().mockResolvedValue(true),
+  sendEmailVerification: jest.fn().mockResolvedValue(true),
+  sendPasswordReset: jest.fn().mockResolvedValue(true)
 }));
 
 const authController = require('../../controllers/authController');
+const User = require('../../models/User');
 
 /** The shapes an injection-probing suite actually sends. */
 const NON_STRING_EMAILS = [
@@ -110,12 +142,49 @@ describe('#1562 a non-string email never 500s an auth endpoint', () => {
 });
 
 describe('#1562 well-formed emails are unaffected', () => {
-  beforeEach(() => jest.clearAllMocks());
+  /**
+   * Issue #1825: the positive path needs a User model that actually returns a
+   * created user, and it must be configured rather than left to the bare
+   * `jest.mock('../../models/User')` above.
+   *
+   * An automock stubs every method to return `undefined`. `registerUser` then
+   * does `user = await User.create(userData)` and carries `undefined` forward
+   * into `user.email`, so the handler threw and answered 500 on the one input
+   * this block exists to prove works.
+   *
+   * `mockImplementation` echoing `userData` rather than a fixed object, so the
+   * assertions below can read the NORMALISED email the controller actually
+   * computed. A hardcoded `mockResolvedValue({ email: 'toby@...' })` would
+   * make the normalisation assertion a test of the fixture instead of the
+   * controller — it would pass even if normalisation were deleted.
+   */
+  beforeEach(() => {
+    jest.clearAllMocks();
+    User.create.mockImplementation(async (userData) => ({
+      ...userData,
+      userId: userData.userId || 'user-1825'
+    }));
+    User.findOne.mockResolvedValue(null);
+    User.findOneAndUpdate.mockResolvedValue({});
+  });
 
   it('still normalises case and surrounding whitespace', async () => {
-    // The fix must not change behaviour for any real request. Asserted
-    // through registerUser's own validation: a valid email must NOT produce
-    // the "Email is required" error that a null now produces.
+    // The fix must not change behaviour for any real request.
+    //
+    // Issue #1825: this test used to assert only
+    //
+    //     expect(res.body?.errors || []).not.toContain('Email is required');
+    //
+    // which CANNOT FAIL. A 500 from the catch block answers
+    // `{ message: 'Internal server error' }` with no `errors` key, so the
+    // array is `[]` on every status code and `[].not.toContain(x)` is
+    // unconditionally true. Measured: the assertion passed identically for
+    // this valid address (which 500'd) and for '!!!not-an-email!!!', '@@@@'
+    // and 'zzz' (which correctly 400'd) — it could not distinguish
+    // "normalised correctly" from "crashed before reaching normalisation"
+    // from "accepted garbage".
+    //
+    // Now asserted on the STATUS CODE and on the normalised value itself.
     const res = mkRes();
     await authController.registerUser(
       {
@@ -132,8 +201,89 @@ describe('#1562 well-formed emails are unaffected', () => {
       res
     );
 
+    // THE ASSERTION THAT WAS MISSING. A 500 here means the positive path did
+    // not complete, whatever else is true of the response body.
+    expect(res.statusCode).toBe(201);
+
+    // And the normalisation actually happened: lowercased, trimmed. Read off
+    // the response, which echoes what the controller computed and passed to
+    // User.create.
+    expect(res.body?.user?.email).toBe('toby@opencapstack.com');
+
+    // Kept from the original, now that it runs against a real 201 rather than
+    // an empty error array on a 500.
     const errors = res.body?.errors || [];
     expect(errors).not.toContain('Email is required');
+  });
+
+  it('passes the normalised address to User.create, not the raw input', async () => {
+    // Issue #1825: asserted at the boundary the stored row comes from, so a
+    // future change that normalises only the response (and persists the raw
+    // value) cannot pass. The row is what every later lookup matches on.
+    const res = mkRes();
+    await authController.registerUser(
+      {
+        body: {
+          firstName: 'A',
+          lastName: 'B',
+          email: '  Toby@OpenCapStack.COM  ',
+          password: 'Str0ng!Pass1',
+          confirmPassword: 'Str0ng!Pass1'
+        },
+        headers: {},
+        ip: '127.0.0.1'
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(201);
+    expect(User.create).toHaveBeenCalledTimes(1);
+    expect(User.create.mock.calls[0][0]).toMatchObject({
+      email: 'toby@opencapstack.com'
+    });
+  });
+
+  it('ANTI-VACUITY: the old assertion alone cannot tell success from a 500', () => {
+    // Pins the defect #1825 was about, so the strengthened assertions above
+    // are not quietly weakened back later. Both of these response shapes
+    // satisfy the original assertion; only one of them is a success.
+    const successBody = { success: true, user: { email: 'toby@opencapstack.com' } };
+    const crashBody = { message: 'Internal server error' };
+
+    for (const body of [successBody, crashBody]) {
+      expect(body?.errors || []).not.toContain('Email is required');
+    }
+
+    // Which is exactly why the status code has to be asserted separately.
+    expect(crashBody.user).toBeUndefined();
+  });
+
+  it('CONTROL: a malformed address is still refused with a 4xx', () => {
+    // The other direction. Without this, a handler that 201'd on everything
+    // would satisfy the assertions above. Uses the same configured mocks, so
+    // the refusal is the validator's doing and not a crash.
+    return Promise.all(
+      ['!!!not-an-email!!!', '@@@@', 'zzz'].map(async (email) => {
+        const res = mkRes();
+        await authController.registerUser(
+          {
+            body: {
+              firstName: 'A',
+              lastName: 'B',
+              email,
+              password: 'Str0ng!Pass1',
+              confirmPassword: 'Str0ng!Pass1'
+            },
+            headers: {},
+            ip: '127.0.0.1'
+          },
+          res
+        );
+
+        expect(res.statusCode).toBe(400);
+        expect(res.statusCode).not.toBe(500);
+      })
+    );
   });
 
   it('treats a whitespace-only email as absent, not as a value', async () => {
