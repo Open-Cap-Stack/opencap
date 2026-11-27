@@ -8,6 +8,9 @@
 
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
+// Issue #1800: the shared numeric coercion (#1779/#1784). ZeroDB returns
+// numeric fields as STRINGS for real rows, and `+` on strings concatenates.
+const { numericField } = require('../utils/numericField');
 
 // Grant templates for common grant types
 const GRANT_TEMPLATES = [
@@ -88,9 +91,36 @@ class EquityGrantService {
    */
   calculateVestedShares(grant, asOfDate = new Date()) {
     const {
-      numberOfShares,
       vestingSchedule
     } = grant;
+
+    /**
+     * Issue #1800: coerced ONCE, at the top, so every return path below is a
+     * number.
+     *
+     * Previously `numberOfShares` was destructured raw and returned verbatim
+     * on three of the four paths, so this function's RETURN TYPE depended on
+     * where in the vesting timeline the grant was:
+     *
+     *   no vestingSchedule   -> vestedShares   = "1000000"  string
+     *   before cliff         -> unvestedShares = "1000000"  string
+     *   fully vested         -> vestedShares   = "1000000"  string
+     *   partially vested     -> vestedShares   = 500000     number (`*` coerces)
+     *
+     * No caller could tell which it was getting without checking. The two
+     * in-repo consumers survive only because they happen to use coercing
+     * operators (`Math.max(0, vested - exercised)` and `-`) — luck, not
+     * design, and the next caller that writes `+` reintroduces #1772 a fifth
+     * time. These values also reach the client verbatim via
+     * `summary.grants[].vestedShares`.
+     *
+     * Fallback 0 here rather than `undefined`: unlike the summary totals
+     * above, this function has no channel for reporting a bad row, and
+     * `undefined` would propagate NaN into every percentage and date
+     * calculation below it. The summary's `unreadableShareCounts` is where a
+     * corrupt row is surfaced.
+     */
+    const numberOfShares = numericField(grant.numberOfShares);
 
     if (!vestingSchedule) {
       return {
@@ -300,9 +330,60 @@ class EquityGrantService {
       grants: []
     };
 
+    /**
+     * Issue #1800: every share count is coerced BEFORE it is accumulated.
+     *
+     * `+=` on a string concatenates. ZeroDB returns `numberOfShares` as a
+     * STRING for real rows (measured on live data in #1220), so two grants of
+     * 1,000,000 and 4,000,000 summed to `"010000004000000"` instead of
+     * 5,000,000 — the leading "0" being the initialiser.
+     *
+     * WHY THIS WAS WORSE THAN #1772's VERSION OF THE SAME BUG. The
+     * concatenated string did not stay visibly a string:
+     *
+     *     summary.totalUnexercised = summary.totalShares - summary.totalExercised;
+     *
+     * `-` coerces, so the garbage was LAUNDERED into a clean, finite,
+     * plausible-looking number — 10,000,004,000,000 for an employee who holds
+     * 5,000,000. No quotes, no NaN, nothing in the response to suggest it is
+     * wrong, on the endpoint that tells an employee what they own.
+     *
+     * THE FALLBACK IS NOT UNIFORM, and that is deliberate (#1800 raised it).
+     *
+     * `exercisedShares` absent genuinely means none exercised, so 0 is right.
+     *
+     * `numberOfShares` absent is a CORRUPT ROW, and neither obvious option is
+     * acceptable on its own — measured, not reasoned about:
+     *
+     *   fallback 0          -> the grant contributes nothing and the employee
+     *                          is quietly undercounted.
+     *   fallback undefined  -> the whole total becomes NaN, destroying every
+     *                          GOOD grant's contribution too.
+     *
+     * So: coerce to 0 so the arithmetic stays sound for the grants that are
+     * fine, AND report the bad rows explicitly in `unreadableShareCounts`. A
+     * consumer can then distinguish "you hold 0" from "we could not read one
+     * of your grants", which is the distinction the silent-0 option destroys.
+     *
+     * The model cannot catch this upstream: `models/EquityGrant.js` declares
+     * `numberOfShares: { type: 'number', required: true }` but ZeroDB does not
+     * enforce declared types (#1189), and its own guard is
+     * `data.numberOfShares < 1` — under which `'1000000' < 1` is false (a
+     * string passes) and `undefined < 1` is false (an absent value passes).
+     */
+    summary.unreadableShareCounts = [];
+
     for (const grant of grants) {
-      summary.totalShares += grant.numberOfShares;
-      summary.totalExercised += grant.exercisedShares || 0;
+      // `undefined` as the fallback distinguishes "could not read it" from a
+      // legitimate zero, which `numericField(x)` alone cannot express.
+      const shares = numericField(grant.numberOfShares, undefined);
+      if (shares === undefined) {
+        summary.unreadableShareCounts.push(grant.grantId || grant.row_id || null);
+      }
+      const countableShares = shares === undefined ? 0 : shares;
+
+      summary.totalShares += countableShares;
+      summary.totalExercised += numericField(grant.exercisedShares);
 
       // Group by type
       if (!summary.grantsByType[grant.grantType]) {
@@ -312,7 +393,7 @@ class EquityGrantService {
         };
       }
       summary.grantsByType[grant.grantType].count++;
-      summary.grantsByType[grant.grantType].totalShares += grant.numberOfShares;
+      summary.grantsByType[grant.grantType].totalShares += countableShares;
 
       // Group by status
       if (!summary.grantsByStatus[grant.status]) {
@@ -322,7 +403,7 @@ class EquityGrantService {
         };
       }
       summary.grantsByStatus[grant.status].count++;
-      summary.grantsByStatus[grant.status].totalShares += grant.numberOfShares;
+      summary.grantsByStatus[grant.status].totalShares += countableShares;
 
       // Calculate vested for each grant
       const vesting = this.calculateVestedShares(grant);
@@ -330,8 +411,12 @@ class EquityGrantService {
         grantId: grant.grantId,
         grantType: grant.grantType,
         status: grant.status,
-        numberOfShares: grant.numberOfShares,
-        exercisedShares: grant.exercisedShares || 0,
+        // #1800: numbers, not whatever the row happened to hold. These are
+        // returned to the client verbatim, so a string here means the UI is
+        // doing the arithmetic on a string instead — the same bug one layer
+        // out, where it is harder to find.
+        numberOfShares: shares === undefined ? null : shares,
+        exercisedShares: numericField(grant.exercisedShares),
         vestedShares: vesting.vestedShares,
         vestedPercentage: vesting.vestedPercentage
       });
@@ -385,16 +470,33 @@ class EquityGrantService {
    * @returns {Object} Value calculation
    */
   calculateTotalEquityValue(grant, currentPrice) {
-    const remainingShares = grant.numberOfShares - (grant.exercisedShares || 0);
-    const totalValue = remainingShares * currentPrice;
-    const exerciseCost = remainingShares * grant.strikePrice;
+    /**
+     * Issue #1800: coerced inputs, and a coerced `strikePrice` in the payload.
+     *
+     * The arithmetic here was already correct by accident — `-` and `*` both
+     * coerce, so string operands produced right answers. But `strikePrice` was
+     * returned RAW, so a stored `"0.50"` reached the client as a string inside
+     * an otherwise all-numeric response. A consumer summing or comparing it
+     * gets #1772 one layer out, where it is harder to find.
+     *
+     * `currentPrice` is coerced too: it is a caller-supplied argument rather
+     * than a stored field, and a missing one previously turned every figure
+     * here into NaN silently.
+     */
+    const shares = numericField(grant.numberOfShares);
+    const strikePrice = numericField(grant.strikePrice);
+    const price = numericField(currentPrice);
+
+    const remainingShares = shares - numericField(grant.exercisedShares);
+    const totalValue = remainingShares * price;
+    const exerciseCost = remainingShares * strikePrice;
     const netValue = totalValue - exerciseCost;
-    const spreadPerShare = currentPrice - grant.strikePrice;
+    const spreadPerShare = price - strikePrice;
 
     return {
       remainingShares,
-      currentPrice,
-      strikePrice: grant.strikePrice,
+      currentPrice: price,
+      strikePrice,
       totalValue,
       exerciseCost,
       netValue,
