@@ -265,6 +265,68 @@ const assertDocumentInValuationCompany = async (req, res, documentId, valuation)
   return true;
 };
 
+/**
+ * Issue #1867: refuse a `documents[].type` outside the declared enum.
+ *
+ * WHY THIS NEEDS A CHECK HERE AND NOT JUST THE SCHEMA FIX. #1867 made
+ * `validateSchema` descend into `items`, so this constraint is now evaluated —
+ * but #1189's rollout is deliberately report-only until a model declares
+ * `enforceSchema: true`, and no model does. So the schema fix makes the
+ * violation VISIBLE in logs; it rejects nothing. This field needs rejection,
+ * because `valuationAuditService.js:238` makes it a necessary condition for an
+ * IRS §409A compliance determination:
+ *
+ *     compliant = v.documents?.some(d => d.type === 'valuation_report');
+ *
+ * and `checks.overallCompliant` ANDs that with every other criterion. A `===`
+ * on an unvalidated free-text string decides a federal-tax-relevant answer in
+ * both directions:
+ *
+ *   - over-claiming: attach any document, label it `valuation_report`, and
+ *     criterion 2 reports `evidence: 'Valuation report on file'`. #1861 made the
+ *     cited document real and same-company, which makes the false "compliant"
+ *     more credible rather than less.
+ *   - under-claiming (likelier, and it hits honest customers): a caller sending
+ *     `valuation-report`, `Valuation_Report` or `report` gets a genuinely
+ *     uploaded valuation report recorded as NON-compliant. A hyphen is enough.
+ *
+ * THE ENUM IS READ FROM THE SCHEMA, NOT RETYPED. A literal list here would be a
+ * second source of truth that drifts from `models/Valuation409A.js` silently —
+ * the exact decay shape of the dead enum this issue is about.
+ *
+ * WRITE-ONLY, BY DESIGN. Stored rows are left alone. #1867 notes that whether
+ * production rows already carry out-of-enum types is unmeasured and blocked on
+ * #1409's credential, and a strict read-side check would refuse follow-up
+ * attachments on any already-drifted valuation. Validating on write cannot
+ * break an existing row, and criterion 2 already treats a drifted stored value
+ * as non-compliant, so this adds no new failure mode for historical data.
+ *
+ * @returns {boolean} true if allowed; false once a 400 was sent
+ */
+const assertDocumentTypeDeclared = (res, type) => {
+  const declared = Valuation409A.schema?.documents?.items?.type?.enum;
+  // No declared enum (a schema refactor) means nothing to enforce. Pass rather
+  // than invent a failure — a validator that rejects what it cannot read is how
+  // a hardening change becomes an outage.
+  if (!Array.isArray(declared) || !declared.length) return true;
+
+  // `type` is optional on this endpoint: it is absent in legitimate requests
+  // that only attach a document, and the schema's own `required: true` applies
+  // to an element being written, not to this handler's contract. Only a
+  // SUPPLIED value is checked, so this narrows nothing that previously worked
+  // except the thing it means to narrow.
+  if (type === undefined || type === null || type === '') return true;
+
+  if (!declared.includes(type)) {
+    res.status(400).json({
+      success: false,
+      error: `'type' must be one of [${declared.join(', ')}] (received ${JSON.stringify(type)})`,
+    });
+    return false;
+  }
+  return true;
+};
+
 const assertValuationOwnership = (req, res, valuation) => {
   if (isAdminRole(req.user?.role)) {
     return true;
@@ -780,6 +842,11 @@ exports.addDocument = async (req, res) => {
     if (!(await assertDocumentInValuationCompany(req, res, documentId, valuation))) {
       return undefined;
     }
+
+    // Issue #1867: `type` is the field valuationAuditService turns into an IRS
+    // §409A compliance determination, and its declared enum was unenforced at
+    // every layer. Checked against the schema's own list before it is stored.
+    if (!assertDocumentTypeDeclared(res, type)) return undefined;
 
     const updated = await Valuation409A.addDocument(valuationId, { documentId, type, name }, req.user._id);
 

@@ -176,6 +176,159 @@ function isMissing(value) {
     return false;
 }
 
+/**
+ * Issue #1867: validate the ELEMENTS of a declared array field.
+ *
+ * `validateSchema` iterated `Object.entries(this.schema)` and never read an
+ * array field's `items` descriptor, so every constraint declared on items was
+ * parsed, stored and never evaluated. Measured: 7 dead enums across 6 models.
+ *
+ * TWO DISTINCT `items` SHAPES EXIST IN THIS REPO, and they mean different
+ * things. Both were dead; both are handled here.
+ *
+ *   (a) ELEMENT form — the descriptor constrains each element directly:
+ *         applicableStages: { type: 'array', items: { type: 'string', enum: [...] } }
+ *       Recognised by `items` carrying `type`/`enum`/`required` itself.
+ *
+ *   (b) FIELD form — the descriptor maps each element's FIELDS to descriptors:
+ *         documents: { type: 'array', items: { documentId: {...}, type: {... enum} } }
+ *       Recognised by `items` carrying named sub-descriptors instead.
+ *
+ * #1867 reported (b) as the whole story and listed `RiskFactors` as an already-
+ * working exemption on the grounds that `validateSchema`'s
+ * `Array.isArray(value) ? value : [value]` branch covers it. It does not: that
+ * branch reads `rawDef.enum`, i.e. an enum declared on the ARRAY FIELD itself
+ * (`{ type: 'array', enum: [...] }`), which is a third form and genuinely does
+ * work. `RiskFactors` declares `items: { enum: [...] }` and so was dead too —
+ * verified by probe before and after this change.
+ *
+ * DISAMBIGUATION IS BY SHAPE, NOT BY A FIELD-NAME BLOCKLIST. A key whose value
+ * is a descriptor object means field form; reserved descriptor keys appearing
+ * at the top of `items` mean element form. Note `type` is legitimately BOTH a
+ * reserved word and a real field name in this repo (`documents[].type`), which
+ * is why the test is "is this key's value a descriptor?" rather than "is this
+ * key called type?".
+ *
+ * REPORT-ONLY, LIKE ITS PARENT. No model sets `enforceSchema: true` (verified
+ * repo-wide), so every violation found here is logged by
+ * `_applySchemaValidation` and the write proceeds. This change makes dormant
+ * constraints READABLE; it rejects nothing new on its own, which is what keeps
+ * it inside #1189's deliberate opt-in rollout rather than reopening it.
+ *
+ * Non-array values are not reached: the caller only calls this when
+ * `Array.isArray(value)`, so a type violation on the array itself is reported
+ * once by the `type` rule rather than again per element.
+ *
+ * @param {string} field the array field's name, used to build dotted paths
+ * @param {Object} itemsDef the `items` descriptor
+ * @param {Array} value the array as supplied
+ * @param {boolean} partial forwarded so required-ness matches the parent call
+ * @returns {Array<{field: string, rule: string, message: string}>}
+ */
+function isDescriptor(candidate) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false;
+    // Judge by the VALUE's shape, never by key presence alone. `documents.items`
+    // has a key literally called `type` whose value is a nested descriptor
+    // (`{ type: 'string', enum: [...] }`), so a presence-only test reads field
+    // form as element form — which silently validates nothing, because the
+    // element then type-checks against an object and `typeMatches` passes any
+    // unrecognised type declaration by design. That was this fix's own first
+    // bug; the probe caught it still returning [].
+    if (typeof candidate.type === 'string') return true;
+    if (Array.isArray(candidate.enum)) return true;
+    if (typeof candidate.required === 'boolean' && Object.keys(candidate).length <= 3) {
+        // `{ required: true }` alone is a descriptor; a field map would not
+        // carry a boolean under that key.
+        return true;
+    }
+    return false;
+}
+
+function checkValueAgainst(pathLabel, def, value, violations) {
+    if (def.type && !typeMatches(value, def.type)) {
+        violations.push({
+            field: pathLabel,
+            rule: 'type',
+            message: `'${pathLabel}' must be of type ${def.type}`,
+        });
+        return;
+    }
+    if (Array.isArray(def.enum) && def.enum.length && !def.enum.includes(value)) {
+        violations.push({
+            field: pathLabel,
+            rule: 'enum',
+            message: `'${pathLabel}' must be one of [${def.enum.join(', ')}]`
+                + ` (received ${JSON.stringify(value)})`,
+        });
+    }
+}
+
+function validateItems(field, itemsDef, value, partial) {
+    const violations = [];
+
+    // Element form: the items descriptor constrains each element directly.
+    if (isDescriptor(itemsDef)) {
+        value.forEach((element, index) => {
+            if (isMissing(element)) return;
+            checkValueAgainst(`${field}[${index}]`, itemsDef, element, violations);
+        });
+        return violations;
+    }
+
+    // Field form: each key of the items descriptor describes an element field.
+    const fieldDefs = Object.entries(itemsDef).filter(([, def]) => isDescriptor(def));
+    if (!fieldDefs.length) return violations;
+
+    value.forEach((element, index) => {
+        // A non-object element cannot carry named fields. Report it once rather
+        // than emitting a violation per declared field, which would turn one
+        // malformed element into a wall of noise.
+        if (element === null || typeof element !== 'object' || Array.isArray(element)) {
+            violations.push({
+                field: `${field}[${index}]`,
+                rule: 'type',
+                message: `'${field}[${index}]' must be of type object`,
+            });
+            return;
+        }
+
+        for (const [subField, def] of fieldDefs) {
+            const pathLabel = `${field}[${index}].${subField}`;
+            const supplied = Object.prototype.hasOwnProperty.call(element, subField);
+            const subValue = element[subField];
+
+            if (def.required === true) {
+                const erased = supplied && isMissing(subValue);
+                const absent = !supplied && isMissing(subValue);
+                // `partial` concerns whether the PARENT document omits a field
+                // the stored row supplies. An array element is replaced
+                // wholesale on write — there is no stored element to merge with
+                // — so a required field missing from an element that IS present
+                // is a violation either way. This is the one place the parent's
+                // partial semantics deliberately do not carry down.
+                if (erased || absent) {
+                    violations.push({
+                        field: pathLabel,
+                        rule: 'required',
+                        message: `'${pathLabel}' is required`,
+                    });
+                    continue;
+                }
+            }
+
+            if (!supplied || isMissing(subValue)) continue;
+            checkValueAgainst(pathLabel, def, subValue, violations);
+
+            // Nested arrays: an element field may itself declare `items`.
+            if (def.items && typeof def.items === 'object' && Array.isArray(subValue)) {
+                violations.push(...validateItems(pathLabel, def.items, subValue, partial));
+            }
+        }
+    });
+
+    return violations;
+}
+
 class ZeroDBModel {
     constructor(tableName, schema = {}) {
         this.tableName = tableName;
@@ -376,6 +529,11 @@ class ZeroDBModel {
                             + ` (received ${JSON.stringify(bad.length === 1 ? bad[0] : bad)})`,
                     });
                 }
+            }
+
+            // --- array items (issue #1867) ---
+            if (rawDef.items && typeof rawDef.items === 'object' && Array.isArray(value)) {
+                violations.push(...validateItems(field, rawDef.items, value, partial));
             }
         }
 
