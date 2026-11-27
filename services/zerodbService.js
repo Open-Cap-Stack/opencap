@@ -166,6 +166,44 @@ const markQueryFailedPreservingShape = (result, errorCode, tableName) => {
 };
 
 /**
+ * Issue #953: did this transport error mean "no such row/table", or did the
+ * request genuinely fail?
+ *
+ * One definition, because the distinction is load-bearing in three places now
+ * (`queryTable`, `databaseAdapter._findInZeroDB`, and the row_id fast path's
+ * read) and because the two obvious ways to write it are both WRONG in ways
+ * this codebase has already been bitten by:
+ *
+ *   - `error.message.includes('not found')` — ZeroDB's body is CAPITALISED
+ *     (`{"detail": "Not found: /api/v1/..."}`), and `String.includes` is
+ *     case-sensitive, so that test is false against every real payload. Two
+ *     separate copies of exactly that dead check shipped and never once fired;
+ *     see the #1082 notes in `queryTable` and `_findInZeroDB`.
+ *   - checking only `error.response.status === 404` — correct for axios, but
+ *     silently false for any transport that surfaces `detail` without a
+ *     status, which the local-fallback and test doubles do.
+ *
+ * So: the structured status FIRST (it is the reliable signal), with the prose
+ * checks kept as a case-INSENSITIVE fallback rather than as the primary test.
+ *
+ * Deliberately narrow. A 5xx, a timeout and an auth failure all return false
+ * and must keep raising — treating those as "nothing matched" is the
+ * #1082/#1326 mistake of letting a failed request masquerade as a real empty
+ * result, which is the single most expensive bug shape in this file's history.
+ *
+ * @param {Error} error - a transport error
+ * @returns {boolean} true only when the target genuinely does not exist
+ */
+const isRowNotFound = (error) => {
+  if (!error) return false;
+  if (error.response?.status === 404) return true;
+  const notFoundText = /not found/i;
+  const detail = error.response?.data?.detail;
+  if (typeof detail === 'string' && notFoundText.test(detail)) return true;
+  return typeof error.message === 'string' && notFoundText.test(error.message);
+};
+
+/**
  * Issue #1082: normalise ZERODB_BASE_URL so the `/api/v1` prefix is supplied
  * exactly once.
  *
@@ -806,6 +844,49 @@ class ZeroDBService {
    * existing caller and buy nothing — those keep the single-shot path exactly
    * as before.
    *
+   * ISSUE #953: A ROW THAT DOES NOT EXIST IS A NO-MATCH, NOT AN ERROR.
+   *
+   * `readRow` below fetches one row by id. When that id is not a real
+   * `row_id`, ZeroDB answers 404 — and this method used to let that 404
+   * propagate as a thrown transport error. That turned the whole fast path
+   * into a trap for `databaseAdapter.findByIdAndUpdate`, whose entire design
+   * is a three-step fallback CHAIN:
+   *
+   *   1. `{ _id: id }`    -> queryTable, no match on an adapter-created row
+   *                          (those carry only `row_id`), modified_count 0
+   *   2. `{ row_id: id }` -> single-key row_id filter, so updateRows takes
+   *                          THIS fast path -> GET 404 -> THREW
+   *   3. #964's business-id resolution (`scheduleId`, `grantId`, `safeId`, …)
+   *                       -> NEVER REACHED, because step 2 raised instead of
+   *                          reporting "nothing matched"
+   *
+   * So every caller addressing a record by the business id the API handed
+   * them — the documented, intended usage #964 exists to support — got the
+   * step-2 transport 404 instead of the step-3 resolution. Controllers wrap
+   * their handler in a generic `catch` and render it as **HTTP 400**, which is
+   * why #953 presented as "PUT always 400s, with a body that says not found,
+   * on a record whose own ownership check just passed". It was unreproducible
+   * for three agents precisely because the trigger is the id's SHAPE, not the
+   * request body: an id taken from a working listing is sometimes a real
+   * row_id (works) and sometimes a business id (400).
+   *
+   * Returning a no-match lets the chain continue to step 3, which already
+   * knows how to resolve a business id to the row's internal key and write it
+   * correctly.
+   *
+   * WHY THIS IS NOT "SWALLOW THE 404 AND CARRY ON WITH {}". A missing row must
+   * NOT fall through to the PUT. `_applyUpdateToRowData({}, update)` yields the
+   * update's own fields, and PUT-ing that to a nonexistent row id would
+   * manufacture a row out of a typo — turning a failed update into a silent
+   * phantom insert. The read failing and the write proceeding are two different
+   * decisions; only the first is recoverable. Hence an explicit no-match
+   * RETURN rather than a defaulted empty object.
+   *
+   * Only a genuine 404 is treated this way. Any other transport fault (5xx,
+   * timeout, auth) still raises — reporting those as "matched nothing" is the
+   * #1082/#1326 mistake of letting a failed query masquerade as a real result,
+   * and it is the mistake this file already has two fixes for.
+   *
    * @param {string} rowId
    * @param {Object} update - the Mongo-style update
    * @param {string} tableName
@@ -817,14 +898,30 @@ class ZeroDBService {
     const isRelative = update && typeof update === 'object'
       && RELATIVE_UPDATE_OPERATORS.some((op) => Object.prototype.hasOwnProperty.call(update, op));
 
+    // Issue #953: distinguishes "no such row" from "the read failed".
+    // `null` means the row is absent; a throw still means a real fault.
     const readRow = async () => {
-      const existing = await this._withRetry(() => this.client.get(url));
-      return existing?.data?.row_data || existing?.data || {};
+      try {
+        const existing = await this._withRetry(() => this.client.get(url));
+        return existing?.data?.row_data || existing?.data || {};
+      } catch (error) {
+        if (isRowNotFound(error)) {
+          console.warn(
+            `[ZeroDB #953] updateRows fast path: no row '${rowId}' in table ` +
+            `'${tableName}' — treating as a no-match so the caller's id-resolution ` +
+            `fallback can continue, rather than raising a transport 404 that a ` +
+            `controller would render as HTTP 400.`
+          );
+          return null;
+        }
+        throw error;
+      }
     };
 
     // Not relative: single-shot, byte-for-byte the previous behaviour.
     if (!isRelative) {
       const currentData = await readRow();
+      if (currentData === null) return { modified_count: 0, matched_count: 0 };
       const newRowData = this._applyUpdateToRowData(currentData, update, tableName);
       await this._withRetry(() => this.client.put(url, { row_data: newRowData }));
       return { modified_count: 1, matched_count: 1 };
@@ -832,6 +929,9 @@ class ZeroDBService {
 
     for (let attempt = 1; attempt <= RMW_MAX_ATTEMPTS; attempt += 1) {
       const currentData = await readRow();
+      // Issue #953: as on the single-shot path above — an absent row is a
+      // no-match, and must not fall through to a PUT that would create it.
+      if (currentData === null) return { modified_count: 0, matched_count: 0 };
       const newRowData = this._applyUpdateToRowData(currentData, update, tableName);
 
       // A write token distinct per attempt, so the verification below can tell
@@ -844,6 +944,22 @@ class ZeroDBService {
       await this._withRetry(() => this.client.put(url, { row_data: newRowData }));
 
       const after = await readRow();
+      // Issue #953: the VERIFYING read is different from the opening one. We
+      // just PUT this row, so its disappearing is a real fault (a concurrent
+      // delete, or a store that accepted the write and lost it) — not the
+      // "caller's id was never a row_id" case the opening read handles. Raise
+      // rather than report a success we cannot confirm (#1550's reasoning),
+      // and raise with a message that names the cause instead of letting the
+      // old code read `.__rmw` off null and throw a bare TypeError.
+      if (after === null) {
+        const vanished = new Error(
+          `[ZeroDB #953] ${tableName}/${rowId}: the row disappeared between our PUT and `
+          + 'the verifying read, so we cannot confirm the relative update landed. '
+          + 'Refusing to report success.'
+        );
+        vanished.code = 'RMW_ROW_VANISHED';
+        throw vanished;
+      }
       if (after.__rmw === newRowData.__rmw) {
         return { modified_count: 1, matched_count: 1 };
       }
@@ -2352,6 +2468,11 @@ instance.normalizeBaseURL = normalizeBaseURL;
 // nothing. #979's four hand-written copies of the exact-match predicate — one
 // of which had already drifted into reintroducing #970 — are the argument.
 instance.resolveFilterPath = resolveFilterPath;
+// Issue #953: exported so the "no such row" vs "the request failed" decision
+// has exactly one definition that a test can pin, rather than a fourth
+// hand-written 404 matcher. Two earlier copies of that matcher were
+// case-sensitive against ZeroDB's capitalised body and therefore never fired.
+instance.isRowNotFound = isRowNotFound;
 // Issue #1602: expose the CLASS, not just the singleton.
 //
 // tests/security/zerodb-security.test.js needs a second, differently-
