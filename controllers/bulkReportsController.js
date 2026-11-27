@@ -79,14 +79,41 @@ const generateBulkReports = async (req, res) => {
     });
 
     // Return 200 OK with results (frontend expects this format)
+    //
+    // Issue #1931: this read `job.completedReports` and `job.status`, neither of
+    // which `createBulkJob` returns. Its keys are `success, jobId,
+    // totalReports, successfulReports, failedReports, reports, errors,
+    // createdAt, completedAt, estimatedCompletionTime` — the count lives at
+    // `successfulReports` (bulkReportsService.js:185). Both reads were
+    // `undefined`, and JSON drops undefined, so a run that generated 3 of 3
+    // reports answered with a total and a failure count but NO success count
+    // and NO status. A UI rendering "X of Y succeeded" showed blank for every
+    // successful bulk run.
+    //
+    // It read as a well-formed response because `totalReports`, `failedReports`
+    // and `reports` are all correct — only the success count was missing.
+    //
+    // `status` is DERIVED rather than renamed, because the service has no
+    // status field to rename to: `createBulkJob` is synchronous and has already
+    // finished by the time it returns, so the only honest values are
+    // completed / partial / failed. Deriving it keeps the key the response has
+    // always advertised without implying a job lifecycle that does not exist —
+    // `BulkReportJob` rows are never persisted, which is the separate dead-seam
+    // half of #1931 and deliberately left alone here.
+    const successfulReports = job.successfulReports;
+    const failedReports = job.failedReports;
+    const status = failedReports === 0
+      ? 'completed'
+      : (successfulReports > 0 ? 'partial' : 'failed');
+
     res.status(200).json({
       success: true,
       message: 'Bulk report generation completed',
       totalReports: job.totalReports,
-      successfulReports: job.completedReports,
-      failedReports: job.failedReports,
+      successfulReports,
+      failedReports,
       jobId: job.jobId,
-      status: job.status,
+      status,
       reports: job.reports,
       createdAt: job.createdAt
     });

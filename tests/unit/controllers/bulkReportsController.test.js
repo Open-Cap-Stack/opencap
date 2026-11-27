@@ -17,18 +17,31 @@ describe('BulkReportsController', () => {
   describe('POST /api/v1/reports/bulk - generateBulkReports', () => {
     describe('when bulk generation is successful', () => {
       it('should create a bulk job and return job details with 200 status', async () => {
+        // Issue #1931: this mock carried `status: 'queued'` and
+        // `completedReports: 0` — a shape the real service stopped returning
+        // when `createBulkJob` became synchronous. The controller read those
+        // two invented keys, so this suite proved only that the controller
+        // reads what its own mock makes up, while
+        // tests/unit/services/bulkReportsService.test.js:82,222,250 asserted
+        // the REAL key (`successfulReports`). Two suites encoding mutually
+        // incompatible contracts for one function, both green.
+        //
+        // Aligned to what bulkReportsService.js:181-192 actually returns.
         const mockJobResult = {
+          success: true,
           jobId: 'JOB-BULK-12345',
-          status: 'queued',
           totalReports: 3,
-          completedReports: 0,
+          successfulReports: 3,
           failedReports: 0,
           reports: [
-            { reportType: 'financial', format: 'pdf', status: 'pending' },
-            { reportType: 'equity', format: 'csv', status: 'pending' },
-            { reportType: 'compliance', format: 'xlsx', status: 'pending' }
+            { reportType: 'financial', format: 'pdf', status: 'completed' },
+            { reportType: 'equity', format: 'csv', status: 'completed' },
+            { reportType: 'compliance', format: 'xlsx', status: 'completed' }
           ],
-          createdAt: new Date('2026-02-05T10:00:00Z')
+          errors: [],
+          createdAt: new Date('2026-02-05T10:00:00Z'),
+          completedAt: new Date('2026-02-05T10:00:05Z'),
+          estimatedCompletionTime: 15
         };
 
         BulkReportsService.createBulkJob.mockResolvedValue(mockJobResult);
@@ -60,17 +73,28 @@ describe('BulkReportsController', () => {
         expect(data.success).toBe(true);
         expect(data.jobId).toBe('JOB-BULK-12345');
         expect(data.totalReports).toBe(3);
+
+        // Issue #1931: the two keys that used to serialize away. Asserted on
+        // `toBe`, not truthiness — `undefined` is absent from the JSON, so a
+        // `toBeDefined()` would be the only thing that caught the old bug and
+        // an exact value catches a miscount too.
+        expect(data.successfulReports).toBe(3);
+        expect(data.status).toBe('completed');
       });
 
       it('should handle single report in bulk request', async () => {
+        // Issue #1931: real service shape — see the note on the mock above.
         const mockJobResult = {
+          success: true,
           jobId: 'JOB-BULK-67890',
-          status: 'queued',
           totalReports: 1,
-          completedReports: 0,
+          successfulReports: 1,
           failedReports: 0,
-          reports: [{ reportType: 'financial', format: 'pdf', status: 'pending' }],
-          createdAt: new Date()
+          reports: [{ reportType: 'financial', format: 'pdf', status: 'completed' }],
+          errors: [],
+          createdAt: new Date(),
+          completedAt: new Date(),
+          estimatedCompletionTime: 5
         };
 
         BulkReportsService.createBulkJob.mockResolvedValue(mockJobResult);
