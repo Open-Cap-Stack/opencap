@@ -280,3 +280,81 @@ describe('#1529 Gap 2: the state is checked BEFORE the token exchange', () => {
     expect(axios.post).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * Issue #1529, residual — the literal string `anonymous` still 500s.
+ *
+ * #1551 added `if (!req.query.userId) return 400` at the three /auth endpoints,
+ * because letting `generateOAuthState`'s throw escape surfaced as a 500 with a
+ * stack trace on a user-facing link. But `generateOAuthState` refuses TWO
+ * subjects, not one:
+ *
+ *     if (!userId || userId === 'anonymous') throw ...
+ *
+ * The call-site guard only covers the first. `'anonymous'` is truthy, so
+ * `?userId=anonymous` passes the 400 check, reaches the throw, and produces
+ * exactly the unguarded 500 that #1551 set out to remove.
+ *
+ * `anonymous` is not a hypothetical value. It is the string the pre-#1529 code
+ * DEFAULTED to, so any cached frontend bundle, bookmarked link, saved QA URL or
+ * copied curl from before that change sends it verbatim.
+ *
+ * Asserted as an EXACT status, not `not.toBe(500)` — a negative assertion here
+ * passes for any wrong status, which is how #1551's own gap survived a test
+ * that only checked "not a redirect to Google".
+ */
+describe('#1529 residual: userId=anonymous is a 400, not a 500', () => {
+  const ENDPOINTS = [
+    ['google-drive', `${BASE}/google-drive/auth`],
+    ['gmail', `${BASE}/gmail/auth`],
+    ['mercury', '/api/v1/connect/mercury/auth'],
+  ];
+
+  // Mercury checks MERCURY_CLIENT_ID and 500s on a missing one BEFORE it looks
+  // at the subject, so without this the assertions below would be satisfied by
+  // the config guard and would prove nothing about #1529.
+  let savedMercuryClientId;
+  beforeAll(() => {
+    savedMercuryClientId = process.env.MERCURY_CLIENT_ID;
+    process.env.MERCURY_CLIENT_ID = 'merc-test-client';
+  });
+  afterAll(() => {
+    if (savedMercuryClientId === undefined) delete process.env.MERCURY_CLIENT_ID;
+    else process.env.MERCURY_CLIENT_ID = savedMercuryClientId;
+  });
+
+  for (const [name, path] of ENDPOINTS) {
+    it(`${name}: refuses the literal 'anonymous' subject with 400`, async () => {
+      const res = await request(app).get(`${path}?userId=anonymous`).redirects(0);
+
+      expect(res.status).toBe(400);
+      // And it must not have minted a state and sent the user to the provider.
+      expect(res.headers.location || '').not.toMatch(/accounts\.google\.com|mercury\.com/);
+    });
+
+    it(`${name}: a real subject still redirects — the positive control`, async () => {
+      // Without this pair, the 400 above is satisfiable by an endpoint that
+      // refuses everybody, i.e. by breaking Connect.
+      const res = await request(app).get(`${path}?userId=real-user-7`).redirects(0);
+
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toBeTruthy();
+    });
+
+    it(`${name}: a MISSING subject is still 400 — #1551's guard is intact`, async () => {
+      const res = await request(app).get(path).redirects(0);
+      expect(res.status).toBe(400);
+    });
+  }
+
+  it('does not treat a subject that merely CONTAINS anonymous as the sentinel', async () => {
+    // The sentinel is an exact value. A real user id like `anonymous-donor-14`
+    // must not be collateral damage of a substring check.
+    const res = await request(app)
+      .get(`${BASE}/google-drive/auth?userId=anonymous-donor-14`)
+      .redirects(0);
+
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toMatch(/accounts\.google\.com/);
+  });
+});

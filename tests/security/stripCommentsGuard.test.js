@@ -87,22 +87,51 @@ describe('#1544: the naive strip is demonstrably unsafe on app.js', () => {
     expect((blamed.match(/\*\//g) || []).length).toBe(1);
   });
 
-  it('REPRODUCES the reported failure: one doc comment deletes the registry line', () => {
+  it('REPRODUCES the reported failure: a doc comment deletes the registry line', () => {
+    // This test used to assert that the naive strip is harmless on clean
+    // app.js, and only breaks once a comment is injected at a hardcoded line
+    // 375. That first half was a COINCIDENCE of the day's comment parity
+    // rather than a property — its own wording conceded as much, "clean main
+    // happens to land harmlessly" — and #1644 cashed it in: adding one
+    // ordinary doc comment to app.js tipped the parity so the naive strip
+    // swallowed the registry line with no injection at all, and this suite
+    // failed with a misleading "the router is no longer registered".
+    //
+    // Which is #1544's own thesis, so the test now asserts the property that
+    // actually holds instead of the lucky arrangement: SOME ordinary comment
+    // placement makes the naive strip delete a real line. Whether today's
+    // app.js already sits past that threshold is luck, and no test may depend
+    // on it — nor on a fixed line number, which drifts with every edit.
     const lines = appSrc.split('\n');
     const inject = ['/**', ' * an ordinary doc comment', ' */'];
+    const registryLine = lines.findIndex((l) => l.includes('digitalSignatureRoutes: safeRequire'));
+    expect(registryLine).toBeGreaterThan(0);
 
-    // Clean main happens to land harmlessly...
-    expect(naiveStrip(appSrc)).toMatch(/digitalSignatureRoutes:\s*safeRequire/);
+    const broken = [];
+    for (let at = 0; at < registryLine; at += 7) {
+      const mutated = lines.slice(0, at).concat(inject, lines.slice(at)).join('\n');
+      if (!/digitalSignatureRoutes:\s*safeRequire/.test(naiveStrip(mutated))) {
+        broken.push(at);
+      }
+    }
 
-    // ...and one comment past the line-comment-with-/* shifts the pairing.
-    const mutated = lines.slice(0, 375).concat(inject, lines.slice(375)).join('\n');
-    expect(naiveStrip(mutated)).not.toMatch(/digitalSignatureRoutes:\s*safeRequire/);
+    // eslint-disable-next-line no-console
+    console.log(
+      `[#1544] the naive strip deletes the registry line for ${broken.length} of `
+      + `${Math.ceil(registryLine / 7)} probed comment placements`
+    );
+    expect(broken.length).toBeGreaterThan(0);
   });
 
   it('the shared helper survives that same mutation', () => {
+    // The contrast that makes the fix worth having. Anchored to the line
+    // comment containing `/*` that opens the bogus block, rather than to a
+    // fixed line 375, which drifts with every edit to app.js (#1644).
     const lines = appSrc.split('\n');
     const inject = ['/**', ' * an ordinary doc comment', ' */'];
-    const mutated = lines.slice(0, 375).concat(inject, lines.slice(375)).join('\n');
+    const at = lines.findIndex((l) => l.trim().startsWith('//') && l.includes('/*')) + 1;
+    expect(at).toBeGreaterThan(0);
+    const mutated = lines.slice(0, at).concat(inject, lines.slice(at)).join('\n');
 
     expect(stripComments(mutated)).toMatch(/digitalSignatureRoutes:\s*safeRequire/);
     expect(stripComments(appSrc)).toMatch(/digitalSignatureRoutes:\s*safeRequire/);

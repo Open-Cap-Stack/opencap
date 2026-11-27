@@ -518,8 +518,13 @@ function generateOAuthState(userId, provider) {
   // bound to everybody. The subject is not yet trustworthy (see the /auth
   // endpoints for why it cannot be gated without a frontend change), but it is
   // at least required.
-  if (!userId || userId === 'anonymous') {
-    throw new Error('generateOAuthState requires a userId (#1529)');
+  //
+  // Issue #1529 (residual): shares `isUnusableOAuthSubject` with the /auth
+  // endpoints below, so the throw and the 400 can never disagree about which
+  // subjects are refused — which is precisely how `'anonymous'` kept 500ing
+  // after #1551 guarded only the falsy half.
+  if (isUnusableOAuthSubject(userId)) {
+    throw new Error('generateOAuthState requires a usable userId (#1529)');
   }
   if (!provider) {
     throw new Error('generateOAuthState requires a provider (#1529)');
@@ -532,6 +537,35 @@ function generateOAuthState(userId, provider) {
     }
   }
   return state;
+}
+
+/**
+ * Issue #1529 (residual): the ONE definition of which subjects generateOAuthState
+ * will refuse, so a call site cannot guard against half of them.
+ *
+ * #1551 added a 400 guard at each of the three /auth endpoints, because letting
+ * generateOAuthState's throw escape surfaced as a 500 with a stack trace on a
+ * user-facing Connect link. Each guard was written as `if (!req.query.userId)` —
+ * but generateOAuthState refuses TWO subjects, and `'anonymous'` is truthy. So
+ * `?userId=anonymous` sailed past all three guards into the throw and produced
+ * exactly the 500 the guards existed to prevent.
+ *
+ * `anonymous` is not hypothetical: it is the value the pre-#1529 code DEFAULTED
+ * to, so every cached frontend bundle, bookmarked Connect link and saved QA URL
+ * from before that change sends it verbatim.
+ *
+ * Hence a predicate rather than three hand-copied conditions. Three copies of a
+ * guard, one of which is wrong, is the shape that produced this bug — and #984
+ * is the same lesson in this codebase (one correct copy, two absent).
+ *
+ * Exact equality, not a substring or prefix test: a real user id of
+ * `anonymous-donor-14` is a legitimate subject and must not be refused.
+ *
+ * @param {*} userId - the candidate subject, as it arrived from the request
+ * @returns {boolean} true when generateOAuthState would refuse it
+ */
+function isUnusableOAuthSubject(userId) {
+  return !userId || userId === 'anonymous';
 }
 
 // Issue #1529: the provider is now part of the state and is CHECKED, so a
@@ -579,8 +613,12 @@ app.get('/api/v1/connect/google/google-drive/auth', (req, res) => {
   // generateOAuthState throws rather than minting a state bound to nobody, and
   // an unguarded throw surfaced as a 500 with a stack trace on a user-facing
   // link (verified against production). Answer 400 instead.
-  if (!req.query.userId) {
-    return res.status(400).json({ error: 'userId is required to start a connect' });
+  // Issue #1529 (residual): the predicate, not a hand-copied `!userId`. The
+  // literal string 'anonymous' is truthy and passed this check, reaching
+  // generateOAuthState's throw and producing the very 500 this guard exists to
+  // prevent. See isUnusableOAuthSubject.
+  if (isUnusableOAuthSubject(req.query.userId)) {
+    return res.status(400).json({ error: 'A usable userId is required to start a connect' });
   }
   const state = generateOAuthState(req.query.userId, 'google-drive');
   const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(GOOGLE_DRIVE_REDIRECT)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${encodeURIComponent(state)}`;
@@ -684,8 +722,12 @@ app.get('/api/v1/connect/google/gmail/auth', (req, res) => {
   // generateOAuthState throws rather than minting a state bound to nobody, and
   // an unguarded throw surfaced as a 500 with a stack trace on a user-facing
   // link (verified against production). Answer 400 instead.
-  if (!req.query.userId) {
-    return res.status(400).json({ error: 'userId is required to start a connect' });
+  // Issue #1529 (residual): the predicate, not a hand-copied `!userId`. The
+  // literal string 'anonymous' is truthy and passed this check, reaching
+  // generateOAuthState's throw and producing the very 500 this guard exists to
+  // prevent. See isUnusableOAuthSubject.
+  if (isUnusableOAuthSubject(req.query.userId)) {
+    return res.status(400).json({ error: 'A usable userId is required to start a connect' });
   }
   const state = generateOAuthState(req.query.userId, 'gmail');
   const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(GMAIL_REDIRECT)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${encodeURIComponent(state)}`;
@@ -788,8 +830,12 @@ app.get('/api/v1/connect/mercury/auth', (req, res) => {
   // generateOAuthState throws rather than minting a state bound to nobody, and
   // an unguarded throw surfaced as a 500 with a stack trace on a user-facing
   // link (verified against production). Answer 400 instead.
-  if (!req.query.userId) {
-    return res.status(400).json({ error: 'userId is required to start a connect' });
+  // Issue #1529 (residual): the predicate, not a hand-copied `!userId`. The
+  // literal string 'anonymous' is truthy and passed this check, reaching
+  // generateOAuthState's throw and producing the very 500 this guard exists to
+  // prevent. See isUnusableOAuthSubject.
+  if (isUnusableOAuthSubject(req.query.userId)) {
+    return res.status(400).json({ error: 'A usable userId is required to start a connect' });
   }
   const state = generateOAuthState(req.query.userId, 'mercury');
   const authUrl = `https://app.mercury.com/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(MERCURY_REDIRECT)}&response_type=code&state=${encodeURIComponent(state)}`;
