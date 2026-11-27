@@ -17,6 +17,128 @@ const Activity = require('../models/Activity');
 const Valuation409A = require('../models/Valuation409A');
 const zerodbService = require('./zerodbService');
 const { isValidEmailFormat } = require('../utils/emailFormat');
+// Issue #1873: every share count and price below is read from a ZeroDB row.
+// Fields declared `type: 'number'` come back as STRINGS (#1784), so a sum over
+// them concatenates. The shared coercion is used rather than a local `Number()`
+// — #1784/#1799 made this one rule after six separate local copies drifted.
+const { numericField } = require('../utils/numericField');
+const VestingCalculatorService = require('./vestingCalculatorService');
+
+/**
+ * Issue #1873: the FOURTH defect class this repo has swept for, and the one no
+ * existing detector can see.
+ *
+ *   #1661/#1706  right field, wrong SPELLING for ZeroDB (`_id` vs `row_id`)
+ *   #1784/#1811  right field, wrong TYPE (string concatenation)
+ *   #1033        right field, missing PREDICATE (undefined companyId)
+ *   this         a field name the schema NEVER DECLARES AT ALL
+ *
+ * All four stakeholder reports read keys absent from the models they read from.
+ * There is no type confusion and no id confusion: the reader asks for a key
+ * that is not on the row, gets `undefined`, and `|| 0` turns it into a
+ * confident zero. Verified against each model's declared schema keys:
+ *
+ *   EquityGrant     shares, shareClass, vestedShares, unvestedShares,
+ *                   exercisableOptions, exercisePrice   -> NONE declared
+ *                   real names: numberOfShares, strikePrice, exercisedShares
+ *   Valuation409A   pricePerShare, totalValuation, type, valuationDate
+ *                                                       -> NONE declared
+ *                   real names: fairMarketValue, effectiveDate, valuationMethod
+ *   Activity        date, type, description, shares, pricePerShare
+ *                                                       -> NONE declared
+ *                   real names: activityType, timestamp, changesMade
+ *
+ * Reproduced before fixing: two grants of 50,000 and 25,000 declared-name
+ * shares rendered as `shares: 0` with `totalShares: 0`, beside a CORRECT
+ * `grantDate` and `vestingSchedule` — which is what let this survive review. A
+ * 409A of $2.50 produced `currentEquityValue: 0`, zeroed from both operands
+ * independently, against a true $187,500.
+ *
+ * WHY THE NAMES AND THE COERCION HAD TO SHIP TOGETHER. `numberOfShares` and
+ * `strikePrice` are declared `type: 'number'`, so ZeroDB returns them as
+ * strings. Correcting only the names would have turned
+ * `reduce((sum, h) => sum + h.shares, 0)` from a confident 0 into a confident
+ * "075000" — a plausible-looking large number, strictly worse than a zero
+ * because nobody can spot it. A tax report is one of the four.
+ *
+ * A column that is STRUCTURALLY always zero is worse than an absent one,
+ * because it is believed. So each previously-fake field is either derived from
+ * real data (and says so) or removed — never left as `|| 0`.
+ */
+
+/**
+ * Issue #1873: vested/unvested for a grant, derived from its vesting schedule.
+ *
+ * `vestedShares` and `unvestedShares` are not stored on an EquityGrant at all,
+ * so the old reads could only ever yield 0. They are derived here through the
+ * existing VestingCalculatorService rather than a second implementation of
+ * cliff-and-frequency arithmetic.
+ *
+ * TWO ADAPTATIONS ARE REQUIRED, both established by probe rather than assumed:
+ *
+ * 1. `totalShares`. The calculator destructures `schedule.totalShares`; a
+ *    grant's count lives in `numberOfShares` on the GRANT, not in the nested
+ *    schedule. Passing a grant's `vestingSchedule` through unchanged returns
+ *    `vestedShares: null` — a third silent-wrong-value shape, neither a zero
+ *    nor a throw.
+ *
+ * 2. The cliff spelling. `models/EquityGrant.js:68` declares **`cliffMonths`**;
+ *    `calculateVestedShares` destructures **`cliffPeriodMonths`**, defaulting
+ *    to 12. The two silently agree whenever the cliff IS 12 months, which is
+ *    why this is not already a known bug — but they diverge otherwise.
+ *    Measured, on a 6-month-cliff grant 7 months in:
+ *
+ *      cliffMonths: 6        -> vestedShares 0      (cliff reported unreached)
+ *      cliffPeriodMonths: 6  -> vestedShares 7291
+ *
+ *    A real 7,291-share vested position reported as 0. Both spellings are
+ *    normalised here so this reader is correct either way. The underlying
+ *    mismatch affects every other caller of the calculator and is filed
+ *    separately — it is not something to fix from inside a reporting service.
+ *
+ * Returns nulls, not zeros, when vesting genuinely cannot be computed (no
+ * schedule, no start date). An unknown vested count must not be reported as
+ * "nothing has vested" — that is this issue's own bug in miniature.
+ *
+ * @param {Object} grant - an EquityGrant row, fields under their declared names
+ * @returns {{vestedShares: number|null, unvestedShares: number|null}}
+ */
+const deriveVesting = (grant) => {
+  const totalShares = numericField(grant?.numberOfShares);
+  const schedule = grant?.vestingSchedule;
+
+  if (!schedule || typeof schedule !== 'object' || !schedule.vestingStartDate) {
+    return { vestedShares: null, unvestedShares: null };
+  }
+
+  try {
+    const result = VestingCalculatorService.calculateVestedShares({
+      ...schedule,
+      totalShares,
+      // Honour either spelling; see (2) above.
+      cliffPeriodMonths: schedule.cliffPeriodMonths !== undefined
+        ? schedule.cliffPeriodMonths
+        : schedule.cliffMonths,
+    });
+
+    // Explicit `null` fallback, not the default 0: `numericField`'s docblock
+    // records that an implicit default turned a SAFE with no cap into a $0 cap
+    // (#1779). "Could not compute" must stay distinguishable from "zero".
+    const vested = numericField(result?.vestedShares, null);
+    if (vested === null) return { vestedShares: null, unvestedShares: null };
+
+    return {
+      vestedShares: vested,
+      // Derived from the authoritative total rather than read back, so vested
+      // and unvested always sum to numberOfShares.
+      unvestedShares: Math.max(0, totalShares - vested),
+    };
+  } catch (err) {
+    // A schedule the calculator cannot interpret is UNKNOWN vesting, not zero.
+    console.warn(`[#1873] Could not derive vesting for grant ${grant?.grantId}: ${err.message}`);
+    return { vestedShares: null, unvestedShares: null };
+  }
+};
 
 let tablesEnsured = false;
 
@@ -120,26 +242,64 @@ const aggregateHoldingsData = async (stakeholderId, companyId) => {
     equities = [];
   }
 
-  const holdings = equities.map(equity => ({
-    shareClass: equity.shareClass || 'Common',
-    shares: equity.shares || 0,
-    vestingSchedule: equity.vestingSchedule || null,
-    vestedShares: equity.vestedShares || equity.shares || 0,
-    unvestedShares: equity.unvestedShares || 0,
-    exercisableOptions: equity.exercisableOptions || 0,
-    grantDate: equity.grantDate || null,
-    exercisePrice: equity.exercisePrice || 0
-  }));
+  // Issue #1873: read the names EquityGrant actually declares, and coerce —
+  // see the module docblock for why neither half works alone.
+  const holdings = equities.map((equity) => {
+    const shares = numericField(equity.numberOfShares);
+    const exercisedShares = numericField(equity.exercisedShares);
+    const { vestedShares, unvestedShares } = deriveVesting(equity);
+
+    return {
+      // `shareClass` is NOT a field on EquityGrant, and there is no counterpart
+      // to derive it from on the grant itself — a grant references an
+      // `equityPlanId`, not a share class. The old `|| 'Common'` therefore
+      // asserted a share class for every grant on no evidence, which for a
+      // company with multiple classes is a wrong answer rather than a missing
+      // one (#1533 is the live example of exactly that cost). `grantType` is
+      // declared and is the real, available classification.
+      grantType: equity.grantType || null,
+      shares,
+      vestingSchedule: equity.vestingSchedule || null,
+      // null, not 0, when vesting is genuinely unknown — see deriveVesting.
+      vestedShares,
+      unvestedShares,
+      // `exercisableOptions` was never a field either. What IS knowable is how
+      // many shares have already been exercised, and how many vested shares
+      // remain exercisable. Both are derived from declared data.
+      exercisedShares,
+      exercisableOptions: vestedShares === null
+        ? null
+        : Math.max(0, vestedShares - exercisedShares),
+      grantDate: equity.grantDate || null,
+      // Declared as `strikePrice`; `exercisePrice` was never on the model. The
+      // key is renamed in the output too, so the report cannot be read as
+      // carrying a different concept than the one stored.
+      strikePrice: numericField(equity.strikePrice)
+    };
+  });
 
   const totalShares = holdings.reduce((sum, h) => sum + h.shares, 0);
-  const totalVested = holdings.reduce((sum, h) => sum + h.vestedShares, 0);
+
+  // A grant whose vesting could not be computed must not contribute 0 to a
+  // vested total that is then presented as authoritative — it would understate
+  // the real position, which is this issue's bug in a new place. Count the
+  // computable ones and report how many were not.
+  const vestedKnown = holdings.filter((h) => h.vestedShares !== null);
+  const totalVested = vestedKnown.reduce((sum, h) => sum + h.vestedShares, 0);
+  const vestingUnknownCount = holdings.length - vestedKnown.length;
 
   return {
     holdings,
     summary: {
       totalShares,
       totalVested,
-      totalUnvested: totalShares - totalVested,
+      // Derived from the same total the holdings rows sum to, and only over
+      // grants whose vesting is known, so it cannot disagree with them.
+      totalUnvested: vestedKnown.reduce((sum, h) => sum + h.unvestedShares, 0),
+      // Surfaced rather than hidden: a consumer can tell a complete total from
+      // a partial one. Absent this, "totalVested: 0" is ambiguous between "none
+      // has vested" and "we could not tell".
+      vestingUnknownCount,
       holdingsCount: holdings.length
     }
   };
@@ -163,23 +323,56 @@ const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}
     activities = [];
   }
 
+  /**
+   * Issue #1873: an Activity's date is `timestamp`, not `date`.
+   *
+   * `activity.date` is undefined on every row, so this fell through to
+   * `createdAt` — which is the row's INSERT time, not when the event happened.
+   * Those differ for any backfilled or imported activity, so a date-range
+   * filter silently selected on the wrong axis. `timestamp` is declared
+   * `required: true`, so it is the reliable one; `createdAt` stays as a last
+   * resort rather than being removed.
+   */
+  const activityDateOf = (activity) => activity.timestamp || activity.createdAt;
+
   let filteredActivities = activities;
   if (dateRange.startDate || dateRange.endDate) {
     filteredActivities = activities.filter(activity => {
-      const activityDate = new Date(activity.date || activity.createdAt);
+      const activityDate = new Date(activityDateOf(activity));
       if (dateRange.startDate && activityDate < new Date(dateRange.startDate)) return false;
       if (dateRange.endDate && activityDate > new Date(dateRange.endDate)) return false;
       return true;
     });
   }
 
+  /**
+   * Issue #1873: five reads, zero matches against `models/Activity`, which
+   * declares exactly: activityId, activityType, changesMade, relatedObjects,
+   * timestamp, userInvolved, createdAt, updatedAt.
+   *
+   * `type` -> `activityType` and `description` -> `changesMade` are genuine
+   * renames and are applied.
+   *
+   * `shares`, `pricePerShare` and `totalValue` are REMOVED rather than
+   * renamed, because an Activity row does not carry them under any name and
+   * there is nothing on it to derive them from — `changesMade` is free text
+   * and `relatedObjects` is an untyped array. They were structurally always
+   * `0`, `0` and `0 * 0`, so every "transaction" reported a $0 value.
+   *
+   * Dropping them is the honest option and is a deliberate contract change: a
+   * consumer that read `totalValue` was reading a constant zero, so it had no
+   * working behaviour to break. Inventing a price for an audit-log row, or
+   * parsing it out of free text, would manufacture financial figures — far
+   * worse in a report a stakeholder may rely on. If these columns are wanted,
+   * they need a model that actually stores them (SecurityIssuance /
+   * SecondaryTransaction carry real share counts and prices), which is a
+   * feature, not a field rename.
+   */
   const transactions = filteredActivities.map(activity => ({
-    date: activity.date || activity.createdAt,
-    type: activity.type || 'unknown',
-    description: activity.description || '',
-    shares: activity.shares || 0,
-    pricePerShare: activity.pricePerShare || 0,
-    totalValue: (activity.shares || 0) * (activity.pricePerShare || 0)
+    date: activityDateOf(activity),
+    type: activity.activityType || 'unknown',
+    description: activity.changesMade || '',
+    userInvolved: activity.userInvolved || null
   }));
 
   return {
@@ -199,23 +392,55 @@ const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}
  * @param {Array} transactions - Array of transactions
  * @returns {Object} Cost basis data
  */
-const calculateCostBasis = (transactions) => {
-  let totalCost = 0;
-  let totalShares = 0;
-
-  transactions.forEach(tx => {
-    if (tx.type === 'purchase' || tx.type === 'grant' || tx.type === 'exercise') {
-      totalCost += tx.totalValue || 0;
-      totalShares += tx.shares || 0;
-    }
-  });
-
-  return {
-    totalCost,
-    totalShares,
-    averageCostPerShare: totalShares > 0 ? totalCost / totalShares : 0
-  };
-};
+/**
+ * Issue #1873: cost basis cannot be computed from Activity rows, and saying so
+ * is the fix. This is the most consequential finding in the issue, because the
+ * report it feeds is a TAX report.
+ *
+ * TWO INDEPENDENT REASONS, either of which alone is fatal:
+ *
+ * 1. The money is not there. This summed `tx.totalValue` and `tx.shares`,
+ *    neither of which Activity declares under any name, and neither of which
+ *    is derivable from what it does declare (`changesMade` is free text,
+ *    `relatedObjects` an untyped array). See aggregateTransactionData.
+ *
+ * 2. The filter can never match. It selected `tx.type` of 'purchase', 'grant'
+ *    or 'exercise'. `models/Activity.js:10-16` declares the complete enum as
+ *    DocumentUpload, StakeholderUpdate, FinancialReportCreated, UserLogin,
+ *    SystemUpdate. Not one of the three appears, so even with `activityType`
+ *    read correctly the loop body is unreachable.
+ *
+ * Activity is an AUDIT LOG, not a securities ledger. The previous code
+ * therefore returned `{ totalCost: 0, totalShares: 0, averageCostPerShare: 0 }`
+ * for every stakeholder in every tax year, and the tax report presented those
+ * zeros as the stakeholder's cost basis for that year.
+ *
+ * WHY NOT "FIX" IT BY RENAMING THE TYPES. There is nothing to rename them to.
+ * Making this return a plausible number would require inventing one.
+ *
+ * So it returns `null`s with an explicit `available: false` and a reason, and
+ * the tax report surfaces that instead of a zero. A tax document that says
+ * "cost basis is not available from this data" is correct and actionable; one
+ * that says "$0" is neither, and is the kind of figure someone files a return
+ * against. Real cost basis needs the models that actually store share counts
+ * and prices (EquityGrant.exerciseHistory, SecurityIssuance,
+ * SecondaryTransaction) — a feature, not a field rename, and out of scope here.
+ *
+ * @param {Array} transactions - output of aggregateTransactionData
+ * @returns {{available: false, reason: string, totalCost: null,
+ *            totalShares: null, averageCostPerShare: null}}
+ */
+const calculateCostBasis = (transactions) => ({
+  available: false,
+  reason: 'Cost basis cannot be derived from activity records, which carry no '
+    + 'share counts or prices. Exercise and issuance records are required.',
+  totalCost: null,
+  totalShares: null,
+  averageCostPerShare: null,
+  // Kept so a consumer can still see how many activities were in range, which
+  // is real information, unlike the zeros this used to return.
+  activityCount: Array.isArray(transactions) ? transactions.length : 0
+});
 
 /**
  * Render holdings report template
@@ -535,25 +760,80 @@ class StakeholderReportService {
       console.warn(`Could not fetch equity grants for ${stakeholderId}: ${err.message}`);
       equities = [];
     }
-    const totalShares = equities.reduce((sum, e) => sum + (e.shares || 0), 0);
+    /**
+     * Issue #1873: `currentEquityValue` was zeroed from BOTH operands
+     * independently — `e.shares` and `latestValuation.pricePerShare` are each
+     * absent from their model. A 409A of $2.50 against 75,000 real shares
+     * reported $0 instead of $187,500.
+     *
+     * `fairMarketValue` is the price a Valuation409A actually carries, and it
+     * is the same "the real field is fairMarketValue" shape as #1533's OCF
+     * export reporting a super-voting class as 1 vote/share.
+     */
+    const totalShares = equities.reduce(
+      (sum, e) => sum + numericField(e.numberOfShares), 0
+    );
 
-    // Calculate current equity value using latest valuation
+    // Calculate current equity value using latest valuation.
     const latestValuation = valuations.length > 0 ? valuations[0] : null;
-    const currentEquityValue = latestValuation
-      ? totalShares * (latestValuation.pricePerShare || 0)
-      : 0;
+    // Explicit null fallback: a valuation with no FMV is UNKNOWN, not $0. #1394
+    // already established that a released 409A with no FMV must say why rather
+    // than leave a silent gap, and `numericField`'s own docblock records a $0
+    // SAFE cap caused by an implicit default (#1779).
+    const latestPricePerShare = latestValuation
+      ? numericField(latestValuation.fairMarketValue, null)
+      : null;
+
+    /**
+     * Three outcomes, kept distinct — and the distinction is the point.
+     *
+     *   totalShares === 0   -> 0, genuinely. The stakeholder holds nothing, so
+     *                          their position is worth nothing regardless of
+     *                          FMV. This is a real answer, not a missing one,
+     *                          and it must NOT be nulled: the previous
+     *                          behaviour was already correct here and nulling
+     *                          it would be a regression (it is what the
+     *                          existing "zero value when no equity grants
+     *                          exist" cases assert, rightly).
+     *   no usable FMV       -> null. The holding is real but cannot be priced.
+     *                          Reporting $0 here is the bug this issue is
+     *                          about, and #1394 already settled that a 409A
+     *                          with no FMV must say so rather than leave a
+     *                          silent gap.
+     *   both present        -> the product.
+     */
+    let currentEquityValue;
+    if (totalShares === 0) {
+      currentEquityValue = 0;
+    } else if (latestPricePerShare === null) {
+      currentEquityValue = null;
+    } else {
+      currentEquityValue = totalShares * latestPricePerShare;
+    }
 
     const valuationData = {
       valuations: valuations.map(v => ({
-        date: v.valuationDate || v.createdAt,
-        pricePerShare: v.pricePerShare || 0,
-        totalValuation: v.totalValuation || 0,
-        type: v.type || '409A'
+        // Declared as `effectiveDate`; `valuationDate` was never on the model,
+        // so this always fell through to the row's INSERT time.
+        date: v.effectiveDate || v.createdAt,
+        pricePerShare: numericField(v.fairMarketValue, null),
+        // `totalValuation` is not a field on Valuation409A and cannot be
+        // derived from it — a 409A records a per-share FMV, and a company-wide
+        // valuation needs a fully-diluted share count this service does not
+        // have. Removed rather than reported as a structural $0.
+        //
+        // `type` was likewise undeclared, and `|| '409A'` labelled every row
+        // '409A' unconditionally. `valuationMethod` is the real declared
+        // classification (income/market/asset/hybrid/other) and is genuinely
+        // informative; `status` says whether the valuation is approved, which a
+        // reader needs in order to know whether to rely on the FMV at all.
+        valuationMethod: v.valuationMethod || null,
+        status: v.status || null
       })),
       currentEquityValue,
       summary: {
         totalShares,
-        latestPricePerShare: latestValuation ? latestValuation.pricePerShare : 0,
+        latestPricePerShare,
         valuationCount: valuations.length
       }
     };

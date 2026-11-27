@@ -515,8 +515,23 @@ const NUMERIC_FIELDS = declaredNumericFields();
  * family's real size, and should not be read as "136 sites left to fix".
  * #1859's guard for the shapes this one cannot see is behavioural:
  * `tests/security/dilutionNumericCoercion.test.js`.
+ *
+ * 131 -> 130 (#1873): `services/stakeholderReportService.js` no longer
+ * accumulates an uncoerced share count. The site was
+ * `reduce((sum, e) => sum + (e.shares || 0), 0)` in generateValuationsReport,
+ * and the `|| 0` is why it read as safe — it guards absence, not type, which
+ * is exactly the shape this detector's "flags `|| 0`" case exists for.
+ *
+ * Worth recording how it got here, because it is a combination this ledger
+ * cannot see on its own: `e.shares` is a field `models/EquityGrant` never
+ * declares, so the read was `undefined` and the `|| 0` made every total a
+ * confident ZERO rather than a concatenation. Correcting the name to
+ * `numberOfShares` without also coercing would have converted that zero into
+ * "075000" — i.e. fixing the #1873 defect alone would have ADDED a real
+ * instance of this family. Both halves shipped together, through
+ * `utils/numericField`.
  */
-const EXPECTED = 131;
+const EXPECTED = 130;
 
 function currentFindings() {
   const out = [];

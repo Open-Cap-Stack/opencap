@@ -96,24 +96,39 @@ describe('StakeholderReportService', () => {
       type: 'investor'
     };
 
+    /**
+     * Issue #1873: these fixtures previously used `shares`, `shareClass`,
+     * `vestedShares` and `unvestedShares` — field names `models/EquityGrant`
+     * does NOT declare. That is why the bug survived: the fixtures were built
+     * to match the reader rather than the schema, so the test and the code
+     * shared the same wrong assumption and agreed with each other.
+     *
+     * Now shaped like real rows: declared names only, and the numeric fields as
+     * STRINGS, which is what ZeroDB returns for `type: 'number'` (#1784). The
+     * string form is deliberate — with the names corrected but no coercion,
+     * `totalShares` would be "01000050000" rather than 15000, and the
+     * assertion below is what distinguishes those two outcomes.
+     */
     const mockEquities = [
       {
-        equityId: 'EQ-001',
-        stakeholderId: 'STK-001',
+        grantId: 'EQ-001',
+        employeeId: 'STK-001',
         companyId: 'COMP-001',
-        shareClass: 'Common',
-        shares: 10000,
-        vestedShares: 7500,
-        unvestedShares: 2500
+        grantType: 'ISO',
+        numberOfShares: '10000',
+        strikePrice: '0.25',
+        exercisedShares: '0',
+        grantDate: '2024-01-15'
       },
       {
-        equityId: 'EQ-002',
-        stakeholderId: 'STK-001',
+        grantId: 'EQ-002',
+        employeeId: 'STK-001',
         companyId: 'COMP-001',
-        shareClass: 'Preferred',
-        shares: 5000,
-        vestedShares: 5000,
-        unvestedShares: 0
+        grantType: 'NSO',
+        numberOfShares: '5000',
+        strikePrice: '1.00',
+        exercisedShares: '0',
+        grantDate: '2024-01-15'
       }
     ];
 
@@ -159,6 +174,13 @@ describe('StakeholderReportService', () => {
       );
 
       expect(result.data.summary.totalShares).toBe(15000);
+      // Issue #1873: the type assertion is the load-bearing half. `toBe(15000)`
+      // alone would also pass for a value that merely compares equal, and the
+      // failure mode being guarded here is CONCATENATION — with the field names
+      // corrected but no numericField coercion, this is the string
+      // "01000050000". A string never equals 15000, but asserting the type
+      // states the intent so a later refactor cannot reintroduce it.
+      expect(typeof result.data.summary.totalShares).toBe('number');
       expect(result.data.summary.holdingsCount).toBe(2);
     });
 
@@ -279,11 +301,23 @@ describe('StakeholderReportService', () => {
       email: 'john@example.com'
     };
 
+    /**
+     * Issue #1873: same correction as the holdings fixtures above. These used
+     * `shares` on the grant and `pricePerShare`/`totalValuation`/`valuationDate`
+     * on the valuation — none of which either model declares. `fairMarketValue`
+     * is the price a Valuation409A actually carries, and `effectiveDate` is its
+     * date. Numeric fields are strings, as ZeroDB returns them (#1784), which
+     * matters doubly here: `currentEquityValue` multiplies two of them, and the
+     * old code zeroed it from BOTH operands independently.
+     */
     const mockEquities = [
       {
-        stakeholderId: 'STK-001',
+        grantId: 'EQ-010',
+        employeeId: 'STK-001',
         companyId: 'COMP-001',
-        shares: 10000
+        numberOfShares: '10000',
+        strikePrice: '0.10',
+        exercisedShares: '0'
       }
     ];
 
@@ -291,18 +325,18 @@ describe('StakeholderReportService', () => {
       {
         valuationId: 'VAL-002',
         companyId: 'COMP-001',
-        valuationDate: '2023-12-01',
-        pricePerShare: 7.50,
-        totalValuation: 75000000,
-        type: '409A'
+        effectiveDate: '2023-12-01',
+        fairMarketValue: '7.50',
+        status: 'approved',
+        valuationMethod: 'income'
       },
       {
         valuationId: 'VAL-001',
         companyId: 'COMP-001',
-        valuationDate: '2023-06-01',
-        pricePerShare: 5.00,
-        totalValuation: 50000000,
-        type: '409A'
+        effectiveDate: '2023-06-01',
+        fairMarketValue: '5.00',
+        status: 'approved',
+        valuationMethod: 'market'
       }
     ];
 
@@ -347,8 +381,17 @@ describe('StakeholderReportService', () => {
         'COMP-001'
       );
 
-      // 10000 shares * 7.50 (latest valuation price) = 75000
+      // 10000 shares * 7.50 (latest valuation FMV) = 75000
       expect(result.data.currentEquityValue).toBe(75000);
+      // Issue #1873: both operands arrive as ZeroDB strings, so without
+      // coercion this is "10000" * "7.50" — which JS happily evaluates to
+      // 75000 by implicit conversion. That is why the product alone is a WEAK
+      // assertion here, and the summed total below is the real guard: `+` on
+      // strings concatenates where `*` coerces.
+      expect(typeof result.data.currentEquityValue).toBe('number');
+      expect(result.data.summary.totalShares).toBe(10000);
+      expect(typeof result.data.summary.totalShares).toBe('number');
+      expect(result.data.summary.latestPricePerShare).toBe(7.5);
     });
 
     it('should include valuation history', async () => {
@@ -739,7 +782,9 @@ describe('StakeholderReportService', () => {
     it('should generate valuations report with zero value when no equity grants exist', async () => {
       Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       EquityGrant.find.mockResolvedValue([]);
-      Valuation409A.find.mockResolvedValue([{ pricePerShare: 10, valuationDate: '2023-01-01', totalValuation: 100000, type: '409A' }]);
+      // Issue #1873: declared names (`fairMarketValue`, `effectiveDate`), not
+      // the `pricePerShare`/`valuationDate` spellings the model never had.
+      Valuation409A.find.mockResolvedValue([{ valuationId: 'VAL-E', companyId: 'COMP-001', fairMarketValue: '10', effectiveDate: '2023-01-01', status: 'approved' }]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
       const result = await stakeholderReportService.generateValuationsReport('STK-001', 'COMP-001');
@@ -766,7 +811,9 @@ describe('StakeholderReportService', () => {
     it('should generate valuations report with zero equity value when EquityGrant.find throws', async () => {
       Stakeholder.findOne.mockResolvedValue({ stakeholderId: 'STK-001', companyId: 'COMP-001', name: 'Test', email: 'test@test.com' });
       EquityGrant.find.mockRejectedValue(new Error('Table not found'));
-      Valuation409A.find.mockResolvedValue([{ pricePerShare: 10, valuationDate: '2023-01-01', totalValuation: 100000, type: '409A' }]);
+      // Issue #1873: declared names (`fairMarketValue`, `effectiveDate`), not
+      // the `pricePerShare`/`valuationDate` spellings the model never had.
+      Valuation409A.find.mockResolvedValue([{ valuationId: 'VAL-E', companyId: 'COMP-001', fairMarketValue: '10', effectiveDate: '2023-01-01', status: 'approved' }]);
       StakeholderReport.create.mockImplementation(data => Promise.resolve({ ...data }));
 
       const result = await stakeholderReportService.generateValuationsReport('STK-001', 'COMP-001');
@@ -799,7 +846,28 @@ describe('StakeholderReportService', () => {
 
       expect(result).toBeDefined();
       expect(result.data.costBasis).toBeDefined();
-      expect(result.data.costBasis.totalCost).toBe(0);
+      /**
+       * Issue #1873: this asserted `totalCost === 0`, and the report really did
+       * return 0 — for every stakeholder, in every tax year, whether or not
+       * Activity.find threw. Two independent reasons, either fatal:
+       *
+       *  - it summed `tx.totalValue` and `tx.shares`, which `models/Activity`
+       *    does not declare and from which nothing on the row can derive them;
+       *  - it filtered `tx.type` for 'purchase'/'grant'/'exercise', while
+       *    Activity's complete enum is DocumentUpload, StakeholderUpdate,
+       *    FinancialReportCreated, UserLogin, SystemUpdate — so the loop body
+       *    was unreachable regardless.
+       *
+       * The resilience property this case exists for still holds: a thrown
+       * Activity.find does not break the report. What changed is that the
+       * cost basis now says it is unavailable instead of claiming $0 on a TAX
+       * document. Pinning `available: false` rather than a number, so a later
+       * change that quietly reintroduces a fabricated zero fails here.
+       */
+      expect(result.data.costBasis.available).toBe(false);
+      expect(result.data.costBasis.totalCost).toBeNull();
+      expect(result.data.costBasis.averageCostPerShare).toBeNull();
+      expect(String(result.data.costBasis.reason)).toMatch(/cannot be derived/i);
     });
   });
 

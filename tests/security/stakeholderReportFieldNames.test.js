@@ -1,0 +1,508 @@
+'use strict';
+
+/**
+ * Issue #1873 — all four stakeholder reports read field names no schema
+ * declares, so every share count, price and transaction value rendered as 0.
+ *
+ * A FOURTH defect class, and the one no existing detector can see:
+ *
+ *   #1661/#1706  right field, wrong SPELLING for ZeroDB (`_id` vs `row_id`)
+ *   #1784/#1811  right field, wrong TYPE (string concatenation)
+ *   #1033        right field, missing PREDICATE (undefined companyId)
+ *   this         a field name the schema NEVER DECLARES AT ALL
+ *
+ * No type confusion, no id confusion. The reader asks for a key that is not on
+ * the row, gets `undefined`, and `|| 0` makes it a confident zero.
+ *
+ * WHY IT SURVIVED REVIEW — and this suite is built around the answer. Two
+ * things disguised it:
+ *
+ *  1. The surrounding fields were right. `grantDate` and `vestingSchedule` ARE
+ *     declared, so they populated correctly beside the zeros. The output reads
+ *     as a real report about a stakeholder who happens to own nothing, not as a
+ *     failure. `renders a plausible report` below pins that specifically.
+ *  2. The existing fixtures were built from the READER, not the schema — they
+ *     supplied `shares`/`shareClass`/`vestedShares`, so the test and the code
+ *     shared the same wrong assumption and agreed with each other. Every
+ *     fixture here is built from the models' DECLARED keys only, which is the
+ *     single change that makes these cases able to fail.
+ *
+ * ## THE TRAP THIS SUITE EXISTS TO CATCH, which is worse than the bug
+ *
+ * `numberOfShares` and `strikePrice` are declared `type: 'number'`, so ZeroDB
+ * returns them as STRINGS (#1784). Correcting the field names WITHOUT coercing
+ * turns `reduce((sum, h) => sum + h.shares, 0)` from a confident `0` into a
+ * confident `"075000"` — a plausible-looking large number, strictly worse than
+ * a zero because nobody can spot it by eye.
+ *
+ * So every numeric assertion here checks the TYPE as well as the value, and
+ * every fixture supplies numbers as strings. A suite that asserted only
+ * `toBe(75000)` would pass against a half-fix in the `*` cases (JS coerces for
+ * multiplication) — which is why the summed totals, not the products, are the
+ * load-bearing assertions.
+ */
+
+process.env.SKIP_DB_SETUP = 'true';
+process.env.NODE_ENV = 'test';
+
+jest.mock('../../models/EquityGrant', () => ({ find: jest.fn() }));
+jest.mock('../../models/Activity', () => ({ find: jest.fn() }));
+jest.mock('../../models/Valuation409A', () => ({ find: jest.fn() }));
+jest.mock('../../models/Stakeholder', () => ({ findOne: jest.fn() }));
+jest.mock('../../models/StakeholderReport', () => ({ create: jest.fn(), find: jest.fn() }));
+
+const EquityGrant = require('../../models/EquityGrant');
+const Activity = require('../../models/Activity');
+const Valuation409A = require('../../models/Valuation409A');
+const Stakeholder = require('../../models/Stakeholder');
+const StakeholderReport = require('../../models/StakeholderReport');
+const service = require('../../services/stakeholderReportService');
+
+const CO = 'COMP-1873';
+const STK = 'STK-1873';
+
+/**
+ * Grants using ONLY names `models/EquityGrant` declares, with the numeric
+ * fields as strings exactly as ZeroDB hands them back.
+ * 50000 + 25000 = 75000 shares.
+ */
+const DECLARED_GRANTS = [
+  {
+    grantId: 'G-1', employeeId: STK, companyId: CO, grantType: 'ISO',
+    numberOfShares: '50000', strikePrice: '0.25', exercisedShares: '0',
+    grantDate: '2024-01-15',
+    vestingSchedule: {
+      vestingStartDate: '2024-01-15', vestingPeriodMonths: 48,
+      cliffMonths: 12, vestingFrequency: 'monthly'
+    }
+  },
+  {
+    grantId: 'G-2', employeeId: STK, companyId: CO, grantType: 'NSO',
+    numberOfShares: '25000', strikePrice: '1.10', exercisedShares: '5000',
+    grantDate: '2024-06-01',
+    vestingSchedule: {
+      vestingStartDate: '2024-06-01', vestingPeriodMonths: 48,
+      cliffMonths: 12, vestingFrequency: 'monthly'
+    }
+  }
+];
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  Stakeholder.findOne.mockResolvedValue({
+    stakeholderId: STK, companyId: CO,
+    name: 'Jane Holder', email: 'jane@example.com', type: 'employee'
+  });
+  StakeholderReport.create.mockImplementation(async (r) => r);
+  EquityGrant.find.mockResolvedValue([]);
+  Activity.find.mockResolvedValue([]);
+  Valuation409A.find.mockResolvedValue([]);
+});
+
+describe('#1873 — reports read the field names their models actually declare', () => {
+  describe('the undeclared names are gone from the models, not just from the reader', () => {
+    /**
+     * The premise the whole issue rests on, asserted against the real schemas
+     * rather than taken on trust. If a later change ADDS `shares` to
+     * EquityGrant, this fails loudly and the fix above should be revisited —
+     * far better than it silently becoming redundant.
+     */
+    /**
+     * `jest.requireActual`, not `require`: the models are mocked at the top of
+     * this file so the report cases can drive them, and a mocked module has no
+     * `.schema`. Reading the mock would make these assertions vacuous —
+     * `Object.keys({})` contains none of the fake names, so every
+     * `not.toContain` would pass while proving nothing about the real schema.
+     */
+    const declaredKeys = (modulePath) =>
+      Object.keys(jest.requireActual(modulePath).schema || {});
+
+    it('the premise is readable at all (guards the three cases below)', () => {
+      // Without this, a models refactor that moved `schema` elsewhere would
+      // turn all three cases into silent passes.
+      expect(declaredKeys('../../models/EquityGrant').length).toBeGreaterThan(10);
+      expect(declaredKeys('../../models/Valuation409A').length).toBeGreaterThan(10);
+      expect(declaredKeys('../../models/Activity').length).toBeGreaterThan(5);
+    });
+
+    it('EquityGrant declares numberOfShares/strikePrice, and none of the fake names', () => {
+      const declared = declaredKeys('../../models/EquityGrant');
+
+      expect(declared).toContain('numberOfShares');
+      expect(declared).toContain('strikePrice');
+      expect(declared).toContain('exercisedShares');
+      for (const fake of ['shares', 'shareClass', 'vestedShares',
+        'unvestedShares', 'exercisableOptions', 'exercisePrice']) {
+        expect(declared).not.toContain(fake);
+      }
+    });
+
+    it('Valuation409A declares fairMarketValue/effectiveDate, and none of the fake names', () => {
+      const declared = declaredKeys('../../models/Valuation409A');
+
+      expect(declared).toContain('fairMarketValue');
+      expect(declared).toContain('effectiveDate');
+      for (const fake of ['pricePerShare', 'totalValuation', 'type', 'valuationDate']) {
+        expect(declared).not.toContain(fake);
+      }
+    });
+
+    it('Activity declares activityType/timestamp, and carries no money at all', () => {
+      const declared = declaredKeys('../../models/Activity');
+
+      expect(declared).toContain('activityType');
+      expect(declared).toContain('timestamp');
+      for (const fake of ['date', 'type', 'description', 'shares', 'pricePerShare']) {
+        expect(declared).not.toContain(fake);
+      }
+    });
+  });
+
+  // ── holdings: the headline case ──────────────────────────────────────────
+  describe('holdings report', () => {
+    beforeEach(() => EquityGrant.find.mockResolvedValue(DECLARED_GRANTS));
+
+    it('reports the REAL share total, as a number', async () => {
+      const r = await service.generateHoldingsReport(STK, CO);
+
+      expect(r.data.summary.totalShares).toBe(75000);
+      // The anti-concatenation guard. Correct names without coercion yields
+      // the string "075000", which is not 75000 but IS truthy and plausible.
+      expect(typeof r.data.summary.totalShares).toBe('number');
+    });
+
+    it('reports each grant\'s own share count and strike price, as numbers', async () => {
+      const r = await service.generateHoldingsReport(STK, CO);
+      const [first, second] = r.data.holdings;
+
+      expect(first.shares).toBe(50000);
+      expect(first.strikePrice).toBe(0.25);
+      expect(second.shares).toBe(25000);
+      expect(second.strikePrice).toBe(1.1);
+      for (const v of [first.shares, first.strikePrice, second.shares, second.strikePrice]) {
+        expect(typeof v).toBe('number');
+      }
+    });
+
+    it('never reports a non-zero holding as zero shares (the bug, stated directly)', async () => {
+      const r = await service.generateHoldingsReport(STK, CO);
+
+      expect(r.data.summary.totalShares).not.toBe(0);
+      for (const h of r.data.holdings) {
+        expect(h.shares).toBeGreaterThan(0);
+      }
+    });
+
+    it('derives vested/unvested that SUM to the share count', async () => {
+      // vestedShares and unvestedShares are not stored on a grant at all, so
+      // the old reads could only ever be 0. Asserting the sum rather than a
+      // fixed number keeps this from breaking every time the clock moves,
+      // while still proving the derivation is internally consistent.
+      const r = await service.generateHoldingsReport(STK, CO);
+
+      for (const h of r.data.holdings) {
+        expect(h.vestedShares).not.toBeNull();
+        expect(typeof h.vestedShares).toBe('number');
+        expect(h.vestedShares + h.unvestedShares).toBe(h.shares);
+      }
+      expect(r.data.summary.vestingUnknownCount).toBe(0);
+    });
+
+    it('nets already-exercised shares out of exercisable options', async () => {
+      const r = await service.generateHoldingsReport(STK, CO);
+      const second = r.data.holdings[1]; // 5000 already exercised
+
+      expect(second.exercisedShares).toBe(5000);
+      expect(second.exercisableOptions).toBe(Math.max(0, second.vestedShares - 5000));
+    });
+
+    it('reports UNKNOWN vesting as null, never as zero', async () => {
+      // The issue's own mechanism, guarded against in the fix: a grant with no
+      // usable schedule must not claim nothing has vested. Separating "we
+      // cannot tell" from "none" is the whole point.
+      EquityGrant.find.mockResolvedValue([{
+        grantId: 'G-NOSCHED', employeeId: STK, companyId: CO,
+        numberOfShares: '9000', strikePrice: '0.5', exercisedShares: '0',
+        grantDate: '2024-01-15'
+      }]);
+
+      const r = await service.generateHoldingsReport(STK, CO);
+
+      expect(r.data.holdings[0].shares).toBe(9000);
+      expect(r.data.holdings[0].vestedShares).toBeNull();
+      expect(r.data.holdings[0].unvestedShares).toBeNull();
+      // And the summary admits the total is partial rather than presenting 0
+      // as authoritative.
+      expect(r.data.summary.vestingUnknownCount).toBe(1);
+      expect(r.data.summary.totalShares).toBe(9000);
+    });
+
+    it('a 6-month cliff vests, instead of reporting zero (cliffMonths spelling)', async () => {
+      // models/EquityGrant declares `cliffMonths`; calculateVestedShares reads
+      // `cliffPeriodMonths` with a default of 12. They agree silently whenever
+      // the cliff IS 12 months, and diverge otherwise — so a 6-month-cliff
+      // grant past its cliff reported 0 vested. Measured pre-fix: 0 vs 7291.
+      EquityGrant.find.mockResolvedValue([{
+        grantId: 'G-CLIFF6', employeeId: STK, companyId: CO,
+        numberOfShares: '50000', strikePrice: '0.10', exercisedShares: '0',
+        grantDate: '2024-01-15',
+        vestingSchedule: {
+          vestingStartDate: '2024-01-15', vestingPeriodMonths: 48,
+          cliffMonths: 6, vestingFrequency: 'monthly'
+        }
+      }]);
+
+      const r = await service.generateHoldingsReport(STK, CO);
+
+      expect(r.data.summary.totalVested).toBeGreaterThan(0);
+      expect(r.data.holdings[0].vestedShares).toBeGreaterThan(0);
+    });
+
+    it('does not assert a share class it cannot know', async () => {
+      // The old `shareClass: equity.shareClass || 'Common'` labelled every
+      // grant 'Common' on no evidence. For a company with multiple classes
+      // that is a WRONG answer rather than a missing one — #1533 is the live
+      // cost of exactly that. `grantType` is the real declared classification.
+      const r = await service.generateHoldingsReport(STK, CO);
+
+      expect(r.data.holdings[0]).not.toHaveProperty('shareClass');
+      expect(r.data.holdings[0].grantType).toBe('ISO');
+      expect(r.data.holdings[1].grantType).toBe('NSO');
+    });
+
+    it('still reports zero shares for a stakeholder who genuinely holds none', async () => {
+      // The regression control. Over-correction here would be as wrong as the
+      // bug: a real empty position must still read as empty.
+      EquityGrant.find.mockResolvedValue([]);
+
+      const r = await service.generateHoldingsReport(STK, CO);
+
+      expect(r.data.holdings).toEqual([]);
+      expect(r.data.summary.totalShares).toBe(0);
+      expect(r.data.summary.holdingsCount).toBe(0);
+    });
+  });
+
+  // ── valuations: zeroed from both operands ────────────────────────────────
+  describe('valuations report', () => {
+    const FMV_VALUATIONS = [{
+      valuationId: 'V-1', companyId: CO, fairMarketValue: '2.50',
+      effectiveDate: '2024-03-01', status: 'approved', valuationMethod: 'income'
+    }];
+
+    it('prices the holding at the real FMV (75000 x 2.50 = 187500)', async () => {
+      EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+      Valuation409A.find.mockResolvedValue(FMV_VALUATIONS);
+
+      const r = await service.generateValuationsReport(STK, CO);
+
+      expect(r.data.currentEquityValue).toBe(187500);
+      expect(typeof r.data.currentEquityValue).toBe('number');
+      // Pre-fix this was 0, zeroed from BOTH operands independently — so the
+      // share total is asserted separately. It is the `+` path, where a
+      // missing coercion concatenates rather than silently coercing.
+      expect(r.data.summary.totalShares).toBe(75000);
+      expect(typeof r.data.summary.totalShares).toBe('number');
+      expect(r.data.summary.latestPricePerShare).toBe(2.5);
+    });
+
+    it('reports the valuation\'s real date and method, not an invented label', async () => {
+      Valuation409A.find.mockResolvedValue(FMV_VALUATIONS);
+
+      const r = await service.generateValuationsReport(STK, CO);
+      const [v] = r.data.valuations;
+
+      expect(v.date).toBe('2024-03-01');     // effectiveDate, not createdAt
+      expect(v.pricePerShare).toBe(2.5);     // from fairMarketValue
+      expect(v.valuationMethod).toBe('income');
+      expect(v.status).toBe('approved');
+      // `totalValuation` cannot be derived from a 409A (it records a per-share
+      // FMV) and `type` was hardcoded '409A' for every row. Both removed
+      // rather than reported as structural constants.
+      expect(v).not.toHaveProperty('totalValuation');
+    });
+
+    it('reports an unpriceable holding as null, not as $0', async () => {
+      // A real holding with no usable FMV. $0 is a figure someone may act on;
+      // null says the value is unknown. #1394 settled the same question for a
+      // released 409A with no FMV.
+      EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+      Valuation409A.find.mockResolvedValue([{
+        valuationId: 'V-NOFMV', companyId: CO, effectiveDate: '2024-03-01', status: 'draft'
+      }]);
+
+      const r = await service.generateValuationsReport(STK, CO);
+
+      expect(r.data.currentEquityValue).toBeNull();
+      expect(r.data.summary.latestPricePerShare).toBeNull();
+      // The share count is still known and must still be reported.
+      expect(r.data.summary.totalShares).toBe(75000);
+    });
+
+    it('still reports $0 for a stakeholder holding nothing, even with a valid FMV', async () => {
+      // The other regression control, and the boundary between the two nulls:
+      // owning nothing is worth 0 — a real answer — regardless of FMV. Nulling
+      // this would be an over-correction.
+      EquityGrant.find.mockResolvedValue([]);
+      Valuation409A.find.mockResolvedValue(FMV_VALUATIONS);
+
+      const r = await service.generateValuationsReport(STK, CO);
+
+      expect(r.data.currentEquityValue).toBe(0);
+      expect(r.data.summary.totalShares).toBe(0);
+    });
+  });
+
+  // ── transactions: five reads, zero matches ──────────────────────────────
+  describe('transactions report', () => {
+    const ACTIVITIES = [{
+      activityId: 'A-1', activityType: 'StakeholderUpdate',
+      timestamp: '2024-02-01T00:00:00Z', changesMade: 'Updated holdings record',
+      userInvolved: 'user-1', companyId: CO, stakeholderId: STK,
+      createdAt: '2025-11-01T00:00:00Z'
+    }];
+
+    it('reports the real activity type and description', async () => {
+      Activity.find.mockResolvedValue(ACTIVITIES);
+
+      const r = await service.generateTransactionsReport(STK, CO);
+      const [t] = r.data.transactions;
+
+      expect(t.type).toBe('StakeholderUpdate');   // was 'unknown' for every row
+      expect(t.description).toBe('Updated holdings record'); // was ''
+      expect(t.userInvolved).toBe('user-1');
+    });
+
+    it('dates the activity by WHEN IT HAPPENED, not when the row was inserted', async () => {
+      // `activity.date` is undefined on every row, so this fell through to
+      // `createdAt` — the INSERT time. The fixture deliberately sets them 21
+      // months apart, which is what a backfilled or imported activity looks
+      // like, and is the only way to tell the two axes apart.
+      Activity.find.mockResolvedValue(ACTIVITIES);
+
+      const r = await service.generateTransactionsReport(STK, CO);
+
+      expect(r.data.transactions[0].date).toBe('2024-02-01T00:00:00Z');
+      expect(r.data.transactions[0].date).not.toBe('2025-11-01T00:00:00Z');
+    });
+
+    it('filters a date range on the event date, not the insert date', async () => {
+      // The consequence of the above: a 2024 range must find a 2024 event even
+      // though the row was written in 2025.
+      Activity.find.mockResolvedValue(ACTIVITIES);
+
+      const inRange = await service.generateTransactionsReport(STK, CO, {
+        startDate: '2024-01-01', endDate: '2024-12-31'
+      });
+      expect(inRange.data.transactions).toHaveLength(1);
+
+      const outOfRange = await service.generateTransactionsReport(STK, CO, {
+        startDate: '2023-01-01', endDate: '2023-12-31'
+      });
+      expect(outOfRange.data.transactions).toHaveLength(0);
+    });
+
+    it('does not report a fabricated $0 share count or price', async () => {
+      // `shares`, `pricePerShare` and `totalValue` were structurally always 0
+      // and `0 * 0`, so every "transaction" showed a $0 value. An Activity row
+      // carries no money under any name and nothing on it can derive one, so
+      // the columns are removed rather than renamed. A column that is always
+      // zero is worse than an absent one, because it is believed.
+      Activity.find.mockResolvedValue(ACTIVITIES);
+
+      const r = await service.generateTransactionsReport(STK, CO);
+      const [t] = r.data.transactions;
+
+      expect(t).not.toHaveProperty('shares');
+      expect(t).not.toHaveProperty('pricePerShare');
+      expect(t).not.toHaveProperty('totalValue');
+    });
+  });
+
+  // ── tax: the one with a filing consequence ──────────────────────────────
+  describe('tax report', () => {
+    it('says cost basis is UNAVAILABLE rather than claiming $0', async () => {
+      /**
+       * The most consequential case in the issue, because this is a tax
+       * document. `calculateCostBasis` could never produce a real figure:
+       *
+       *  - it summed `tx.totalValue`/`tx.shares`, absent from Activity and not
+       *    derivable from it;
+       *  - it filtered `tx.type` for 'purchase'/'grant'/'exercise', while
+       *    Activity's complete enum is DocumentUpload, StakeholderUpdate,
+       *    FinancialReportCreated, UserLogin, SystemUpdate — so the loop body
+       *    was unreachable even with the names corrected.
+       *
+       * It therefore returned $0 cost / 0 shares / $0 per share for every
+       * stakeholder in every tax year, and the report presented that as their
+       * cost basis. "Not available" is correct and actionable; "$0" is a number
+       * someone files a return against.
+       */
+      Activity.find.mockResolvedValue([{
+        activityId: 'A-2', activityType: 'FinancialReportCreated',
+        timestamp: '2023-05-01T00:00:00Z', changesMade: 'created report',
+        userInvolved: 'u', companyId: CO, stakeholderId: STK
+      }]);
+
+      const r = await service.generateTaxReport(STK, CO, { taxYear: 2023 });
+
+      expect(r.data.costBasis.available).toBe(false);
+      expect(r.data.costBasis.totalCost).toBeNull();
+      expect(r.data.costBasis.totalShares).toBeNull();
+      expect(r.data.costBasis.averageCostPerShare).toBeNull();
+      expect(String(r.data.costBasis.reason)).toMatch(/cannot be derived/i);
+    });
+
+    it('never presents a zero cost basis as a real figure', async () => {
+      // Stated as its own case because a future "tidy-up" that restores `0`
+      // defaults would look harmless and would silently reinstate the bug on a
+      // tax document.
+      Activity.find.mockResolvedValue([]);
+
+      const r = await service.generateTaxReport(STK, CO, { taxYear: 2023 });
+
+      expect(r.data.costBasis.totalCost).not.toBe(0);
+      expect(r.data.costBasis.averageCostPerShare).not.toBe(0);
+    });
+
+    it('still counts the activities that fell in the tax year', async () => {
+      // Removing fabricated money must not remove real information.
+      Activity.find.mockResolvedValue([
+        { activityId: 'A-3', activityType: 'UserLogin', timestamp: '2023-03-01T00:00:00Z',
+          changesMade: 'x', userInvolved: 'u', companyId: CO, stakeholderId: STK },
+        { activityId: 'A-4', activityType: 'UserLogin', timestamp: '2022-03-01T00:00:00Z',
+          changesMade: 'y', userInvolved: 'u', companyId: CO, stakeholderId: STK }
+      ]);
+
+      const r = await service.generateTaxReport(STK, CO, { taxYear: 2023 });
+
+      expect(r.data.summary.totalTransactions).toBe(1);
+      expect(r.data.costBasis.activityCount).toBe(1);
+    });
+  });
+
+  // ── the disguise ────────────────────────────────────────────────────────
+  describe('why it survived review', () => {
+    it('pre-fix the report was PLAUSIBLE: correct dates beside zero shares', async () => {
+      /**
+       * Pins the specific property that made this dangerous rather than
+       * obvious. `grantDate` and `vestingSchedule` are declared, so they
+       * populated correctly while every number went to 0 — producing a report
+       * with a real grant date and a real vesting schedule next to a zero
+       * share count, which reads as "not vested yet" rather than "broken".
+       *
+       * Post-fix the correct date must sit beside a correct NON-zero count. If
+       * this ever regresses, the combination it asserts is exactly what a
+       * reviewer would otherwise accept at a glance.
+       */
+      EquityGrant.find.mockResolvedValue(DECLARED_GRANTS);
+
+      const r = await service.generateHoldingsReport(STK, CO);
+      const [h] = r.data.holdings;
+
+      expect(h.grantDate).toBe('2024-01-15');
+      expect(h.vestingSchedule).toBeTruthy();
+      expect(h.shares).toBe(50000);
+    });
+  });
+});
