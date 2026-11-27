@@ -127,12 +127,70 @@ class CurrencyService {
     let rateData;
 
     if (options.date) {
-      // Fetch historical rate
+      /**
+       * Issue #2059, defect 2: `setHours` MUTATES.
+       *
+       * This read
+       *
+       *   $gte: new Date(options.date.setHours(0, 0, 0, 0)),
+       *   $lt:  new Date(options.date.setHours(23, 59, 59, 999))
+       *
+       * and `Date.prototype.setHours` mutates in place and returns a
+       * timestamp, so the single expression mutated the CALLER's Date twice
+       * while building the range. The bounds came out right and the caller was
+       * left holding 23:59:59.999 — a value it never set, and in a timezone
+       * east of UTC a different calendar DAY. Any caller reusing its Date
+       * afterwards (a loop over currency pairs for one date, a retry, a
+       * reconciliation that reads the date back for its response) then worked
+       * from a corrupted value.
+       *
+       * Copied first, so the caller's object is never touched.
+       */
+      const dayStart = new Date(options.date);
+      dayStart.setHours(0, 0, 0, 0);
+      const dayEnd = new Date(options.date);
+      dayEnd.setHours(23, 59, 59, 999);
+
+      /**
+       * Issue #2059, defect 1: no sort, so the answer was non-deterministic.
+       *
+       * `findOne` forwards `{ limit: 1, ...options }`, so with no sort the
+       * store returned whichever row it happened to return first. More than
+       * one `ExchangeRate` row per calendar day is reachable — several provider
+       * updates, a retry that created a duplicate, a backfill — and
+       * `GET /api/v1/currency/rate` hands the result straight to the caller, so
+       * the same historical request could answer with a different rate on
+       * different calls.
+       *
+       * WHY `updatedAt` FIRST AND NOT `date` ALONE. The two write paths in
+       * `updateRates` below disagree about which field moves:
+       *
+       *   create (:191) writes `date` AND `updatedAt`, both full timestamps —
+       *     so `date` can order same-day rows, and that much is fine.
+       *   update (:181) writes `rates` and `updatedAt` ONLY — `date` keeps its
+       *     original value.
+       *
+       * So a row created at 08:00 and refreshed at 16:30 still carries
+       * `date` 08:00 alongside the newest rates. Sorting by `date` alone would
+       * prefer a row merely CREATED later over that refreshed one, i.e. pick
+       * the staler rates — which is why the obvious one-key fix is wrong here.
+       * `updatedAt` is "most recently recorded rate for that day", which is
+       * what the lookup means; `date` stays as the tiebreak for rows whose
+       * `updatedAt` ties or is absent.
+       *
+       * Both fields round-trip through JSON as ISO-8601 strings, which sort
+       * correctly lexicographically, so this holds on the wire path and on the
+       * local-fallback comparator (`zerodbService:2612`, made total by #1676 —
+       * where a missing key sorts LAST in both directions, so an undated row
+       * cannot win a `-1` sort).
+       */
       rateData = await databaseAdapter.findOne('ExchangeRate', {
         date: {
-          $gte: new Date(options.date.setHours(0, 0, 0, 0)),
-          $lt: new Date(options.date.setHours(23, 59, 59, 999))
+          $gte: dayStart,
+          $lt: dayEnd
         }
+      }, {
+        sort: { updatedAt: -1, date: -1 }
       });
 
       if (!rateData) {

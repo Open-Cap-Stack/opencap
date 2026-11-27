@@ -125,11 +125,30 @@ const repoRoot = path.resolve(__dirname, '..', '..');
  *   severity only because a company plausibly has one Stripe customer, but
  *   nothing enforces it and a duplicate would silently bill the wrong one.
  *
- * GROUP 3 — ExchangeRate, 2 sites. currencyService.js:131/170.
- *   `:131` filters a DATE RANGE (`$gte` start-of-day, `$lt` end-of-day) into a
- *   single-row read. Several rates can exist within one day, and this takes an
- *   arbitrary one — a currency conversion that varies run to run on the same
+ * GROUP 3 — ExchangeRate. WAS 2 sites (currencyService.js:131/170), now 1.
+ *   `:131` filtered a DATE RANGE (`$gte` start-of-day, `$lt` end-of-day) into a
+ *   single-row read. Several rates can exist within one day, and this took an
+ *   arbitrary one — a currency conversion that varied run to run on the same
  *   input. The clearest #1940-shaped entry after group 1.
+ *
+ *   FIXED as #2059: it now sorts `{ updatedAt: -1, date: -1 }`. The key choice
+ *   is the non-obvious part and is worth recording here, because the obvious
+ *   one-key fix is wrong: `updateRates`'s UPDATE path writes `rates` and
+ *   `updatedAt` only and leaves `date` alone, so a row created at 08:00 and
+ *   refreshed at 16:30 still carries `date` 08:00 with the newest rates. A
+ *   `date: -1` sort would prefer a merely later-CREATED row and return the
+ *   staler rates. `updatedAt` is "most recently recorded rate for that day".
+ *
+ *   The SURVIVING site, `:228` (was `:170`), is the read inside `updateRates`
+ *   that decides update-vs-insert. Deliberately NOT fixed, and #2059's
+ *   reasoning for that was verified rather than assumed — but the real reason
+ *   is tighter than "a write path is benign", and it DEPENDS on the sort key
+ *   above: `updateRates` picks an arbitrary same-day row and refreshes it,
+ *   which gives that row the newest `updatedAt`, and the read then returns
+ *   exactly that row. So the arbitrary pick cannot produce a wrong answer.
+ *   Under a `date: -1` read it would not be benign. Pinned in
+ *   tests/security/exchangeRateHistoricalSort.test.js so a future change of
+ *   that sort key cannot silently invalidate this entry's justification.
  *
  * GROUP 4 — IndustryBenchmark {industry}, 2 sites.
  *   financialAnalyticsService.js:314, fundraisingAnalyticsService.js:476.
@@ -143,7 +162,16 @@ const repoRoot = path.resolve(__dirname, '..', '..');
  *   check-then-act dedup read, which is #1736's family more than #1991's; the
  *   file's own comment at that line already says so.
  */
-const EXPECTED_FINDINGS = 22;
+/**
+ * #2059: 22 -> 21. `currencyService.js:131` (group 3) now passes an explicit
+ * sort. Pasted from a detector run on this tree, which reported
+ * "Ledger drift: 21 findings, EXPECTED 22" — not derived by subtracting.
+ *
+ * A drop is ratcheted as loudly as an addition, per this file's own equality
+ * assertion: the check is `!==`, so leaving it at 22 would let one NEW
+ * unsorted findOne land green.
+ */
+const EXPECTED_FINDINGS = 21;
 
 describe('#1991 adapter findOne reads with no sort', () => {
   /**
