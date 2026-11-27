@@ -28,6 +28,50 @@ const {
 const { resolveSPVForLPOrStaff } = require('../middleware/spvAccessMiddleware');
 
 /**
+ * Issue #1762: the three collection reads below (`getSPVsByStatus`,
+ * `getSPVsByComplianceStatus`, `getSPVAnalytics`) each built their filter with
+ *
+ *     if (companyId) filter.ParentCompanyID = companyId;
+ *
+ * so a caller whose resolved companyId was falsy got an UNFILTERED read —
+ * every tenant's SPVs — rather than a refusal. Two of the three return full
+ * SPV rows; the third returns platform-wide capital totals. The comment on the
+ * analytics one said the quiet part out loud: "scope by companyId when
+ * available". When it was not available the handler widened instead of
+ * refusing. #1033's shape, reached through an explicit `if` rather than through
+ * a filter key serialising away, which is why a grep for that signature missed
+ * all three.
+ *
+ * `resolveTargetCompanyId` genuinely returns null here — `middleware/
+ * companyScope.js:601-618` returns null on BOTH branches when the JWT carries
+ * no usable companyId. Scopeless users are real: clerkWebhookController.js
+ * :192-200 inserts `companyId: null` for Clerk-synced users, and that webhook
+ * is live (wired at app.js:132-145).
+ *
+ * THE SHAPE IS THIS FILE'S OWN, NOT A NEW RULE. getSPVsByParentCompany
+ * (:975-985, #919) already answers exactly this question — refuse a
+ * non-platform caller with no company scope, and let a platform role read
+ * across tenants, since that is how an operator legitimately inspects one.
+ * Its comment records why the distinction is `isPlatformRole` and not
+ * `isAdminRole`: tenancy decisions treat plain `admin` as company-scoped
+ * (#1007/#1008), and all three routes here include `admin` in their role list.
+ *
+ * So a blanket 400 was deliberately NOT chosen: it would have broken a real
+ * super_admin reading platform-wide totals. The defect was never that the wide
+ * read exists — it is that it happened by accident, for any role, as the
+ * fallthrough of a truthiness check.
+ *
+ * Returns true when the caller may proceed; sends the 403 and returns false
+ * otherwise, so each call site stays a two-line guard.
+ */
+const requireCompanyScopeOrPlatform = (req, res, companyId) => {
+  if (companyId) return true;
+  if (isPlatformRole(req.user?.role)) return true;
+  res.status(403).json({ error: 'Access denied: no company scope' });
+  return false;
+};
+
+/**
  * Issues #911/#919: every by-ID endpoint in this file was role-gated and
  * nothing else.
  *
@@ -896,6 +940,7 @@ exports.getSPVsByStatus = async (req, res) => {
     }
 
     const companyId = resolveTargetCompanyId(req);
+    if (!requireCompanyScopeOrPlatform(req, res, companyId)) return;
     const filter = { Status: normalizedStatus };
     if (companyId) filter.ParentCompanyID = companyId;
 
@@ -928,6 +973,7 @@ exports.getSPVsByComplianceStatus = async (req, res) => {
     }
 
     const companyId = resolveTargetCompanyId(req);
+    if (!requireCompanyScopeOrPlatform(req, res, companyId)) return;
     const filter = { ComplianceStatus: status };
     if (companyId) filter.ParentCompanyID = companyId;
 
@@ -1280,8 +1326,11 @@ exports._notifyLPsOfStatusChange = notifyLPsOfStatusChange;
 exports.getSPVAnalytics = async (req, res) => {
   try {
     const companyId = resolveTargetCompanyId(req);
+    if (!requireCompanyScopeOrPlatform(req, res, companyId)) return;
 
-    // Build filter — scope by companyId when available
+    // Scoped to the caller's company; a platform role may read across tenants
+    // (see requireCompanyScopeOrPlatform). #1762: this used to widen silently
+    // whenever companyId was falsy, for any role.
     const filter = {};
     if (companyId) {
       filter.ParentCompanyID = companyId;
