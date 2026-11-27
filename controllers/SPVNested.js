@@ -32,6 +32,23 @@ const findSPVById = async (id) => {
 };
 
 /**
+ * Issue #1622: is this id safe to put in a nested read's filter?
+ *
+ * Mirrors `isUsableCompanyId` in middleware/companyScope.js deliberately,
+ * because the failure mode is identical — an unusable value serialises away
+ * and the filter matches everything (#1033/#999/#1001).
+ *
+ * A non-empty string only. In particular NOT merely truthy: an object such as
+ * `{ $ne: null }` is truthy and would be forwarded into the filter as a
+ * Mongo-style operator, which is the injection #999/#1001 closed on the write
+ * side. And not `''`, which serialises but matches nothing useful.
+ *
+ * Kept as a named predicate rather than inlined so the single call site reads
+ * as a decision rather than a type check.
+ */
+const isUsableRowIdentity = (value) => typeof value === 'string' && value !== '';
+
+/**
  * Issue #1085: this file had NO company-ownership check anywhere — a grep for
  * every ownership primitive returned zero across all five handlers.
  * findSPVById resolves by _id or SPVID alone, so the only thing between a
@@ -70,6 +87,70 @@ const resolveOwnedSPV = async (req, res, id) => {
 
   if (!isCompanyScopeSatisfied(spv, req.user)) {
     res.status(404).json({ message: 'SPV not found' });
+    return null;
+  }
+
+  // Issue #1622: refuse an SPV whose own identity cannot be established.
+  //
+  // THE BUG. Twelve nested reads below key on `spv._id`. `findSPVById`
+  // resolves two ways and the SECOND is the ordinary one — `SPVID` is the id
+  // the API mints and hands to clients — while
+  // `databaseAdapter._findInZeroDB`'s unwrap attaches only `row_id`:
+  //
+  //     return { ...item.row_data, row_id: item.row_id };   // never _id
+  //
+  // So `_id` survives only if it is INSIDE `row_data`. `ZeroDBModel.create`
+  // writes one, so model-created rows are fine — but a row created before that
+  // behaviour, or inserted directly through `zerodbService`, has none, and
+  // `spv._id` is then `undefined`.
+  //
+  // WHY UNDEFINED IS A CROSS-TENANT READ RATHER THAN A NO-OP.
+  // `JSON.stringify({ spvId: undefined })` is `'{}'`, and zerodbService's
+  // post-filter skips an undefined filter value (#1033). So
+  // `SPVInvestment.find({ spvId: undefined })` degrades to an UNFILTERED read
+  // of the whole table — every company's SPV investments and assets.
+  //
+  // The #1085 check above is intact and does its job: the caller does own the
+  // SPV they named. The defect is that the nested read is then not scoped to
+  // that SPV at all. And the adapter's existing #1033 undefined-filter guard
+  // does not catch it, because that deliberately covers only #970's
+  // tenancy-key alias list, and `spvId` is not a tenancy key.
+  //
+  // WHY REFUSING, RATHER THAN CORRECTING THE FILTERS. Correcting them requires
+  // knowing whether stored `spv_investments.spvId` values hold an `_id`, a
+  // `row_id` or an `SPVID` — not determinable from code, and blocked on #1409.
+  // A wrong guess turns a widened read into one matching nothing: a visible
+  // outage on a real customer's SPV. A refusal cannot do that, because it only
+  // fires when the id is `undefined`, and in that state the current code
+  // already serves a cross-tenant result rather than a correct one. There is
+  // no working behaviour to break:
+  //
+  //     spv._id present   -> unchanged, every read behaves exactly as today
+  //     spv._id undefined -> refused here, before any nested read runs
+  //
+  // That is #970's rule applied one level in: an identity that cannot be
+  // established is denied, not assumed.
+  //
+  // Deliberately ONE check at the resolution point rather than twelve inline
+  // ones — twelve copies of a security check is the drift #1007/#1008 (23
+  // copies of ADMIN_ROLES) and #1148 (nine copies of assertCompanyParam) each
+  // needed two PRs to undo. A thirteenth read site inherits this for free.
+  //
+  // 409 rather than 404: the SPV exists and the caller owns it, so "not found"
+  // would be false and would send them hunting for a missing record. 409
+  // Conflict says the stored row is in a state this endpoint cannot act on,
+  // which is exactly true — and it stays distinguishable from the
+  // anti-enumeration 404s above, so this cannot be misread as a tenancy
+  // refusal in a log.
+  if (!isUsableRowIdentity(spv._id)) {
+    res.status(409).json({
+      error: 'SPV_IDENTITY_UNRESOLVED',
+      message:
+        'This SPV record is missing its internal identifier, so its assets and '
+        + 'investments cannot be identified. Refusing rather than returning '
+        + 'unscoped data. Please contact support referencing the SPVID.',
+      SPVID: spv.SPVID || null
+    });
     return null;
   }
 
