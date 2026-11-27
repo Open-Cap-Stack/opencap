@@ -288,3 +288,141 @@ describe('Issue #1182 — inline tenancy-delete ledger (ratcheting)', () => {
     expect(typeof total).toBe('number');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #1673 — nobody keeps their own copy of the alias list.
+// ---------------------------------------------------------------------------
+
+describe('Issue #1673 — COMPANY_ID_ALIASES has exactly one definition', () => {
+  /**
+   * ## Why a correct copy is still a defect
+   *
+   * Four files carried their own copy of the six spellings, and all four were
+   * CORRECT — same six, same order. The hazard is not wrongness, it is that a
+   * copy does not inherit a CORRECTION to the shared list.
+   *
+   * #970 was exactly such a correction: it ADDED `ownerCompanyId` and
+   * `ParentCompanyID`. Had those four copies existed then, each would have kept
+   * enforcing four spellings while reading as hardened — the "presence checked,
+   * never compared" illusion behind #1596 and #1627.
+   *
+   * So the guard is about the NUMBER of definitions, not their contents.
+   *
+   * ## Detection
+   *
+   * Requiring the three rarest spellings (`ownerCompanyId`, `ParentCompanyID`,
+   * `parentCompanyId`) to co-occur in one file, outside comments. No incidental
+   * mention does that — a handler reading `req.body.companyId` names one
+   * spelling, not three of the obscure ones.
+   */
+  const fs = require('fs');
+  const path = require('path');
+  const { execSync } = require('child_process');
+
+  const ROOT = path.join(__dirname, '../..');
+  const RARE = ['ownerCompanyId', 'ParentCompanyID', 'parentCompanyId'];
+  const CANONICAL = path.join('middleware', 'companyScope.js');
+
+  /** Source files that restate the rare spellings in live code. */
+  const copies = (() => {
+    let files;
+    try {
+      files = execSync(
+        "git ls-files 'controllers/*.js' 'services/*.js' 'middleware/*.js' 'routes/**/*.js' 'models/*.js' 'utils/*.js' 'config/*.js'",
+        { cwd: ROOT, encoding: 'utf8' }
+      ).split('\n').filter(Boolean);
+    } catch {
+      return null; // not a git checkout; the test below skips rather than lies
+    }
+
+    return files.filter((rel) => {
+      if (rel === CANONICAL) return false; // the one legitimate definition
+      let src;
+      try { src = fs.readFileSync(path.join(ROOT, rel), 'utf8'); } catch { return false; }
+      const code = src
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n]*/g, '');
+      return RARE.every((alias) => code.includes(alias));
+    });
+  })();
+
+  it('the detector is working (the canonical file would be caught without its exemption)', () => {
+    // Non-vacuity: if the three rare spellings ever stop co-occurring in
+    // companyScope.js, every assertion below would pass against nothing.
+    const code = fs.readFileSync(path.join(ROOT, CANONICAL), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    for (const alias of RARE) {
+      expect({ alias, inCanonical: code.includes(alias) })
+        .toEqual({ alias, inCanonical: true });
+    }
+  });
+
+  it('no file outside middleware/companyScope.js restates the alias list', () => {
+    if (copies === null) {
+      // Honest skip rather than a false pass.
+      console.warn('[#1673] not a git checkout; local-copy scan skipped');
+      return;
+    }
+    expect(copies).toEqual([]);
+  });
+
+  it('the four files #1673 named now import the shared list', () => {
+    /**
+     * Named explicitly so a revert is visible as a test failure rather than as
+     * a silently reappearing copy. Each either imports `COMPANY_ID_ALIASES` or
+     * delegates to a helper that uses it (`stripTenancyFields`,
+     * `resourceCompanyId`).
+     */
+    const expected = {
+      'controllers/integrationMarketplaceController.js': 'COMPANY_ID_ALIASES',
+      'controllers/eventStreamingController.js': 'stripTenancyFields',
+      'services/secondaryTransactionService.js': 'COMPANY_ID_ALIASES',
+      'services/eventStreamingService.js': 'resourceCompanyId',
+    };
+
+    for (const [rel, symbol] of Object.entries(expected)) {
+      const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      expect({ rel, importsShared: src.includes(symbol) && src.includes('companyScope') })
+        .toEqual({ rel, importsShared: true });
+    }
+  });
+
+  it('the shared list is still the six spellings the guard assumes', () => {
+    // If a seventh is added this fails, which is the prompt to re-check that
+    // every consumer picked it up — the whole point of consolidating.
+    const { COMPANY_ID_ALIASES } = require('../../middleware/companyScope');
+    expect(COMPANY_ID_ALIASES).toEqual([
+      'companyId', 'company_id', 'ownerCompany',
+      'ownerCompanyId', 'ParentCompanyID', 'parentCompanyId',
+    ]);
+  });
+
+  it('a seventh spelling would propagate to all four consumers automatically', () => {
+    /**
+     * The property the consolidation BUYS, asserted behaviourally rather than
+     * assumed from the imports. `stripTenancyFields` and `resourceCompanyId`
+     * both read the live array, so a spelling appended at runtime is honoured
+     * by every delegating caller.
+     */
+    const companyScope = require('../../middleware/companyScope');
+    const { COMPANY_ID_ALIASES, stripTenancyFields, resourceCompanyId } = companyScope;
+
+    COMPANY_ID_ALIASES.push('seventhSpellingId');
+    try {
+      // Read side picks it up.
+      expect(resourceCompanyId({ seventhSpellingId: 'COMP-X' })).toBe('COMP-X');
+      // Strip side picks it up.
+      const stripped = stripTenancyFields(
+        { seventhSpellingId: 'COMP-X', note: 'keep' },
+        { role: 'founder' },
+        { allowNested: true }
+      );
+      expect(stripped.seventhSpellingId).toBeUndefined();
+      expect(stripped.note).toBe('keep');
+    } finally {
+      COMPANY_ID_ALIASES.pop();
+    }
+    expect(COMPANY_ID_ALIASES).toHaveLength(6);
+  });
+});

@@ -10,6 +10,7 @@
  */
 
 const databaseAdapter = require('./databaseAdapter');
+const { COMPANY_ID_ALIASES } = require('../middleware/companyScope');
 const { v4: uuidv4 } = require('uuid');
 
 /**
@@ -47,10 +48,16 @@ const { v4: uuidv4 } = require('uuid');
  */
 const PLATFORM = Symbol('secondaryTransaction.platformWideAccess');
 
-const TENANCY_ALIASES = [
-  'companyId', 'company_id', 'ownerCompany',
-  'ownerCompanyId', 'ParentCompanyID', 'parentCompanyId',
-];
+/**
+ * Issue #1673: the six spellings come from the shared list, not a local copy.
+ *
+ * This file carried its own correct copy. The hazard is not that it was wrong
+ * — it is that a correction to the shared list does not reach a copy, and #970
+ * was exactly such a correction (it ADDED `ownerCompanyId` and
+ * `ParentCompanyID`). A seventh spelling would leave this file enforcing six
+ * while reading as hardened.
+ */
+const TENANCY_ALIASES = COMPANY_ID_ALIASES;
 
 const rowCompanyId = (row) => {
   if (!row || typeof row !== 'object') return null;

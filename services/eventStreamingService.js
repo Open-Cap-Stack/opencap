@@ -9,6 +9,7 @@
  */
 
 const { v4: uuidv4 } = require('uuid');
+const { resourceCompanyId } = require('../middleware/companyScope');
 const crypto = require('crypto');
 const zerodbService = require('./zerodbService');
 const websocketService = require('./websocketService');
@@ -25,18 +26,29 @@ const websocketService = require('./websocketService');
  * the conservative direction — an unattributed event is more likely to belong
  * to another tenant than to the caller.
  */
+/**
+ * Issue #1673: the six spellings are read through the shared helper.
+ *
+ * This was an inline `||` chain — the same six spellings as
+ * `COMPANY_ID_ALIASES`, hand-written. It was correct, but a copy does not
+ * inherit a correction to the shared list, and #970 was exactly such a
+ * correction (it ADDED `ownerCompanyId` and `ParentCompanyID`). Being a chain
+ * rather than an array also made it invisible to the array-shaped detector
+ * that found the other three, which is its own argument for not having one.
+ *
+ * `resourceCompanyId` is the same first-match-wins read and is slightly
+ * STRICTER: it skips `''` explicitly, where a bare `||` chain would fall
+ * through an empty string by accident rather than by decision. So this is a
+ * small tightening as well as a de-duplication.
+ *
+ * The payload unwrapping stays here — which of `event_payload`/`payload`/the
+ * row itself holds the fields is this module's own storage shape, not
+ * something the shared helper should know about.
+ */
 const eventCompanyId = (event) => {
   if (!event || typeof event !== 'object') return null;
   const payload = event.event_payload || event.payload || event;
-  return (
-    payload.companyId
-    || payload.company_id
-    || payload.ownerCompany
-    || payload.ownerCompanyId
-    || payload.ParentCompanyID
-    || payload.parentCompanyId
-    || null
-  );
+  return resourceCompanyId(payload);
 };
 
 class EventStreamingService {

@@ -6,7 +6,7 @@
  */
 
 const eventStreamingService = require('../services/eventStreamingService');
-const { isPlatformRole } = require('../middleware/companyScope');
+const { isPlatformRole, stripTenancyFields } = require('../middleware/companyScope');
 
 /**
  * Issue #1121 — this controller had zero tenancy references in any handler,
@@ -38,20 +38,41 @@ const readScope = (req) => {
  * otherwise `company_id` or `ParentCompanyID` would survive into the stored
  * event and be picked up by the reader's alias resolution.
  */
-const TENANCY_ALIASES = [
-  'companyId', 'company_id', 'ownerCompany',
-  'ownerCompanyId', 'ParentCompanyID', 'parentCompanyId',
-];
-
+/**
+ * Issue #1673: the six-spelling list is NOT reimplemented here.
+ *
+ * This file carried its own `TENANCY_ALIASES` copy of `COMPANY_ID_ALIASES`.
+ * It was correct — all six spellings, same order — but a local copy does not
+ * inherit a correction to the shared list, and #970 is exactly that kind of
+ * correction (it ADDED `ownerCompanyId` and `ParentCompanyID`). A seventh
+ * spelling would leave this file enforcing six while reading as hardened.
+ *
+ * `stripTenancyFields` does the strip and the platform-role exemption
+ * identically, and additionally carries #1627's nested-alias warning — which
+ * this local version did not, so delegating is a small strengthening rather
+ * than a pure refactor.
+ *
+ * It does NOT collapse entirely, and the difference is deliberate:
+ * `stripTenancyFields` strips without re-stamping and without a no-scope
+ * refusal. Both of those are this function's actual contract — an event
+ * payload must carry the caller's company and must be REFUSED outright when
+ * there is no company to attribute it to (#970: tenancy that cannot be
+ * established is denied, never assumed). So those two steps stay here, on top
+ * of the shared strip.
+ *
+ * `allowNested: true` because an event payload legitimately carries arbitrary
+ * client data that may contain a nested `companyId` meaning something else —
+ * a published event about company X, emitted by company Y. That is the
+ * judgement #1627's warning asks a caller to record explicitly rather than
+ * leave to a comment.
+ */
 const pinPayloadToCaller = (payload, req) => {
-  const clean = { ...(payload || {}) };
-
   if (isPlatformRole(req.user?.role)) {
     // A platform operator may attribute an event to a named company.
-    return clean;
+    return { ...(payload || {}) };
   }
 
-  for (const alias of TENANCY_ALIASES) delete clean[alias];
+  const clean = stripTenancyFields(payload || {}, req.user, { allowNested: true });
 
   const owner = req.resolvedCompanyId || req.user?.companyId || null;
   if (!owner) return null;

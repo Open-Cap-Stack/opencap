@@ -276,15 +276,16 @@ describe('#1627p2: the alias list has one home', () => {
     ]));
   });
 
-  it('records the files still carrying their OWN copy of the alias list', () => {
+  it('no file carries its OWN copy of the alias list any more (#1673)', () => {
     // #984's drift hazard, measured rather than asserted away. Each of these
     // reimplemented the list locally — which is exactly how a correction to
     // the shared one fails to reach them, and how the nested-tenancy handling
     // ended up solved three separate times in three separate ways.
     //
-    // Not failed on: consolidating them is a separate change with its own
-    // review, and this test's job is to make the count visible and stop it
-    // growing silently.
+    // #1673 did the consolidating this comment anticipated ("a separate change
+    // with its own review"), so the count is now ZERO and this is a hard
+    // assertion rather than a visible-count ratchet. All four now import
+    // COMPANY_ID_ALIASES or delegate to stripTenancyFields/resourceCompanyId.
     const candidates = [
       'controllers/integrationMarketplaceController.js',
       'controllers/eventStreamingController.js',
@@ -306,10 +307,19 @@ describe('#1627p2: the alias list has one home', () => {
       + localCopies.join(', ')
     );
 
-    // The ratchet: this many today, and no more without someone noticing.
-    expect(localCopies.length).toBeLessThanOrEqual(candidates.length);
-    // And non-vacuity — if the detector stopped matching, the count would be
-    // 0 and the ratchet would be meaningless.
-    expect(localCopies.length).toBeGreaterThan(0);
+    // #1673: zero, not "no more than four".
+    expect(localCopies).toEqual([]);
+
+    /**
+     * NON-VACUITY, which the old `toBeGreaterThan(0)` provided and a
+     * zero-expectation cannot: prove the detector still MATCHES something by
+     * running it against the file that legitimately defines the list. If the
+     * three-spelling heuristic ever stops working, this fails rather than
+     * reporting a clean repo.
+     */
+    const canonical = read('middleware/companyScope.js');
+    expect(/ParentCompanyID/.test(canonical)).toBe(true);
+    expect(/parentCompanyId/.test(canonical)).toBe(true);
+    expect(/ownerCompanyId/.test(canonical)).toBe(true);
   });
 });

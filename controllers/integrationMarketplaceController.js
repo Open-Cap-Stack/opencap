@@ -4,7 +4,7 @@
  */
 const databaseAdapter = require('../services/databaseAdapter');
 const integrationMarketplaceService = require('../services/integrationMarketplaceService');
-const { isPlatformRole } = require('../middleware/companyScope');
+const { isPlatformRole, COMPANY_ID_ALIASES } = require('../middleware/companyScope');
 
 /**
  * Issue #1176 — these handlers took `companyId` straight from req.query or
@@ -32,10 +32,16 @@ const { isPlatformRole } = require('../middleware/companyScope');
  * OAuth/API configuration for QuickBooks, Stripe and Mercury, so
  * updateConfiguration would be a cross-tenant credential overwrite.
  */
-const TENANCY_ALIASES = [
-  'companyId', 'company_id', 'ownerCompany',
-  'ownerCompanyId', 'ParentCompanyID', 'parentCompanyId',
-];
+/**
+ * Issue #1673: the six spellings come from the shared list, not a local copy.
+ *
+ * This file carried its own correct copy. The hazard is not that it was wrong
+ * — it is that a correction to the shared list does not reach a copy, and #970
+ * was exactly such a correction (it ADDED `ownerCompanyId` and
+ * `ParentCompanyID`). A seventh spelling would leave this file enforcing six
+ * while reading as hardened.
+ */
+const TENANCY_ALIASES = COMPANY_ID_ALIASES;
 
 /**
  * A platform role may name a target company; everyone else is pinned to their
