@@ -13,6 +13,13 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Consecutive run failures after which a schedule is marked `failed`.
+ * Named for #1892 so the value and the comment describing it cannot drift.
+ */
+const MAX_CONSECUTIVE_FAILURES = 3;
 
 // Valid report types
 const REPORT_TYPES = [
@@ -177,14 +184,31 @@ const ScheduledReport = {
       throw new Error('Report not found');
     }
 
-    const failureCount = (report.failureCount || 0) + 1;
+    /**
+     * Issue #1892: this was `(report.failureCount || 0) + 1`, a
+     * read-modify-write counter over a ZeroDB row.
+     *
+     * `failureCount` is declared `type: 'number'`, but ZeroDB returns declared
+     * numerics as STRINGS for real rows (#1220) and the base model enforces no
+     * types (#1189). `|| 0` guards absence, not type, so `+` concatenated and
+     * — because the result is written back — compounded:
+     *
+     *   failure 1: 1       status=failed? false
+     *   failure 2: "11"    status=failed? TRUE   <- the comment says 3
+     *   failure 3: "111"   status=failed? true
+     *
+     * The comment below states the intended policy, which makes this
+     * unambiguous rather than a judgement call: the schedule was disabled on
+     * the second consecutive failure, not the third.
+     */
+    const failureCount = numericField(report.failureCount) + 1;
     const updateData = {
       failureCount,
       lastError: error
     };
 
     // Mark as failed after 3 consecutive failures
-    if (failureCount >= 3) {
+    if (failureCount >= MAX_CONSECUTIVE_FAILURES) {
       updateData.status = 'failed';
     }
 

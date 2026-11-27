@@ -12,6 +12,14 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Default retry ceiling, mirroring calculateNextRetry's own parameter default.
+ * Named for #1892 so an unreadable or non-positive limit degrades to a real
+ * bound rather than to 0 (which would mean "never retry").
+ */
+const DEFAULT_MAX_RETRIES = 3;
 
 // Valid statuses
 const VALID_STATUSES = ['pending', 'success', 'failed'];
@@ -140,12 +148,38 @@ const WebhookDelivery = {
    * @returns {Date|null} Next retry time or null
    */
   calculateNextRetry(delivery, baseDelay = 60000, maxRetries = 3) {
-    if ((delivery.attempts || 0) >= maxRetries) {
+    /**
+     * Issue #1892: `attempts` is a declared numeric read back from ZeroDB, so
+     * it arrives as a STRING for real rows (#1220) and `|| 0` guards absence,
+     * not type. Coerced once here and used for both decisions below.
+     *
+     * The retry gate was lexicographic. It happened to agree with numeric
+     * truth for the concatenated values this family produces, only because
+     * `maxRetries` is a JS default parameter and therefore a real number — a
+     * caller passing a stored limit would reintroduce the inverted comparison
+     * that bit models/ScheduledTrigger.js.
+     *
+     * The BACKOFF EXPONENT was wrong outright, which the sweep in #1892 did
+     * not catch: `Math.pow(2, '11')` is 2048, not 4. A delivery on its second
+     * attempt jumped straight to the 1-hour `maxDelay` cap instead of waiting
+     * ~4 minutes, so a transient failure was retried an hour later rather than
+     * promptly — indistinguishable from a dead endpoint to anyone watching.
+     */
+    const attempts = numericField(delivery.attempts);
+
+    // A non-positive limit falls back to the documented default, for the same
+    // reason as models/ScheduledTrigger.js: `numericField(null, 3)` is 0 (not
+    // 3 — `Number(null)` is finite), and a limit of 0 means "never retry",
+    // which is not what an unreadable limit should mean.
+    const storedMax = numericField(maxRetries, DEFAULT_MAX_RETRIES);
+    const limit = storedMax > 0 ? storedMax : DEFAULT_MAX_RETRIES;
+
+    if (attempts >= limit) {
       return null;
     }
 
     // Exponential backoff: baseDelay * 2^attempts
-    const backoffDelay = baseDelay * Math.pow(2, delivery.attempts || 0);
+    const backoffDelay = baseDelay * Math.pow(2, attempts);
     const maxDelay = 3600000; // Max 1 hour
     const actualDelay = Math.min(backoffDelay, maxDelay);
 
@@ -181,7 +215,7 @@ const WebhookDelivery = {
           completedAt: new Date().toISOString(),
           nextRetryAt: null,
           duration,
-          attempts: (delivery.attempts || 0) + 1
+          attempts: numericField(delivery.attempts) + 1
         }
       }
     );
@@ -209,7 +243,7 @@ const WebhookDelivery = {
         headers: null,
         error: error?.message || error || 'Unknown error'
       },
-      attempts: (delivery.attempts || 0) + 1,
+      attempts: numericField(delivery.attempts) + 1,
       nextRetryAt: nextRetryAt ? nextRetryAt.toISOString() : null
     };
 

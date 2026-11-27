@@ -12,6 +12,17 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Consecutive delivery failures after which a webhook is marked `failed`.
+ *
+ * Issue #1892: this was the bare literal `10`, written twice — once in the
+ * disable decision in `incrementFailureCount` and once in `isOperational`'s
+ * gate. Naming it stops the two drifting apart, which is the duplicate-constant
+ * shape #984/#1148 keep costing this repo.
+ */
+const MAX_CONSECUTIVE_FAILURES = 10;
 
 // Valid event types
 const EVENT_TYPES = [
@@ -174,7 +185,12 @@ const Webhook = {
    * @returns {boolean} True if operational
    */
   isOperational(webhook) {
-    return webhook.status === 'active' && (webhook.failureCount || 0) < 10;
+    // Issue #1892: `(webhook.failureCount || 0)` does NOT coerce — `'11' || 0`
+    // is the string `'11'`, and `'9' < 10` is true while `'10' < 10` is false,
+    // so this comparison was lexicographic and only agreed with numeric truth
+    // by luck of digit length.
+    return webhook.status === 'active'
+      && numericField(webhook.failureCount) < MAX_CONSECUTIVE_FAILURES;
   },
 
   /**
@@ -198,10 +214,31 @@ const Webhook = {
       throw new Error('Webhook not found');
     }
 
-    const newFailureCount = (webhook.failureCount || 0) + 1;
+    /**
+     * Issue #1892: this was `(webhook.failureCount || 0) + 1`, a
+     * read-modify-write counter over a ZeroDB row.
+     *
+     * `failureCount` is declared `type: 'number'`, but ZeroDB returns declared
+     * numerics as STRINGS for real rows (#1220, measured live) and the base
+     * model enforces no types (#1189). `|| 0` guards absence, not type, so
+     * `'1' || 0` is `'1'` and `+` then CONCATENATES. Because the result is
+     * written back, the corruption compounds — one digit per failure:
+     *
+     *   failure 1: read 0     -> 1        status=failed? false
+     *   failure 2: read "1"   -> "11"     status=failed? TRUE  <- limit is 10
+     *   failure 3: read "11"  -> "111"    status=failed? true
+     *
+     * So a customer's webhook that blipped twice was permanently marked
+     * `failed` and stopped receiving every event, under a policy that allows
+     * ten — and `isOperational` above then reported it undeliverable, so the
+     * symptom presented as "our webhook silently stopped" with no error on
+     * our side. The stored count also read `11` where the truth was `2`,
+     * making it useless as the record of how often delivery actually failed.
+     */
+    const newFailureCount = numericField(webhook.failureCount) + 1;
     const updateData = { failureCount: newFailureCount };
 
-    if (newFailureCount >= 10) {
+    if (newFailureCount >= MAX_CONSECUTIVE_FAILURES) {
       updateData.status = 'failed';
     }
 

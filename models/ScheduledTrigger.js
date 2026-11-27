@@ -12,6 +12,14 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Fallback attempt limit when a row's own `maxAttempts` is unreadable.
+ * Mirrors the schema default declared below, so a corrupt limit degrades to
+ * the configured bound rather than to 0 — see the #1892 note in markFailed.
+ */
+const DEFAULT_MAX_ATTEMPTS = 3;
 
 // Valid trigger types
 const TRIGGER_TYPES = ['scheduled', 'delayed', 'recurring'];
@@ -182,8 +190,48 @@ const ScheduledTrigger = {
       throw new Error('Scheduled trigger not found');
     }
 
-    const attempts = (trigger.attempts || 0) + 1;
-    const status = attempts >= trigger.maxAttempts ? 'failed' : 'pending';
+    /**
+     * Issue #1892: this site failed in the OPPOSITE direction from the rest of
+     * the family, and that is the whole reason it is dangerous.
+     *
+     * `attempts` was `(trigger.attempts || 0) + 1` — the same concatenating
+     * read-modify-write — but `maxAttempts` is ALSO a declared numeric read
+     * back from the same row, so BOTH operands could be strings. JS then
+     * compares them lexicographically, character by character:
+     *
+     *   attempts "11"  maxAttempts "3"  -> "11" >= "3" is FALSE   (truth: true)
+     *   attempts "111" maxAttempts "3"  -> FALSE                  (truth: true)
+     *   attempts "11"  maxAttempts  3   -> true                   (truth: true)
+     *
+     * `'1' < '3'` at the first character, so a trigger that had exhausted its
+     * attempts never reached `failed` — it stayed `pending` and was retried
+     * FOREVER. An unbounded retry loop, rather than the early stop the other
+     * instances of this family produce.
+     *
+     * Which direction it fails depends on whether the other operand happens to
+     * be a string too, which is not visible at the call site. Hence BOTH sides
+     * are coerced here, not just the counter.
+     *
+     * The `maxAttempts` fallback needs more than `numericField`'s second
+     * argument, and a test caught me getting this wrong first time.
+     *
+     * `numericField(null, 3)` returns **0**, not 3 — `Number(null)` is `0`,
+     * which is finite, so the fallback never fires. Same for `''` and `[]`.
+     * A row with `maxAttempts: null` would therefore yield a limit of 0, and
+     * `attempts >= 0` is true on the very first failure, disabling the
+     * trigger immediately. That is precisely the "worse bug introduced by the
+     * fix" that utils/numericField's header warns about (it cost #1779 a $0
+     * MFN cap), and the fallback argument alone does not prevent it.
+     *
+     * So a non-POSITIVE limit falls back to the schema default
+     * (`{ type: 'number', default: 3 }`, declared above). A limit of 0 or less
+     * is not a meaningful bound for "how many times may this be attempted",
+     * and treating it as one means never attempting at all.
+     */
+    const attempts = numericField(trigger.attempts) + 1;
+    const storedMax = numericField(trigger.maxAttempts, DEFAULT_MAX_ATTEMPTS);
+    const maxAttempts = storedMax > 0 ? storedMax : DEFAULT_MAX_ATTEMPTS;
+    const status = attempts >= maxAttempts ? 'failed' : 'pending';
 
     return baseModel.updateOne.call(baseModel,
       { scheduleId },
