@@ -382,14 +382,42 @@ class ReportAggregationService {
   performGroupedAggregation(data, reportConfig) {
     // Group data by groupBy fields
     const groups = new Map();
+    /**
+     * Issue #2051: the ORIGINAL group values, kept beside the string key.
+     *
+     * `groupKey.split('|')` returns strings unconditionally, so reconstructing
+     * the group values from the key destroyed the type of every numeric
+     * column. When `sortBy.field` is one of the `groupBy` fields, the
+     * comparator below then compared numbers lexicographically:
+     *
+     *     '9000000' < '10000000'  ->  false
+     *      9000000  <  10000000   ->  true
+     *
+     * Because `limit` slices AFTER the sort, a "top 5 holders by shares"
+     * report returned the WRONG FIVE ROWS rather than the right five
+     * mis-ordered. Measured on the real method before the fix: top-2-by-shares
+     * over 9,000,000 / 10,000,000 / 2,000,000 returned 9,000,000 and
+     * 2,000,000 — the largest holder excluded outright.
+     *
+     * The values are CAPTURED rather than coerced. Coercing at the split would
+     * need a guess about whether a given column is numeric, and would corrupt
+     * a genuinely textual group value (a stakeholder name). Here the original
+     * `row[field]` is still in scope, so the real value is simply kept and no
+     * guess is required — a number stays a number and a string stays a string.
+     *
+     * `calculateAggregation` was already correct (it wraps in `parseFloat`),
+     * which is exactly why this survived readings that checked the aggregation
+     * maths: the defect is only on the groupBy path.
+     */
+    const groupValuesByKey = new Map();
 
     for (const row of data) {
-      const groupKey = reportConfig.groupBy
-        .map(field => row[field])
-        .join('|');
+      const rawValues = reportConfig.groupBy.map(field => row[field]);
+      const groupKey = rawValues.join('|');
 
       if (!groups.has(groupKey)) {
         groups.set(groupKey, []);
+        groupValuesByKey.set(groupKey, rawValues);
       }
       groups.get(groupKey).push(row);
     }
@@ -400,8 +428,11 @@ class ReportAggregationService {
     for (const [groupKey, groupData] of groups.entries()) {
       const result = {};
 
-      // Add groupBy fields
-      const groupValues = groupKey.split('|');
+      // Add groupBy fields. #2051: from the captured originals, not from
+      // `groupKey.split('|')`, which stringified every value. The fallback to
+      // the split is kept only so a key reaching here without a captured
+      // entry still renders rather than throwing.
+      const groupValues = groupValuesByKey.get(groupKey) || groupKey.split('|');
       reportConfig.groupBy.forEach((field, index) => {
         result[field] = groupValues[index];
       });
@@ -422,11 +453,82 @@ class ReportAggregationService {
       const sortField = reportConfig.sortBy.field;
       const sortOrder = reportConfig.sortBy.order === 'DESC' ? -1 : 1;
 
-      results.sort((a, b) => {
-        if (a[sortField] < b[sortField]) return -1 * sortOrder;
-        if (a[sortField] > b[sortField]) return 1 * sortOrder;
+      /**
+       * Issue #2051: compare numerically when BOTH operands are numeric.
+       *
+       * Restoring the group value's type above fixes the common case, but the
+       * comparator is also hardened, for two measured reasons:
+       *
+       *   1. A stored value can itself be a numeric STRING. ZeroDB has no
+       *      column types, so `row.shares` may arrive as `'9000000'` from the
+       *      wire even though the writer meant a number (the #1811/#1784
+       *      family). Type preservation alone cannot fix that case, because
+       *      there was never a number to preserve.
+       *
+       *   2. A MIXED group is possible — `'9000000'` alongside `'unknown'` in
+       *      one column. A comparator that coerced both operands blindly would
+       *      produce `NaN` comparisons, and `NaN < x` and `NaN > x` are BOTH
+       *      false, so both branches fall through, every pair compares
+       *      "equal", and the sort silently degrades to storage order. That is
+       *      a quieter version of the same bug, so the numeric path is taken
+       *      only when both sides are genuinely numeric and the lexicographic
+       *      path is kept for everything else.
+       */
+      const asNumber = (value) => {
+        if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+        if (typeof value !== 'string') return null;
+        const trimmed = value.trim();
+        if (trimmed === '') return null;
+        // Reject trailing garbage, which `parseFloat` would accept —
+        // `parseFloat('1e5abc')` is 100000, per utils/numericField.js.
+        if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(trimmed)) return null;
+        const n = Number(trimmed);
+        return Number.isFinite(n) ? n : null;
+      };
+
+      /**
+       * The comparator must be a TOTAL ORDER, or `Array.prototype.sort` is
+       * free to return anything. My first attempt compared numerically when
+       * both operands were numeric and lexicographically otherwise, and on a
+       * mixed column that is NOT transitive — measured:
+       *
+       *     [9000000, 'unknown', 10000000]   DESC   ->  unchanged
+       *
+       * because 9000000-vs-'unknown' and 'unknown'-vs-10000000 were decided by
+       * a different rule than 9000000-vs-10000000, so the three pairwise
+       * verdicts cannot be satisfied at once. An incoherent comparator is the
+       * quiet version of the original bug, so numerics are instead partitioned
+       * ahead of all non-numerics and each part is ordered by its own rule.
+       */
+      const numericFirst = (x) => asNumber(x[sortField]) !== null;
+      const numerics = results.filter(numericFirst);
+      const others = results.filter((x) => !numericFirst(x));
+
+      numerics.sort((a, b) => {
+        const ln = asNumber(a[sortField]);
+        const rn = asNumber(b[sortField]);
+        if (ln < rn) return -1 * sortOrder;
+        if (ln > rn) return 1 * sortOrder;
         return 0;
       });
+
+      others.sort((a, b) => {
+        const left = a[sortField];
+        const right = b[sortField];
+        if (left < right) return -1 * sortOrder;
+        if (left > right) return 1 * sortOrder;
+        return 0;
+      });
+
+      // Numerics always lead, in BOTH directions. Deliberate, and the reason
+      // is the `limit` slice below: a non-numeric group ('unknown', or a null
+      // rendered as '') must never displace a real figure from the top of a
+      // "top N by shares" report. Ordering it last on ASC would be defensible
+      // in isolation, but "no value" is not a quantity and should not occupy a
+      // ranked slot either way — the same call numericField.js makes when it
+      // sorts missing keys LAST regardless of direction (#1676 part 4).
+      results.length = 0;
+      results.push(...numerics, ...others);
     }
 
     // Apply limit

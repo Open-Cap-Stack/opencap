@@ -17,8 +17,43 @@ const { v4: uuidv4 } = require('uuid');
 // Valid statuses
 const VALID_STATUSES = ['pending', 'running', 'completed', 'failed'];
 
-// Valid delivery statuses
-const DELIVERY_STATUSES = ['pending', 'delivered', 'failed'];
+/**
+ * Valid delivery statuses.
+ *
+ * Issue #2051 part 2: `'sent'` was being WRITTEN by
+ * `reportSchedulingService.js:553` and was not in this list, so a row marked
+ * `'sent'` was counted by nothing — `getDeliverySuccessRate` returned 0% for
+ * an execution where every recipient succeeded, and `deliveredAt` stayed null.
+ *
+ * `'sent'` IS ADDED RATHER THAN RELABELLED TO `'delivered'`. The tidier option
+ * is the wrong one, and this was measured rather than assumed:
+ * `reportSchedulingService` contains no email service, no transporter and no
+ * send call of any kind — grep for `sendEmail|emailService|transporter`
+ * returns nothing. It marks recipients immediately after generating an
+ * artifact. So the code knows it produced and handed over a report; it does
+ * not know anything was delivered.
+ *
+ * Writing `'delivered'` there would be #1900 exactly — `verificationEmailSent:
+ * true` for mail that was accepted and then dropped. #1917/#1923 exist because
+ * the gap between "handed to the transport" and "delivered" is where that
+ * incident lived, so collapsing the two states here would re-manufacture it in
+ * a different report.
+ *
+ * Order reflects the real lifecycle: pending -> sent -> delivered, with failed
+ * terminal from either.
+ */
+const DELIVERY_STATUSES = ['pending', 'sent', 'delivered', 'failed'];
+
+/**
+ * Statuses that count toward the delivery success rate.
+ *
+ * `'sent'` counts. A report handed to its delivery path is a success for this
+ * metric; the alternative is a rate reading 0% on every healthy execution,
+ * which is what #2051 reported and is a worse answer than a slightly
+ * optimistic one. When a real delivery confirmation exists, `'delivered'` is
+ * the stronger signal, and both are counted.
+ */
+const DELIVERY_SUCCESS_STATUSES = ['sent', 'delivered'];
 
 // Schema definition for documentation and validation
 const reportExecutionSchema = {
@@ -50,6 +85,10 @@ const ReportExecution = {
   // Export constants
   VALID_STATUSES,
   DELIVERY_STATUSES,
+  // #2051: exported so a consumer shares this definition rather than
+  // re-deriving which statuses count as success — the writer/reader split
+  // that caused this bug in the first place.
+  DELIVERY_SUCCESS_STATUSES,
 
   /**
    * Create a new report execution with defaults
@@ -124,7 +163,12 @@ const ReportExecution = {
     if (!execution.deliveryStatus || execution.deliveryStatus.length === 0) {
       return null;
     }
-    const delivered = execution.deliveryStatus.filter(d => d.status === 'delivered').length;
+    // #2051 part 2: counts 'sent' as well as 'delivered'. The only producer
+    // writes 'sent', so testing for 'delivered' alone returned 0% for every
+    // successful execution. See DELIVERY_SUCCESS_STATUSES for why the two
+    // states are kept distinct rather than merged.
+    const delivered = execution.deliveryStatus
+      .filter(d => DELIVERY_SUCCESS_STATUSES.includes(d.status)).length;
     return (delivered / execution.deliveryStatus.length) * 100;
   },
 
@@ -197,10 +241,18 @@ const ReportExecution = {
     const deliveryStatus = execution.deliveryStatus || [];
     const existingIndex = deliveryStatus.findIndex(d => d.recipient === recipient);
 
+    // #2051 part 2: `deliveredAt` stays gated on 'delivered' DELIBERATELY.
+    //
+    // Stamping it for 'sent' would assert a delivery that nothing confirmed —
+    // the same overclaim the enum comment rejects, and the field name is the
+    // claim. `sentAt` records the thing that actually happened, so a 'sent'
+    // row now carries a real timestamp without lying about which event it is.
+    const nowIso = new Date().toISOString();
     const deliveryEntry = {
       recipient,
       status,
-      deliveredAt: status === 'delivered' ? new Date().toISOString() : null,
+      sentAt: (status === 'sent' || status === 'delivered') ? nowIso : null,
+      deliveredAt: status === 'delivered' ? nowIso : null,
       error
     };
 
