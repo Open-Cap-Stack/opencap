@@ -560,14 +560,61 @@ describe('#1568 the two writes do not route through databaseAdapter', () => {
     }
   );
 
-  it('databaseAdapter still has no __v handling, so that reasoning holds', () => {
+  it('databaseAdapter\'s UPDATE path still has no __v handling, so that reasoning holds', () => {
     // Pinned rather than asserted once in a comment: if the adapter ever
     // gains version support, the constraint above can be revisited
     // deliberately instead of being rediscovered.
+    //
+    // ISSUE #1604 NARROWED THIS CHECK, AND THE TRIPWIRE WORKED AS DESIGNED.
+    //
+    // It used to assert `not.toMatch(/__v/)` against the WHOLE file. #1604 made
+    // `databaseAdapter.create` seed `__v: 0` on new rows — because #1550's
+    // fail-closed locking only heals a row on its FIRST guarded write, so every
+    // adapter-created row carried one unprotected window — and this assertion
+    // went red. That is precisely the "revisit deliberately instead of
+    // rediscovering" this test was written for, so it is revisited here rather
+    // than deleted or loosened.
+    //
+    // THE CONSTRAINT ABOVE STILL HOLDS, AND IS RE-VERIFIED RATHER THAN ASSUMED.
+    // What makes a guard routed through the adapter inert is that
+    // `findByIdAndUpdate` ignores its `options` argument and performs no
+    // version comparison — it tries `_id`, then `row_id`, then the business id,
+    // and writes. Seeding a version at CREATE time does not change that: a row
+    // now carries a version that the adapter's update path still neither reads,
+    // asserts, nor increments. So `recordSignature` and `recordDecline` must
+    // still go through `guardedMerge`, exactly as asserted above.
+    //
+    // The check is therefore scoped to the update methods, which is what it
+    // meant all along.
     const adapter = fs.readFileSync(
       path.join(__dirname, '..', '..', 'services', 'databaseAdapter.js'),
       'utf8'
     );
-    expect(adapter).not.toMatch(/__v/);
+
+    // Strip comments so neither the prose above nor #1604's rationale inside
+    // the adapter can satisfy or trip this check.
+    const adapterCode = adapter
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+
+    const methodBody = (name) => {
+      const start = adapterCode.indexOf(`async ${name}(`);
+      if (start === -1) return '';
+      const rest = adapterCode.slice(start + 1);
+      const next = rest.search(/\n {2}(?:async |_)/);
+      return next === -1 ? rest : rest.slice(0, next);
+    };
+
+    // Not vacuous: the extractor must actually find the methods it checks.
+    expect(methodBody('findByIdAndUpdate').length).toBeGreaterThan(200);
+    expect(methodBody('create').length).toBeGreaterThan(200);
+
+    // The UPDATE path must remain version-blind. If it ever gains `__v`
+    // handling, the "route the guard through the model, not the adapter"
+    // constraint above becomes revisitable — deliberately.
+    expect(methodBody('findByIdAndUpdate')).not.toMatch(/__v/);
+
+    // And what #1604 added is confined to create.
+    expect(methodBody('create')).toMatch(/__v/);
   });
 });

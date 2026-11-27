@@ -157,7 +157,12 @@ describe('Database Adapter Service', () => {
 
         const result = await databaseAdapter.create('User', data);
 
-        expect(zerodbService.insertRow).toHaveBeenCalledWith('users', data);
+        // Issue #1604: the adapter now seeds `__v: 0` on create, so the payload is
+        // the caller's data plus the version. Asserted as a superset rather than
+        // equality so this does not re-break on the next synthesised field.
+        expect(zerodbService.insertRow).toHaveBeenCalledWith(
+          'users', expect.objectContaining({ ...data, __v: 0 })
+        );
         expect(result).toEqual(mockResult);
       });
 
@@ -166,7 +171,9 @@ describe('Database Adapter Service', () => {
 
         await databaseAdapter.create('ShareClass', { name: 'Common' });
 
-        expect(zerodbService.insertRow).toHaveBeenCalledWith('share_classes', { name: 'Common' });
+        expect(zerodbService.insertRow).toHaveBeenCalledWith(
+          'share_classes', expect.objectContaining({ name: 'Common', __v: 0 })
+        );
       });
 
       it('should use mapped table names for known models', async () => {
@@ -174,7 +181,9 @@ describe('Database Adapter Service', () => {
 
         await databaseAdapter.create('SPVAsset', { name: 'Asset1' });
 
-        expect(zerodbService.insertRow).toHaveBeenCalledWith('spv_assets', { name: 'Asset1' });
+        expect(zerodbService.insertRow).toHaveBeenCalledWith(
+          'spv_assets', expect.objectContaining({ name: 'Asset1', __v: 0 })
+        );
       });
 
       it('should propagate create errors', async () => {
@@ -741,43 +750,43 @@ describe('Database Adapter Service', () => {
 
     it('should map User to users', async () => {
       await databaseAdapter.create('User', {});
-      expect(zerodbService.insertRow).toHaveBeenCalledWith('users', {});
+      expect(zerodbService.insertRow).toHaveBeenCalledWith('users', expect.anything());
     });
 
     it('should map Document to documents', async () => {
       await databaseAdapter.create('Document', {});
-      expect(zerodbService.insertRow).toHaveBeenCalledWith('documents', {});
+      expect(zerodbService.insertRow).toHaveBeenCalledWith('documents', expect.anything());
     });
 
     it('should map Company to companies', async () => {
       await databaseAdapter.create('Company', {});
-      expect(zerodbService.insertRow).toHaveBeenCalledWith('companies', {});
+      expect(zerodbService.insertRow).toHaveBeenCalledWith('companies', expect.anything());
     });
 
     it('should map SPV to spvs', async () => {
       await databaseAdapter.create('SPV', {});
-      expect(zerodbService.insertRow).toHaveBeenCalledWith('spvs', {});
+      expect(zerodbService.insertRow).toHaveBeenCalledWith('spvs', expect.anything());
     });
 
     it('should map SPVAsset to spv_assets', async () => {
       await databaseAdapter.create('SPVAsset', {});
-      expect(zerodbService.insertRow).toHaveBeenCalledWith('spv_assets', {});
+      expect(zerodbService.insertRow).toHaveBeenCalledWith('spv_assets', expect.anything());
     });
 
     it('should map AuditLog to audit_logs', async () => {
       await databaseAdapter.create('AuditLog', {});
-      expect(zerodbService.insertRow).toHaveBeenCalledWith('audit_logs', {});
+      expect(zerodbService.insertRow).toHaveBeenCalledWith('audit_logs', expect.anything());
     });
 
     it('should map FinancialReport to financial_reports', async () => {
       await databaseAdapter.create('FinancialReport', {});
-      expect(zerodbService.insertRow).toHaveBeenCalledWith('financial_reports', {});
+      expect(zerodbService.insertRow).toHaveBeenCalledWith('financial_reports', expect.anything());
     });
 
     it('should convert unmapped CamelCase model names to snake_case', async () => {
       // ShareClass is now in the tableNameMap → share_classes
       await databaseAdapter.create('ShareClass', {});
-      expect(zerodbService.insertRow).toHaveBeenCalledWith('share_classes', {});
+      expect(zerodbService.insertRow).toHaveBeenCalledWith('share_classes', expect.anything());
     });
   });
 

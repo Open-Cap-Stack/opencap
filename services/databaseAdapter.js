@@ -111,16 +111,55 @@ class DatabaseAdapter {
     try {
       const startTime = Date.now();
       const tableName = this._modelToTableName(modelName);
+
+      // Issue #1604: seed the optimistic-locking version, which this path
+      // never did — `grep -c "__v" services/databaseAdapter.js` returned 0 for
+      // the lifetime of the file and nothing noticed, because an absence has
+      // no failing test.
+      //
+      // WHY IT MATTERS. #1550 made `ZeroDBModel.updateOne`'s locking fail
+      // CLOSED on a row with no `__v`, treating it as version 0 and
+      // backfilling on the write. But that heals a row on its FIRST guarded
+      // write, not retroactively — so every row that has never had a guarded
+      // write still carries one unprotected window, and #1550's own suite says
+      // so ("the honest limit: the FIRST guarded write is still unprotected").
+      //
+      // The two creation paths disagreed about whose job the version was:
+      // `ZeroDBModel.create` sets `__v: 0` (ZeroDBModel.js:308); this one set
+      // nothing. Four models that take guarded writes are created through HERE
+      // — BoardResolution, EquityPlan, Termination, VestingSchedule — so their
+      // tables really do hold versionless rows. `securities` is the awkward
+      // one: SAFE and SAFEConversion are model-created, but EquityPlan writes
+      // the same table through this path, so one table holds a mix.
+      //
+      // WHY SEEDING HERE RATHER THAN ONLY BACKFILLING. A backfill alone is a
+      // snapshot of a moving target — every new adapter-created row would
+      // reopen the window for itself the moment the migration finished.
+      // Seeding on create makes the eventual backfill a one-time catch-up on a
+      // shrinking set. The backfill is deliberately NOT part of this change: it
+      // needs the row count #1409 is blocked on, and a migration whose effect
+      // cannot be measured is the guessed repair #1365 warns against.
+      //
+      // `...data` comes AFTER `__v: 0` — the same precedence
+      // `ZeroDBModel.create` uses — so a migration or import replaying a row at
+      // a known version can still say so. Silently resetting it to 0 would
+      // make the guard compare against the wrong baseline.
+      const doc = { __v: 0, ...(data || {}) };
+
       let result;
       try {
-        result = await zerodbService.insertRow(tableName, data);
+        result = await zerodbService.insertRow(tableName, doc);
       } catch (insertErr) {
         // If table doesn't exist, create it and retry
         if (insertErr.message && (insertErr.message.includes('404') || insertErr.message.includes('not found') || insertErr.message.includes('500'))) {
           try {
             await zerodbService.createTable(tableName, {});
           } catch { /* table may already exist */ }
-          result = await zerodbService.insertRow(tableName, data);
+          // Issue #1604: the retry writes `doc` too. Passing `data` here would
+          // leave exactly one branch unversioned — and it is the branch taken
+          // whenever a table is auto-created, i.e. the FIRST row in a new
+          // table, which is the worst one to miss.
+          result = await zerodbService.insertRow(tableName, doc);
         } else {
           throw insertErr;
         }
