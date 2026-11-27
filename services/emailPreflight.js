@@ -63,16 +63,36 @@ const DNS_TIMEOUT_MS = Number(process.env.EMAIL_PREFLIGHT_DNS_TIMEOUT_MS || 3000
 /** The DKIM selector Resend publishes under. */
 const RESEND_DKIM_SELECTOR = 'resend._domainkey';
 
+/**
+ * Issue #1938 — DELEGATED, not duplicated.
+ *
+ * These were local copies of `emailService`'s defaults, with nothing asserting
+ * the two agreed. A preflight that reports on a DIFFERENT configuration than
+ * the send path uses does not merely go stale: it reports HEALTHY while mail is
+ * broken, and is believed precisely because it exists to be believed. That is
+ * strictly worse than #1900's original silence, which was only invisible.
+ *
+ * The scenario this closes, concretely: someone changes `emailService`'s
+ * fallback — a plausible step toward #1900's "proper fix" of verifying the real
+ * domain — `EMAIL_FROM` is unset, and the preflight then checks DKIM for a
+ * domain nothing sends from, reporting OK for a sender that is not in use.
+ *
+ * Resolved per invocation rather than captured at require time, because
+ * `GET /health/email` must reflect the CURRENT environment and the tests set
+ * env per case.
+ */
+const emailServiceConfig = require('./emailService');
+
 function emailFrom() {
-  return process.env.EMAIL_FROM || 'noreply@opencapstack.com';
+  return emailServiceConfig.resolveFrom();
 }
 
 function emailHost() {
-  return process.env.EMAIL_HOST || 'smtp.resend.com';
+  return emailServiceConfig.resolveHost();
 }
 
 function hasProviderCredential() {
-  return Boolean(process.env.EMAIL_PASS || process.env.RESEND_API_KEY);
+  return Boolean(emailServiceConfig.resolvePass());
 }
 
 /** The domain part of an address, or null if it is not shaped like one. */
@@ -123,12 +143,15 @@ async function checkTransport() {
   }
 
   const transporter = nodemailer.createTransport({
+    // Issue #1938: every value through emailService's resolvers, so this
+    // verifies the transport the send path actually opens rather than one that
+    // merely looks the same today.
     host: emailHost(),
-    port: parseInt(process.env.EMAIL_PORT || '465', 10),
-    secure: parseInt(process.env.EMAIL_PORT || '465', 10) === 465,
+    port: emailServiceConfig.resolvePort(),
+    secure: emailServiceConfig.resolvePort() === 465,
     auth: {
-      user: process.env.EMAIL_USER || 'resend',
-      pass: process.env.EMAIL_PASS || process.env.RESEND_API_KEY,
+      user: emailServiceConfig.resolveUser(),
+      pass: emailServiceConfig.resolvePass(),
     },
     connectionTimeout: SMTP_TIMEOUT_MS,
     greetingTimeout: SMTP_TIMEOUT_MS,

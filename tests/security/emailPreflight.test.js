@@ -348,6 +348,85 @@ describe('#1923 the preflight can never take down its caller', () => {
   });
 });
 
+describe('#1938 the sender/host defaults are defined in ONE module', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const read = (rel) => fs.readFileSync(path.resolve(__dirname, '../..', rel), 'utf8');
+
+  /**
+   * THIS is the assertion that closes #1938, and it is deliberately STRUCTURAL
+   * rather than a value comparison.
+   *
+   * The useless version checks that the two modules currently compute the same
+   * sender. That passes whether or not there is one definition — it passed in
+   * the state #1938 describes, where both modules held their own copy of the
+   * literal and happened to agree. It would keep passing if someone
+   * re-duplicated the literal with the same value.
+   *
+   * What matters is that the preflight CANNOT disagree, which means it must not
+   * own a fallback at all. A preflight reporting on a different configuration
+   * than the send path uses does not go stale — it reports healthy while mail
+   * is broken, and is believed because it exists to be believed.
+   */
+  const FALLBACK_LITERALS = [
+    "'noreply@opencapstack.com'",
+    "'smtp.resend.com'",
+    "'resend'",
+    "'465'",
+  ];
+
+  it.each(FALLBACK_LITERALS)('%s appears in emailService and NOT in emailPreflight', (literal) => {
+    const service = read('services/emailService.js');
+    const preflight = read('services/emailPreflight.js');
+
+    // Present in the one module that owns it...
+    expect(service).toContain(literal);
+
+    // ...and absent from the consumer. Comments are checked too, deliberately:
+    // a commented-out copy is how the next person reintroduces one.
+    expect(preflight).not.toContain(literal);
+  });
+
+  it('the preflight reads process.env for the shared keys only through emailService', () => {
+    const preflight = read('services/emailPreflight.js');
+    for (const key of ['EMAIL_FROM', 'EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_USER', 'EMAIL_PASS', 'RESEND_API_KEY']) {
+      expect(preflight).not.toContain(`process.env.${key}`);
+    }
+    // Its OWN tuning knobs are still local, which is correct — they are not
+    // part of the send path's contract.
+    expect(preflight).toContain('EMAIL_PREFLIGHT_TIMEOUT_MS');
+  });
+
+  it('emailService exports the resolvers the preflight depends on', () => {
+    const svc = require('../../services/emailService');
+    for (const fn of ['resolveFrom', 'resolveHost', 'resolvePort', 'resolveUser', 'resolvePass']) {
+      expect(typeof svc[fn]).toBe('function');
+    }
+  });
+
+  it('resolvers read env at CALL time, not at require time', () => {
+    // Load-bearing: GET /health/email must report the CURRENT environment, and
+    // a value frozen at import would report a stale one.
+    const svc = require('../../services/emailService');
+    process.env.EMAIL_FROM = 'first@example.com';
+    expect(svc.resolveFrom()).toBe('first@example.com');
+    process.env.EMAIL_FROM = 'second@example.com';
+    expect(svc.resolveFrom()).toBe('second@example.com');
+  });
+
+  it('the preflight reports the sender emailService would actually send as', () => {
+    // The behavioural counterpart to the structural checks above.
+    const svc = require('../../services/emailService');
+    process.env.EMAIL_FROM = 'delegation-check@news.ainative.studio';
+    transportVerify(true);
+    dkim([['v=DKIM1']]);
+    return loadPreflight().checkEmailHealth().then((health) => {
+      expect(health.from).toBe(svc.resolveFrom());
+      expect(health.host).toBe(svc.resolveHost());
+    });
+  });
+});
+
 describe('#1923 the endpoint is operator-gated and mounted', () => {
   const fs = require('fs');
   const path = require('path');

@@ -14,7 +14,51 @@
 
 const nodemailer = require('nodemailer');
 
-const FROM = process.env.EMAIL_FROM || 'noreply@opencapstack.com';
+/**
+ * Issue #1938 — the ONE definition of what this service sends as, and through.
+ *
+ * `services/emailPreflight.js` (#1923) reports on the sender and transport at
+ * boot and on `GET /health/email`. It previously duplicated both defaults, and
+ * nothing asserted the two copies agreed. A preflight that reports on a
+ * DIFFERENT configuration than the send path uses does not go stale — it
+ * reports healthy while mail is broken, and it is believed precisely because
+ * it was built to be. That is worse than #1900's original silence, which was
+ * merely invisible.
+ *
+ * Same resolution #1917 reached one layer along: `valuation409AEmailService.js`
+ * held a byte-for-byte copy of the old `send()`, so the silent-delivery bug had
+ * to be found twice. It now delegates rather than carrying a second copy. And
+ * `utils/numericField.js`'s docblock records the general lesson — three
+ * independent rediscoveries of one fact, the #984/#1148 drift this codebase
+ * keeps paying for.
+ *
+ * FUNCTIONS, NOT CONSTANTS, and that is load-bearing. `GET /health/email` must
+ * report the CURRENT environment, and the preflight tests set env per case, so
+ * a value frozen at require time would be wrong in both. `send()` calls
+ * `resolveFrom()` at send time for the same reason — it is used in exactly one
+ * place (`:149`), so there is no snapshot semantics to preserve.
+ */
+function resolveFrom() {
+  return process.env.EMAIL_FROM || 'noreply@opencapstack.com';
+}
+
+function resolveHost() {
+  return process.env.EMAIL_HOST || 'smtp.resend.com';
+}
+
+function resolvePort() {
+  return parseInt(process.env.EMAIL_PORT || '465', 10);
+}
+
+function resolveUser() {
+  return process.env.EMAIL_USER || 'resend';
+}
+
+/** The provider credential, or undefined when none is configured. */
+function resolvePass() {
+  return process.env.EMAIL_PASS || process.env.RESEND_API_KEY;
+}
+
 const APP_URL = process.env.FRONTEND_URL || 'https://opencapstack.com';
 
 /**
@@ -38,12 +82,14 @@ function escapeHtml(value) {
 
 function getTransporter() {
   return nodemailer.createTransport({
-    host: process.env.EMAIL_HOST || 'smtp.resend.com',
-    port: parseInt(process.env.EMAIL_PORT || '465'),
-    secure: parseInt(process.env.EMAIL_PORT || '465') === 465,
+    // Issue #1938: through the shared resolvers, so emailPreflight reports on
+    // the same transport this actually opens.
+    host: resolveHost(),
+    port: resolvePort(),
+    secure: resolvePort() === 465,
     auth: {
-      user: process.env.EMAIL_USER || 'resend',
-      pass: process.env.EMAIL_PASS || process.env.RESEND_API_KEY,
+      user: resolveUser(),
+      pass: resolvePass(),
     },
   });
 }
@@ -141,12 +187,12 @@ function describeRejection(info) {
  * new suite asserts the real shapes nodemailer actually returns.
  */
 async function send(to, subject, html) {
-  if (!process.env.EMAIL_PASS && !process.env.RESEND_API_KEY) {
+  if (!resolvePass()) {
     console.warn(`[Email] No RESEND_API_KEY set — skipping: ${subject} to ${to}`);
     return;
   }
   const transporter = getTransporter();
-  const info = await transporter.sendMail({ from: FROM, to, subject, html });
+  const info = await transporter.sendMail({ from: resolveFrom(), to, subject, html });
 
   const rejected = (info && info.rejected) || [];
   if (rejected.length > 0) {
@@ -730,6 +776,19 @@ async function sendSPVCapitalCall({ to, lpName, spvName, amount, dueDate, paymen
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
 module.exports = {
+  /**
+   * Issue #1938: the transport configuration resolvers, exported so
+   * `services/emailPreflight.js` reports on the SAME sender and host this
+   * service sends through, instead of duplicating the defaults. Pinned by
+   * tests/security/emailPreflight.test.js, which asserts the fallback literals
+   * live in this module only — parts 1 and 2 of that fix are undoable by the
+   * next person who adds a default, so the guard is the part that holds.
+   */
+  resolveFrom,
+  resolveHost,
+  resolvePort,
+  resolveUser,
+  resolvePass,
   sendPasswordReset,
   sendCompanyClaimInvite,
   sendEmailVerification,
