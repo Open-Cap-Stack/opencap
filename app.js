@@ -5,6 +5,7 @@ const dotenv = require("dotenv");
 const fs = require("fs");
 const zerodbService = require('./services/zerodbService');
 const databaseAdapter = require('./services/databaseAdapter');
+const { getBuildInfo } = require('./utils/buildInfo'); // #1767: deployed commit on /health
 const { addVersionHeaders, createVersionedRoutes, validateApiVersion } = require('./middleware/apiVersioning');
 const compression = require('compression');
 const cookieParser = require('cookie-parser');
@@ -1439,8 +1440,24 @@ app.get('/api/v1/fundraising-scenarios', _stub);
 app.post('/api/v1/fundraising-scenarios', (req, res) => res.status(201).json({ ...req.body, id: Date.now().toString() }));
 
 // Health check endpoint - must be before error handlers
+//
+// Issue #1767: `commit` makes deploy verification readable from the service
+// itself, so it no longer depends on Railway CLI/MCP access. `commit` is a real
+// git SHA or `null` — never a placeholder, because the pre-existing `build`
+// field below is the hand-set label `v3-requirejwt` (unchanged since May 2026)
+// and treating that as the deployed commit is what made this endpoint useless
+// for verification. See utils/buildInfo.js.
+//
+// `build` is retained verbatim for backward compatibility: Railway's configured
+// healthcheckPath is `/health`, and anything already parsing this response must
+// keep working.
 app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok', message: 'Server is running', build: process.env.BUILD_SHA || 'unknown' });
+  res.status(200).json({
+    status: 'ok',
+    message: 'Server is running',
+    build: process.env.BUILD_SHA || 'unknown',
+    ...getBuildInfo(),
+  });
 });
 
 // ZeroDB health check endpoint
