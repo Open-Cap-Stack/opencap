@@ -66,6 +66,31 @@ jest.mock('../../../services/zerodbService', () => ({
   queryRows: mockQueryRows,
 }));
 
+/**
+ * Issue #2026: the company name is resolved through `Company.findByCompanyId`,
+ * not a raw `zerodbService.queryRows`.
+ *
+ * WHY THIS MOCK REPLACED A `queryRows` ONE, and the lesson in it.
+ *
+ * These tests used to stub `mockQueryRows` to return a company row and then
+ * assert that 'Acme Corp' appeared in the filename. They PASSED against a
+ * controller that could never resolve a name in production, because the stub
+ * answered the same row regardless of the filter it was handed — while the
+ * real filter was `{ _id: companyId }`, which cannot match: `_id` lives inside
+ * `row_data`, which ZeroDB cannot filter, and `companyId` is a different
+ * identifier space from `_id` anyway.
+ *
+ * So the suite asserted the FEATURE while mocking away the only thing that was
+ * broken about it. A mock that ignores the query cannot test a query bug. The
+ * replacement mocks the resolver the controller now calls, and the #2026
+ * security suite separately models the store's real filtering limits so the
+ * premise itself is pinned rather than assumed.
+ */
+const mockFindByCompanyId = jest.fn();
+jest.mock('../../../models/Company', () => ({
+  findByCompanyId: mockFindByCompanyId,
+}));
+
 // Build Express app with routes
 let app;
 beforeAll(() => {
@@ -133,13 +158,14 @@ describe('POST /api/v1/integrations/mercury/import-statements', () => {
     const fakePdfBuffer = Buffer.from('fake-pdf-content');
     mockDownloadStatementPdf.mockResolvedValue(fakePdfBuffer);
 
-    // Mock company name lookup
-    mockQueryRows.mockResolvedValue({
-      data: [{
-        row_id: 'comp_1',
-        row_data: { name: 'Acme Corp' },
-      }],
-    });
+    // Issue #2026: mock the RESOLVER, keyed on the business id the controller
+    // actually passes. A resolver that answered unconditionally would pass
+    // against the old broken filter, which is exactly how this suite missed it.
+    mockFindByCompanyId.mockImplementation(async (companyId) =>
+      companyId === 'company-1'
+        ? { companyId: 'company-1', name: 'Acme Corp' }
+        : null
+    );
 
     // Mock document creation
     mockInsertRow
@@ -229,9 +255,7 @@ describe('POST /api/v1/integrations/mercury/import-statements', () => {
 
     const fakePdf = Buffer.from('pdf');
     mockDownloadStatementPdf.mockResolvedValue(fakePdf);
-    mockQueryRows.mockResolvedValue({
-      data: [{ row_id: 'c1', row_data: { name: 'TestCo' } }],
-    });
+    mockFindByCompanyId.mockResolvedValue({ companyId: 'company-1', name: 'TestCo' });
     mockInsertRow.mockResolvedValue({ data: [{ row_id: 'doc_x' }] });
 
     const res = await request(app)
@@ -255,7 +279,11 @@ describe('POST /api/v1/integrations/mercury/import-statements', () => {
       ],
     });
     mockDownloadStatementPdf.mockResolvedValue(Buffer.from('pdf'));
-    mockQueryRows.mockResolvedValue({ data: [] }); // No company found
+    // Issue #2026: no company row resolves — #1104 records this as a REAL
+    // production state (ainative-studio, the first customer, has share classes
+    // and equity plans but no resolvable company row), so the import must
+    // still succeed with the fallback name rather than 500.
+    mockFindByCompanyId.mockResolvedValue(null);
     mockInsertRow.mockResolvedValue({ data: [{ row_id: 'doc_1' }] });
 
     const res = await request(app)
@@ -286,9 +314,7 @@ describe('POST /api/v1/integrations/mercury/import-statements', () => {
       .mockRejectedValueOnce(new Error('Download failed'))
       .mockResolvedValueOnce(Buffer.from('pdf'));
 
-    mockQueryRows.mockResolvedValue({
-      data: [{ row_id: 'c1', row_data: { name: 'TestCo' } }],
-    });
+    mockFindByCompanyId.mockResolvedValue({ companyId: 'company-1', name: 'TestCo' });
     mockInsertRow.mockResolvedValue({ data: [{ row_id: 'doc_1' }] });
 
     const res = await request(app)
