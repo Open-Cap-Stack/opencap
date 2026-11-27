@@ -107,6 +107,32 @@ router.get('/.well-known/ucp', (req, res) => {
 // the wallet address out of the repo and lets it be rotated by configuration
 // alone, while the file on disk stays the readable source of truth for the
 // commerce terms (price, network, asset) it shares with /.well-known/ucp.
+//
+// ISSUE #1702 — EVERY ENTRY MUST CARRY THE AVAILABILITY SIGNAL.
+//
+// #1652 was that an unconfigured deployment advertised the placeholder wallet
+// to agents, so a CORRECTLY-behaved agent sent USDC to a null address. #1693
+// closed three seams: the 402 answers 503, the challenge builders refuse, and
+// the UCP x402 capability reports `available: false`. It missed this one, and
+// the miss was invisible from inside it — #1693 put the gate in
+// `buildUcpX402Capability()` and tested that builder directly, but this route
+// never calls a builder; it stamps `getPlatformWallet()` into the static
+// file's entries itself. Production consequently served the two documents
+// DISAGREEING on the same commit: UCP guarded, this one bare.
+//
+// This is also the seam that matters most. An agent that reads discovery
+// first — the normal and correct flow for agent commerce — never requests the
+// metered endpoint, so the 503 never protects it. It learns the address here.
+//
+// THE ENTRY IS NOT OMITTED AND `pay_to` IS NOT BLANKED. #1693 tried omission
+// and 43 tests across 4 suites refused it: the AX-audit discovery contract
+// asserts the entry's presence, and axX402Discovery.test.js requires a
+// syntactically valid EVM `pay_to` equal to `getPlatformWallet()`. An absent
+// or empty address is also a WORSE signal than a flagged one — an agent
+// cannot tell "misconfigured" from "malformed". The signal to act on is
+// `available`, and it comes from the SAME helper the UCP capability uses so
+// the two documents cannot drift (the #203 principle, applied to availability
+// rather than to price).
 router.get('/.well-known/x402', (req, res) => {
   let doc;
   try {
@@ -120,7 +146,12 @@ router.get('/.well-known/x402', (req, res) => {
   }
 
   const payTo = x402Config.getPlatformWallet();
-  doc.accepts = (doc.accepts || []).map((entry) => ({ ...entry, pay_to: payTo }));
+  const availability = x402Config.walletAvailabilitySignal();
+  doc.accepts = (doc.accepts || []).map((entry) => ({
+    ...entry,
+    pay_to: payTo,
+    ...availability,
+  }));
 
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Cache-Control', 'public, max-age=3600');

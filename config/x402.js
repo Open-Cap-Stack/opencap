@@ -586,13 +586,43 @@ function buildUcpX402Capability() {
     // signal an agent should act on is `available`, and the hard refusal lives
     // at the 402 (which answers 503) and in the challenge builders (which
     // throw).
-    available: isPlatformWalletConfigured(),
-    ...(isPlatformWalletConfigured() ? {} : {
-      unavailable_reason:
-        'No platform wallet is configured for this deployment, so payment '
-        + 'cannot be received. Do NOT send funds to the advertised pay_to. '
-        + 'Authenticated callers may use the bearer-token path instead.',
-    }),
+    // Issue #1702 moved these two fields into walletAvailabilitySignal() so
+    // /.well-known/x402 can carry the identical signal. They are spread, not
+    // nested, so this entry's shape is unchanged.
+    ...walletAvailabilitySignal(),
+  };
+}
+
+/**
+ * The `available` / `unavailable_reason` pair that every public document
+ * advertising `pay_to` must carry — one definition, spread into each.
+ *
+ * ISSUE #1702. #1693 put this signal inline in `buildUcpX402Capability()`,
+ * and its header claimed that builder fed both `/.well-known/ucp` and
+ * `/.well-known/x402`. It does not: `routes/axDiscoveryRoutes.js` builds the
+ * UCP capabilities through `buildUcpCapabilities()`, but serves
+ * `/.well-known/x402` from the static file with `getPlatformWallet()` stamped
+ * directly into each `accepts` entry — no builder involved. So production
+ * served the two documents DISAGREEING on the same commit: UCP correctly said
+ * `available: false` while x402 handed out the bare placeholder.
+ *
+ * That is why this lives here rather than being copied into the route. A
+ * second copy of the wording is a second thing to forget, and the #203 drift
+ * principle (two documents describing one fact must not describe it
+ * differently) applies to availability exactly as it does to price.
+ *
+ * @returns {Object} `{ available }`, plus `unavailable_reason` when false.
+ */
+function walletAvailabilitySignal() {
+  const available = isPlatformWalletConfigured();
+  if (available) return { available: true };
+
+  return {
+    available: false,
+    unavailable_reason:
+      'No platform wallet is configured for this deployment, so payment '
+      + 'cannot be received. Do NOT send funds to the advertised pay_to. '
+      + 'Authenticated callers may use the bearer-token path instead.',
   };
 }
 
@@ -673,6 +703,9 @@ module.exports = {
   AP2_ISO_CURRENCY,
   getPlatformWallet,
   isPlatformWalletConfigured,
+  // #1702: the one definition of the availability signal, shared by every
+  // public document that advertises pay_to.
+  walletAvailabilitySignal,
   assertPlatformWalletConfigured,
   buildAcceptsEntry,
   buildChallengeHeader,

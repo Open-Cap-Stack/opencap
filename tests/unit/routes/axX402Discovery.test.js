@@ -293,16 +293,43 @@ describe('axDiscoveryRoutes — GET /.well-known/x402', () => {
       expect(JSON.parse(onDisk).x402_version).toBe(1);
     });
 
-    it('differs from the served document only in pay_to', () => {
+    // The point of this guard is that the route must not silently EDIT the
+    // commerce terms — price, asset, network and resource are the file's to
+    // own. #1702 added a second request-time field pair (`available` /
+    // `unavailable_reason`), derived from the wallet config exactly as
+    // `pay_to` already was, so the strip list grew by two. The guard's intent
+    // is unchanged, and the assertion is deliberately NOT loosened to a subset
+    // match: every other key must still be byte-identical to disk.
+    const REQUEST_TIME_FIELDS = ['pay_to', 'available', 'unavailable_reason'];
+
+    it('differs from the served document only in the request-time fields', () => {
       const onDisk = JSON.parse(
         fs.readFileSync(path.join(WELL_KNOWN_DIR, 'x402'), 'utf8')
       );
       const served = JSON.parse(response.text);
       const strip = (doc) => ({
         ...doc,
-        accepts: doc.accepts.map(({ pay_to, ...rest }) => rest),
+        accepts: doc.accepts.map((entry) => {
+          const rest = { ...entry };
+          REQUEST_TIME_FIELDS.forEach((f) => delete rest[f]);
+          return rest;
+        }),
       });
       expect(strip(onDisk)).toEqual(strip(served));
+    });
+
+    it('does not hand-maintain the availability fields on disk (#1702)', () => {
+      // They are derived per request from the wallet config. A copy committed
+      // to the file would be a second source of truth, and it would go stale
+      // the instant a wallet is configured — exactly the drift this describe
+      // block exists to prevent.
+      const onDisk = JSON.parse(
+        fs.readFileSync(path.join(WELL_KNOWN_DIR, 'x402'), 'utf8')
+      );
+      onDisk.accepts.forEach((entry) => {
+        expect(entry).not.toHaveProperty('available');
+        expect(entry).not.toHaveProperty('unavailable_reason');
+      });
     });
   });
 });

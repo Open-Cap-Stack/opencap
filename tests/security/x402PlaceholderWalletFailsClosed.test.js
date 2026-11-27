@@ -31,7 +31,22 @@
  *
  *   - `buildChallengeHeader()`   -> the `WWW-Authenticate` header
  *   - `buildAcceptsEntry()`      -> the 402 body's `accepts[]`
- *   - `buildUcpX402Capability()` -> `/.well-known/ucp` and `/.well-known/x402`
+ *   - `buildUcpX402Capability()` -> `/.well-known/ucp`
+ *
+ * CORRECTED BY #1702 — THE LINE ABOVE USED TO READ "and /.well-known/x402",
+ * AND THAT WAS FALSE. It is the mistake that let a fourth seam ship. That
+ * builder feeds the UCP document ONLY; `routes/axDiscoveryRoutes.js` serves
+ * `/.well-known/x402` from the static file with `getPlatformWallet()` stamped
+ * in directly, calling no builder at all. Because the cases below exercise the
+ * BUILDER rather than the route, they passed while production served the two
+ * documents disagreeing on the same commit — UCP correctly flagged, x402 bare.
+ * #1702 guards the route and drives it through supertest; see
+ * tests/security/x402DiscoveryDocumentFailsClosed.test.js.
+ *
+ * The transferable part: a seam inventory written from the call graph of the
+ * thing you fixed cannot see a path that reaches the same exposure without
+ * passing through it. Enumerate from the OUTPUT — which public documents name
+ * a wallet? — not from the function.
  *
  * My first implementation guarded all three by throwing from the builders. That
  * was wrong, and the existing suite said so: **43 failures across 4 suites**,
@@ -187,7 +202,10 @@ describe('Issue #1652 — the placeholder wallet is never advertised to an agent
     });
   });
 
-  describe('seam 3 — the public discovery documents', () => {
+  // #1702: this block tests the BUILDER, which feeds /.well-known/ucp only.
+// The /.well-known/x402 route reaches the same exposure without calling it,
+// and is covered in tests/security/x402DiscoveryDocumentFailsClosed.test.js.
+describe('seam 3 — the UCP discovery capability (builder level)', () => {
     it('marks the x402 capability UNAVAILABLE when no wallet is configured', () => {
       withWallet(undefined, (cfg) => {
         const cap = cfg.buildUcpX402Capability();
