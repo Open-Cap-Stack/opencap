@@ -4,9 +4,28 @@
  * Uses DatabaseAdapter for database-agnostic operations
  */
 
-const databaseAdapter = require('../services/databaseAdapter');
-
-const MODEL_NAME = 'InvestmentTracker';
+/**
+ * Issue #1994 (the sibling instance): this wrote through
+ * `databaseAdapter.create('InvestmentTracker', ...)`, which resolved to a
+ * SINGULAR `investment_tracker` table — nothing reads it, no model names it,
+ * and scripts/createZeroDBTables.js declares it `false`. Identical shape to
+ * `IntegrationModule`, same cause (`_modelToTableName`'s pluraliser does not
+ * pluralise, and neither model is in #1023's list of 74).
+ *
+ * This one sharpens the point: the tenancy hardening above it (#1013) is
+ * correct and careful — server-pinned `companyId`, no `req.body` fallback, an
+ * explicit field list — and it was applied to a write landing in a table
+ * nothing reads. Verifying "does this row carry the right companyId?" requires
+ * reading the row back, and reading it back was impossible.
+ *
+ * Routed through the model, which is bound to `companies` and stamps
+ * `_type: 'investment_tracker'`. The stamp is the load-bearing part: `companies`
+ * is shared by four models (#1636), so a row without it is indistinguishable
+ * from a company to every read. Correcting only the adapter's table map would
+ * move these writes from an orphan table into a SHARED one while leaving them
+ * unidentifiable — strictly worse than the bug.
+ */
+const investmentTrackerModel = require('../models/investmentTrackerModel');
 
 async function trackInvestment(req, res, next) {
   try {
@@ -51,9 +70,19 @@ async function trackInvestment(req, res, next) {
       companyId,
     };
 
-    const savedInvestment = await databaseAdapter.create(MODEL_NAME, investmentData);
+    const savedInvestment = await investmentTrackerModel.create(investmentData);
     res.status(201).json(savedInvestment);
   } catch (error) {
+    // #1994: the model validates and pre-checks uniqueness, throwing a plain
+    // Error for a schema violation and `code: 11000` for a duplicate. Without
+    // these branches both would surface as a 500 — swapping a silent 201 for an
+    // opaque 500 and calling it fixed. Mirrors integrationController.
+    if (error.code === 11000) {
+      return res.status(400).json({ message: 'TrackID must be unique.' });
+    }
+    if (/^Validation failed:/.test(error.message || '')) {
+      return res.status(400).json({ message: error.message });
+    }
     console.log(error); // Log the error for debugging
     next(error);
   }

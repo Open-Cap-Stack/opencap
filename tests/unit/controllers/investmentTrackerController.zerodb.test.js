@@ -3,10 +3,16 @@
  * Issue #20 - Batch 3 Controllers
  */
 
-const databaseAdapter = require('../../../services/databaseAdapter');
+/**
+ * Issue #1994: repointed from `databaseAdapter` to `models/investmentTrackerModel`.
+ * The controller wrote through `databaseAdapter.create('InvestmentTracker', ...)`,
+ * which resolved to a singular `investment_tracker` table nothing reads —
+ * bypassing the model's validation, uniqueness pre-check and `_type` stamp.
+ * The call is now one argument, not two: the model is bound to its own table.
+ */
+const investmentTrackerModel = require('../../../models/investmentTrackerModel');
 
-// Mock the databaseAdapter
-jest.mock('../../../services/databaseAdapter', () => ({
+jest.mock('../../../models/investmentTrackerModel', () => ({
   create: jest.fn(),
   find: jest.fn(),
   findById: jest.fn(),
@@ -63,12 +69,12 @@ describe('Investment Tracker Controller - ZeroDB Migration', () => {
         ...investmentData,
       };
 
-      databaseAdapter.create.mockResolvedValue(mockSavedInvestment);
+      investmentTrackerModel.create.mockResolvedValue(mockSavedInvestment);
 
       await trackInvestment(req, res, next);
 
       // Issue #1013: the record must carry the caller's company.
-      expect(databaseAdapter.create).toHaveBeenCalledWith('InvestmentTracker', {
+      expect(investmentTrackerModel.create).toHaveBeenCalledWith({
         ...investmentData,
         companyId: CALLER_COMPANY,
       });
@@ -137,7 +143,7 @@ describe('Investment Tracker Controller - ZeroDB Migration', () => {
       };
 
       const dbError = new Error('Database connection failed');
-      databaseAdapter.create.mockRejectedValue(dbError);
+      investmentTrackerModel.create.mockRejectedValue(dbError);
 
       await trackInvestment(req, res, next);
 
@@ -158,11 +164,11 @@ describe('Investment Tracker Controller - ZeroDB Migration', () => {
         ...investmentData,
       };
 
-      databaseAdapter.create.mockResolvedValue(mockSavedInvestment);
+      investmentTrackerModel.create.mockResolvedValue(mockSavedInvestment);
 
       await trackInvestment(req, res, next);
 
-      expect(databaseAdapter.create).toHaveBeenCalledWith('InvestmentTracker', {
+      expect(investmentTrackerModel.create).toHaveBeenCalledWith({
         ...investmentData,
         companyId: CALLER_COMPANY,
       });

@@ -28,13 +28,37 @@
  * file.
  */
 
+/**
+ * ISSUE #1994 UPDATE — repointed from `databaseAdapter` to the model.
+ *
+ * The controller now writes through `models/investmentTrackerModel`, because
+ * `databaseAdapter.create('InvestmentTracker', ...)` resolved to a SINGULAR
+ * `investment_tracker` table that nothing reads, no model names, and
+ * scripts/createZeroDBTables.js declares `false`.
+ *
+ * That is worth recording here specifically, because it is the second time this
+ * file's own lesson has applied to itself. The docblock above notes that the
+ * previous suite "encoded the company-less write as the expected contract."
+ * The #1013 fix then made `companyId` reach the write correctly — and it was
+ * reaching a table from which it could never be read back. Verifying "does this
+ * row carry the right companyId?" requires reading the row, so this guard could
+ * not have detected the destination being wrong. #1994 is what makes the
+ * assertions below describe an observable row rather than a well-formed write
+ * into a void.
+ *
+ * The argument index changes with the signature: the adapter took
+ * `(modelName, data)` so the payload was `calls[0][1]`; the model is already
+ * bound to its table and takes `(data)`, so it is `calls[0][0]`.
+ */
+
 process.env.SKIP_DB_SETUP = 'true';
 
-jest.mock('../../services/databaseAdapter', () => ({
+jest.mock('../../models/investmentTrackerModel', () => ({
   create: jest.fn(),
+  findByTrackId: jest.fn(),
 }));
 
-const databaseAdapter = require('../../services/databaseAdapter');
+const investmentTrackerModel = require('../../models/investmentTrackerModel');
 const { trackInvestment } = require('../../controllers/investmentTrackerController');
 
 const OWN = 'company-own';
@@ -53,7 +77,7 @@ const makeRes = () => ({
 });
 
 /** The object actually handed to the write. */
-const written = () => databaseAdapter.create.mock.calls[0][1];
+const written = () => investmentTrackerModel.create.mock.calls[0][0];
 
 describe('trackInvestment persists the caller company (#1013)', () => {
   let res;
@@ -61,7 +85,7 @@ describe('trackInvestment persists the caller company (#1013)', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    databaseAdapter.create.mockResolvedValue({ row_id: 'r1', ...VALID_BODY });
+    investmentTrackerModel.create.mockResolvedValue({ row_id: 'r1', ...VALID_BODY });
     res = makeRes();
     next = jest.fn();
   });
@@ -76,7 +100,7 @@ describe('trackInvestment persists the caller company (#1013)', () => {
     await trackInvestment(req, res, next);
 
     expect(res.status).toHaveBeenCalledWith(201);
-    expect(databaseAdapter.create).toHaveBeenCalledTimes(1);
+    expect(investmentTrackerModel.create).toHaveBeenCalledTimes(1);
     // The assertion that actually failed before the fix: the row reached the
     // database with no company on it.
     expect(written()).toHaveProperty('companyId', OWN);
@@ -113,7 +137,7 @@ describe('trackInvestment persists the caller company (#1013)', () => {
 
     await trackInvestment(req, res, next);
 
-    expect(databaseAdapter.create).not.toHaveBeenCalled();
+    expect(investmentTrackerModel.create).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(403);
   });
 
@@ -122,7 +146,7 @@ describe('trackInvestment persists the caller company (#1013)', () => {
 
     await trackInvestment(req, res, next);
 
-    expect(databaseAdapter.create).not.toHaveBeenCalled();
+    expect(investmentTrackerModel.create).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(403);
   });
 
@@ -139,7 +163,7 @@ describe('trackInvestment persists the caller company (#1013)', () => {
     await trackInvestment(req, res, next);
 
     expect(res.status).toHaveBeenCalledWith(400);
-    expect(databaseAdapter.create).not.toHaveBeenCalled();
+    expect(investmentTrackerModel.create).not.toHaveBeenCalled();
   });
 
   it('does not leak the raw body into the write', async () => {
@@ -169,7 +193,7 @@ describe('trackInvestment persists the caller company (#1013)', () => {
       user: { userId: 'u1', role: 'founder', companyId: OWN },
     };
     const dbError = new Error('Database connection failed');
-    databaseAdapter.create.mockRejectedValue(dbError);
+    investmentTrackerModel.create.mockRejectedValue(dbError);
 
     await trackInvestment(req, res, next);
 

@@ -949,6 +949,32 @@ class DatabaseAdapter {
       // LIVE — which is why the company filter in investorCommunicationService
       // is fixed in the same change rather than after it.
       'Investor': 'stakeholders',
+      // Issue #1994 (#1023's class again, and neither of these is in #1023's
+      // list of 74 either — the same gap as `Investor` above).
+      //
+      // `models/integrationModel.js` and `models/investmentTrackerModel.js` are
+      // both `createModel('companies', ...)` — two of the FOUR models sharing
+      // that physical table behind a `_type` discriminator (#1636; the others
+      // are `Company` and `Migration`). Without these entries both fell through
+      // to the pluraliser, which does not pluralise, giving the SINGULAR
+      // `integration_module` / `investment_tracker` — tables nothing reads,
+      // nothing declares in scripts/createZeroDBTables.js, and no model names.
+      //
+      // The consequence differed from `Investor`'s and is worth stating: there
+      // the mapping made real rows unreadable, so endpoints returned empty.
+      // Here `POST /api/v1/integration-modules/integration-modules` answered
+      // 201 while writing somewhere no reader names — a success response for a
+      // row that could never be fetched back.
+      //
+      // MAPPING ALONE IS NOT THE WHOLE FIX, and must not be mistaken for it.
+      // A row landing in `companies` with no `_type` stamp is indistinguishable
+      // from a company to every read on that table, so the controllers also
+      // have to go through their models (which stamp it) rather than calling
+      // the adapter directly. Correcting only this map would move the write
+      // from an orphan table into a SHARED one while leaving it unidentifiable
+      // — strictly worse. See controllers/integrationController.js.
+      'IntegrationModule': 'companies',
+      'InvestmentTracker': 'companies',
       'Transaction': 'transactions',
       'Security': 'securities',
       'Valuation': 'valuations',
