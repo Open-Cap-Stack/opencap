@@ -144,7 +144,38 @@ class DatabaseAdapter {
       // `ZeroDBModel.create` uses — so a migration or import replaying a row at
       // a known version can still say so. Silently resetting it to 0 would
       // make the guard compare against the wrong baseline.
-      const doc = { __v: 0, ...(data || {}) };
+      // Issue #1676: seed the timestamps too — the THIRD field this path never
+      // wrote, after #1604's `__v` and #1661's `_id`. `ZeroDBModel.create` sets
+      // `createdAt`; this one did not, so the two creation paths disagreed.
+      //
+      // WHY IT MATTERS. `undefined < date` and `undefined >= date` are both
+      // false, so an adapter-created row was not merely ordered oddly in a
+      // date-bounded read — it was ABSENT from the result set. Measured on the
+      // remote branch: `find({ createdAt: { $lt: tomorrow } })` matched 0 of 1.
+      //
+      // The sharpest consequence was services/emailTrackingService.js's
+      // retention sweep, filtering `{ createdAt: { $lt: cutoffDate } }` over
+      // rows this path created with `queuedAt` and no `createdAt`. It matched
+      // zero rows, always: `email_tracking` grew without bound and the
+      // retention behaviour the function exists to provide did not happen. A
+      // retention policy that silently retains everything is worse than none,
+      // because it is believed.
+      //
+      // `...data` comes AFTER the defaults — the same precedence #1604 chose
+      // for `__v` and for the same reason: an import or migration replaying a
+      // row at a known timestamp must still be able to say so, and silently
+      // overwriting it would corrupt the history being imported.
+      //
+      // ISO strings rather than Date objects: row_data is serialised to JSON,
+      // and the string form is what the existing comparisons are written
+      // against.
+      //
+      // Deliberately NOT backfilling existing rows. That needs the row count
+      // #1409 is blocked on, and a `createdAt` for a row that never had one is
+      // not reconstructable — a guessed timestamp on a retention-policy field
+      // is worse than an absent one. Left as #1676 part (2), a human call.
+      const nowIso = new Date().toISOString();
+      const doc = { __v: 0, createdAt: nowIso, updatedAt: nowIso, ...(data || {}) };
 
       let result;
       try {

@@ -101,7 +101,18 @@ class EmailTrackingService {
       queuedAt: new Date(),
       trackingPixelUrl: this.generatePixelUrl(trackingId),
       tags: emailData.tags || [],
-      metadata: emailData.metadata || {}
+      metadata: emailData.metadata || {},
+      // Issue #1676: this record stored `queuedAt` while cleanupOldRecords
+      // below filters on `createdAt`, so the retention sweep matched ZERO rows
+      // forever and this table grew without bound. #1676's adapter fix now
+      // seeds `createdAt` on every adapter-created row, which closes it — but
+      // stating it HERE too is deliberate: the two ends of a retention policy
+      // should agree visibly at the source rather than relying on a default
+      // three layers down, and a future caller assembling its own record must
+      // not silently reopen the gap. Pinned by a test that reads the field the
+      // sweep filters on and asserts the writer sets that same field, so the
+      // pair cannot drift apart again.
+      createdAt: emailData.createdAt || new Date().toISOString()
     };
 
     return await databaseAdapter.create(this.MODEL_NAME, record);

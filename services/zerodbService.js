@@ -2379,9 +2379,29 @@ class ZeroDBService {
     // Sort
     const sortKeys = Object.entries(sort);
     if (sortKeys.length > 0) {
+      // Issue #1676: a TOTAL comparator.
+      //
+      // This read `if (av < bv) … if (av > bv) …` and otherwise returned 0. For
+      // an `undefined` key BOTH comparisons are false, so a row missing the
+      // sort key compared "equal" to every other row — which is not a valid
+      // comparator contract. On a mixed table (some rows model-created with a
+      // `createdAt`, some adapter-created without, before #1676's seeding) the
+      // resulting order depended on input order and could differ between
+      // identical queries, so paginating over it could show a row on two pages
+      // or on neither. That presents as a flaky frontend rather than as a bug
+      // here.
+      //
+      // Missing keys sort LAST in both directions. Last rather than by `dir` is
+      // deliberate: "no timestamp" is not "the oldest", and a `-1` sort meaning
+      // "newest first" should not surface undated rows at the top of the page.
       results.sort((a, b) => {
         for (const [key, dir] of sortKeys) {
           const av = a.row_data[key], bv = b.row_data[key];
+          const aMissing = av === undefined || av === null;
+          const bMissing = bv === undefined || bv === null;
+          if (aMissing && bMissing) continue;
+          if (aMissing) return 1;
+          if (bMissing) return -1;
           if (av < bv) return dir === -1 ? 1 : -1;
           if (av > bv) return dir === -1 ? -1 : 1;
         }
