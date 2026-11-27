@@ -78,7 +78,7 @@ jest.mock('../../models/User', () => ({
   findById: jest.fn()
 }));
 
-jest.mock('../../models/SPVAsset', () => ({
+jest.mock('../../models/SPVasset', () => ({
   findByAssetID: jest.fn(),
   findById: jest.fn(),
   findOneAndUpdate: jest.fn(),
@@ -100,7 +100,7 @@ const BillingService = require('../../services/billingService');
 
 const stripeService = require('../../services/stripeService');
 const Valuation409A = require('../../models/Valuation409A');
-const SPVAsset = require('../../models/SPVAsset');
+const SPVAsset = require('../../models/SPVasset');
 const databaseAdapter = require('../../services/databaseAdapter');
 
 const { VALUATION_409A_REVIEW_CENTS } = require('../../config/pricing');
