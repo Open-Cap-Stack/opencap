@@ -12,6 +12,48 @@
 const databaseAdapter = require('./databaseAdapter');
 const emailService = require('./emailService');
 
+/**
+ * Issue #1698: build an update filter that addresses a row by a key the row
+ * ACTUALLY CARRIES.
+ *
+ * `databaseAdapter.update(model, query, …)` is not `findByIdAndUpdate`. The
+ * latter owns a three-stage fallback — it retries `{_id}` as `{row_id}` and
+ * then resolves a business id (databaseAdapter.js). Bare `update()` has none of
+ * that: it hands `query` straight to `_updateInZeroDB` verbatim. So a filter
+ * built as `{ _id: <value that came from row_id> }` selects NOTHING, silently,
+ * and the adapter reports no error because a zero-match update is not an error.
+ *
+ * Adapter-created rows carry `row_id` and no `_id`: `create` unwraps its result
+ * as `{ ...row_data, row_id }`, and in production nothing ever writes an `_id`
+ * (zerodbService's local fallback invents one, but that branch is gated out of
+ * production — which is exactly why every test passed against this bug).
+ * Model-created rows (ZeroDBModel.create) DO carry an `_id`.
+ *
+ * Hence a KEY/VALUE pair chosen together, rather than a resolved value dropped
+ * into a hard-coded key. Swapping the hard-coded `_id` for a hard-coded
+ * `row_id` would simply break the other shape instead — the reason this returns
+ * the field name as well as the value.
+ *
+ * Returns `null` when the row carries no usable key, so the caller can decline
+ * to write rather than send `{ _id: undefined }` — which serialises away and
+ * matches EVERY row in the table (#818 was a real data-loss incident of exactly
+ * that shape, and #1033 tracks the pattern).
+ *
+ * @param {Object} row - a row from databaseAdapter, or a model document
+ * @returns {Object|null} a single-key filter, or null if the row has no id
+ */
+function rowFilter(row) {
+  if (!row || typeof row !== 'object') return null;
+  // `_id` first so model-created rows keep working unchanged. Explicit
+  // undefined/null/'' rejection rather than a truthiness test, so a legitimate
+  // id of 0 or '' does not fall through to another key.
+  for (const key of ['_id', 'row_id', 'id']) {
+    const value = row[key];
+    if (value !== undefined && value !== null && value !== '') return { [key]: value };
+  }
+  return null;
+}
+
 // Reminder schedule: days before deadline at which to send reminders
 const REMINDER_SCHEDULE = [25, 14, 7, 3, 1];
 
@@ -300,12 +342,34 @@ async function checkAndSendReminders() {
             deadline
           );
 
-          // Record that this threshold was sent
+          // Record that this threshold was sent.
+          //
+          // Issue #1698: this previously resolved the id correctly (falling
+          // through to `row_id`) and then filtered on a hard-coded `_id`
+          // anyway, so in production the write matched zero rows. The email had
+          // already gone out, `remindersSent` never grew, and since that array
+          // is the job's ONLY idempotency key — the suppression check above
+          // reads it — the same deadline reminder re-sent on every run while
+          // this function reported a success count.
           const updatedReminders = [...remindersSent, threshold];
-          const grantId = grant._id || grant.row_id || grant.id;
+          const filter = rowFilter(grant);
+          if (!filter) {
+            // No usable key. Writing `{ _id: undefined }` here would serialise
+            // away and match every grant in the table, stamping one
+            // stakeholder's reminder state across the tenant (#818/#1033), so
+            // refuse loudly instead and leave the row untouched.
+            //
+            // `break`, not `continue`: this loop's own contract is "only the
+            // most relevant threshold per grant per run" (the `break` at the
+            // bottom). A `continue` would advance to the NEXT threshold and
+            // send this stakeholder a SECOND email in the same run — the very
+            // duplicate-send this fix exists to stop.
+            console.error('[83b] grant has no addressable id; reminder sent but not recorded');
+            break;
+          }
           await databaseAdapter.update(
             'EquityGrant',
-            { _id: grantId },
+            filter,
             { remindersSent: updatedReminders }
           );
 

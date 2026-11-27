@@ -264,10 +264,15 @@ describe('eightythreeBService', () => {
       grantDate.setDate(grantDate.getDate() - 17); // 13 days remaining
       // With 13 days remaining, the first threshold hit iterating [25,14,7,3,1] is 25 (13 <= 25)
 
+      // Issue #1698: these fixtures used to be `{ _id: 'grant-1' }` — a row
+      // shape `databaseAdapter.create` CANNOT produce in production, where rows
+      // carry `row_id` and no `_id`. Repointed to the real shape. The id VALUES
+      // are unchanged, so no assertion below is weakened; only the field name
+      // is corrected.
       databaseAdapter.find
         .mockResolvedValueOnce([
           {
-            _id: 'grant-1',
+            row_id: 'grant-1',
             stakeholderId: 'sh-1',
             grantDate: grantDate.toISOString(),
             numberOfShares: 1000,
@@ -277,7 +282,7 @@ describe('eightythreeBService', () => {
         ])
         .mockResolvedValueOnce([
           {
-            _id: 'sh-1',
+            row_id: 'sh-1',
             firstName: 'Alice',
             lastName: 'Wonder',
             email: 'alice@example.com',
@@ -290,9 +295,13 @@ describe('eightythreeBService', () => {
 
       expect(count).toBe(1);
       expect(emailService.send83bDeadlineReminder).toHaveBeenCalledTimes(1);
+      // Issue #1698: this assertion previously named `{ _id: 'grant-1' }`,
+      // pinning the defect as the expected behaviour — the filter key was
+      // hard-coded `_id` while the value came from `row_id`, so in production
+      // the write selected nothing. It must name the key the row carries.
       expect(databaseAdapter.update).toHaveBeenCalledWith(
         'EquityGrant',
-        { _id: 'grant-1' },
+        { row_id: 'grant-1' },
         { remindersSent: [25] }
       );
     });
