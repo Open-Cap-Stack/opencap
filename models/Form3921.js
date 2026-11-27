@@ -6,6 +6,7 @@
  */
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { numericField } = require('../utils/numericField');
 
 // Status constants
 const FORM_STATUSES = ['draft', 'pending_review', 'approved', 'filed', 'corrected', 'voided'];
@@ -83,21 +84,134 @@ const schema = {
     updatedAt: { type: 'date' }
 };
 
-// Calculate form values
+/**
+ * Issue #1978: decide ABSENCE by shape, then coerce — never one combined step.
+ *
+ * Returns `null` for a field that is absent, and THROWS for one that is
+ * present but not a usable amount. A genuine 0 (number `0`, `'0'`, `'0.00'`)
+ * returns 0, which is the case a truthiness check would get wrong.
+ *
+ * WHY NOT A BARE `numericField`. Its fallback is 0 and `Number(null)`,
+ * `Number('')`, `Number('   ')` and `Number([])` are all a **finite 0**, so the
+ * finite check inside it never fires for them — see `utils/numericField.js`'s
+ * own header, and #1809/#1779/#1952. On this form a 0 `fmvOnExercise` yields
+ * `bargainElement: 0` and `amtPreference: 0`: a CONFIDENT $0 of Alternative
+ * Minimum Tax preference on a filed federal information return. `null` is
+ * visibly missing; `$0` is believed. So the coercion alone would make this
+ * worse, not better.
+ *
+ * Measured in tests/security/form3921FmvAvailability.test.js, which fails if
+ * this gate is collapsed into the coercion — that collapse reads as a tidy-up
+ * in a diff, which is exactly why the test names the trap.
+ *
+ * @param {*} value - a stored exercise-detail field
+ * @returns {number|null} a finite number, or null when the field is absent
+ * @throws {Error} when the field is present but cannot be read as an amount
+ */
+const amountOrNull = (value, label) => {
+    const absent = value === undefined
+        || value === null
+        || (typeof value === 'string' && value.trim() === '');
+    if (absent) return null;
+
+    // Only a number or a non-blank string is a plausible stored amount. ZeroDB
+    // returns numerics as STRINGS for real rows (#1220) and the schema's
+    // declared `type: 'number'` is never enforced (#1189), so the string form
+    // is the NORMAL case here, not the exception. An array, object or boolean
+    // is refused by shape rather than coerced: `Number([])` is 0 and
+    // `Number(false)` is 0, so letting them reach the coercion would put that
+    // same believed $0 on the return.
+    const usableShape = typeof value === 'number' || typeof value === 'string';
+    const n = usableShape ? numericField(value, null) : null;
+    if (n === null) {
+        throw new Error(
+            `Form 3921 ${label} is not a usable amount: ${JSON.stringify(value)}`
+        );
+    }
+    return n;
+};
+
+/**
+ * Issue #1978: compute the filed figures, or refuse to compute them.
+ *
+ * Every expression below uses `*` or `-`, which coerce — so the all-string
+ * ZeroDB row always computed correctly and a sweep for the concatenation
+ * family (#1811/#1892/#1946/#1949) read this file as clean. The defect was the
+ * ABSENT and PRESENT-BUT-UNPARSEABLE paths, which produced `NaN` in
+ * `totalFMVAtExercise`, `bargainElement` and `amtPreference` while
+ * `totalExerciseCost` beside them stayed correct, because it does not read
+ * `fmvOnExercise`. A partially correct form is harder to spot than a wholly
+ * broken one.
+ *
+ * `Math.max(0, …)` below reads as the guard on `amtPreference` and is not one:
+ * `Math.max(0, NaN)` is `NaN`. It is kept because the non-negative floor is
+ * the correct tax rule, but it is no longer load-bearing for validity.
+ *
+ * `NaN` serialises as `null` through `JSON.stringify`, so the old behaviour put
+ * missing numbers on a filed return — `amtPreference` is the figure a
+ * taxpayer's AMT liability is computed from, and `bargainElement` is the
+ * ordinary-income figure on the same form. A form that cannot be computed is
+ * refused loudly here rather than generated with holes or with zeros.
+ */
 const calculateFormValues = (exerciseDetails) => {
-    const { exercisePrice, fmvOnExercise, sharesTransferred } = exerciseDetails;
+    if (!exerciseDetails || typeof exerciseDetails !== 'object') {
+        throw new Error('Form 3921 exerciseDetails is required to compute form values');
+    }
+
+    const fields = { exercisePrice: null, fmvOnExercise: null, sharesTransferred: null };
+    const missing = [];
+    for (const label of Object.keys(fields)) {
+        // A present-but-unparseable value throws from here with its own name.
+        const value = amountOrNull(exerciseDetails[label], label);
+        if (value === null) {
+            missing.push(label);
+        }
+        fields[label] = value;
+    }
+    if (missing.length > 0) {
+        throw new Error(
+            `Form 3921 cannot be computed: ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} missing`
+        );
+    }
+
+    const { exercisePrice, fmvOnExercise, sharesTransferred } = fields;
+    const totalSpread = (fmvOnExercise - exercisePrice) * sharesTransferred;
+
     return {
         totalExerciseCost: exercisePrice * sharesTransferred,
         totalFMVAtExercise: fmvOnExercise * sharesTransferred,
-        bargainElement: (fmvOnExercise - exercisePrice) * sharesTransferred,
-        amtPreference: Math.max(0, (fmvOnExercise - exercisePrice) * sharesTransferred)
+        bargainElement: totalSpread,
+        // The non-negative floor is the correct rule for the AMT preference,
+        // while `bargainElement` above keeps the true (possibly negative)
+        // spread as the ordinary-income figure.
+        amtPreference: Math.max(0, totalSpread)
     };
 };
 
-// Calculate spread per share (virtual)
+/**
+ * Calculate spread per share (virtual).
+ *
+ * Issue #1978: this read the same two fields with a bare `-` and reported
+ * `NaN` for an absent or unparseable one. Unlike `calculateFormValues` it must
+ * NOT throw: it runs from `toJSON` on every read, so one corrupted row would
+ * 500 a whole list endpoint. It returns `null` — unavailable, and visibly so —
+ * rather than fabricating a number, and still returns a genuine 0 as 0.
+ */
 const getSpreadPerShare = (doc) => {
-    if (!doc.exerciseDetails) return 0;
-    return doc.exerciseDetails.fmvOnExercise - doc.exerciseDetails.exercisePrice;
+    if (!doc || !doc.exerciseDetails) return 0;
+
+    let fmv;
+    let price;
+    try {
+        fmv = amountOrNull(doc.exerciseDetails.fmvOnExercise, 'fmvOnExercise');
+        price = amountOrNull(doc.exerciseDetails.exercisePrice, 'exercisePrice');
+    } catch {
+        // Present but unparseable: unavailable, not a number.
+        return null;
+    }
+    if (fmv === null || price === null) return null;
+
+    return fmv - price;
 };
 
 // Create base model
@@ -110,6 +224,12 @@ const Form3921 = {
     // Expose constants
     FORM_STATUSES,
     FILING_METHODS,
+
+    // Issue #1978: exposed so the filed-figure arithmetic is directly
+    // assertable. It is the function that decides what goes on an IRS return,
+    // and it was previously only reachable through `create`/`findOneAndUpdate`,
+    // which meant the NaN could only be observed after a write.
+    calculateFormValues,
 
     /**
      * Create a new Form 3921 with auto-generated ID and calculations
@@ -383,12 +503,34 @@ const Form3921 = {
         const byStatus = {};
         let totalBargainElement = 0;
         let totalShares = 0;
+        // Issue #1978: rows written BEFORE this fix can carry a NaN-as-`null`
+        // bargainElement, and #1409 means no live read is available to confirm
+        // whether any do, so no migration is guessed here.
+        let unavailableBargainElementCount = 0;
         const employeeIds = new Set();
 
         for (const form of forms) {
             byStatus[form.status] = (byStatus[form.status] || 0) + 1;
-            totalBargainElement += form.calculations?.bargainElement || 0;
-            totalShares += form.exerciseDetails?.sharesTransferred || 0;
+
+            // Issue #1978: was `form.calculations?.bargainElement || 0`, which
+            // had two defects at once. A STRING bargainElement — the normal
+            // ZeroDB read shape (#1220) — made `+=` CONCATENATE, the
+            // #1811/#1892 family. And `||` turned a corrupted `null`/`NaN` row
+            // into a silent 0, quietly understating a company's total reported
+            // ordinary income rather than admitting the total is not
+            // trustworthy.
+            const bargain = form.calculations?.bargainElement;
+            const bargainIsAbsent = bargain === undefined
+                || bargain === null
+                || (typeof bargain === 'string' && bargain.trim() === '');
+            if (bargainIsAbsent) {
+                unavailableBargainElementCount += 1;
+            } else {
+                totalBargainElement += numericField(bargain, 0);
+            }
+
+            totalShares += numericField(form.exerciseDetails?.sharesTransferred, 0);
+
             if (form.employeeId) {
                 employeeIds.add(form.employeeId);
             }
@@ -397,7 +539,12 @@ const Form3921 = {
         return {
             total: forms.length,
             byStatus,
-            totalBargainElement,
+            // A total computed over rows with holes in it is not a total. Say
+            // so, rather than reporting a confident sum that is short by an
+            // unknown amount — the caller can act on `null` and cannot act on
+            // a number that merely looks low.
+            totalBargainElement: unavailableBargainElementCount > 0 ? null : totalBargainElement,
+            unavailableBargainElementCount,
             totalShares,
             employeeCount: employeeIds.size
         };
