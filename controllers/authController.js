@@ -438,10 +438,46 @@ const registerUser = async (req, res) => {
     // account as `pending` with no reachable mailbox is worse than letting it
     // in, and that reasoning still holds.
     //
-    // NOT done here: refusing registration on a PERMANENT address rejection (a
-    // 550 never becomes deliverable, unlike a timeout or a 5xx). That is #1488
-    // item (2), and refusing a signup is a conversion-affecting product
-    // decision rather than a hardening one.
+    /**
+     * Issue #1488 item (2), now done: a PERMANENT address rejection refuses the
+     * signup instead of auto-activating the account.
+     *
+     * The comment here previously deferred this as "a conversion-affecting
+     * product decision rather than a hardening one", which it is — and the call
+     * has been made. The distinction it turns on:
+     *
+     *   TRANSIENT (timeout, 4xx greylisting, an unflagged error)
+     *     The address may well be deliverable next time, so #514/#851's
+     *     reasoning holds exactly as written: stranding an account whose owner
+     *     CAN be reached is worse than letting them in. Behaviour unchanged —
+     *     activate, report `send_failed`, issue a token.
+     *
+     *   PERMANENT (5xx: the recipient does not exist, the address is invalid)
+     *     The same reasoning INVERTS, because there is no mailbox to strand.
+     *     Activating here would grant an immediately-usable token for an
+     *     address nobody controls — defeating the email-ownership assumption
+     *     #851 exists to establish — and create an account whose owner can
+     *     never be contacted, not even for a password reset.
+     *
+     * The permanence comes from `emailService.send` as an explicit
+     * `err.permanentRejection` flag rather than from parsing the message; see
+     * the comment there for why, and for why an UNRECOGNISED failure defaults
+     * to transient.
+     *
+     * `address_rejected` is a fourth value in `verificationStatus`'s closed
+     * enum, for item (1)'s reason: a caller must be able to tell this apart
+     * from a transient outage and from a validation failure. A signup form can
+     * act on it — re-prompt for the address — which it cannot do with a generic
+     * 400.
+     *
+     * THE ROW IS REMOVED. The account is created before the send is attempted,
+     * so refusing without cleanup would leave the address permanently claimed
+     * by an account that can never be activated, and a corrected retry would
+     * hit "User already exists" — turning a recoverable typo into a dead end.
+     * The delete is best-effort and logged: failing to clean up must not turn
+     * the refusal into a 500, because the refusal itself is still the right
+     * answer to the caller.
+     */
     let verificationSent = false;
     let verificationStatus = 'not_required';
     if (requireVerification) {
@@ -450,6 +486,29 @@ const registerUser = async (req, res) => {
         verificationSent = true;
         verificationStatus = 'sent';
       } catch (err) {
+        if (err && err.permanentRejection) {
+          console.error(
+            `[#1488] Registration refused for ${user.email}: the address was permanently `
+            + `rejected (${err.responseCode || '5xx'}), so no verification is possible. `
+            + `Detail: ${err.message}`
+          );
+          try {
+            await User.deleteOne({ userId: user.userId || user._id });
+          } catch (cleanupErr) {
+            console.error(
+              `[#1488] Could not remove the refused registration for ${user.email}; the `
+              + `address may stay claimed by an unactivatable account: ${cleanupErr.message}`
+            );
+          }
+          return res.status(400).json({
+            success: false,
+            message:
+              'We could not deliver a verification email to that address, so the account '
+              + 'was not created. Please check the email address and try again.',
+            verificationStatus: 'address_rejected'
+          });
+        }
+
         verificationStatus = 'send_failed';
         console.error('Failed to send verification email, activating account:', err.message);
         try {

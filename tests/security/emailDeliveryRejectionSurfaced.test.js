@@ -167,6 +167,101 @@ describe('a send whose recipients are all refused', () => {
    * Some SMTP transports populate `rejected` but not `rejectedErrors`. The
    * failure must still surface, with whatever detail is available.
    */
+  /**
+   * Issue #1488 item (2): the thrown error must say whether the rejection is
+   * PERMANENT, so `authController` can refuse a signup on a 550 while still
+   * taking #514/#851's activate-anyway fallback on a transient failure.
+   *
+   * A flag, not a parsed message: `err.message.includes('550')` would match a
+   * 550 appearing inside an address or a provider's prose, and would break
+   * silently if the message is ever reworded.
+   */
+  describe('#1488 item 2 — the error carries the permanence', () => {
+    const rejectedWithCode = (code) => (opts) => Promise.resolve({
+      accepted: [],
+      rejected: [opts.to],
+      rejectedErrors: [{ recipient: opts.to, responseCode: code, response: `${code} nope` }],
+    });
+
+    it('flags a 550 as permanent', async () => {
+      const loaded = loadWithSendMail(rejectedWithCode(550));
+      restoreEnv = loaded.restoreEnv;
+
+      const err = await loaded.emailService
+        .sendEmailVerification(VERIFICATION_ARGS).catch((e) => e);
+
+      expect(err.permanentRejection).toBe(true);
+      expect(err.responseCode).toBe(550);
+    });
+
+    it('flags any 5xx as permanent, not just 550', async () => {
+      for (const code of [500, 551, 552, 553, 554]) {
+        const loaded = loadWithSendMail(rejectedWithCode(code));
+        restoreEnv = loaded.restoreEnv;
+        // eslint-disable-next-line no-await-in-loop
+        const err = await loaded.emailService
+          .sendEmailVerification(VERIFICATION_ARGS).catch((e) => e);
+        expect(err.permanentRejection).toBe(true);
+      }
+    });
+
+    it('does NOT flag a 4xx as permanent — greylisting retries', async () => {
+      for (const code of [421, 450, 451, 452]) {
+        const loaded = loadWithSendMail(rejectedWithCode(code));
+        restoreEnv = loaded.restoreEnv;
+        // eslint-disable-next-line no-await-in-loop
+        const err = await loaded.emailService
+          .sendEmailVerification(VERIFICATION_ARGS).catch((e) => e);
+        expect(err.permanentRejection).toBe(false);
+      }
+    });
+
+    it('does NOT flag a rejection with no code as permanent', async () => {
+      // Unknown defaults to TRANSIENT. Treating it as permanent would refuse
+      // signups on any failure shape this code has not seen — the opposite of
+      // #514's conclusion.
+      const loaded = loadWithSendMail((opts) => Promise.resolve({
+        accepted: [], rejected: [opts.to], rejectedErrors: [{ recipient: opts.to }],
+      }));
+      restoreEnv = loaded.restoreEnv;
+
+      const err = await loaded.emailService
+        .sendEmailVerification(VERIFICATION_ARGS).catch((e) => e);
+
+      expect(err.permanentRejection).toBe(false);
+    });
+
+    it('does NOT flag a MIXED code set as permanent', async () => {
+      // One recipient 550, another 450. At least one might succeed later, so
+      // the whole send is not permanently undeliverable.
+      const loaded = loadWithSendMail((opts) => Promise.resolve({
+        accepted: [],
+        rejected: [opts.to, 'other@example.com'],
+        rejectedErrors: [
+          { recipient: opts.to, responseCode: 550 },
+          { recipient: 'other@example.com', responseCode: 450 },
+        ],
+      }));
+      restoreEnv = loaded.restoreEnv;
+
+      const err = await loaded.emailService
+        .sendEmailVerification(VERIFICATION_ARGS).catch((e) => e);
+
+      expect(err.permanentRejection).toBe(false);
+    });
+
+    it('still throws on a permanent rejection, with the message intact', async () => {
+      // The #1900 behaviour must be unchanged: adding the flag must not alter
+      // whether or what it throws.
+      const loaded = loadWithSendMail(rejectedWithCode(550));
+      restoreEnv = loaded.restoreEnv;
+
+      await expect(
+        loaded.emailService.sendEmailVerification(VERIFICATION_ARGS)
+      ).rejects.toThrow(/refused/i);
+    });
+  });
+
   it('still throws when the transport reports no per-recipient detail', async () => {
     const loaded = loadWithSendMail((opts) => Promise.resolve({
       accepted: [], rejected: [opts.to], messageId: '<x>',
@@ -348,7 +443,25 @@ describe('registration when the verification email is refused', () => {
     jest.dontMock('nodemailer');
   });
 
-  it('reports the send as failed instead of claiming it was sent', async () => {
+  /**
+   * Issue #1488 item (2) CHANGED THE EXPECTED OUTCOME OF THIS SCENARIO, and
+   * these two tests are updated rather than deleted because their original
+   * intent still matters — it just now applies to a different input.
+   *
+   * This block's transport mock returns responseCode 550, i.e. a PERMANENT
+   * rejection. When #1900 wrote these, every rejection took the
+   * activate-anyway fallback, so asserting `201` + a usable token was the
+   * correct expression of "do not strand the user".
+   *
+   * #1488 item (2) separated the two cases: a permanent rejection now REFUSES
+   * the signup, because there is no mailbox to strand — activating would grant
+   * a usable token for an address nobody controls. The transient case keeps
+   * #1900's exact expectations, and is asserted immediately below with a 450.
+   *
+   * So the behaviour #1900 pinned is intact; what changed is which SMTP reply
+   * reaches it.
+   */
+  it('refuses the signup on a PERMANENT rejection (#1488 item 2)', async () => {
     await authController.registerUser(req, res);
 
     // Guard against the failure mode the first draft of this suite had: if the
@@ -356,14 +469,36 @@ describe('registration when the verification email is refused', () => {
     // fail for reasons having nothing to do with rejected recipients.
     expect(sendMailMock).toHaveBeenCalled();
 
+    expect(res.statusCode).toBe(400);
+    expect(res.payload.verificationStatus).toBe('address_rejected');
+    expect(res.payload.token).toBeFalsy();
+  });
+
+  it('does NOT activate an account whose address is permanently undeliverable', async () => {
+    await authController.registerUser(req, res);
+
+    const activations = User.findOneAndUpdate.mock.calls
+      .map((c) => c[1])
+      .filter((u) => u && (u.status === 'active' || u.emailVerified === true));
+    expect(activations).toEqual([]);
+  });
+
+  it('STILL activates on a TRANSIENT rejection — #1900/#514 behaviour intact', async () => {
+    // #1900's original assertions, against the input they now apply to. A 450
+    // is greylisting: the address may well accept mail on the next attempt, so
+    // stranding the account would be the worse answer.
+    sendMailMock.mockImplementation((opts) => Promise.resolve({
+      accepted: [],
+      rejected: [opts.to],
+      rejectedErrors: [{ recipient: opts.to, responseCode: 450, response: '450 try later' }],
+      messageId: '<queued@resend>',
+    }));
+
+    await authController.registerUser(req, res);
+
     expect(res.statusCode).toBe(201);
     expect(res.payload.verificationEmailSent).toBe(false);
     expect(res.payload.verificationStatus).toBe('send_failed');
-  });
-
-  it('activates the account so the user is not locked out forever', async () => {
-    await authController.registerUser(req, res);
-
     expect(User.findOneAndUpdate).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ status: 'active', emailVerified: true }),
@@ -382,9 +517,35 @@ describe('registration when the verification email is refused', () => {
     // #851 / #1197: both are server-controlled. Verified against production
     // during #1900 — a request naming super_admin/ainative-studio still came
     // back investor/null. That is the control working, not a bug.
+    //
+    // #1488 item (2): the response-body half of this assertion is gone, because
+    // a permanently-rejected signup now returns 400 with no `user` object. The
+    // CONTROL is unaffected and is what this test is actually about — the
+    // `User.create` call below is where role and companyId are pinned, and it
+    // still happens (the row is created, then removed when the send is refused).
+    // The response assertions move to the transient case, where a user object
+    // is still returned.
     expect(User.create).toHaveBeenCalledWith(
       expect.objectContaining({ role: 'investor', companyId: null })
     );
+  });
+
+  it('refuses self-assigned role or company on the TRANSIENT path too', async () => {
+    // The response-body half of the assertion above, against an input that
+    // still produces a user object. Keeps #851's control pinned end to end
+    // rather than only at the create call.
+    sendMailMock.mockImplementation((opts) => Promise.resolve({
+      accepted: [],
+      rejected: [opts.to],
+      rejectedErrors: [{ recipient: opts.to, responseCode: 450, response: '450 try later' }],
+      messageId: '<queued@resend>',
+    }));
+    req.body.role = 'super_admin';
+    req.body.companyId = 'ainative-studio';
+
+    await authController.registerUser(req, res);
+
+    expect(res.statusCode).toBe(201);
     expect(res.payload.user.role).toBe('investor');
     expect(res.payload.user.companyId).toBeNull();
   });

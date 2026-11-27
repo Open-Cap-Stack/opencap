@@ -200,9 +200,44 @@ async function send(to, subject, html) {
     // only an explicitly EMPTY accepted list proves nothing was delivered.
     const accepted = (info && info.accepted) || [];
     if (accepted.length === 0) {
-      throw new Error(
+      /**
+       * Issue #1488 item (2): carry the PERMANENCE on the error, so callers can
+       * decide policy without parsing this message.
+       *
+       * A 5xx SMTP reply is permanent — the recipient does not exist or the
+       * address is invalid, and it will never become deliverable. A 4xx is
+       * transient (greylisting, over quota, try again later), and so is a
+       * rejection carrying no code at all.
+       *
+       * That distinction is the whole of item (2). `controllers/authController`
+       * refuses a signup on a permanent rejection — there is no mailbox to
+       * strand, so #514/#851's "do not create an unreachable account" reasoning
+       * INVERTS — while a transient failure still takes the activate-anyway
+       * fallback, because the address may well work on the next attempt.
+       *
+       * A FLAG rather than a parsed string: `err.message.includes('550')` would
+       * match a 550 appearing anywhere, including inside an address or a
+       * provider's prose, and would silently stop working if this message is
+       * ever reworded. The code is read from `rejectedErrors`, where nodemailer
+       * actually puts it (#1900 established that shape).
+       *
+       * UNKNOWN DEFAULTS TO TRANSIENT, deliberately. Treating an unrecognised
+       * rejection as permanent would refuse signups on any failure shape this
+       * code has not seen, which is a far wider behaviour change than #1488
+       * asks for and the opposite of #514's conclusion. Only an explicit 5xx
+       * refuses.
+       */
+      const err = new Error(
         `Email delivery refused for "${subject}" to ${to} — ${describeRejection(info)}`
       );
+      const codes = (info.rejectedErrors || [])
+        .map((e) => Number(e && e.responseCode))
+        .filter((c) => Number.isFinite(c));
+      // EVERY reported code must be permanent before the send is called
+      // permanent: a mixed set means at least one recipient might succeed later.
+      err.permanentRejection = codes.length > 0 && codes.every((c) => c >= 500 && c < 600);
+      if (codes.length > 0) [err.responseCode] = codes;
+      throw err;
     }
     console.error(
       `[Email] Partially delivered "${subject}": accepted ${accepted.join(', ')}; ${describeRejection(info)}`
