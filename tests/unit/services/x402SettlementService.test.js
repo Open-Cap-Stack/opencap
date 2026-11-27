@@ -654,6 +654,218 @@ describe('x402SettlementService', () => {
       expect(service.purgeExpiredNonces(Date.now() + 86400000 * 365)).toBeGreaterThan(0);
       expect(service.isNonceSeen(PAYER, freshNonce())).toBe(false);
     });
+
+    /**
+     * Issue #1860, defect 2.
+     *
+     * The comment above NONCE_CACHE_TTL_MS states the invariant this block
+     * asserts: the cache "must comfortably exceed the longest authorization
+     * window we accept, so a replay cannot wait out the cache."
+     *
+     * It did not hold. The TTL defaulted to 3600000 **ms** (1 hour) while the
+     * accepted window defaulted to 86400 **seconds** (24 hours) — two
+     * constants in different units, which is how the inversion survived
+     * review. For 23 hours an authorization re-verified cleanly with nothing
+     * but the on-chain check (defect 1, below) between it and a second
+     * settlement.
+     *
+     * Asserted as a RELATIONSHIP rather than against a hard-coded number, so
+     * that an operator raising X402_MAX_VALIDITY_WINDOW_SECONDS cannot
+     * silently re-open the gap — the failure mode a fixed default would not
+     * have caught.
+     */
+    describe('the nonce cache outlives the window it protects (#1860)', () => {
+      /** Re-require with a given env, since both values are read at module load. */
+      function loadWith(env) {
+        const saved = {};
+        Object.keys(env).forEach((k) => { saved[k] = process.env[k]; });
+        Object.entries(env).forEach(([k, v]) => {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        });
+        jest.resetModules();
+        // eslint-disable-next-line global-require
+        const fresh = require('../../../services/x402SettlementService');
+        Object.entries(saved).forEach(([k, v]) => {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        });
+        return fresh;
+      }
+
+      it('covers the default accepted validity window', () => {
+        const fresh = loadWith({
+          X402_NONCE_CACHE_TTL_MS: undefined,
+          X402_MAX_VALIDITY_WINDOW_SECONDS: undefined,
+        });
+        expect(fresh.NONCE_CACHE_TTL_MS / 1000).toBeGreaterThanOrEqual(
+          fresh.MAX_VALIDITY_WINDOW_SECONDS
+        );
+      });
+
+      it('covers an operator-raised validity window', () => {
+        // A week-long accepted window. The cache must stretch to match it
+        // rather than keep its own shorter default.
+        const weekSeconds = 7 * 86400;
+        const fresh = loadWith({
+          X402_NONCE_CACHE_TTL_MS: undefined,
+          X402_MAX_VALIDITY_WINDOW_SECONDS: String(weekSeconds),
+        });
+        expect(fresh.MAX_VALIDITY_WINDOW_SECONDS).toBe(weekSeconds);
+        expect(fresh.NONCE_CACHE_TTL_MS / 1000).toBeGreaterThanOrEqual(weekSeconds);
+      });
+
+      it('a cached nonce has not expired while its authorization is still valid', () => {
+        const fresh = loadWith({
+          X402_NONCE_CACHE_TTL_MS: undefined,
+          X402_MAX_VALIDITY_WINDOW_SECONDS: undefined,
+        });
+        fresh.resetNonceCache();
+        const nonce = freshNonce();
+        expect(fresh.claimNonce(PAYER, nonce)).toBe(true);
+
+        // Advance to the last instant the longest acceptable authorization
+        // would still verify. The claim must still be remembered.
+        const stillValidAt = Date.now() + fresh.MAX_VALIDITY_WINDOW_SECONDS * 1000;
+        expect(fresh.purgeExpiredNonces(stillValidAt)).toBe(0);
+        expect(fresh.isNonceSeen(PAYER, nonce)).toBe(true);
+      });
+    });
+  });
+
+  /* ---------------------------------------------------------------- *
+   * Issue #1860, defect 1 — the on-chain double-spend check
+   * ---------------------------------------------------------------- *
+   *
+   * isAuthorizationUsedOnChain is described in settlePayment as the
+   * "authoritative double-spend check before spending gas", and the module
+   * header names authorizationState() as the layer that holds when the
+   * in-process cache does not. It decoded the returned bool with a regex over
+   * the raw hex string:
+   *
+   *     return /[1-9a-f]/i.test(String(result).replace(/^0x/, ''));
+   *
+   * so every answer that is not a canonical word — null, "0x", "", non-hex,
+   * a short word — decoded to FALSE, i.e. "this authorization has never been
+   * used", and settlement proceeded to broadcast. An unknown chain state
+   * became an affirmative permission to move USDC.
+   *
+   * These cases are reachable in production, not hypothetical: "0x" is the
+   * ordinary successful response when eth_call hits a non-contract address or
+   * a contract without the selector (a misconfigured asset address), and some
+   * providers answer an unavailable eth_call with "result": null.
+   *
+   * The fix fails CLOSED by throwing: settlePayment's existing try/catch
+   * turns that into SETTLEMENT_FAILED with the nonce released, which is the
+   * correct outcome for "the chain did not tell us".
+   */
+
+  describe('on-chain double-spend check fails closed (#1860)', () => {
+    const RELAYER_KEY = `0x${'33'.repeat(32)}`;
+    const TERMS = { assetAddress: USDC_BASE };
+    const NONCE = `0x${'ab'.repeat(32)}`;
+
+    /** Install a transport whose eth_call returns exactly `result`. */
+    function withEthCallResult(result) {
+      jest.resetModules();
+      jest.doMock('axios', () => ({
+        post: jest.fn((url, body) => {
+          if (body.method === 'eth_call') {
+            return Promise.resolve({ data: { jsonrpc: '2.0', result } });
+          }
+          throw new Error(`unexpected RPC ${body.method}`);
+        }),
+      }));
+      // eslint-disable-next-line global-require
+      const fresh = require('../../../services/x402SettlementService');
+      fresh.resetNonceCache();
+      return fresh;
+    }
+
+    it('decodes a canonical true as used', async () => {
+      const fresh = withEthCallResult(`0x${'00'.repeat(31)}01`);
+      await expect(
+        fresh.isAuthorizationUsedOnChain(PAYER, NONCE, TERMS)
+      ).resolves.toBe(true);
+    });
+
+    it('decodes a canonical false as unused', async () => {
+      const fresh = withEthCallResult(`0x${'00'.repeat(32)}`);
+      await expect(
+        fresh.isAuthorizationUsedOnChain(PAYER, NONCE, TERMS)
+      ).resolves.toBe(false);
+    });
+
+    // Each of these previously resolved to `false` — "never used" — which is
+    // the dangerous direction. They must refuse instead.
+    const MALFORMED = [
+      ['null (provider answered an unavailable eth_call)', null],
+      ['"0x" (empty returndata: wrong asset address, or no such selector)', '0x'],
+      ['"" (empty string)', ''],
+      ['non-hex garbage from a proxy returning 200', 'ok'],
+      ['a short word that is not 32 bytes', '0x00'],
+      ['an over-long word', `0x${'00'.repeat(33)}`],
+    ];
+
+    MALFORMED.forEach(([label, result]) => {
+      it(`refuses rather than reporting "unused" for ${label}`, async () => {
+        const fresh = withEthCallResult(result);
+        await expect(
+          fresh.isAuthorizationUsedOnChain(PAYER, NONCE, TERMS)
+        ).rejects.toThrow(/authorizationState/i);
+      });
+    });
+
+    it('a malformed answer makes settlePayment report failure, not settle', async () => {
+      // The end-to-end consequence, which is the point: an undecodable
+      // double-spend check must not let a payment through. Asserted through
+      // the real settlePayment so the try/catch wiring is covered too.
+      jest.resetModules();
+      jest.doMock('axios', () => ({
+        post: jest.fn((url, body) => {
+          const results = {
+            eth_call: '0x', // undecodable authorizationState
+            eth_chainId: '0x2105',
+            eth_getTransactionCount: '0x1',
+            eth_maxPriorityFeePerGas: '0x3b9aca00',
+            eth_getBlockByNumber: { baseFeePerGas: '0x5f5e100' },
+            eth_sendRawTransaction: `0x${'cd'.repeat(32)}`,
+            eth_getTransactionReceipt: { status: '0x1', blockNumber: '0x123' },
+          };
+          if (!(body.method in results)) throw new Error(`unexpected RPC ${body.method}`);
+          return Promise.resolve({ data: { jsonrpc: '2.0', result: results[body.method] } });
+        }),
+      }));
+      // eslint-disable-next-line global-require
+      const fresh = require('../../../services/x402SettlementService');
+      fresh.resetNonceCache();
+      process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+      const verified = fresh.verifyPayment(encodeHeader(buildSignedPayload()));
+      expect(verified.valid).toBe(true);
+
+      const settlement = await fresh.settlePayment(verified);
+      expect(settlement.settled).toBe(false);
+      expect(settlement.code).toBe('SETTLEMENT_FAILED');
+      // And the nonce is released, so a retry against a healthy RPC can work.
+      expect(fresh.isNonceSeen(verified.authorization.from, verified.authorization.nonce))
+        .toBe(false);
+
+      delete process.env.X402_SETTLEMENT_PRIVATE_KEY;
+    });
+
+    it('anchors truth to the ABI word, not to any non-zero nibble', async () => {
+      // ABI-encoded bool true is 0x00..01: the value lives in the last byte.
+      // A regex over the whole word read 0x00..10 as true. That direction was
+      // fail-closed and harmless, but it showed the decode was never anchored
+      // to the layout — so pin the layout explicitly.
+      const fresh = withEthCallResult(`0x${'00'.repeat(31)}10`);
+      // Non-zero word == used. The assertion that matters is that this is
+      // decided by the word's value, which 0x..10 (16) shares with 0x..01.
+      await expect(
+        fresh.isAuthorizationUsedOnChain(PAYER, NONCE, TERMS)
+      ).resolves.toBe(true);
+    });
   });
 
   /* ---------------------------------------------------------------- *

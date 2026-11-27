@@ -160,11 +160,6 @@ const RECEIPT_POLL_INTERVAL_MS = Number(process.env.X402_RECEIPT_POLL_MS || 2000
 /** Gas ceiling for transferWithAuthorization (~80-120k typical). */
 const SETTLEMENT_GAS_LIMIT = BigInt(process.env.X402_SETTLEMENT_GAS_LIMIT || 200000);
 
-/**
- * How long a seen nonce stays cached. Must comfortably exceed the longest
- * authorization window we accept, so a replay cannot wait out the cache.
- */
-const NONCE_CACHE_TTL_MS = Number(process.env.X402_NONCE_CACHE_TTL_MS || 3600000);
 /** Bound on cache size, so a flood of distinct nonces cannot grow it unboundedly. */
 const NONCE_CACHE_MAX_ENTRIES = 10000;
 
@@ -182,6 +177,33 @@ const MAX_VALIDITY_WINDOW_SECONDS = Number(
  */
 const VALIDITY_CLOCK_SKEW_SECONDS = Number(
   process.env.X402_VALIDITY_CLOCK_SKEW_SECONDS || 10
+);
+
+/**
+ * How long a seen nonce stays cached.
+ *
+ * Must exceed the longest authorization window we accept, so a replay cannot
+ * simply wait out the cache and re-present an authorization that still
+ * verifies.
+ *
+ * Issue #1860: that invariant was stated here as a comment and violated by
+ * the defaults. The TTL was `3600000` (1 hour, in MILLIseconds) while
+ * MAX_VALIDITY_WINDOW_SECONDS was `86400` (24 hours, in SECONDS) — two
+ * hand-maintained constants in different units, which is how the inversion
+ * read as correct. For 23 hours an authorization re-verified cleanly with
+ * nothing but the on-chain check between it and a second settlement.
+ *
+ * So it is now DERIVED from the window it has to cover rather than set
+ * alongside it. The point is not only to fix the default: an operator raising
+ * X402_MAX_VALIDITY_WINDOW_SECONDS can no longer silently shrink the
+ * protection relative to what verifyPayment accepts, because the floor moves
+ * with it. An explicit X402_NONCE_CACHE_TTL_MS is still honored, but only to
+ * LENGTHEN — a shorter value would re-open exactly this gap.
+ */
+const NONCE_CACHE_TTL_FLOOR_MS = (MAX_VALIDITY_WINDOW_SECONDS + VALIDITY_CLOCK_SKEW_SECONDS) * 1000;
+const NONCE_CACHE_TTL_MS = Math.max(
+  NONCE_CACHE_TTL_FLOOR_MS,
+  Number(process.env.X402_NONCE_CACHE_TTL_MS) || 0
 );
 
 /* ------------------------------------------------------------------ *
@@ -845,11 +867,32 @@ function encodeTransferWithAuthorization(authorization, signature, terms) {
 /**
  * Ask the token contract whether an authorization nonce is already spent.
  *
- * The authoritative replay check (invariant 4). Returns true only on a
- * definitive non-zero answer; an RPC failure PROPAGATES rather than being
- * read as "unused", so we never settle on the strength of a failed lookup.
+ * The authoritative replay check (invariant 4). Returns a boolean ONLY for a
+ * decodable answer; anything else THROWS rather than being read as "unused",
+ * so we never settle on the strength of a lookup that did not actually
+ * answer. settlePayment's catch turns that into SETTLEMENT_FAILED with the
+ * nonce released — "we do not know" reported honestly, and retryable.
+ *
+ * Issue #1860: this previously decoded with `/[1-9a-f]/i.test(String(result))`,
+ * which honored the paragraph above only for a *transport* failure (rpcCall
+ * throws on those). A SUCCESSFUL eth_call carrying an undecodable body fell
+ * through to `false` — "this authorization has never been used" — and
+ * settlement proceeded to broadcast. Every one of these decoded to false:
+ *
+ *   null   a provider answering an unavailable eth_call with "result": null
+ *          rather than an error (`rpcCall` only rejects `undefined`)
+ *   "0x"   empty returndata — the ORDINARY success response when eth_call
+ *          hits a non-contract address, or a contract without this selector.
+ *          i.e. a misconfigured asset address silently reduced replay
+ *          protection to the in-process cache alone, with no signal at all
+ *   ""     / non-hex / short or over-long words: a proxy or gateway
+ *          returning a non-JSON-RPC body with a 200
+ *
+ * An unknown chain state must not become an affirmative permission to move
+ * USDC, which is the direction that failure took.
  *
  * @returns {Promise<boolean>}
+ * @throws {Error} when the response is not a decodable ABI bool word.
  */
 async function isAuthorizationUsedOnChain(from, nonce, terms) {
   const selector = evm.functionSelector(AUTHORIZATION_STATE_SIGNATURE);
@@ -863,8 +906,21 @@ async function isAuthorizationUsedOnChain(from, nonce, terms) {
     { to: terms.assetAddress, data },
     'latest',
   ]);
-  // A bool returns as a 32-byte word; any non-zero nibble means used.
-  return /[1-9a-f]/i.test(String(result).replace(/^0x/, ''));
+
+  // Decode strictly against the ABI layout: `bool` is one 32-byte word, and
+  // its value is the word, not "some nibble somewhere in it". Validating the
+  // WIDTH is what distinguishes a real `false` from an absent answer — the
+  // old regex could not tell `0x00..00` from `0x` or from `null`.
+  const hex = typeof result === 'string' ? result.replace(/^0x/i, '') : '';
+  if (hex.length !== 64 || !/^[0-9a-f]{64}$/i.test(hex)) {
+    throw new Error(
+      `authorizationState() returned an undecodable response (${JSON.stringify(result)}); `
+      + 'expected a single 32-byte ABI bool word. Refusing to treat an unknown '
+      + 'double-spend state as "unused". Check that the configured asset address '
+      + `(${terms.assetAddress}) is an EIP-3009 token contract on this chain.`
+    );
+  }
+  return BigInt(`0x${hex}`) !== 0n;
 }
 
 /**
@@ -1182,6 +1238,10 @@ module.exports = {
   TOKEN_DOMAIN_VERSION,
   DEFAULT_BASE_RPC_URL,
   MAX_VALIDITY_WINDOW_SECONDS,
+  VALIDITY_CLOCK_SKEW_SECONDS,
+  // Exported so the replay-cache invariant (#1860) can be asserted as a
+  // relationship against the window, not against a hard-coded number.
+  NONCE_CACHE_TTL_MS,
   MAX_EOA_SIGNATURE_HEX_LENGTH,
   // Parsing
   decodePaymentHeader,
