@@ -21,6 +21,28 @@ jest.mock('../../../models/Valuation409A', () => ({
   transitionTo: jest.fn(),
   canTransitionTo: jest.fn(),
   addDocument: jest.fn(),
+
+  // Issue #1930 item 4b: getCompanySummary used to read
+  // `currentValuation.daysUntilExpiration` / `.needsRenewalReminder` as FIELDS.
+  // Both are static methods on the model, so both were `undefined` on every
+  // response and serialised away in JSON — and this mock surface is part of
+  // why that stood: it is a hand-listed set of names, so a handler that read a
+  // field instead of calling a method needed nothing from it, and the omission
+  // was invisible in both directions.
+  //
+  // Delegated to the REAL implementations rather than stubbed, deliberately.
+  // All three are pure functions of the row (arity 1, no I/O), so the real ones
+  // are both safe here and more useful: stubbing them would let this suite pass
+  // against a handler that computed expiry wrongly, which is the defect just
+  // fixed. Behavioural cases live in
+  // tests/security/valuation409ACompanySummaryExpiry.test.js.
+  isExpired: (v) => jest.requireActual('../../../models/Valuation409A').isExpired(v),
+  getDaysUntilExpiration: (v) =>
+    jest.requireActual('../../../models/Valuation409A').getDaysUntilExpiration(v),
+  needsRenewalReminder: (v) => {
+    const real = jest.requireActual('../../../models/Valuation409A');
+    return real.needsRenewalReminder.call(real, v);
+  },
 }));
 
 // Issue #1852: addDocument now resolves the caller-supplied `documentId` and

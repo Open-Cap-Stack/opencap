@@ -185,7 +185,17 @@ class ValuationAuditService {
       documentCount: v.documents?.length || 0,
       requestedBy: v.requestedBy || null,
       createdAt: v.createdAt,
-      isExpired: v.isExpired
+      // Issue #1930: was `v.isExpired`. `isExpired` is a STATIC METHOD on the
+      // model (Valuation409A.js:387, arity 1, takes the row) and is not in the
+      // schema — nothing writes a field by that name anywhere in the repo. So
+      // the field read was `undefined` on every row, and `undefined` serialises
+      // AWAY in JSON, which is why this was never reported: the key simply was
+      // not in the response, so there was no wrong value on screen to doubt.
+      //
+      // Consequence of the old read: an expired 409A was indistinguishable
+      // from a live one in the audit report — the one judgement an auditor
+      // reads this section to make.
+      isExpired: Valuation409A.isExpired(v)
     }));
   }
 
@@ -332,10 +342,28 @@ class ValuationAuditService {
       this.getCompanyValuationHistory(companyId, options),
       this.generateIRSComplianceReport(companyId, options.fiscalYear),
       this.generateGAAPComplianceReport(companyId, options.fiscalYear),
-      MaterialEvent.find({
-        companyId,
-        triggersValuation: true
-      }).sort({ eventDate: -1 }).limit(20)
+      // Issue #1930: this was `.find({...}).sort({ eventDate: -1 }).limit(20)`.
+      // `ZeroDBModel.find` is `async find(query, options)` — it returns a
+      // Promise of an array, not a chainable query builder — so `.sort` threw
+      // synchronously inside this Promise.all and made BOTH auditor-facing
+      // endpoints an unconditional HTTP 500.
+      //
+      // Measured, not inferred: `typeof find(...).sort` is `undefined`, and the
+      // chain raises `TypeError: r.sort is not a function`.
+      //
+      // The sort and the limit are carried into the options argument rather
+      // than dropped, because dropping them would trade the crash for a quiet
+      // wrong answer — events in storage order, unbounded. `{ sort, limit }`
+      // is the second parameter `find` already destructures
+      // (ZeroDBModel.js:723-726) and is the convention in this very file
+      // (`getCompanyValuationHistory` below) and in
+      // materialEventController.js:245. A chainable builder does exist at
+      // ZeroDBModel.js:1668, but it is NOT reachable from a model: measured,
+      // `MaterialEvent.lean()` returns a plain object with no `.find`.
+      MaterialEvent.find(
+        { companyId, triggersValuation: true },
+        { sort: { eventDate: -1 }, limit: 20 }
+      )
     ]);
 
     const currentValuation = await Valuation409A.findCurrentValuation(companyId);
@@ -356,7 +384,17 @@ class ValuationAuditService {
           fairMarketValue: currentValuation.fairMarketValue,
           effectiveDate: currentValuation.effectiveDate,
           expirationDate: currentValuation.expirationDate,
-          daysUntilExpiration: currentValuation.daysUntilExpiration
+          // Issue #1930: was `currentValuation.daysUntilExpiration`, wrong on
+          // both counts — the model exposes a STATIC METHOD and its name is
+          // `getDaysUntilExpiration` (Valuation409A.js:397), so the old read
+          // was a field access AND a name that does not exist. The only
+          // `daysUntilExpiration:` write anywhere is on the unrelated
+          // ExerciseRequest model (:64), set to null.
+          //
+          // Returns null for a row with no expirationDate, which is kept as
+          // null rather than coerced to 0 — a 0 reads as "expires today",
+          // a false alarm on a compliance report.
+          daysUntilExpiration: Valuation409A.getDaysUntilExpiration(currentValuation)
         } : null,
         irsCompliance: {
           compliant: irsCompliance.compliantCount === irsCompliance.valuationCount,
@@ -379,7 +417,32 @@ class ValuationAuditService {
         eventType: e.eventType,
         eventDate: e.eventDate,
         status: e.status,
-        impactSeverity: e.impactSeverity
+        // Issue #1930: was a bare `e.impactSeverity`. MaterialEvent declares
+        // `severity` (MaterialEvent.js:137, enum low|medium|high|critical) and
+        // never `impactSeverity` — verified against the schema, and verified
+        // to have no writer anywhere in the repo in that spelling.
+        //
+        // The rename direction is settled by the write path:
+        // materialEventController.js:198 accepts `impactSeverity` from the
+        // request body and stores it as `severity`, and `MaterialEvent.create`
+        // (:359) always fills `severity` via `determineSeverity` when the
+        // caller omits it — measured: that helper returns a value for every
+        // event type including unknown ones, so a model-created row ALWAYS has
+        // `severity`.
+        //
+        // The outward key stays `impactSeverity`, which is the API's own
+        // outward convention — materialEventController.js:657 already re-maps
+        // the other direction as `impactSeverity: e.severity`. Renaming the
+        // response key instead would be a breaking change to an auditor-facing
+        // payload for no gain.
+        //
+        // No `|| e.impactSeverity` fallback, unlike
+        // valuation409AExportController.js:486/:661. Those two read as
+        // defensive, but nothing in the repo writes that spelling, so the
+        // fallback can only ever be satisfied by stray caller data riding the
+        // `...data` spread in MaterialEvent.create — which is not a source an
+        // audit report should prefer over the stored, enum-validated field.
+        impactSeverity: e.severity
       })),
       complianceStandards: COMPLIANCE_STANDARDS
     };

@@ -985,8 +985,27 @@ exports.getCompanySummary = async (req, res) => {
         fairMarketValue: currentValuation.fairMarketValue,
         effectiveDate: currentValuation.effectiveDate,
         expirationDate: currentValuation.expirationDate,
-        daysUntilExpiration: currentValuation.daysUntilExpiration,
-        needsRenewalReminder: currentValuation.needsRenewalReminder
+        // Issue #1930 item 4b: both of these were field reads of STATIC
+        // METHODS, so both were `undefined` on every response — and
+        // `undefined` serialises away in JSON, so the keys vanished entirely
+        // rather than carrying a visibly wrong value.
+        //
+        //   getDaysUntilExpiration  Valuation409A.js:397  arity 1  not in schema
+        //   needsRenewalReminder    Valuation409A.js:409  arity 1  not in schema
+        //
+        // `daysUntilExpiration` was also the wrong NAME, not just the wrong
+        // shape: the model never exposes that spelling. The only
+        // `daysUntilExpiration:` write in the repo is on the unrelated
+        // ExerciseRequest model (:64), set to null.
+        //
+        // Unlike the rest of #1930 this endpoint does not crash, so this half
+        // was live the whole time: the UI could never warn that a 409A was
+        // about to expire, with nothing on screen to prompt anyone to check.
+        //
+        // getDaysUntilExpiration returns null when there is no expirationDate.
+        // That stays null — a 0 would read as "expires today", a false alarm.
+        daysUntilExpiration: Valuation409A.getDaysUntilExpiration(currentValuation),
+        needsRenewalReminder: Valuation409A.needsRenewalReminder(currentValuation)
       } : null,
       hasCurrentValuation: !!currentValuation,
       needsNewValuation: !currentValuation

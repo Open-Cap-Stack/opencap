@@ -118,6 +118,70 @@ function fmtMultiple(n) {
 }
 function fmtDate(d) { return d ? new Date(d).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) : '—'; }
 
+/**
+ * Issue #1930 item 5: the "Participating" column was `sc.participationRights || '—'`,
+ * inlined in the row map. `ShareClass` declares no `participationRights`, and
+ * nothing in the repo writes it in any spelling — so every share class of every
+ * company rendered an em dash, in a document an accountant attests to.
+ *
+ * It survived review because `scripts/generate-sample-409a.js:144-145`
+ * hand-builds its share-class array with a literal
+ * `participationRights: 'Non-participating'`. The SAMPLE PDF populated the
+ * column correctly while every real PDF did not — the same fixture-shaped
+ * blind spot as #1922's suite, #1904's, and #1920's.
+ *
+ * WHY THIS IS A PROJECTION AND NOT AN INVENTED VALUE. The name was real once:
+ * `scripts/createZeroDBTables.js:201` declares a physical
+ * `participationRights TEXT default 'non-participating'` with the enum
+ * `participating | non-participating | capped`. The live model declares exactly
+ * the two fields that enum is a projection of — `participatingPreferred`
+ * (boolean, :44) and `participationCap` (number, :45) — both of which ARE read
+ * by real consumers (waterfallAnalysisController.js:230-231,
+ * ocfExportService.js:155, WaterfallAllocation). So the three historic states
+ * map onto declared fields without guessing. That distinguishes this from
+ * #1875, where the honest answer was that the value had no counterpart and
+ * must not be derived in the presentation layer.
+ *
+ * Extracted and exported rather than inlined for the same reason `fmtMultiple`
+ * was by #1518: inline in the row map it is unreachable from a test, which is
+ * part of why an em dash on every row went unnoticed for the life of the
+ * feature.
+ *
+ * The cap is kept, not dropped: a 2x-capped participating class and an uncapped
+ * one pay out very differently in an exit, and the historic enum distinguished
+ * them. A string cap is coerced because ZeroDB returns numerics as strings for
+ * real rows (#1220); a non-finite one is ignored rather than printed, so a bad
+ * value degrades to "Participating" instead of "Participating (NaNx cap)".
+ *
+ * An em dash is still returned when the row genuinely carries neither field —
+ * the one honest unknown, as distinct from the old behaviour where every row
+ * was that case.
+ */
+function formatParticipation(sc) {
+  if (!sc || typeof sc !== 'object') return '—';
+
+  // A row written against the historic physical column already holds the
+  // rendered string. Prefer it rather than re-deriving over a value someone
+  // explicitly stored.
+  if (sc.participationRights !== undefined && sc.participationRights !== null
+      && sc.participationRights !== '') {
+    return String(sc.participationRights);
+  }
+
+  const declared = sc.participatingPreferred;
+  if (declared === undefined || declared === null || declared === '') return '—';
+
+  // ZeroDB hands booleans back as strings too, so 'false' must not read as
+  // truthy — which bare `if (declared)` would.
+  const participating = declared === true || declared === 'true' || declared === 1
+    || declared === '1';
+  if (!participating) return 'Non-participating';
+
+  const cap = Number(sc.participationCap);
+  if (Number.isFinite(cap) && cap > 0) return `Participating (${cap}x cap)`;
+  return 'Participating';
+}
+
 // ─── Cover Letter Page ────────────────────────────────────────────────────────
 function addCoverLetterPage(doc, { company, effDate, fmv, sig }) {
   doc.addPage({ margin: 0 });
@@ -385,7 +449,9 @@ async function generatePDF(valuationId, capTableData = {}) {
         sc.issuedShares != null ? Number(sc.issuedShares).toLocaleString() : '—',
         // Issue #1518: a multiple, not a dollar amount — see fmtMultiple.
         fmtMultiple(sc.liquidationPreference),
-        sc.participationRights || '—'
+        // Issue #1930 item 5: was `sc.participationRights || '—'`, a field no
+        // row carries — see formatParticipation.
+        formatParticipation(sc)
       ]);
       if (totalGrantedOptions > 0) {
         rows.push(['Stock Options (granted)', '—', Number(totalGrantedOptions).toLocaleString(), '—', '—']);
@@ -625,4 +691,4 @@ async function generatePDF(valuationId, capTableData = {}) {
 
 // fmtMultiple is exported for test: a suite that reimplements the formatter
 // proves nothing about the shipped one (the #1480 mock trap).
-module.exports = { generatePDF, fmtMultiple };
+module.exports = { generatePDF, fmtMultiple, formatParticipation };

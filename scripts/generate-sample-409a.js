@@ -140,9 +140,19 @@ async function main() {
   const cached = require.cache[Valuation409APath];
   if (cached) cached.exports = pdfValuation409A;
 
+  // Issue #1930 item 5: these two rows used to carry
+  // `participationRights: 'Non-participating'` — a field ShareClass does not
+  // declare and nothing writes. So the SAMPLE PDF rendered the "Participating"
+  // column correctly while every real PDF rendered an em dash, which is how
+  // that bug survived review of this very script's output.
+  //
+  // Now shaped like a real row: `participatingPreferred` / `participationCap`,
+  // the fields the model declares. The Series A is deliberately participating
+  // with a 2x cap, so the sample exercises the non-default branch instead of
+  // agreeing with it by accident.
   const ShareClass = { find: async () => [
-    { name: 'Common Stock', authorizedShares: 10000000, issuedShares: 6500000, liquidationPreference: null, participationRights: 'Non-participating' },
-    { name: 'Series A Preferred', authorizedShares: 3500000, issuedShares: 2850000, liquidationPreference: 28000000, participationRights: 'Non-participating' }
+    { name: 'Common Stock', authorizedShares: 10000000, issuedShares: 6500000, liquidationPreference: null, participatingPreferred: false },
+    { name: 'Series A Preferred', authorizedShares: 3500000, issuedShares: 2850000, liquidationPreference: 28000000, participatingPreferred: true, participationCap: 2 }
   ]};
   const EquityGrant = { find: async () => [
     { numberOfShares: 1200000 },

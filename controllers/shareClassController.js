@@ -29,6 +29,17 @@ const SHARE_CLASS_FIELDS = [
   'liquidationPreference', 'votingRights', 'antiDilutionRights',
   'conversionRatio', 'votesPerShare', 'conversionRights', 'subType',
   'antidilutionProtection', 'seniorityRank', 'pariPassuGroup',
+  // Issue #1930 item 5: both are declared on models/ShareClass.js (:44, :45)
+  // and read by real consumers — waterfallAnalysisController.js:230-231,
+  // ocfExportService.js:155, WaterfallAllocation — but were missing here, so a
+  // POST silently dropped participation terms behind a 201 while
+  // updateShareClassById (which passes the whole body through) persisted them.
+  // Exactly the asymmetry this list was created for in #826.
+  //
+  // Participation is a real liquidation term: a participating preferred class
+  // whose terms were dropped on create is understated in the waterfall, the
+  // OCF export, and the signed 409A PDF's cap table.
+  'participatingPreferred', 'participationCap',
 ];
 
 /**
