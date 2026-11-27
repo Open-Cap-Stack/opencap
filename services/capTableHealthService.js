@@ -507,14 +507,54 @@ async function gatherCompanyData(companyId) {
   const shareClasses = securities.filter((row) => row && row.shareClassId && !row.safeId);
   const safes = securities.filter((row) => row && row.safeId);
 
-  // The freshest APPROVED 409A is what "currency" means here — a requested or
-  // draft valuation is not something the company can rely on, and counting one
-  // would report a stale cap table as current.
+  /**
+   * The freshest APPROVED 409A is what "currency" means here — a requested or
+   * draft valuation is not something the company can rely on, and counting one
+   * would report a stale cap table as current.
+   *
+   * Issue #2015: compared as TIMESTAMPS, not as strings. This was a bare
+   * `.sort().pop()`, which stringifies and compares code-unit order — correct
+   * only if every row shares one zero-padded format.
+   *
+   * They do not. `models/Valuation409A.js:141` declares
+   * `effectiveDate: { type: 'date' }`, but `models/base/ZeroDBModel.js:151-157`
+   * VALIDATES WITHOUT COERCING — it returns a boolean, so any string
+   * `new Date()` can parse is stored verbatim. All three writers pass the client
+   * value straight through (valuation409AController:403 and :694,
+   * Valuation409A.submitDraft:547), and two formats are already produced in this
+   * repo: `.toISOString()` at Valuation409A.js:480 and
+   * `.toISOString().split('T')[0]` at valuation409AExportController.js:299,579.
+   *
+   * The failure was systematic rather than occasional: any alphabetic month name
+   * sorts after every ISO date, because 'M' > '2' in code-unit order. So a
+   * single "March 15, 2026" row won the `.pop()` over every correctly-formatted
+   * date in the table, whatever its year.
+   *
+   * `score409ACurrency` below is format-tolerant (it parses with
+   * `new Date(...).getTime()`), which is exactly what kept this quiet: it
+   * faithfully scored whichever row the sort handed it and reported
+   * `reason: 'Valuation is current'` about a stale one — 15% of the overall
+   * score (DIMENSION_WEIGHTS.valuation409ACurrency) taken from the wrong row.
+   *
+   * Unparseable values are DROPPED rather than left to win the sort, for the
+   * reason this file already argues at :425-428: an unknown is answered
+   * honestly as "missing" rather than as a confident wrong figure. A row reading
+   * 'tomorrow' previously outranked every ISO date and then produced NaN months.
+   *
+   * The RAW stored value is returned, not a timestamp or a normalised string, so
+   * score409ACurrency's input contract is unchanged.
+   *
+   * This is a READER-side fix. Normalising the three write paths and backfilling
+   * the table is the root fix and a data migration — deliberately out of scope
+   * here, the same tradeoff this file documents for the
+   * `companyId`/`ownerCompany` split at :447-469.
+   */
   const lastValuationDate = valuations
     .filter((v) => v && v.status === 'approved' && v.effectiveDate)
-    .map((v) => v.effectiveDate)
-    .sort()
-    .pop() || null;
+    .map((v) => ({ raw: v.effectiveDate, at: new Date(v.effectiveDate).getTime() }))
+    .filter((d) => Number.isFinite(d.at))
+    .sort((a, b) => a.at - b.at)
+    .pop()?.raw ?? null;
 
   return { documents, stakeholders, shareClasses, equityGrants, safes, lastValuationDate };
 }
