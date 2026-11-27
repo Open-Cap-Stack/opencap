@@ -114,6 +114,64 @@ const validTransitions = {
 // Create base model
 const baseModel = createModel('securities', schema);
 
+/**
+ * Issue #1701 — the reciprocal of #1398.
+ *
+ * FOUR models share the one physical `securities` table:
+ *
+ *   models/ShareClass.js       shareClassId   guarded by #1398
+ *   models/EquityPlanModel.js  planId         stamps + filters `_type`
+ *   models/SAFE.js             safeId         THIS FILE — was unguarded
+ *   models/SAFEConversion.js   conversionId   also unguarded (see that file)
+ *
+ * #1398 guarded `ShareClass` and said so explicitly — *"Read-side only, as you
+ * asked"* — so the SAFE direction was never covered. `SAFE.findByCompany`
+ * returned share classes, equity plans and SAFE conversions as SAFEs.
+ *
+ * The `status` term in these queries does NOT narrow it: ZeroDB cannot filter
+ * inside `row_data` (documented at `ZeroDBModel._scanPagesFor`, re-established
+ * in #1626 and all three #1636 items), so `find({ companyId, status })` returns
+ * every row of every type that the `companyId` term matched.
+ *
+ * ## Why `!row.conversionId` is load-bearing, not belt-and-braces
+ *
+ * `safeId` ALONE is not a discriminator here, unlike `shareClassId` for
+ * `ShareClass`. `models/SAFEConversion.js` declares `safeId` as
+ * `required: true` — it is that model's foreign key to the SAFE it converts.
+ * So every conversion row carries a real, valid-looking `safeId`.
+ *
+ * This is exactly why the ad-hoc workaround that used to live in
+ * `controllers/safeController.js` (`allResults.filter(s => s.safeId)`) did not
+ * work: a conversion row passed it and was served to the client as a SAFE,
+ * carrying the CONVERSION's `investmentAmount`. Reproduced in #1701.
+ *
+ * Keyed on field PRESENCE rather than on a `_type` value, matching #1398's
+ * reasoning: no migration is needed, so existing rows are correct immediately,
+ * and — the part that matters most — every pre-existing production row carries
+ * no `_type` at all, so a `_type`-keyed predicate would hide the entire real
+ * table. If a `_type` backfill ever lands, this predicate is the single place
+ * to tighten.
+ */
+const isSafeRow = (row) => Boolean(row && row.safeId && !row.conversionId);
+
+/** Keep only genuine SAFE rows from a read of the shared table. */
+const onlySafes = (rows) => (Array.isArray(rows) ? rows.filter(isSafeRow) : []);
+
+/**
+ * How many extra pages a bounded `find` may read past the first while looking
+ * for enough genuine SAFE rows to fill the page the caller asked for. Bounded
+ * on purpose: a table that is overwhelmingly foreign rows must not turn one
+ * page request into an unbounded scan. See the note on `find` below.
+ */
+const MAX_OVERREAD_PAGES = 5;
+
+// Issue #1675/#1701: the base class's updateOne/updateMany/deleteOne/deleteMany
+// resolve their target through the BASE instance's findOne/find, not through
+// the guarded wrappers installed on the exported literal below — so without
+// this registration a write could reach a row this model's own reads refuse.
+// The predicate is the read predicate, so the two sides cannot drift apart.
+baseModel.setRowTypeGuard(isSafeRow);
+
 // Extended SAFE model with custom methods
 const SAFE = {
     ...baseModel,
@@ -425,9 +483,94 @@ const SAFE = {
 
     // Expose base model methods
     schema: schema,
-    find: baseModel.find.bind(baseModel),
+
+    /**
+     * Issue #1701: `find` is the read every other method in this file goes
+     * through — `findByCompany`, `findByInvestor`, `getTotalFundedAmount`,
+     * `getPendingConversion` all call `this.find`, which resolves HERE on the
+     * exported literal. So this one override guards all of them, with a single
+     * definition of the predicate rather than five copies that can drift
+     * (#984/#1148's shape).
+     *
+     * ## Why the over-fetch, and why it is bounded rather than a multiplier
+     *
+     * The base applies `limit` server-side, BEFORE the foreign rows are known
+     * — the filter is inert on `row_data`, so the page comes back mixed and
+     * the discrimination can only happen here. Post-filtering a page of 10 that
+     * held 3 foreign rows would return 7 SAFEs and look like the end of the
+     * list, which is the same silent-truncation failure as #1222.
+     *
+     * So when the caller asked for a bounded page, read forward until that many
+     * SAFEs are found or the table is exhausted, then trim to exactly what was
+     * asked for. `controllers/safeController.js` used to do a `limit * 3`
+     * version of this inline; that was a guess that broke the moment foreign
+     * rows outnumbered twice the page size, and it only ever helped that one
+     * caller. This is bounded by MAX_OVERREAD_PAGES so a table that is mostly
+     * foreign rows cannot turn one page request into an unbounded scan.
+     */
+    async find(query, options = {}) {
+        const { limit, skip = 0, ...rest } = options || {};
+        if (!limit) {
+            return onlySafes(await baseModel.find.call(baseModel, query, options));
+        }
+
+        const collected = [];
+        let offset = skip;
+        for (let page = 0; page < MAX_OVERREAD_PAGES; page += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            const batch = await baseModel.find.call(baseModel, query, {
+                ...rest,
+                skip: offset,
+                limit
+            });
+            if (!Array.isArray(batch) || batch.length === 0) break;
+
+            collected.push(...onlySafes(batch));
+            if (collected.length >= limit) break;
+            // A short page means the table is exhausted — stop rather than
+            // issuing a request that can only come back empty (#1222's rule).
+            if (batch.length < limit) break;
+            offset += batch.length;
+        }
+
+        return collected.slice(0, limit);
+    },
+
+    // `findOne` and `findById` are NOT wrapped here, deliberately.
+    //
+    // `setRowTypeGuard(isSafeRow)` above already covers both of their paths:
+    // the server-filter branch via #1688's skip-don't-stop probe
+    // (ZeroDBModel:629-634) and the client-side fallback via this fix's
+    // `_scanPagesFor` change. Adding a wrapper on top would be a second copy
+    // of the predicate with nothing left to catch — #1682's lesson, where two
+    // independently-correct fixes combined into a wrong result.
+    //
+    // It is also not merely redundant but actively WRONG: a wrapper that
+    // reduces a foreign hit to `null` cannot skip past it to the genuine row
+    // behind, so it reintroduces exactly the availability regression #1688 was
+    // written to prevent. Measured on a {conversion, its SAFE} pair sharing one
+    // `safeId` — `findOne({ safeId })` returned null for a SAFE that existed.
+    // Both behaviours are pinned by tests rather than left to this comment.
     findOne: baseModel.findOne.bind(baseModel),
     findById: baseModel.findById.bind(baseModel),
+
+    /**
+     * Issue #1701: a count over a shared table cannot be post-filtered — the
+     * transport hands back a number and there are no rows left to discriminate
+     * — so the only correct count is one taken over the guarded rows. Same
+     * trade #1654 made for `Valuation409A` and #1677 for the other four
+     * shared-table models, for the same reason: otherwise a paginated total
+     * disagrees with the rows the page can actually show.
+     */
+    async countDocuments(query = {}, options = {}) {
+        const rows = await baseModel.find.call(baseModel, query, { ...options, limit: 1000 });
+        return onlySafes(rows).length;
+    },
+
+    // Writes: the base seams honour `setRowTypeGuard(isSafeRow)` registered
+    // above, so these stay bound passthroughs rather than gaining a second,
+    // drift-prone copy of the predicate (#1682's lesson — two independent
+    // fixes for one problem combine badly even when each is right alone).
     updateOne: baseModel.updateOne.bind(baseModel),
     updateMany: baseModel.updateMany.bind(baseModel),
     findOneAndUpdate: baseModel.findOneAndUpdate.bind(baseModel),
@@ -436,7 +579,6 @@ const SAFE = {
     deleteMany: baseModel.deleteMany.bind(baseModel),
     findOneAndDelete: baseModel.findOneAndDelete.bind(baseModel),
     findByIdAndDelete: baseModel.findByIdAndDelete.bind(baseModel),
-    countDocuments: baseModel.countDocuments.bind(baseModel),
     exists: baseModel.exists.bind(baseModel),
     distinct: baseModel.distinct.bind(baseModel),
     aggregate: baseModel.aggregate.bind(baseModel)

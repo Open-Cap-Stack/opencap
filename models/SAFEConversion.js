@@ -106,6 +106,36 @@ const schema = {
 // Create base model
 const baseModel = createModel('securities', schema);
 
+/**
+ * Issue #1701 — the mirror of the guard in `models/SAFE.js`.
+ *
+ * This model shares the physical `securities` table with `ShareClass`
+ * (guarded by #1398), `EquityPlanModel` (filters `_type`) and `SAFE`. It had no
+ * discrimination of its own, and inherits every base method bare via
+ * `...baseModel`, so `findByCompany` and `findByFundingRound` returned share
+ * classes, equity plans and SAFEs as conversions.
+ *
+ * `getTotalSharesForRound` is the one that matters most: it sums `sharesIssued`
+ * across the rows a read returns, and that figure is **how many shares a
+ * funding round issued**. A foreign row contributes `undefined` (summed as 0
+ * via the `|| 0`) — but a row that happens to carry a numeric `sharesIssued`
+ * contributes it silently, and `SAFE` rows written by `recordConversion` do
+ * carry `conversionShares`, so the field space overlaps.
+ *
+ * `conversionId` is sufficient on its own here, unlike `safeId` on the SAFE
+ * side: nothing else on this table writes it. Keyed on PRESENCE, not on
+ * `_type`, so pre-existing rows — which carry no `_type` — stay visible.
+ */
+const isConversionRow = (row) => Boolean(row && row.conversionId);
+
+/** Keep only genuine conversion rows from a read of the shared table. */
+const onlyConversions = (rows) => (Array.isArray(rows) ? rows.filter(isConversionRow) : []);
+
+// Issue #1675/#1701: reaches the base write seams (updateOne/updateMany/
+// deleteOne/deleteMany) and the guard-aware branches of findOne, which resolve
+// on the BASE instance rather than on the exported literal below.
+baseModel.setRowTypeGuard(isConversionRow);
+
 // Extended SAFEConversion model with custom methods
 const SAFEConversion = {
     ...baseModel,
@@ -350,6 +380,34 @@ const SAFEConversion = {
                 savings: totalSavings
             }
         };
+    },
+
+    /**
+     * Issue #1701: `...baseModel` above spreads the BARE base `find`, and every
+     * read in this file (`findByFundingRound`, `findByCompany`,
+     * `getPendingForRound`, `getTotalSharesForRound`) goes through `this.find`
+     * — which resolves here on the exported literal. So this one override is
+     * what guards all four, with a single definition of the predicate.
+     *
+     * `findOne`/`findById` are NOT overridden: `setRowTypeGuard` already covers
+     * both of their paths (ZeroDBModel:629-634 and the `_scanPagesFor` change
+     * this issue makes), and a wrapper on top would re-filter what is already
+     * filtered while being unable to skip past a foreign hit to the genuine row
+     * behind it. See the longer note in `models/SAFE.js`.
+     */
+    async find(query, options) {
+        return onlyConversions(await baseModel.find.call(baseModel, query, options));
+    },
+
+    /**
+     * A count over a shared table cannot be post-filtered — the transport hands
+     * back a number, so there are no rows left to discriminate. Counting over
+     * the guarded rows is the only answer that agrees with what `find` returns.
+     * Same trade #1654 made for `Valuation409A` and #1677 for the other four.
+     */
+    async countDocuments(query = {}, options = {}) {
+        const rows = await baseModel.find.call(baseModel, query, { ...options, limit: 1000 });
+        return onlyConversions(rows).length;
     }
 };
 

@@ -310,14 +310,26 @@ exports.getCompanySAFEs = async (req, res) => {
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
 
-    const allResults = await SAFE.find(query, {
+    // Issue #1701: the `limit * 3` over-fetch and the `filter(s => s.safeId)`
+    // that used to sit here are gone — `models/SAFE.js` now discriminates row
+    // type itself, so every caller gets it, not just this one.
+    //
+    // Both halves of the old workaround were wrong, which is why it is removed
+    // rather than kept alongside the model guard (keeping both would be
+    // #1682's double-fix shape):
+    //
+    //  - `s.safeId` is not a discriminator. `SAFEConversion.safeId` is
+    //    `required` — it names the SAFE a conversion converts — so conversion
+    //    rows passed this filter and were served as SAFEs, carrying the
+    //    CONVERSION's `investmentAmount`. Reproduced in #1701.
+    //  - `limit * 3` is a guess, not a bound: it silently truncates the page
+    //    the moment foreign rows outnumber twice the page size, and the
+    //    truncation is indistinguishable from "no more SAFEs".
+    const safes = await SAFE.find(query, {
       sort: { createdAt: -1 },
       skip: (pageNum - 1) * limitNum,
-      limit: limitNum * 3  // over-fetch to account for non-SAFE records
+      limit: limitNum
     });
-
-    // Only return records that are actual SAFEs (have a safeId field)
-    const safes = allResults.filter(s => s.safeId);
     const total = safes.length;
 
     // Normalize each SAFE: ensure issueDate is present (fallback to createdAt)

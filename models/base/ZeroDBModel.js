@@ -589,7 +589,32 @@ class ZeroDBModel {
 
             if (!Array.isArray(batch) || batch.length === 0) return null;
 
-            const hit = batch.find(predicate);
+            // Issue #1701: honour the row-type guard here too.
+            //
+            // #1688 made the SERVER-FILTER branch of `findOne` guard-aware —
+            // it widens its probe and SKIPS foreign rows rather than stopping
+            // on one. This client-side fallback was left behind: its predicate
+            // is built from the caller's query terms alone
+            // (`findOne`:640-647) and carries no row-type term, so on a shared
+            // physical table it returned the first row matching the business
+            // key regardless of which model wrote it.
+            //
+            // Not a contrived collision. `SAFEConversion.safeId` is `required`
+            // and names the SAFE it converts, so a conversion row and its SAFE
+            // ALWAYS collide on `{ safeId }` by construction, and both live in
+            // the `securities` table.
+            //
+            // SKIP rather than stop, which is the same rule #1688 established
+            // for the other branch and for the same reason: returning null
+            // because a foreign row sorted first would hide the genuine row
+            // directly behind it — an availability regression caused BY the
+            // guard, which is the one outcome worse than the leak it closes.
+            //
+            // With no guard registered (the default for ~122 models) this is
+            // exactly `batch.find(predicate)` as before.
+            const hit = batch.find(
+                (row) => predicate(row) && this._rowTypeAllows(row)
+            );
             if (hit) return hit;
 
             // A short page means the table is exhausted; stop rather than
