@@ -84,7 +84,35 @@ exports.fundraise = async (req, res) => {
         safeAmount: raiseAmount,
         valuationCap: valuationCap || preMoney,
         discountRate: discountRate || 0,
-        currentSharePrice: sharePrice,
+        // Issue #2032: this was `currentSharePrice: sharePrice`, and
+        // `calculateSAFEDilution` destructures `pricePerShare`
+        // (safeDilutionService.js:69). `currentSharePrice` appears NOWHERE in
+        // that service — grepped, zero occurrences — so the price was
+        // `undefined` on every call through this endpoint, and the arithmetic
+        // collapsed rather than erroring:
+        //
+        //   discountedPrice = undefined * (1 - 20/100)    -> NaN
+        //   conversionPrice = Math.min(capPrice, NaN)     -> NaN
+        //   safeShares      = NaN > 0 ? ... : 0           -> 0
+        //
+        // `Math.min` propagates NaN regardless of the other operand, and the
+        // `> 0` guard then reads as "no conversion" rather than as a bad
+        // input. Reproduced against the real service — a $2M SAFE on a $10M
+        // cap over 10M shares at $2.00/share:
+        //
+        //   currentSharePrice:  safeShares 0        dilution 0%       method 'discount'
+        //   pricePerShare:      safeShares 2000000  dilution 16.67%   method 'valuation_cap'
+        //
+        // So every SAFE and note scenario reported ZERO dilution and ZERO
+        // SAFE-holder ownership however large the raise, and misreported the
+        // conversion method as `discount` when the cap should have won.
+        // `calculationResult` goes straight into the 200 response's
+        // `calculationDetails`, so the wrong answer is what the founder sees.
+        //
+        // Note the error direction: zero dilution systematically favours the
+        // company over the SAFE holder, the same direction #1786 and #1779
+        // found in this service's other two defects.
+        pricePerShare: sharePrice,
         existingShares: effectiveExistingShares,
         stakeholders
       });
