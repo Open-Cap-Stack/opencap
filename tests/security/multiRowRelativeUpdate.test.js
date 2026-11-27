@@ -317,14 +317,42 @@ describe('#1591: the measurement behind the design choice', () => {
     // The evidence for refusing rather than retrying. If a legitimate bulk
     // relative update ever appears, this test is where it will be noticed —
     // and the refusal can then be revisited with a real caller to design for.
+    //
+    // #1661 UPDATE: this used to assert the literal substrings
+    // `integration._id` and `trigger._id`, and went red on main the moment
+    // #1661 rewrote all 26 such sites to the shared `rowKey(doc)` helper —
+    // because `databaseAdapter`-created rows carry only `row_id`, so `doc._id`
+    // was always undefined in production and `findByIdAndUpdate` threw on it.
+    //
+    // That change does not weaken this test's premise, it strengthens it: both
+    // sites still address ONE logical record, now by an id that actually
+    // resolves. But pinning the old spelling meant a correct fix broke an
+    // unrelated assertion — the hazard of asserting on an expression's exact
+    // TEXT rather than on the property it stands in for. Which is this file's
+    // own #979/#984 lesson, applied to its own test.
+    //
+    // So assert the PROPERTY: each site passes a single-record id expression to
+    // a by-id write, under either the legacy `doc._id` spelling or the
+    // `rowKey(doc)` helper that replaced it. A genuinely bulk relative update
+    // would match neither, which is what this test exists to catch.
     const byIdSites = [
-      ['services/integrationMarketplaceService.js', 'integration._id'],
-      ['services/triggerEngineService.js', 'trigger._id'],
+      ['services/integrationMarketplaceService.js', 'integration'],
+      ['services/triggerEngineService.js', 'trigger'],
     ];
 
-    for (const [rel, idExpr] of byIdSites) {
+    for (const [rel, docVar] of byIdSites) {
       const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-      expect(src).toContain(idExpr);
+      expect(src).toMatch(new RegExp(`(${docVar}\\._id|rowKey\\(\\s*${docVar}\\s*\\))`));
+    }
+
+    // And where `rowKey` is used it must be the SHARED helper, not a fourth
+    // local copy of the row_id-or-_id expression — #1661's own reason for
+    // existing, and the drift this file's notes are about.
+    for (const [rel] of byIdSites) {
+      const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      if (src.includes('rowKey(')) {
+        expect(src).toMatch(/require\(['"][^'"]*utils\/rowKey['"]\)/);
+      }
     }
 
     // zerodbSyncService's $inc is on a MONGOOSE schema, so it never reaches
