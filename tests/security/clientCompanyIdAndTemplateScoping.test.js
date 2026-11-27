@@ -139,7 +139,7 @@ describe('#1055 email template update/delete must use the company, not just chec
     expect(zerodbService.deleteRowById).not.toHaveBeenCalled();
   });
 
-  test('the caller\'s own template is still updatable, and the write is company-scoped', async () => {
+  test('the caller\'s own template is still updatable, and the write targets that row', async () => {
     armRows([MINE]);
     zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
@@ -149,7 +149,19 @@ describe('#1055 email template update/delete must use the company, not just chec
 
     expect(res.statusCode).toBe(200);
     const [, opts] = zerodbService.updateRows.mock.calls[0];
-    expect(opts.filter).toEqual({ row_id: 'row-mine', companyId: MY_CO });
+
+    // Issue #1623: this asserted `{ row_id, companyId }` exactly. #1643 then
+    // removed the companyId term — correctly, because the two-key shape fell
+    // off zerodbService's arity-gated row_id fast path and silently wrote
+    // nothing — but this assertion was left behind and began failing on main.
+    //
+    // The company term was never the protection here. `findOwnTemplate` runs
+    // first and is strictly stronger: it 404s a foreign template and compares
+    // companyId for EXACT equality, because ZeroDB substring-matches string
+    // fields (#979) — which the sibling test below pins directly. So what this
+    // test should assert is that the write targets the row that was resolved
+    // and ownership-checked, which is what it now does.
+    expect(opts.filter.row_id).toBe('row-mine');
     expect(opts.update.name).toBe('Renamed');
   });
 

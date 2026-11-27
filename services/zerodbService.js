@@ -866,6 +866,126 @@ class ZeroDBService {
     throw error;
   }
 
+  /**
+   * Issue #1623: apply a single-row update addressed by `row_id`, honouring any
+   * ADDITIONAL filter terms rather than ignoring them or being disabled by them.
+   *
+   * WHY THIS EXISTS
+   *
+   * `row_id` is a top-level ZeroDB column, not a `row_data` key, so the remote
+   * `/query` endpoint cannot match on it — hence the fast path that reads the
+   * row by id instead. That fast path used to be gated on
+   * `Object.keys(filter).length === 1`, i.e. on the filter's ARITY, which made
+   * it a trap: any caller that added a second, perfectly sensible constraint
+   * (`{ row_id, companyId }`) fell off the fast path, had its row_id POSTed as
+   * a row_data query, matched nothing, and got `{ modified_count: 0 }` back
+   * with no error. #1055 walked into this while HARDENING tenancy on
+   * `PUT /email-templates/:id` and turned a working write into a silent no-op
+   * that still answered 200 (#1623).
+   *
+   * THE SHAPE OF THE FIX
+   *
+   * Split the filter instead of refusing the shape: address the row by its
+   * `row_id`, then verify the remaining terms against the row we actually
+   * fetched. This is correct for any arity, and the extra constraint keeps its
+   * meaning — a `row_id` whose row does not satisfy the other terms (another
+   * tenant's row, a stale status) reports zero matches and is NOT written.
+   *
+   * Zero-match, not a throw, deliberately: that is what every other
+   * non-matching filter in this method returns, and the mismatch is a
+   * legitimate outcome (the caller named a row that no longer fits its
+   * predicate), not a fault. Callers needing to distinguish must check
+   * `matched_count` — which is now truthful, where before it was 0 for both.
+   *
+   * @param {Object} filter - filter containing `row_id` plus zero or more terms
+   * @param {Object} update - the update to apply
+   * @param {string} tableName
+   * @returns {Promise<{modified_count: number, matched_count: number}>}
+   */
+  async _updateRowByIdWithFilter(filter, update, tableName) {
+    const extraTerms = Object.fromEntries(
+      Object.entries(filter).filter(([key]) => key !== 'row_id')
+    );
+
+    // No other terms: byte-for-byte the pre-#1623 single-key behaviour, so the
+    // common case gains no extra round trip. apiKeyController and
+    // securityIssuanceController — the repo's other row_id writers, all
+    // single-key — take this branch and are unaffected.
+    if (Object.keys(extraTerms).length === 0) {
+      return await this._readModifyWriteRow(filter.row_id, update, tableName);
+    }
+
+    const url = `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`;
+    let existing;
+    try {
+      existing = await this._withRetry(() => this.client.get(url));
+    } catch (error) {
+      // A row_id that does not exist is "matched nothing", same as any other
+      // filter that finds no row. Anything else is a real transport fault and
+      // must not be laundered into a successful no-op (#1326, #1550).
+      if (error.response?.status === 404) {
+        return { modified_count: 0, matched_count: 0 };
+      }
+      throw error;
+    }
+
+    // Verified with the SAME predicate the query path post-filters with, so the
+    // two paths cannot drift on what "matches" means (#979's four hand-written
+    // copies, one of which had regressed, are the argument against a second
+    // implementation here).
+    if (!this._rowMatchesFilterExactly(existing?.data || {}, extraTerms)) {
+      console.warn(
+        `[ZeroDB #1623] ${tableName}/${filter.row_id}: addressed by row_id but the `
+        + `remaining filter terms (${Object.keys(extraTerms).join(', ')}) do not match `
+        + 'the stored row. Reporting 0 matched rather than writing.'
+      );
+      return { modified_count: 0, matched_count: 0 };
+    }
+
+    return await this._readModifyWriteRow(filter.row_id, update, tableName);
+  }
+
+  /**
+   * Issue #1623: the delete counterpart of `_updateRowByIdWithFilter`.
+   *
+   * Same split-the-filter shape: address by `row_id`, verify the remaining
+   * terms against the stored row, then delete. A mismatch reports
+   * `{ deleted_count: 0 }` and deletes nothing — which for a tenancy term is
+   * the whole point, and is strictly stronger than the arity-gated version that
+   * simply never ran.
+   *
+   * @param {Object} filter - filter containing `row_id` plus zero or more terms
+   * @param {string} tableName
+   * @returns {Promise<{deleted_count: number}>}
+   */
+  async _deleteRowByIdWithFilter(filter, tableName) {
+    const base = `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`;
+    const extraTerms = Object.fromEntries(
+      Object.entries(filter).filter(([key]) => key !== 'row_id')
+    );
+
+    if (Object.keys(extraTerms).length > 0) {
+      let existing;
+      try {
+        existing = await this._withRetry(() => this.client.get(base));
+      } catch (error) {
+        if (error.response?.status === 404) return { deleted_count: 0 };
+        throw error;
+      }
+      if (!this._rowMatchesFilterExactly(existing?.data || {}, extraTerms)) {
+        console.warn(
+          `[ZeroDB #1623] ${tableName}/${filter.row_id}: addressed by row_id but the `
+          + `remaining filter terms (${Object.keys(extraTerms).join(', ')}) do not match `
+          + 'the stored row. Refusing the delete.'
+        );
+        return { deleted_count: 0 };
+      }
+    }
+
+    await this.client.delete(base);
+    return { deleted_count: 1 };
+  }
+
   _applyUpdateToRowData(currentData, update, tableName = 'unknown') {
     const base = currentData && typeof currentData === 'object' ? currentData : {};
     if (!update || typeof update !== 'object') return { ...base };
@@ -1324,8 +1444,31 @@ class ZeroDBService {
       // queryTable can't match on it — without this, an update targeting a
       // row_id found nothing and silently reported 0 modified (#829).
       // Mirrors the equivalent fast path in deleteRows below.
-      if (filter && filter.row_id && Object.keys(filter).length === 1) {
-        return await this._readModifyWriteRow(filter.row_id, update, tableName);
+      //
+      // Issue #1623: taken whenever row_id is PRESENT, not only when it is the
+      // filter's single key. The old `Object.keys(filter).length === 1` trigger
+      // made the fast path depend on the filter's ARITY, so a caller adding a
+      // redundant-but-sensible second constraint fell off it and into
+      // queryTable — which POSTs the filter, row_id included, as a row_data
+      // query ZeroDB cannot satisfy. Zero rows, zero PUTs, and a success-shaped
+      // return.
+      //
+      // #1055 did exactly that to PUT /email-templates/:id: it added
+      // `companyId` to an already-correct row_id filter as belt-and-braces
+      // tenancy, and silently took the whole write offline while the handler
+      // went on answering 200. #1643 fixed that handler by removing the second
+      // key, and named THIS change as the follow-up it was deliberately
+      // leaving — because removing today's extra key fixes today's bug and
+      // leaves the trap armed for the next caller who adds a defensible
+      // constraint.
+      //
+      // The remaining terms are not discarded — they are VERIFIED against the
+      // fetched row. So the second constraint still constrains: a row_id
+      // belonging to another tenant does not get written. That is strictly
+      // stronger than the old behaviour, which only held the line because the
+      // whole write was a no-op.
+      if (filter && filter.row_id) {
+        return await this._updateRowByIdWithFilter(filter, update, tableName);
       }
 
       // First, find matching rows to get their row_ids
@@ -1509,11 +1652,19 @@ class ZeroDBService {
 
       // Fast path: if filtering by row_id directly, skip query and delete immediately
       // row_id is a top-level ZeroDB column, not inside row_data, so queryTable won't find it
-      if (filter && filter.row_id && Object.keys(filter).length === 1) {
-        await this.client.delete(
-          `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`
-        );
-        return { deleted_count: 1 };
+      //
+      // Issue #1623: taken whenever row_id is PRESENT, for the same reason as
+      // updateRows above — the old arity gate silently disabled the whole
+      // operation for any caller that added a second constraint. Here the
+      // stakes are higher than a lost edit: a tenancy-hardened delete that
+      // quietly deletes nothing and returns `{ deleted_count: 0 }` reads as
+      // "already gone" and leaves the row in place.
+      //
+      // Additional terms are VERIFIED against the fetched row before deleting,
+      // so `{ row_id, companyId }` genuinely refuses another tenant's row
+      // instead of merely failing to find it.
+      if (filter && filter.row_id) {
+        return await this._deleteRowByIdWithFilter(filter, tableName);
       }
 
       // First, find matching rows to get their row_ids

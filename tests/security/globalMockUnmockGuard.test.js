@@ -138,6 +138,30 @@ describe('Issue #1355: a suite needing the real module must unmock it matchably'
         );
         if (!absolutePattern.test(src)) continue;
 
+        // Issue #1512 (this guard's own documented blind spot, again): an
+        // absolute path to a module's SOURCE FILE is not a module load. A
+        // static ratchet that does
+        //
+        //     fs.readFileSync(path.join(__dirname, '../..', 'services/zerodbService.js'))
+        //
+        // reads the file as text to assert something about the code, and never
+        // requires it — so no unmock is relevant and demanding one is a false
+        // positive. #1643's emailTemplateUpdateWriteLands.test.js does exactly
+        // that and was flagged for it, while correctly using its own
+        // deliberate jest.mock for the module itself.
+        //
+        // Distinguished by looking for a read of that same path rather than by
+        // trying to parse requires: a suite that BOTH reads the source and
+        // loads it absolutely is still flagged, because the second half is a
+        // real problem.
+        const readsAsSource = new RegExp(
+          `readFileSync\\(\\s*path\\.(?:join|resolve)\\(\\s*__dirname[^)]*${name}`
+        );
+        const loadsAbsolutely = new RegExp(
+          `require\\(\\s*path\\.(?:join|resolve)\\(\\s*__dirname[^)]*${name}`
+        );
+        if (readsAsSource.test(src) && !loadsAbsolutely.test(src)) continue;
+
         // A matching unmock must be the RELATIVE form — that is what actually
         // resolves to the registration. Accept any relative depth.
         const relativeUnmock = new RegExp(
