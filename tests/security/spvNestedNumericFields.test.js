@@ -77,6 +77,10 @@ jest.mock('../../models/SPV', () => {
     findOne: jest.fn(),
     findById: jest.fn(),
     findByIdAndUpdate: jest.fn(),
+    // Issue #2079: liquidateSPV claims the liquidation through a
+    // version-asserted transition before marking any asset, so this is part
+    // of the contract the handler reads. Omitting it makes it 500.
+    transitionTo: jest.fn(),
   };
 });
 jest.mock('../../models/SPVAssetModel', () => {
@@ -172,6 +176,18 @@ beforeEach(() => {
   SPV.findById.mockResolvedValue(SPV_ROW);
   SPV.findOne.mockResolvedValue(SPV_ROW);
   SPV.findByIdAndUpdate.mockResolvedValue({ ...SPV_ROW, Status: 'Closed' });
+  // Issue #2079: faithful stand-in — re-read, evaluate the precondition
+  // against that row, then apply. An unconditional success here would stop
+  // the liquidate cases exercising the terminal-state refusal.
+  SPV.transitionTo.mockImplementation(async (spvId, nextStatus, precondition, fields = {}) => {
+    const fresh = await SPV.findOne({ SPVID: spvId });
+    if (!fresh) throw new Error('SPV not found');
+    if (typeof precondition === 'function') {
+      const refusal = precondition(fresh);
+      if (refusal) throw new Error(refusal);
+    }
+    return { ...fresh, ...fields, Status: nextStatus };
+  });
   SPVAsset.find.mockResolvedValue(STRING_ASSETS);
   SPVAsset.updateMany.mockResolvedValue({});
   SPVInvestment.find.mockResolvedValue(STRING_INVESTMENTS);

@@ -18,7 +18,11 @@ jest.mock('../../../models/SPV', () => {
     findById: jest.fn(),
     findOne: jest.fn(),
     findByIdAndUpdate: jest.fn(),
-    findOneAndUpdate: jest.fn()
+    findOneAndUpdate: jest.fn(),
+    // Issue #2079: liquidateSPV claims the liquidation through a
+    // version-asserted transition before marking any asset, so this is part
+    // of the contract the handler reads. Omitting it makes it 500.
+    transitionTo: jest.fn()
   };
 });
 
@@ -61,6 +65,21 @@ describe('SPV Nested Endpoints', () => {
     req.user = { userId: 'user_1', role: 'founder', companyId: 'COMPANY001' };
     res = httpMocks.createResponse();
     jest.clearAllMocks();
+    // Issue #2079: faithful stand-in for the version-asserted transition —
+    // re-read, evaluate the caller's precondition against THAT row, apply.
+    // Stubbing it as an unconditional success would make the
+    // already-liquidated case below stop testing anything.
+    SPV.transitionTo.mockImplementation(
+      async (spvId, nextStatus, precondition, fields = {}) => {
+        const fresh = await SPV.findById(spvId) || await SPV.findOne({ SPVID: spvId });
+        if (!fresh) throw new Error('SPV not found');
+        if (typeof precondition === 'function') {
+          const refusal = precondition(fresh);
+          if (refusal) throw new Error(refusal);
+        }
+        return { ...fresh, ...fields, Status: nextStatus };
+      }
+    );
   });
 
   const mockSPV = {

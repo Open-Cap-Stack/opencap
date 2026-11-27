@@ -276,6 +276,16 @@ describe('#1333 — a VERSION_CONFLICT handler is never dead code', () => {
       // Found by this guard firing on authController.js's #1549 fix: the guard
       // working as intended on a pattern it had not been taught yet, which is
       // the same false-positive shape the comment above warns against.
+      //
+      // Issue #2079: `.transitionTo(` is the third such pattern, and it fired
+      // the same way — on SPVNested.js's new conflict handler, which is LIVE:
+      // `SPV.transitionTo` delegates to `guardedTransition` inside the model.
+      // Listed rather than worked around, after checking that every model
+      // exposing the name really is version-asserted — SPV and SAFE both go
+      // through `guardedTransition`, and Valuation409A passes an explicit
+      // `expectedVersion`. It had not surfaced before only because
+      // `TransferRequest.transitionTo`, the fourth, has no controller that
+      // catches its conflict.
       const canRaise = new RegExp([
         'expectedVersion',
         'requireVersionGuard',
@@ -285,7 +295,8 @@ describe('#1333 — a VERSION_CONFLICT handler is never dead code', () => {
         '\\w+Guarded\\(',           // e.g. pauseGuarded(, extendWindowGuarded(
         '\\.recordExercise\\(',     // EquityGrant / Termination ledger appends
         '\\.recordVote\\(',
-        '\\.recordConversion\\('
+        '\\.recordConversion\\(',
+        '\\.transitionTo\\('        // SPV / SAFE / Valuation409A status transitions
       ].join('|')).test(src);
       if (!canRaise) offenders.push(`${dir}/${file}`);
     }

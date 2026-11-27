@@ -87,6 +87,12 @@ jest.mock('../../models/SPV', () => {
     findById: jest.fn(),
     findOne: jest.fn(),
     findByIdAndUpdate: jest.fn(),
+    // Issue #2079: liquidateSPV now CLAIMS the liquidation through a
+    // version-asserted transition before marking any asset, so this is part
+    // of the contract the handler reads rather than incidental I/O. Omitting
+    // it makes the handler 500 — the same incomplete-mock trap #2033 fixed
+    // for the enums.
+    transitionTo: jest.fn(),
   };
 });
 
@@ -164,6 +170,19 @@ beforeEach(() => {
   SPV.findById.mockResolvedValue(null);
   SPV.findOne.mockResolvedValue(null);
   SPV.findByIdAndUpdate.mockResolvedValue(null);
+  // Issue #2079: a faithful stand-in for the real helper — re-read the row,
+  // evaluate the caller's precondition against THAT row, then apply. Stubbing
+  // it as an unconditional success would make the liquidate cases below stop
+  // exercising the terminal-state refusal they exist to check.
+  SPV.transitionTo.mockImplementation(async (spvId, nextStatus, precondition, fields = {}) => {
+    const fresh = await SPV.findOne({ SPVID: spvId });
+    if (!fresh) throw new Error('SPV not found');
+    if (typeof precondition === 'function') {
+      const refusal = precondition(fresh);
+      if (refusal) throw new Error(refusal);
+    }
+    return { ...fresh, ...fields, Status: nextStatus };
+  });
   SPVAsset.find.mockResolvedValue([]);
   SPVAsset.updateMany.mockResolvedValue({ modifiedCount: 0 });
   SPVInvestment.find.mockResolvedValue([]);
@@ -208,17 +227,17 @@ describe('#2033 defect 1 — closeSPV/liquidateSPV must stay inside SPV.VALID_ST
     SPVAsset.find.mockResolvedValue([assetRow('active', 200000, 300000)]);
     SPVAsset.updateMany.mockResolvedValue({ modifiedCount: 1 });
     SPVInvestment.find.mockResolvedValue([investmentRow()]);
-    SPV.findByIdAndUpdate.mockImplementation(async (_id, update) => ({
-      ...spvRow(),
-      ...update,
-    }));
 
     await controller.liquidateSPV(req, res);
 
     expect(res.statusCode).toBe(200);
-    const written = SPV.findByIdAndUpdate.mock.calls[0][1];
-    expect(SPV.VALID_STATUSES).toContain(written.Status);
-    expect(written.Status).toBe(terminalLiquidateStatus());
+    // Issue #2079: the liquidation status now goes through the
+    // version-asserted transition rather than a bare findByIdAndUpdate, so
+    // the status under test is that call's `nextStatus` argument.
+    expect(SPV.transitionTo).toHaveBeenCalledTimes(1);
+    const nextStatus = SPV.transitionTo.mock.calls[0][1];
+    expect(SPV.VALID_STATUSES).toContain(nextStatus);
+    expect(nextStatus).toBe(terminalLiquidateStatus());
   });
 
   it('the Status closeSPV writes has an entry in TRANSITION_RULES, so the row is not frozen', async () => {

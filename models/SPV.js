@@ -7,6 +7,7 @@
 
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
+const { guardedTransition } = require('./base/guardedTransition');
 
 // Valid status values (lifecycle states for issue #580)
 const VALID_STATUSES = ['draft', 'in_review', 'raising', 'closing', 'wired', 'canceled'];
@@ -394,6 +395,70 @@ const SPV = {
      */
     getValidComplianceStatuses() {
         return [...VALID_COMPLIANCE_STATUSES];
+    },
+
+    /**
+     * Issue #2079: a version-asserted status transition, so the precondition is
+     * evaluated against the SAME row whose version the write asserts.
+     *
+     * THE BUG THIS EXISTS TO STOP. `controllers/SPVNested.js`'s `liquidateSPV`
+     * was read-check-write: it resolved the SPV, checked the status was not
+     * already terminal, and then — unconditionally, filtered only by row id —
+     * marked every asset and recomputed the LP distribution. `resolveOwnedSPV`
+     * is awaited, so in any concurrent pair BOTH reads complete before either
+     * write begins; the check never saw the other caller. Measured on two
+     * simultaneous calls against one `wired` SPV: both returned 200 and
+     * `SPVAsset.updateMany` fired TWICE, i.e. the payout ran twice for one
+     * liquidation event.
+     *
+     * Same shape and same remedy as `TransferRequest.transitionTo` (#1264),
+     * which is the established house pattern for this class. `spvs` rows carry
+     * `__v` (`ZeroDBModel.create` writes it), so `expectedVersion` has
+     * something real to compare against — unlike #1705's create-vs-create
+     * race, where there is no row yet to carry a version.
+     *
+     * WHAT THIS DOES NOT GUARANTEE — do not cite it as prevention.
+     * `guardedTransition`'s own header states the limit (#1659/#1687): the
+     * version check and the whole-row PUT are not atomic, and ZeroDB has no
+     * compare-and-swap or conditional PUT (#1736). A writer whose complete
+     * read-check-write cycle finishes inside another's in-flight window is
+     * still lost, with both callers told they succeeded — #1659 measured that
+     * at roughly 10% under real latency, and #1687 had to correct eleven
+     * issues that had repeated a stronger promise than the code delivers.
+     *
+     * So a surfaced conflict here is trustworthy; the ABSENCE of one is NOT
+     * proof there was no contention. What it converts is a STRUCTURAL 100%
+     * double-liquidation into a mostly-detected conflict, which is the
+     * available win on this storage layer. The residual belongs to
+     * #1659/#1736, not to the caller.
+     *
+     * Note the capitalised field name: SPV rows store the status as `Status`,
+     * not the `status` the helper defaults to.
+     *
+     * @param {string} spvId - SPVID (the business id the API hands out)
+     * @param {string} nextStatus - status to move to; must be a VALID_STATUSES member
+     * @param {Function} precondition - (freshRow) => refusal message, or null to allow
+     * @param {Object} [fields] - additional fields written in the SAME write
+     * @returns {Object} the SPV after the transition
+     */
+    async transitionTo(spvId, nextStatus, precondition, fields = {}) {
+        // Refused here rather than written, because the whole point of the
+        // #2033 fix this builds on is that a status outside the enum freezes
+        // the row: TRANSITION_RULES has no entry for it, so every later
+        // transition is rejected and status queries stop matching it.
+        if (!validators.isValidStatus(nextStatus)) {
+            throw new Error(`Invalid status. Valid values: ${VALID_STATUSES.join(', ')}`);
+        }
+
+        return guardedTransition({
+            model: baseModel,
+            filter: { SPVID: spvId },
+            statusField: 'Status',
+            notFoundMessage: 'SPV not found',
+            precondition,
+            nextStatus,
+            fields
+        });
     },
 
     // Expose base model methods

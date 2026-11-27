@@ -834,21 +834,87 @@ exports.liquidateSPV = async (req, res) => {
       );
     }
 
+    // Issue #2079: CLAIM THE LIQUIDATION BEFORE DOING IT.
+    //
+    // THE BUG THIS FIXES. The status write used to come AFTER the asset
+    // marking below, and was an unconditional `findByIdAndUpdate` filtered
+    // only by row id. Combined with the status check far above — which runs
+    // against the row `resolveOwnedSPV` read, and `resolveOwnedSPV` is awaited
+    // — this was read-check-write: in any concurrent pair BOTH reads complete
+    // before either write begins, so the check never saw the other caller.
+    // Measured on two simultaneous calls against one `wired` SPV: both
+    // returned 200 and `SPVAsset.updateMany` fired TWICE, re-marking every
+    // asset and recomputing the LP distribution for a single liquidation.
+    //
+    // Two things changed, and the ORDERING is the substantive one:
+    //
+    //   1. The terminal-state check and the status write are now ONE
+    //      version-asserted operation (`SPV.transitionTo`), so the
+    //      precondition is evaluated against the same row whose `__v` the
+    //      write asserts rather than against the caller's earlier snapshot.
+    //
+    //   2. It runs HERE, before the asset marking. That is what makes it a
+    //      gate rather than a record: a caller that loses the race is refused
+    //      and never reaches `SPVAsset.updateMany`. Version-asserting the old
+    //      trailing write would have detected the race only after the
+    //      destructive work had already happened twice.
+    //
+    // The precondition repeats `isAlreadyLiquidated` deliberately rather than
+    // relying on the earlier check: the earlier one is a fast refusal on a
+    // stale read (and keeps the 400 for the ordinary already-closed case),
+    // while this one is the authoritative evaluation against the write-time
+    // row. Dropping either would be wrong — without the first, an
+    // already-terminal SPV would read its assets and compute a payout before
+    // being refused; without this one, the race is open again.
+    //
+    // NOT ATOMICITY, and must not be cited as prevention. ZeroDB has no
+    // compare-and-swap or conditional PUT (#1736), and #1659 measured that
+    // guardedTransition's version check and its whole-row PUT are not atomic —
+    // a writer whose whole cycle fits inside another's in-flight window is
+    // still lost with both callers told they succeeded. A surfaced conflict is
+    // trustworthy; its absence is not proof of no contention. This converts a
+    // structural 100% double-liquidation into a mostly-detected conflict,
+    // which is the available win here; the residual is #1659/#1736's.
+    try {
+      // Issue #2033: 'canceled', per the model's own
+      // LEGACY_STATUS_MAP.liquidated — not the undeclared 'Closed'.
+      await SPV.transitionTo(
+        spv.SPVID,
+        liquidatedStatus(),
+        (fresh) => (isAlreadyLiquidated(fresh)
+          ? 'SPV is already closed and cannot be liquidated'
+          : null),
+        { closureReason: 'Liquidation', closedAt: new Date() }
+      );
+    } catch (error) {
+      // 409 rather than 500: the request is well-formed and the caller owns
+      // the SPV — the stored row moved underneath it. A 500 reads as a server
+      // fault and invites the retry that would re-run the payout. Matches the
+      // 409 resolveOwnedSPV already uses for "the row is in a state this
+      // endpoint cannot act on".
+      if (error && (error.code === 'TRANSITION_CONFLICT' || error.code === 'VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: 'SPV_LIQUIDATION_CONFLICT',
+          message:
+            'This SPV was liquidated or modified by another request while this one '
+            + 'was in progress, so no assets were marked and no distribution was '
+            + 'made by this request. Re-read the SPV before retrying.',
+          SPVID: spv.SPVID || null
+        });
+      }
+      // A precondition refusal (already terminal) is a plain Error carrying
+      // the domain message, which is the 400 the sequential case has always
+      // answered.
+      if (error && typeof error.message === 'string'
+          && error.message.includes('already closed')) {
+        return res.status(400).json({ message: error.message });
+      }
+      throw error;
+    }
+
     await SPVAsset.updateMany(
       { spvId: spv._id },
       { status: LIQUIDATED_ASSET_STATUS, liquidatedAt: new Date() }
-    );
-
-    // Issue #2033: write the status the SPV model declares for a liquidated
-    // SPV ('canceled', per LEGACY_STATUS_MAP.liquidated), not 'Closed'.
-    await SPV.findByIdAndUpdate(
-      spv._id,
-      {
-        Status: liquidatedStatus(),
-        closureReason: 'Liquidation',
-        closedAt: new Date()
-      },
-      { new: true }
     );
 
     res.status(200).json({
