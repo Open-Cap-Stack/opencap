@@ -111,34 +111,94 @@ export const metaTools = [
                 client.get('/api/v1/equity-plans', { params }),
                 client.get('/api/v1/equity-grants', { params }),
             ]);
+            /**
+             * Issue #1820 — TWO defects, and the second is what made the first
+             * survive.
+             *
+             * ## Defect 1: the key list did not include the one the API uses
+             *
+             * `GET /api/v1/safes` returns `{ success, data: [...], pagination }`.
+             * There is no `safes` key, and the `Array.isArray(d)` fallback needs `d`
+             * itself to be an array — it is an object. So `extract` returned `[]` on a
+             * fully successful 200, and `openSafes` was **0 for every company**, with
+             * no error anywhere.
+             *
+             * Measured live on `ainative-studio`, same credential, seconds apart:
+             *
+             *   cap_table_summary  -> openSafes: 0, unavailable: ['safes']
+             *   GET /api/v1/safes  -> 200, 8 rows, 2 of them status 'draft'
+             *                         (including a funded $250K investor record)
+             *
+             * The five endpoints do NOT share a response shape — verified each one
+             * live rather than assumed:
+             *
+             *   /share-classes   bare array                    -> fallback worked
+             *   /equity-plans    bare array                    -> fallback worked
+             *   /safes           { success, data, pagination }  -> ALWAYS []
+             *
+             * So two of five counts were right and two of the zeros were legitimately
+             * zero, which is exactly why the output looked plausible.
+             *
+             * `'data'` is added to ALL FIVE key lists, not only the SAFE one. The
+             * other four work by accident today; a later API change wrapping
+             * `/share-classes` in `{ data }` would silently zero that count with
+             * nothing failing. #1398's `findByType` "survived by accident" until the
+             * boundary was made explicit — same shape.
+             *
+             * ## Defect 2: `unavailable` could not see a settled-but-unusable response
+             *
+             * It was driven solely by `status === 'rejected'`, so a 200 whose body
+             * could not be read looked identical to an empty collection. That is how
+             * defect 1 hid: the only signal was a zero, and a zero is a legitimate
+             * answer.
+             *
+             * It now reports a collection as unavailable when the response could not
+             * be interpreted as a list at all — so "I could not read this" and "this
+             * is empty" are distinguishable claims rather than the same `0`. This is
+             * #1082's `queryFailed` distinction, applied at the tool boundary.
+             *
+             * NOTE on the live observation: `unavailable: ['safes']` appeared while
+             * the request demonstrably succeeded (`limit: 100` returns all 8 rows), so
+             * that entry was itself false. Keeping the `rejected` branch — a genuine
+             * transport failure must still be reported — and adding the unreadable
+             * branch beside it.
+             */
             const extract = (res, keys) => {
                 if (res.status === 'rejected')
-                    return [];
+                    return { rows: [], readable: false };
                 const d = res.value.data;
-                for (const k of keys) {
-                    if (Array.isArray(d[k]))
-                        return d[k];
+                if (Array.isArray(d))
+                    return { rows: d, readable: true };
+                if (d && typeof d === 'object') {
+                    for (const k of keys) {
+                        const v = d[k];
+                        if (Array.isArray(v))
+                            return { rows: v, readable: true };
+                    }
                 }
-                return Array.isArray(d) ? d : [];
+                // A settled response whose body is not a list under any known key. The
+                // count would be 0 either way; `readable: false` is what stops that 0
+                // being reported as fact.
+                return { rows: [], readable: false };
             };
-            const stakeholders = extract(stakeholdersRes, ['stakeholders']);
-            const shareClasses = extract(shareClassesRes, ['shareClasses']);
-            const safes = extract(safesRes, ['safes']);
-            const equityPlans = extract(equityPlansRes, ['equityPlans']);
-            const grants = extract(grantsRes, ['grants']);
+            const stakeholders = extract(stakeholdersRes, ['stakeholders', 'data']);
+            const shareClasses = extract(shareClassesRes, ['shareClasses', 'data']);
+            const safes = extract(safesRes, ['safes', 'data']);
+            const equityPlans = extract(equityPlansRes, ['equityPlans', 'data']);
+            const grants = extract(grantsRes, ['grants', 'data']);
             const summary = {
                 companyId: input.companyId,
-                stakeholders: stakeholders.length,
-                shareClasses: shareClasses.length,
-                openSafes: safes.filter((s) => s.status === 'open' || s.status === 'draft').length,
-                equityPlans: equityPlans.length,
-                activeGrants: grants.filter((g) => g.status === 'active').length,
+                stakeholders: stakeholders.rows.length,
+                shareClasses: shareClasses.rows.length,
+                openSafes: safes.rows.filter((s) => s.status === 'open' || s.status === 'draft').length,
+                equityPlans: equityPlans.rows.length,
+                activeGrants: grants.rows.filter((g) => g.status === 'active').length,
                 unavailable: [
-                    stakeholdersRes.status === 'rejected' ? 'stakeholders' : null,
-                    shareClassesRes.status === 'rejected' ? 'share-classes' : null,
-                    safesRes.status === 'rejected' ? 'safes' : null,
-                    equityPlansRes.status === 'rejected' ? 'equity-plans' : null,
-                    grantsRes.status === 'rejected' ? 'equity-grants' : null,
+                    stakeholders.readable ? null : 'stakeholders',
+                    shareClasses.readable ? null : 'share-classes',
+                    safes.readable ? null : 'safes',
+                    equityPlans.readable ? null : 'equity-plans',
+                    grants.readable ? null : 'equity-grants',
                 ].filter(Boolean),
             };
             return {
