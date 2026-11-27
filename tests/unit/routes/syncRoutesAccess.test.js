@@ -70,6 +70,10 @@ jest.mock('../../../services/zerodbSyncService', () => ({
 
 const syncService = require('../../../services/zerodbSyncService');
 const syncRoutes = require('../../../routes/syncRoutes');
+// Not stubbed, and not re-stated as a literal list: the role matrix below is
+// derived from the same source of truth the gate reads, so the two cannot drift.
+const { rolePermissions } = require('../../../middleware/rbacMiddleware');
+const { isPlatformRole } = require('../../../middleware/companyScope');
 
 const buildApp = () => {
   const app = express();
@@ -110,16 +114,36 @@ const ROUTES = [
  */
 const DESTRUCTIVE = ROUTES.filter(([, url]) => /\/(stop|stop-all|metrics\/reset)$/.test(url));
 
-const REJECTED_ROLES = [
-  'admin', // company-scoped, NOT platform-wide (#1229) — sync is platform-wide
-  'founder',
-  'manager',
-  'accountant',
-  'investor',
-  'employee',
-  'service_provider',
-  'viewer',
-];
+/**
+ * Every role that rolePermissions actually defines, minus the platform tier.
+ *
+ * Derived from rolePermissions rather than hand-listed, because the hand-listed
+ * version had the #1165 shape in miniature: it included 'viewer', which is
+ * defined in no role map anywhere (`grep "'viewer'" middleware/rbacMiddleware.js
+ * middleware/companyScope.js` is zero hits), and omitted 'client' and
+ * 'security_analyst', which are real roles. The 'viewer' case passed, but it
+ * proved only "an unrecognised role string is denied" — it was not exercising a
+ * role any account can hold, while two roles that accounts CAN hold went
+ * untested. Deriving the list means adding a role to rolePermissions
+ * automatically extends this matrix instead of silently leaving it short.
+ *
+ * 'admin' is in here deliberately: it is company-scoped, NOT platform-wide
+ * (#1229), and it is the role the file's own `@access Admin only` comments
+ * named — so it is the one caller a reader of those comments would have
+ * expected to be let through.
+ */
+const REJECTED_ROLES = Object.keys(rolePermissions).filter(
+  (role) => !isPlatformRole(role)
+);
+
+/**
+ * An unrecognised role string, kept as its own case rather than smuggled into
+ * REJECTED_ROLES. This is what 'viewer' was actually testing, and it is worth
+ * testing — a role spelling nothing defines must not fall through — but it is a
+ * different assertion from "a real, lesser-privileged role is refused", and
+ * conflating them is how the matrix came to be missing two real roles.
+ */
+const UNDEFINED_ROLE = 'viewer';
 
 const send = (app, method, url, body) => {
   const req = request(app)[method](url);
@@ -226,6 +250,188 @@ describe('syncRoutes access control (#1830)', () => {
       );
       expect(source).toMatch(/hasRole\(/);
       expect(source).toMatch(/super_admin/);
+    });
+  });
+
+  describe('the role matrix is exhaustive, not a hand-maintained list', () => {
+    it('covers every non-platform role rolePermissions defines', () => {
+      // Anti-vacuity for the derivation itself. If rolePermissions is ever
+      // reduced to just the platform tier, REJECTED_ROLES becomes empty and
+      // every it.each above would pass by iterating nothing.
+      expect(REJECTED_ROLES.length).toBeGreaterThanOrEqual(9);
+      expect(REJECTED_ROLES).toContain('admin');
+      expect(REJECTED_ROLES).toContain('client');
+      expect(REJECTED_ROLES).toContain('security_analyst');
+      expect(REJECTED_ROLES).not.toContain('super_admin');
+    });
+
+    it('is not accidentally testing a role that does not exist', () => {
+      // Pins the correction: 'viewer' is defined nowhere, so it must not be
+      // standing in for a real role in the matrix.
+      expect(Object.keys(rolePermissions)).not.toContain(UNDEFINED_ROLE);
+      expect(REJECTED_ROLES).not.toContain(UNDEFINED_ROLE);
+    });
+  });
+
+  describe('principals other than a plain JWT user', () => {
+    // authenticateToken has four paths that populate req.user, each with its
+    // own role resolution, and hasRole reads `role` from whichever ran. The
+    // gate therefore has to be correct for all four, and a role gate that
+    // reads a field one path leaves unset fails open or closed by accident.
+    // On an unmounted router no live traffic would ever reveal which, so these
+    // are pinned by test rather than by reading the two middlewares side by
+    // side.
+
+    it('refuses an agent token even when it carries the admin:all capability', async () => {
+      // authMiddleware.js:215 gives every agent token `role: 'agent'`
+      // regardless of its capabilities array, so hasRole denies it. Pinned
+      // because an agent provisioned with admin:all is exactly the principal
+      // someone would assume gets through, and the sync layer is cross-tenant
+      // by construction — an agent halting platform-wide sync is the worst
+      // version of this bug.
+      mockCurrentUser = {
+        userId: 'agent-1',
+        _id: 'agent-1',
+        type: 'agent',
+        role: 'agent',
+        capabilities: ['admin:all'],
+        status: 'active',
+        companyId: 'company-1',
+        isAgent: true,
+      };
+
+      for (const [method, url, body] of ROUTES) {
+        const res = await send(app, method, url, body);
+        expect(res.status).toBe(403);
+      }
+
+      expect(syncService.stopAllSyncs).not.toHaveBeenCalled();
+      expect(syncService.stopSync).not.toHaveBeenCalled();
+      expect(syncService.resetMetrics).not.toHaveBeenCalled();
+    });
+
+    it('refuses an API-key principal resolved at the employee default', async () => {
+      // The `ocs_` fast-path (authMiddleware.js:171) sets req.user to whatever
+      // resolveApiKey returns, which is the key owner's role defaulting to
+      // 'employee' (apiKeyController.js:284). Distinct from the employee case
+      // above because it arrives by a different code path and carries extra
+      // fields, so it confirms the gate keys off `role` and is not confused by
+      // the apiKey* properties.
+      mockCurrentUser = {
+        userId: 'u1',
+        email: 'holder@example.com',
+        role: 'employee',
+        companyId: 'company-1',
+        apiKeyId: 'key-1',
+        apiKeyName: 'ci',
+      };
+
+      const res = await send(app, 'post', '/api/sync/stop-all', {});
+
+      expect(res.status).toBe(403);
+      expect(syncService.stopAllSyncs).not.toHaveBeenCalled();
+    });
+
+    it('refuses a principal carrying no role at all', async () => {
+      // The gate must fail CLOSED on a malformed principal rather than fall
+      // through. hasRole stringifies `req.user.role || ''`, so this lands on
+      // the empty string rather than on undefined — worth pinning, because a
+      // comparison written the other way round would admit it.
+      mockCurrentUser = { userId: 'u1', _id: 'u1', companyId: 'company-1' };
+
+      const res = await send(app, 'post', '/api/sync/stop-all', {});
+
+      expect(res.status).toBe(403);
+      expect(syncService.stopAllSyncs).not.toHaveBeenCalled();
+    });
+
+    it('refuses a role string nothing defines', async () => {
+      mockCurrentUser = { userId: 'u1', _id: 'u1', role: UNDEFINED_ROLE, companyId: 'company-1' };
+
+      const res = await send(app, 'post', '/api/sync/stop-all', {});
+
+      expect(res.status).toBe(403);
+      expect(syncService.stopAllSyncs).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the platform spellings the gate resolves', () => {
+    // hasRole defers to companyScope's isPlatformRole for any gate that lists
+    // super_admin (#1252), so the tier is wider than the one literal in
+    // SYNC_ROLES. Pinned so a later narrowing — e.g. replacing hasRole with a
+    // direct `=== 'super_admin'` — does not silently lock out accounts stored
+    // with another recognised spelling. That would be a fail-closed lockout
+    // rather than an escalation, which is exactly the kind of regression that
+    // goes unnoticed on an unmounted router.
+
+    it('admits superadmin, the alternate spelling without the underscore', async () => {
+      expect(isPlatformRole('superadmin')).toBe(true);
+
+      mockCurrentUser = { userId: 'u1', _id: 'u1', role: 'superadmin', companyId: null };
+
+      const res = await send(app, 'post', '/api/sync/stop-all', {});
+
+      expect(res.status).toBe(200);
+      expect(syncService.stopAllSyncs).toHaveBeenCalled();
+    });
+
+    it('is case-insensitive on the stored role', async () => {
+      // Roles come from a stored row, not a validated enum, and the codebase
+      // demonstrably writes non-lowercase values (#1252). A case-sensitive
+      // gate would 403 a genuine platform operator here.
+      mockCurrentUser = { userId: 'u1', _id: 'u1', role: 'SUPER_ADMIN', companyId: null };
+
+      const res = await send(app, 'post', '/api/sync/stop-all', {});
+
+      expect(res.status).toBe(200);
+      expect(syncService.stopAllSyncs).toHaveBeenCalled();
+    });
+
+    it('does not require a company association', async () => {
+      // Unlike #843's transactionRoutes, this router must NOT demand
+      // req.user.companyId: sync is platform-scoped, and a platform operator
+      // legitimately has no single tenant. Pinned so the transactionRoutes
+      // pattern is not copied here by analogy, which would lock out the only
+      // role allowed through.
+      mockCurrentUser = { userId: 'u1', _id: 'u1', role: 'super_admin', companyId: null };
+
+      const res = await send(app, 'post', '/api/sync/stop-all', {});
+
+      expect(res.status).toBe(200);
+    });
+  });
+
+  describe('the gate is router-level, not per-route', () => {
+    it('applies hasRole once, so a route added later inherits it', () => {
+      // Nine per-route gates is how one gets forgotten on route ten — the
+      // failure mode this issue is an instance of. Assert the gate is a single
+      // router.use rather than merely present somewhere in the file, which is
+      // all the existing source assertion checks.
+      const source = fs.readFileSync(
+        path.resolve(__dirname, '../../../routes/syncRoutes.js'),
+        'utf8'
+      );
+
+      expect([...source.matchAll(/router\.use\(\s*hasRole\(/g)]).toHaveLength(1);
+      // And no per-route gate that could mask the router-level one going away.
+      expect(source).not.toMatch(/router\.(get|post|put|patch|delete)\([^)]*hasRole\(/);
+    });
+
+    it('registers the gate before any route handler', () => {
+      // A guard placed after the handlers never runs on the input it exists to
+      // catch. Express matches in registration order, so assert the position
+      // rather than the presence.
+      const source = fs.readFileSync(
+        path.resolve(__dirname, '../../../routes/syncRoutes.js'),
+        'utf8'
+      );
+
+      const gateAt = source.search(/router\.use\(\s*hasRole\(/);
+      const firstRouteAt = source.search(/^router\.(get|post|put|patch|delete)\(/m);
+
+      expect(gateAt).toBeGreaterThan(-1);
+      expect(firstRouteAt).toBeGreaterThan(-1);
+      expect(gateAt).toBeLessThan(firstRouteAt);
     });
   });
 
