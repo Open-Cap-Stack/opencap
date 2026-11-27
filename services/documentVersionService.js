@@ -86,7 +86,27 @@ class DocumentVersionService {
     //                      NEWEST version becomes invisible
     //   '11' > '9'  false  and a genuine v11 ranks below a genuine v9 —
     //                      #1220's comparison bug, present independently
-    const newVersionNumber = latestVersion ? numericField(latestVersion.versionNumber, 1) + 1 : 1;
+    //
+    // Issue #1973: the `|| 1` is load-bearing for the same reason the comment
+    // on `majorVersion` below says it is — and it was missing here, thirteen
+    // lines above that comment, in the same function. `numericField`'s fallback
+    // fires only when `Number(x)` is NON-finite, and `Number(null)`,
+    // `Number('')` and `Number([])` are all `0`, so a nullish stored
+    // `versionNumber` gave `0 + 1` = 1 rather than advancing.
+    //
+    // That is worse here than for `majorVersion`, which has no consumer beyond
+    // display. Two things read `versionNumber`:
+    //
+    //   - the `sort: { versionNumber: -1 }, limit: 1` query above, which is
+    //     what decides WHICH VERSION IS CURRENT. A new version numbered 1
+    //     instead of 2 does not sort to the top, so the version just uploaded
+    //     is not the one served.
+    //   - the storage key below, `.../v${newVersionNumber}/...`, so the new
+    //     version is written over the existing v1's path.
+    //
+    // So it collided with the existing version in both the ordering and the
+    // object store, rather than merely being mislabelled.
+    const newVersionNumber = latestVersion ? (numericField(latestVersion.versionNumber, 1) || 1) + 1 : 1;
 
     // Calculate semantic version
     let majorVersion = 1;
@@ -353,7 +373,10 @@ class DocumentVersionService {
 
     // Create new version with restored content
     // Issue #1892: the restore path carried the same bare `+ 1`.
-    const newVersionNumber = latestVersion ? numericField(latestVersion.versionNumber, 1) + 1 : 1;
+    // Issue #1973: and it was still missing the `|| 1` that the `majorVersion`
+    // line below carries, so the same nullish-to-1 collapse applied here —
+    // including the `v${newVersionNumber}` file key built on the next line.
+    const newVersionNumber = latestVersion ? (numericField(latestVersion.versionNumber, 1) || 1) + 1 : 1;
     const fileKey = `opencap/documents/${versionToRestore.documentId}/v${newVersionNumber}/${versionToRestore.originalFilename}`;
 
     // Upload restored content
