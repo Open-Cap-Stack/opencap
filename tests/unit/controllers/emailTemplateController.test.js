@@ -186,7 +186,10 @@ describe('EmailTemplateController', () => {
       zerodbService.queryRows.mockResolvedValue({
         data: [{ row_id: 't1', row_data: { id: 't1', companyId: 'company-001', type: 'email_template', name: 'T1' } }]
       });
-      zerodbService.updateRows.mockResolvedValue({});
+      // Issue #1623: a bare `{}` used to be enough here, which is part of how
+      // the bug hid — the handler assumed the write landed. It now requires a
+      // real `modified_count`, so the mock has to state one.
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1, matched_count: 1 });
 
       await emailTemplateController.updateTemplate(req, res);
 
@@ -194,12 +197,43 @@ describe('EmailTemplateController', () => {
       expect(zerodbService.updateRows).toHaveBeenCalledWith(
         'notifications',
         expect.objectContaining({
-          // Issue #1055: the company is now part of the write filter. It used
-          // to be read into a local and never referenced again.
-          filter: { row_id: 't1', companyId: 'company-001' },
+          // Issue #1623 CORRECTS what #1055 asserted here. This expectation
+          // used to read `filter: { row_id: 't1', companyId: 'company-001' }`,
+          // which PINNED THE DEFECT: `row_id` is a top-level ZeroDB column, so
+          // a second filter key pushes the call off updateRows' row_id fast
+          // path (zerodbService:1327, gated on
+          // `Object.keys(filter).length === 1`) and into a row_data query that
+          // can never match it. The write issued zero PUTs and the handler
+          // still answered 200.
+          //
+          // A test can encode a bug as an expectation, and this one did —
+          // which is why #1055's own test pass did not catch that its
+          // hardening had taken the write offline.
+          //
+          // The company term is not lost: `findOwnTemplate` above 404s a
+          // foreign template and asserts an exact companyId match, which is
+          // strictly stronger than a filter term (#979 substring-matching is
+          // why it asserts rather than trusts).
+          filter: { row_id: 't1' },
           update: expect.objectContaining({ name: 'Updated', subject: 'New subject' })
         })
       );
+    });
+
+    it('returns 500 rather than 200 when the write matches no rows (#1623)', async () => {
+      // The regression this file previously could not catch, because the
+      // failure is success-shaped: asserting only the response status passes
+      // against the broken code.
+      req.params = { id: 't1' };
+      req.body = { name: 'Updated' };
+      zerodbService.queryRows.mockResolvedValue({
+        data: [{ row_id: 't1', row_data: { id: 't1', companyId: 'company-001', type: 'email_template', name: 'T1' } }]
+      });
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 0, matched_count: 0 });
+
+      await emailTemplateController.updateTemplate(req, res);
+
+      expect(res.statusCode).toBe(500);
     });
 
     it('should return 404 when the template does not exist', async () => {

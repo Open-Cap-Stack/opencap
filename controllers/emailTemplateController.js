@@ -159,14 +159,57 @@ exports.updateTemplate = async (req, res) => {
     if (subject !== undefined) updates.subject = subject.trim();
     if (body !== undefined) updates.body = body.trim();
 
-    // Write by the resolved row's own key, and keep the company in the filter
-    // as a second constraint — belt and braces, since this is the line that
-    // had no company term at all.
-    await zerodbService.updateRows(TABLE, {
-      filter: { row_id: existing.row_id || req.params.id, companyId },
+    // Issue #1623: this write NEVER LANDED, and answered 200.
+    //
+    // The filter was `{ row_id: ..., companyId }`. `row_id` is a top-level
+    // ZeroDB column, not a `row_data` key, so `queryTable` cannot match on it.
+    // `zerodbService.updateRows` handles that with a fast path — but the fast
+    // path is gated on the filter's ARITY (services/zerodbService.js:1327):
+    //
+    //     if (filter && filter.row_id && Object.keys(filter).length === 1)
+    //
+    // The second key made it two, so the call fell through to a `row_data`
+    // query that can never match `row_id`: zero rows, zero PUTs,
+    // `{ modified_count: 0 }` — and then a 200 with the submitted fields echoed
+    // back, so the UI showed the edit as saved while the template was
+    // unchanged.
+    //
+    // WHY DROPPING THE COMPANY TERM IS SAFE, NOT A REGRESSION OF #1055.
+    // #1055 fixed a real tenancy bug here and added `companyId` as "belt and
+    // braces". The instinct was right; the belt took the write offline. The
+    // protection #1055 actually needed is `findOwnTemplate` above, which is
+    // STRICTLY STRONGER than a filter term: it 404s a foreign template and
+    // asserts `String(template.companyId) === String(companyId)` explicitly
+    // (:65), precisely because ZeroDB substring-matches string fields (#979).
+    // A `companyId` filter term would have been the weaker of the two checks
+    // even if it had worked.
+    //
+    // So `row_id` must be this filter's ONLY key. Do not add a second
+    // constraint here, however defensible it looks — that is the exact change
+    // that caused this bug. Pinned by
+    // tests/security/emailTemplateUpdateWriteLands.test.js.
+    const writeResult = await zerodbService.updateRows(TABLE, {
+      filter: { row_id: existing.row_id || req.params.id },
       update: updates
     });
-    res.status(200).json({ template: { id: req.params.id, ...updates } });
+
+    // Issue #1623: assert the write LANDED rather than assuming it did.
+    //
+    // This half matters more than the filter fix above. The row was resolved
+    // and its ownership confirmed moments earlier, so zero modifications cannot
+    // mean "nothing to do" — it means the write failed. Answering 200 is what
+    // made this bug invisible, and it is what would hide the next arity mistake
+    // too. A silent no-op on a write path is worse than an error, because the
+    // caller believes their edit is saved.
+    if (!writeResult || !writeResult.modified_count) {
+      console.error('Email template update matched no rows', {
+        templateId: req.params.id,
+        rowId: existing.row_id
+      });
+      return res.status(500).json({ error: 'Failed to update email template' });
+    }
+
+    return res.status(200).json({ template: { id: req.params.id, ...updates } });
   } catch (error) {
     console.error('Error updating email template:', error);
     res.status(500).json({ error: 'Failed to update email template' });
