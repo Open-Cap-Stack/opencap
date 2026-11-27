@@ -62,6 +62,29 @@ const SUPPORTED_UPDATE_OPERATORS = new Set([
   '$set', '$inc', '$push', '$addToSet', '$pull',
 ]);
 
+/**
+ * Issue #1573: operators whose result depends on the row's CURRENT value, so a
+ * read-modify-write that races loses the operation rather than merely ordering
+ * it.
+ *
+ * `$set` and bare fields are deliberately excluded: those are last-writer-wins
+ * by definition, so retrying them would change documented behaviour for every
+ * existing caller and gain nothing.
+ */
+const RELATIVE_UPDATE_OPERATORS = ['$inc', '$push', '$addToSet', '$pull'];
+
+/**
+ * Issue #1573: attempts before a relative update RAISES rather than reporting a
+ * success that may have lost an increment.
+ *
+ * Three, because each attempt costs a GET + PUT + GET and these sit on hot
+ * paths (webhook delivery, email tracking). Under the contention these
+ * counters actually see — a handful of concurrent writers, not hundreds — three
+ * is ample; beyond that, failing loudly is more useful than retrying forever on
+ * a path that is probably wedged.
+ */
+const RMW_MAX_ATTEMPTS = 3;
+
 const READ_OVER_FETCH_FACTOR = 4;
 const READ_OVER_FETCH_FLOOR = 50;
 const READ_OVER_FETCH_CEILING = 2000;
@@ -730,6 +753,119 @@ class ZeroDBService {
    * @throws {Error} on an unsupported operator, or an operator applied to an
    *   incompatible field
    */
+  /**
+   * Issue #1573: read-modify-write ONE row, retrying when another writer got
+   * there first.
+   *
+   * THE DEFECT THIS NARROWS
+   *
+   * `$inc` here was GET the row, compute, PUT the whole row — with no version
+   * check of any kind. So `$inc: { failureCount: 1 }` was exactly as racy as a
+   * hand-rolled `read -> +1 -> write`, while LOOKING atomic because it used the
+   * operator syntax that implies atomicity. Measured, two concurrent `+1` from
+   * 0 left the counter at 1.
+   *
+   * That is worse than the #972 state it replaced in one specific way: a
+   * dropped operator was a visible no-op, whereas this reads as correct in
+   * review. The nine live call sites are all operational counters, and two feed
+   * circuit breakers (`webhookService.failureCount`,
+   * `zerodbSyncService.consecutiveFailures`) — a lost increment makes a breaker
+   * trip late or never. `integrationMarketplaceService.installCount` is also
+   * DECREMENTED, so a lost decrement leaks a phantom install no uninstall can
+   * clear.
+   *
+   * HOW THE GUARD WORKS, AND ITS HONEST LIMIT
+   *
+   * ZeroDB has no compare-and-swap and no conditional PUT, so this cannot be a
+   * true CAS. What it does instead:
+   *
+   *   1. read the row, note `__v`;
+   *   2. compute the new row_data and bump `__v`;
+   *   3. PUT;
+   *   4. re-read and verify our `__v` landed. If another writer's value is
+   *      there instead, our write was overwritten (or we overwrote theirs) —
+   *      so recompute from the FRESH row and try again.
+   *
+   * Step 4 is detection-after-the-fact rather than prevention, which is the
+   * best available against a store with no preconditions. It converts "silently
+   * lose an increment" into "re-apply the increment against current state",
+   * which is the behaviour callers already assume. The residual window is the
+   * interval between our PUT and our verifying read: two writers can still
+   * interleave such that one increment is lost, but each retry strictly reduces
+   * the probability rather than being a coin flip, and after
+   * `maxAttempts` we RAISE instead of reporting a success that did not happen.
+   *
+   * Raising matters more than succeeding here. #1550 records the same judgement
+   * one layer up: a guard that reports success while a concurrent write was
+   * lost "is worse than no locking — an honest race is visible in review, this
+   * one reads as protected."
+   *
+   * Only operators that are RELATIVE to current state are retried ($inc, $push,
+   * $addToSet, $pull). A pure `$set`/bare-field write is last-writer-wins by
+   * definition, so retrying it would change documented behaviour for every
+   * existing caller and buy nothing — those keep the single-shot path exactly
+   * as before.
+   *
+   * @param {string} rowId
+   * @param {Object} update - the Mongo-style update
+   * @param {string} tableName
+   * @returns {Promise<{modified_count: number, matched_count: number}>}
+   */
+  async _readModifyWriteRow(rowId, update, tableName) {
+    const url = `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${rowId}`;
+
+    const isRelative = update && typeof update === 'object'
+      && RELATIVE_UPDATE_OPERATORS.some((op) => Object.prototype.hasOwnProperty.call(update, op));
+
+    const readRow = async () => {
+      const existing = await this._withRetry(() => this.client.get(url));
+      return existing?.data?.row_data || existing?.data || {};
+    };
+
+    // Not relative: single-shot, byte-for-byte the previous behaviour.
+    if (!isRelative) {
+      const currentData = await readRow();
+      const newRowData = this._applyUpdateToRowData(currentData, update, tableName);
+      await this._withRetry(() => this.client.put(url, { row_data: newRowData }));
+      return { modified_count: 1, matched_count: 1 };
+    }
+
+    for (let attempt = 1; attempt <= RMW_MAX_ATTEMPTS; attempt += 1) {
+      const currentData = await readRow();
+      const newRowData = this._applyUpdateToRowData(currentData, update, tableName);
+
+      // A write token distinct per attempt, so the verification below can tell
+      // OUR write from a concurrent one. Derived from __v where present so a
+      // model-layer guard still sees a monotonic version.
+      const baseVersion = Number.isFinite(Number(currentData.__v)) ? Number(currentData.__v) : 0;
+      newRowData.__v = baseVersion + 1;
+      newRowData.__rmw = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+
+      await this._withRetry(() => this.client.put(url, { row_data: newRowData }));
+
+      const after = await readRow();
+      if (after.__rmw === newRowData.__rmw) {
+        return { modified_count: 1, matched_count: 1 };
+      }
+
+      console.warn(
+        `[ZeroDB #1573] ${tableName}/${rowId}: concurrent write detected on attempt `
+        + `${attempt}/${RMW_MAX_ATTEMPTS} (expected __v ${newRowData.__v}, found ${after.__v}). `
+        + 'Recomputing the relative update against current state.'
+      );
+    }
+
+    // Deliberately a throw, not a reported success. See #1550's reasoning.
+    const error = new Error(
+      `[ZeroDB #1573] ${tableName}/${rowId}: could not apply a relative update `
+      + `(${RELATIVE_UPDATE_OPERATORS.filter((op) => update[op]).join(', ')}) after `
+      + `${RMW_MAX_ATTEMPTS} attempts under concurrent writes. Refusing to report success `
+      + 'for an increment that may have been lost.'
+    );
+    error.code = 'RMW_CONFLICT';
+    throw error;
+  }
+
   _applyUpdateToRowData(currentData, update, tableName = 'unknown') {
     const base = currentData && typeof currentData === 'object' ? currentData : {};
     if (!update || typeof update !== 'object') return { ...base };
@@ -1189,19 +1325,7 @@ class ZeroDBService {
       // row_id found nothing and silently reported 0 modified (#829).
       // Mirrors the equivalent fast path in deleteRows below.
       if (filter && filter.row_id && Object.keys(filter).length === 1) {
-        const existing = await this._withRetry(() => this.client.get(
-          `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`
-        ));
-        const currentData = existing?.data?.row_data || existing?.data || {};
-        // Issue #972: read-modify-write through the shared operator applier,
-        // which is why this path fetches the row first. `update.$set || update`
-        // used to live here and silently dropped $push/$inc/$addToSet/$pull.
-        const newRowData = this._applyUpdateToRowData(currentData, update, tableName);
-        await this._withRetry(() => this.client.put(
-          `/api/v1/projects/${this.projectId}/database/tables/${tableName}/rows/${filter.row_id}`,
-          { row_data: newRowData }
-        ));
-        return { modified_count: 1, matched_count: 1 };
+        return await this._readModifyWriteRow(filter.row_id, update, tableName);
       }
 
       // First, find matching rows to get their row_ids
