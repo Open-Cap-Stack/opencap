@@ -329,31 +329,14 @@ const INTENTIONALLY_CROSS_COMPANY = {
  * controller, audit the whole module rather than trusting this list.
  */
 const KNOWN_UNSCOPED = {
-  // accessGroupRoutes.js
-  'accessGroupRoutes.js|GET /:id': true,
-  'accessGroupRoutes.js|PUT /:id': true,
-  // accessPolicyRoutes.js
-  'accessPolicyRoutes.js|GET /:id': true,
-  'accessPolicyRoutes.js|PUT /:id': true,
   // accountantRoutes.js
   'accountantRoutes.js|GET /queue/:queueId': true,
-  // advancedAnalyticsRoutes.js
-  'advancedAnalyticsRoutes.js|GET /cap-table/:companyId': true,
-  'advancedAnalyticsRoutes.js|GET /investment-trends/:companyId': true,
-  'advancedAnalyticsRoutes.js|GET /stakeholder-insights/:companyId': true,
-  // boardMeetingRoutes.js
-  'boardMeetingRoutes.js|PUT /:id': true,
-  // boardMemberRoutes.js
-  'boardMemberRoutes.js|PUT /:id': true,
-  // boardResolutionRoutes.js
-  'boardResolutionRoutes.js|PUT /:id': true,
   // bulkMessageRoutes.js
   'bulkMessageRoutes.js|GET /:id': true,
   // communicationRoutes.js
   'communicationRoutes.js|GET /:id': true,
   'communicationRoutes.js|GET /thread/:threadId': true,
   'communicationRoutes.js|GET /user/:userId': true,
-  // companyRoutes.js
   // #1091 turned GET /:id and PUT /:id (verified: both 200 before, 404 after;
   // GET /by-company-id/:companyId and DELETE /:id too, though neither showed as
   // 2xx in this baseline — the former because 'guard-probe-id' matches no row's
@@ -371,18 +354,6 @@ const KNOWN_UNSCOPED = {
   'dataRoomReconstructRoutes.js|GET /status/:jobId': true,
   // dataRoomRoutes.js
   'dataRoomRoutes.js|GET /:id/extract': true,
-  // digitalSignatureRoutes.js
-  'digitalSignatureRoutes.js|GET /digital-signatures/:id': true,
-  'digitalSignatureRoutes.js|POST /digital-signatures/:id/cancel': true,
-  'digitalSignatureRoutes.js|POST /digital-signatures/:id/void': true,
-  'digitalSignatureRoutes.js|PUT /digital-signatures/:id': true,
-  // dilutionRoutes.js
-  'dilutionRoutes.js|GET /calculation/:calculationId': true,
-  'dilutionRoutes.js|GET /calculations/scenario/:scenarioId': true,
-  'dilutionRoutes.js|GET /fully-diluted/:companyId': true,
-  'dilutionRoutes.js|GET /history/:companyId': true,
-  'dilutionRoutes.js|GET /scenario/:scenarioId': true,
-  'dilutionRoutes.js|GET /scenarios/:companyId': true,
   // documentAuditRoutes.js
   'documentAuditRoutes.js|GET /documents/:documentId': true,
   'documentAuditRoutes.js|GET /user/:userId': true,
@@ -400,37 +371,17 @@ const KNOWN_UNSCOPED = {
   // emailTrackingRoutes.js
   'emailTrackingRoutes.js|GET /:id': true,
   'emailTrackingRoutes.js|GET /message/:messageId': true,
-  // employeeInviteRoutes.js
-  'employeeInviteRoutes.js|GET /:userId': true,
   // equityGrantRoutes.js
   'equityGrantRoutes.js|GET /employee/:employeeId': true,
-  // equityPlanReportRoutes.js
-  'equityPlanReportRoutes.js|GET /:id': true,
   // equityPlanRoutes.js
   'equityPlanRoutes.js|GET /:id': true,
   'equityPlanRoutes.js|PUT /:id': true,
   // exerciseRoutes.js
-  'exerciseRoutes.js|GET /exercise-requests/:id': true,
-  'exerciseRoutes.js|GET /exercise-requests/company/:companyId': true,
-  'exerciseRoutes.js|GET /exercise-requests/grant/:equityGrantId': true,
   'exerciseRoutes.js|GET /exercise-requests/stakeholder/:stakeholderId': true,
-  // fundraisingRoundRoutes.js
-  'fundraisingRoundRoutes.js|GET /:id': true,
-  'fundraisingRoundRoutes.js|PUT /:id': true,
-  // investorCommunicationRoutes.js
-  'investorCommunicationRoutes.js|GET /:id': true,
-  'investorCommunicationRoutes.js|GET /preferences/:investorId/:companyId': true,
-  'investorCommunicationRoutes.js|POST /preferences/:investorId/:companyId/unsubscribe': true,
-  'investorCommunicationRoutes.js|PUT /:id': true,
-  'investorCommunicationRoutes.js|PUT /preferences/:investorId/:companyId': true,
   // investorDatabaseRoutes.js
   'investorDatabaseRoutes.js|GET /:id': true,
   // investorRightsRoutes.js
-  'investorRightsRoutes.js|GET /:id': true,
   'investorRightsRoutes.js|GET /share-class/:shareClassId': true,
-  'investorRightsRoutes.js|POST /:id/exercise': true,
-  'investorRightsRoutes.js|POST /:id/waive': true,
-  'investorRightsRoutes.js|PUT /:id': true,
   // investorRoutes.js — ratchet turned for #1071. GET /:id AND DELETE /:id both
   // served a foreign row (verified 200 -> 404 for each with this guard's own
   // probe against pristine main); only GET was ever listed. DELETE — a
@@ -438,13 +389,8 @@ const KNOWN_UNSCOPED = {
   // as a 2xx, and PUT /:id answered 400 because its body validation runs before
   // anything else, so that one still records no verdict either way. Another
   // instance of the blind spots named in this ledger's header.
-  // inviteManagementRoutes.js
-  'inviteManagementRoutes.js|GET /:id': true,
-  'inviteManagementRoutes.js|PUT /:id': true,
   // materialEventRoutes.js
   'materialEventRoutes.js|GET /:eventId': true,
-  'materialEventRoutes.js|GET /company/:companyId': true,
-  'materialEventRoutes.js|GET /company/:companyId/compliance-dashboard': true,
   // messageTriggerRoutes.js
   'messageTriggerRoutes.js|GET /:id': true,
   'messageTriggerRoutes.js|GET /:id/history': true,
@@ -453,34 +399,18 @@ const KNOWN_UNSCOPED = {
   'messageTriggerRoutes.js|PUT /:id': true,
   // notificationRoutes.js
   'notificationRoutes.js|GET /:id': true,
-  // paymentRoutes.js
   // reportLibraryRoutes.js
   'reportLibraryRoutes.js|GET /:reportId/shares': true,
   'reportLibraryRoutes.js|GET /templates/:templateId': true,
-  'reportLibraryRoutes.js|PUT /categories/:categoryId': true,
   'reportLibraryRoutes.js|PUT /templates/:templateId': true,
   // riskAssessmentRoutes.js
-  'riskAssessmentRoutes.js|GET /alerts/:companyId': true,
-  'riskAssessmentRoutes.js|GET /summary/:companyId': true,
   'riskAssessmentRoutes.js|PUT /alerts/:alertId/resolve': true,
   // serviceProviderRoutes.js
   'serviceProviderRoutes.js|GET /:userId': true,
-  // spvAssetRoutes.js
-  'spvAssetRoutes.js|GET /spv/:spvId': true,
   // spvRoutes.js
-  'spvRoutes.js|DELETE /:id': true,
-  'spvRoutes.js|GET /:id': true,
   'spvRoutes.js|GET /:id/investments': true,
-  'spvRoutes.js|GET /parent/:id': true,
   // stakeholderReportRoutes.js
   'stakeholderReportRoutes.js|GET /:id/reports': true,
-  'stakeholderReportRoutes.js|GET /:id/reports/:reportId': true,
-  // taxCalculatorRoutes.js
-  'taxCalculatorRoutes.js|GET /:id': true,
-  // terminationRoutes.js
-  'terminationRoutes.js|GET /:id': true,
-  'terminationRoutes.js|POST /:id/update-status': true,
-  'terminationRoutes.js|PUT /:id': true,
   // userRoutes.js — ratchet turned for #1077. GET /:id served a foreign
   // company's user row (verified: 200 before, 403 after), and PUT /:id,
   // DELETE /:id and DELETE /:id/hard are now scoped too. Those three never
@@ -496,18 +426,6 @@ const KNOWN_UNSCOPED = {
   'valuationPartnerRoutes.js|GET /:partnerId': true,
   'valuationPartnerRoutes.js|GET /:partnerId/summary': true,
   'valuationPartnerRoutes.js|GET /company/:companyId/active': true,
-  // vestingScheduleRoutes.js
-  'vestingScheduleRoutes.js|GET /vesting-schedules/:id': true,
-  'vestingScheduleRoutes.js|POST /vesting-schedules/:id/pause': true,
-  'vestingScheduleRoutes.js|POST /vesting-schedules/:id/terminate': true,
-  'vestingScheduleRoutes.js|PUT /vesting-schedules/:id': true,
-  // waterfallAnalysisRoutes.js
-  'waterfallAnalysisRoutes.js|GET /waterfall-analyses/:id': true,
-  'waterfallAnalysisRoutes.js|GET /waterfall-analyses/:id/export': true,
-  'waterfallAnalysisRoutes.js|POST /waterfall-analyses/:id/archive': true,
-  'waterfallAnalysisRoutes.js|POST /waterfall-analyses/:id/clone': true,
-  'waterfallAnalysisRoutes.js|POST /waterfall-analyses/:id/run': true,
-  'waterfallAnalysisRoutes.js|PUT /waterfall-analyses/:id': true,
   // webhookRoutes.js — ratchet turned for #1063. All six listed entries now
   // refuse (verified 200 -> 404 each with this guard's own probe against
   // pristine main), and so do four MORE that were never listed:
@@ -787,13 +705,36 @@ describe('Company-scoping route guard', () => {
      * change the 'names every stale allowlist line' case below prints exactly
      * which lines, so that work is mechanical rather than hand-assembled.
      */
-    // Measured on 16294d14 with the conclusive-refusal rule: 98, NOT the 105
-    // the console line reported before this change. The 7-entry difference is
-    // exactly the point of #1235's caveat — those routes stopped being
-    // `reachable` but landed in `scoped-or-empty`, which is not proof of a fix,
-    // so they stay allowlisted and stay watched. A naive "no longer reachable"
-    // rule would have demanded their deletion and silently dropped coverage.
-    const STALE_ENTRY_CEILING = 98;
+    // #1235 part (2), first batch: 98 -> 36.
+    //
+    // The 62 entries that refused with a **403** were deleted. Each was
+    // verified conclusive before removal, and not by reading the status alone:
+    // none of those controllers contains a literal `status(403)` at all. Every
+    // one delegates to `assertCompanyOwnership` in middleware/companyScope.js
+    // (boardMeetingRoutes.js:90 is the pattern — those handlers are defined
+    // inline in the route file), so the ONLY 403 those routes can emit is the
+    // shared ownership refusal. That is stronger proof than the status code,
+    // because it rules out an unrelated 403 path existing in the handler.
+    //
+    // PROVEN, not argued: stripping `assertCompanyOwnership` from
+    // accessGroupController.js makes 'introduces no NEW route...' FAIL (5
+    // reachable instead of 3). Restoring its two allowlist lines makes the
+    // identical broken controller PASS again. That is the #1235 revert hole,
+    // demonstrated in both directions and now closed for these 62 routes.
+    //
+    // What remains is exactly the 36 ambiguous **404s**. A 404 has two causes
+    // that mean opposite things — a deliberate anti-enumeration refusal (a real
+    // fix) versus a not-found the probe caused itself (no verdict reached) — so
+    // they are NOT mechanical and must be read per handler. The
+    // 'splits refusals by status' case below prints them with that warning.
+    //
+    // Earlier history, kept because it is why this number is trusted: measured
+    // on 16294d14 with the conclusive-refusal rule as 98, NOT the 105 the
+    // console line reported before part (1). That 7-entry difference was
+    // #1235's caveat in action — routes that stopped being `reachable` but
+    // landed in `scoped-or-empty`, which is not proof of a fix, so they stay
+    // allowlisted and stay watched.
+    const STALE_ENTRY_CEILING = 36;
 
     it('enforces the ratchet: the allowlist may only shrink', () => {
       const allowlisted = Object.keys(KNOWN_UNSCOPED);
@@ -828,6 +769,11 @@ describe('Company-scoping route guard', () => {
 
       // ...and the ceiling may not be left stale either, or it stops meaning
       // anything. Lower it as entries are deleted.
+      //
+      // #1235 part (2): with 36 left — all of them 404s needing individual
+      // reading — a slack of 10 is the right granularity. A batch of 404
+      // deletions trips this and forces the number to be restated deliberately
+      // rather than drifting.
       expect(stale.length).toBeGreaterThan(STALE_ENTRY_CEILING - 10);
     });
 
@@ -885,11 +831,19 @@ describe('Company-scoping route guard', () => {
         + (notFound.length ? `    ${notFound.join('\n    ')}\n` : '')
       );
 
-      // Non-vacuity: the split must actually be informative. If every stale
-      // entry were one status this case would be telling the reader nothing,
-      // and the warning above would be noise they learn to skip.
+      // Every stale entry must be classified — an unexpected status would mean
+      // a third cause exists and the 403/404 dichotomy this case teaches is
+      // incomplete.
       expect(authz.length + notFound.length).toBe(stale.length);
-      expect(authz.length).toBeGreaterThan(0);
+
+      // #1235 part (2): `authz > 0` held while the 62 403s were still listed.
+      // They are now deleted, so the remaining stale set is ALL 404s and that
+      // assertion would fail for the right reason — the batch landed. What must
+      // stay true is that the ambiguous set is what gets reported, so a reader
+      // is warned rather than handed a bare count. If a 403 reappears here, a
+      // mechanically-deletable entry was re-added and should go.
+      expect(notFound.length).toBeGreaterThan(0);
+      expect(authz.length).toBe(0);
     });
 
     /**
