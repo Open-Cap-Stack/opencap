@@ -14,10 +14,49 @@ const databaseAdapter = require('./databaseAdapter');
 // rather than a fourth private copy — utils/numericField.js records why.
 const { numericField } = require('../utils/numericField');
 
+/**
+ * Issue #1786: `discountRate` has TWO legitimate units in this codebase, and
+ * the boundary between them is here. Written down because the previous state
+ * — correct code with the convention undocumented — is exactly how #1518's
+ * `liquidationPreference` ambiguity consumed four separate PRs (#1610, #1524,
+ * #1620 and the original), each reader re-guessing the unit.
+ *
+ *   A STORED SAFE ROW holds a FRACTION.
+ *     `models/SAFE.js:29` constrains it: `{ type: 'number', min: 0, max: 1 }`.
+ *     `max: 1` settles it — 20% is stored as 0.2, and 20 is not representable.
+ *     Corroborated by every other reader of a row:
+ *       models/SAFEConversion.js:326      seriesPrice * (1 - discountRate)
+ *       services/valuation409APdfService  fmtPct(Number(x) * 100)
+ *       models/ConvertibleNote.js         Number(x) * 100
+ *
+ *   THIS SERVICE'S PUBLIC API takes a PERCENT.
+ *     `controllers/dilutionController.js:179` validates the value it forwards:
+ *       `if (discountRate < 0 || discountRate > 100) -> 400`
+ *     So `calculateSAFEDilution` and `compareConversionMethods` receive 20 for
+ *     20%, and their `/ 100` below is CORRECT. Do not "fix" it: dropping the
+ *     division would turn a correct 20% into 2000% on the only two live
+ *     callers (`dilutionController` and `scenarioFundraiseController`).
+ *
+ * The defect #1786 reports is therefore NOT in either unit — it is the one
+ * function that crosses between them without converting. See
+ * `calculateMultiSAFEDilution` below.
+ *
+ * A NOTE ON HOW THIS WAS MISDIAGNOSED, because the trap is reusable: the
+ * schema plus three `* 100`-to-display readers correctly establish what a ROW
+ * contains, and that is the wrong question for what a PARAMETER receives.
+ * #1518 was one true unit with inconsistent readers; this is two deliberate
+ * units with a bad conversion at the seam. A sweep keyed on "which readers
+ * disagree with the schema" finds the first and misdiagnoses the second.
+ */
+
 class SAFEDilutionService {
   /**
    * Calculate SAFE conversion dilution
+   *
    * @param {Object} params - Calculation parameters
+   * @param {number} [params.discountRate=0] - PERCENT (20 for 20%), not a
+   *   fraction. A value taken from a SAFE row must be multiplied by 100 first
+   *   — see the unit note above and `calculateMultiSAFEDilution`.
    * @returns {Object} SAFE dilution results
    */
   static async calculateSAFEDilution(params) {
@@ -90,7 +129,32 @@ class SAFEDilutionService {
 
   /**
    * Calculate dilution from multiple SAFEs
+   *
+   * Issue #1786: THIS is the function the unit note above exists for — the one
+   * place a stored SAFE ROW (fraction) meets `calculateSAFEDilution`'s
+   * parameter (percent). It forwarded `safe.discountRate` straight through,
+   * so on a correctly stored `0.2`:
+   *
+   *     intended (20% off):  pricePerShare * (1 - 20/100)   -> $8.00 of $10
+   *     actual:              pricePerShare * (1 - 0.2/100)  -> $9.98
+   *
+   * A 20% SAFE discount applied as 0.2%. The discounted price lands ~100x too
+   * close to the round price, so `Math.min(capPrice, discountedPrice)` almost
+   * always selects the CAP instead — `conversionMethod` then reports
+   * `'valuation_cap'` when the discount should have won, and `safeShares`,
+   * `dilutionPercentage` and `safeOwnership` are all derived from the wrong
+   * price. As with #1779's MFN defect, the error direction systematically
+   * favours the company over the SAFE holder.
+   *
+   * LATENT, NOT LIVE: this function has no caller
+   * (`grep -rn 'calculateMultiSAFEDilution' controllers/ routes/` finds none).
+   * Fixed rather than left alone on #1709's reasoning — a dead function that
+   * is silently wrong is worse than no function, because the next person to
+   * wire it up reasonably assumes it works.
+   *
    * @param {Object} params - Calculation parameters
+   * @param {Array} params.safes - SAFE ROWS, whose `discountRate` is a
+   *   FRACTION per `models/SAFE.js:29`
    * @returns {Object} Multi-SAFE dilution results
    */
   static async calculateMultiSAFEDilution(params) {
@@ -106,12 +170,16 @@ class SAFEDilutionService {
     const safeResults = [];
 
     // Calculate each SAFE conversion
-    for (const safe of safes) {
+    for (const safe of safes || []) {
       const result = await this.calculateSAFEDilution({
         companyId,
         safeAmount: safe.amount,
         valuationCap: safe.valuationCap,
-        discountRate: safe.discountRate,
+        // #1786: converted at the seam, fraction -> percent. `numericField`
+        // first because a row's value arrives as a STRING (#1220/#1779), and
+        // `"0.2" * 100` happens to work while `"0.2" + x` does not — so
+        // coercing here keeps the two defect families from interacting.
+        discountRate: numericField(safe.discountRate) * 100,
         pricePerShare,
         existingShares,
         preMoneyValuation: safe.preMoneyValuation

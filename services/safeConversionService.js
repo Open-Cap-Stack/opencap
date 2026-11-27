@@ -33,6 +33,14 @@
 const SAFE = require('../models/SAFE');
 const SAFEConversion = require('../models/SAFEConversion');
 const databaseAdapter = require('./databaseAdapter');
+// Issue #1786: ZeroDB returns numeric fields as STRINGS for real rows
+// (#1220 measured it on live data), and `+` on strings CONCATENATES. Shared
+// util from #1779 — see utils/numericField.js for why it is not a local copy.
+const { numericField } = require('../utils/numericField');
+// Issue #1786: `calculateMFNTerms` below delegates its COMPARISON RULE here
+// rather than keeping a second copy of it — see that method for why the query
+// and response shape stay local while the rule does not.
+const SAFEDilutionService = require('./safeDilutionService');
 
 class SAFEConversionService {
   /**
@@ -111,7 +119,22 @@ class SAFEConversionService {
       });
 
       totalShares += calculation.sharesIssued;
-      totalInvestment += safe.investmentAmount;
+      // Issue #1786: was `+= safe.investmentAmount`. `investmentAmount` comes
+      // off a ZeroDB row as a STRING, and `+=` on a string concatenates:
+      // "250000" then "500000" accumulated to "0250000500000" rather than
+      // 750000. Same defect as #1779's `safeDilutionService:232`, and LIVE —
+      // `previewRoundConversions` is reached by
+      // POST /api/v1/safes/company/:companyId/conversion/preview
+      // (routes/v1/safeRoutes.js:69), and `createRoundConversions` calls
+      // through here, so `totalInvestment` is a figure a founder reads before
+      // signing a round.
+      //
+      // `calculation.sharesIssued` above needs no coercion: it is computed by
+      // `SAFEConversion.calculateConversion` via `Math.floor(... / ...)`, and
+      // division coerces where `+` does not. That asymmetry is the whole
+      // reason this family hides — only the additions are wrong, so the file
+      // looks internally consistent.
+      totalInvestment += numericField(safe.investmentAmount);
     }
 
     // Calculate dilution impact.
@@ -428,6 +451,35 @@ class SAFEConversionService {
 
   /**
    * Model MFN conversion - find best terms among all SAFEs
+   *
+   * Issue #1786: the comparison loop that stood here was a byte-for-byte copy
+   * of `SAFEDilutionService.calculateMFNTerms`, carrying the identical
+   * lexicographic defect that #1779 fixed in that copy and not this one:
+   *
+   *     '9000000' < '10000000'  ->  false   (9M < 10M is true)
+   *     '20' > '9'              ->  false   (20 > 9  is true)
+   *
+   * So on real rows — which store these as STRINGS (#1220) — MFN selected the
+   * HIGHER cap and the LOWER discount, the worse term on both axes, while
+   * still reporting a result that looked authoritative. An MFN ("Most Favored
+   * Nation") clause is a contractual promise that an early investor receives
+   * the best terms granted to any later investor, so this computed the
+   * opposite of the obligation.
+   *
+   * LATENT, NOT LIVE: neither copy has a caller
+   * (`grep -rn 'calculateMFNTerms' controllers/ routes/` finds none). Said
+   * plainly so this is not read as a second live MFN bug.
+   *
+   * DELEGATED RATHER THAN DELETED OR RE-COERCED. I intended to delete the
+   * duplicate, and checked before doing it: the two are NOT interchangeable.
+   * This one takes a `companyId` and queries, returns `safesAnalyzed`, and
+   * applies a real `safeType: { $ne: 'mfn' }` exclusion that the other has no
+   * equivalent for — deleting it would have silently lost that exclusion.
+   * Equally, coercing both copies would have preserved the exact trap that
+   * produced this bug: one implementation fixed, its twin not.
+   *
+   * So the QUERY and the response shape stay here (they are genuinely this
+   * service's), and the COMPARISON RULE now has exactly one definition.
    */
   static async calculateMFNTerms(companyId) {
     const safes = await SAFE.find({
@@ -436,21 +488,11 @@ class SAFEConversionService {
       safeType: { $ne: 'mfn' }
     });
 
-    let bestValuationCap = Infinity;
-    let bestDiscountRate = 0;
-
-    for (const safe of safes) {
-      if (safe.valuationCap && safe.valuationCap < bestValuationCap) {
-        bestValuationCap = safe.valuationCap;
-      }
-      if (safe.discountRate && safe.discountRate > bestDiscountRate) {
-        bestDiscountRate = safe.discountRate;
-      }
-    }
+    const best = SAFEDilutionService.calculateMFNTerms(safes);
 
     return {
-      valuationCap: bestValuationCap === Infinity ? null : bestValuationCap,
-      discountRate: bestDiscountRate || null,
+      valuationCap: best.valuationCap,
+      discountRate: best.discountRate,
       safesAnalyzed: safes.length
     };
   }
