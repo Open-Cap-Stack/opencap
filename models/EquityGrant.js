@@ -385,11 +385,56 @@ const EquityGrant = {
     // ignored entirely rather than merely deprioritised, so this holds for
     // every caller of recordExercise, not just the exercise service.
     //
-    // `??` and an explicit Number.isFinite check rather than `||`: a 0 strike
-    // price is legitimate (RSAs, founder stock) and `||` would skip it and
-    // fall through — the falsy-zero trap that lets this bug class survive its
-    // own fix.
-    const grantStrikePrice = Number.isFinite(grant.strikePrice) ? grant.strikePrice : null;
+    // An explicit finite check rather than `||`: a 0 strike price is legitimate
+    // (RSAs, founder stock) and `||` would skip it and fall through — the
+    // falsy-zero trap that lets this bug class survive its own fix.
+    //
+    // Issue #1809: that reasoning was right, but `Number.isFinite` was the
+    // wrong way to act on it, because it does NOT coerce. On a string it is
+    // ALWAYS false, whatever the string holds — `Number.isFinite('0.50')` is
+    // false. ZeroDB returns numeric fields as strings for real rows (#1220
+    // measured it on live data) and the declared `type: 'number'` above is
+    // never enforced (#1189), so a string strike price is the NORMAL case
+    // here. Every exercise of such a grant threw, and because
+    // `recordExercise` is the single write path (#1261) behind
+    // POST /api/v1/equity-grants/:id/exercise — and the controller's catch
+    // special-cases only the overshoot and VERSION_CONFLICT shapes — the
+    // optionholder got a 500 whose log line claimed their grant had no strike
+    // price when it plainly had one. No workaround existed.
+    //
+    // `numericField` (#1779/#1784) does the coercion, with an explicit `null`
+    // fallback because the DEFAULT fallback is 0 and 0 must stay a legitimate
+    // price rather than meaning "absent".
+    //
+    // BUT `numericField` ALONE IS NOT SUFFICIENT HERE, and the gap is subtle.
+    // It is `Number(x)` plus a finite check, and `Number()` maps several
+    // absent-ish values to a FINITE 0:
+    //
+    //   numericField(null,  null) -> 0      numericField(false, null) -> 0
+    //   numericField('',    null) -> 0      numericField([],    null) -> 0
+    //   numericField('   ', null) -> 0
+    //
+    // Its finite check catches `undefined`/`NaN`/`Infinity` — its header says
+    // exactly that — and `null`/`''` are not in that set. So the bare call
+    // would have traded #1809's loud 500 for a grant with a MISSING strike
+    // price silently recording an exercise at $0, writing a wrong cost basis
+    // into the permanent `exerciseHistory` that IRS Form 3921 and the cap
+    // table's cost basis are built from. Invisible rather than loud, on filed
+    // tax data, and strictly worse than the bug being fixed — the #1779 shape
+    // `numericField`'s own header warns about ("a worse bug than the one being
+    // fixed, introduced by the fix"), and the outcome #1809 itself names as
+    // unacceptable.
+    //
+    // Hence a presence/TYPE gate SEPARATE from the coercion. Do not
+    // "simplify" this to a bare `numericField` call: a test asserts the gate
+    // is still here, because that simplification reads as a tidy-up in a diff
+    // and silently reintroduces the $0 cost basis.
+    const rawStrikePrice = grant.strikePrice;
+    const strikePriceIsUsableShape = typeof rawStrikePrice === 'number'
+      || (typeof rawStrikePrice === 'string' && rawStrikePrice.trim() !== '');
+    const grantStrikePrice = strikePriceIsUsableShape
+      ? numericField(rawStrikePrice, null)
+      : null;
     if (grantStrikePrice === null) {
       throw new Error(`Grant ${grantId} has no usable strike price; cannot record an exercise`);
     }
