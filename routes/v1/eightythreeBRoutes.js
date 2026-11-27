@@ -79,6 +79,81 @@ async function assertGrantCompany(req, res, grantId) {
 }
 
 /**
+ * Issue #1729: /83b-remind takes TWO caller-supplied ids and #900 guarded one.
+ *
+ * `assertGrantCompany` above proves the GRANT is the caller's. It says nothing
+ * about the `stakeholderId` in the same request body, which travelled
+ * unchecked into `sendManualReminder` and was resolved there by id alone — no
+ * company constraint, and no check that the person had any relationship to the
+ * grant. So a founder/manager/service_provider paired their OWN grant with
+ * another tenant's stakeholder id and the platform mailed that person a tax
+ * deadline notice built from the ATTACKER's grant figures, then returned the
+ * victim's address in the 200 body.
+ *
+ * #900's own docblock (above) names "trigger a reminder EMAIL to another
+ * company's stakeholder" as the threat it closed. It closed it for a foreign
+ * GRANT only, and the comment reads as though the class were handled — the
+ * #1702/#1693 shape, where a guard is verified at the seam that has it and a
+ * second path to the same exposure is crossed by no test.
+ *
+ * TWO INDEPENDENT REQUIREMENTS, deliberately not collapsed into one:
+ *
+ *   1. TENANCY — the stakeholder must be in the caller's company. Skipped for
+ *      platform roles, exactly as the grant check is, because a super_admin
+ *      crossing tenants is intended (#900).
+ *   2. RELATIONSHIP — the stakeholder must be the one this grant was issued
+ *      to. This is NOT a tenancy rule, so it holds for EVERY role including
+ *      super_admin: otherwise a caller can still mail colleague X about
+ *      colleague Y's grant, which scoping alone permits.
+ *
+ * `grant.stakeholderId || grant.employeeId` because `get83bStatus` already
+ * treats the two as interchangeable when resolving a grantee. Matching only
+ * the first would refuse legitimate requests on alias-shaped grants — turning
+ * a confidentiality fix into an availability bug, the trade this codebase has
+ * made before (#1146, and the reason #1033's detector warns rather than
+ * throws).
+ *
+ * 404 rather than 403 throughout, matching `assertGrantCompany`: a foreign id
+ * must be indistinguishable from a nonexistent one, or the refusal itself
+ * answers "does this stakeholder exist at another tenant?".
+ */
+async function assertStakeholderForGrant(req, res, stakeholderId, grantId) {
+  const databaseAdapter = require('../../services/databaseAdapter');
+
+  const notFound = () => {
+    res.status(404).json({ success: false, message: 'Equity grant not found' });
+    return false;
+  };
+
+  let stakeholder = await databaseAdapter.findOne('Stakeholder', { _id: stakeholderId });
+  if (!stakeholder) {
+    stakeholder = await databaseAdapter.findOne('Stakeholder', { row_id: stakeholderId });
+  }
+  if (!stakeholder) return notFound();
+
+  // (1) Tenancy — shared decision (#984), so a falsy companyId on the row is
+  // denied rather than allowed. That failure direction matters more here than
+  // almost anywhere: the consequence of getting it wrong is mail to a stranger.
+  if (!isAdminRole(req.user?.role) && !isCompanyScopeSatisfied(stakeholder, req.user)) {
+    return notFound();
+  }
+
+  // (2) Relationship — re-resolve the grant rather than trusting a caller
+  // value, and compare against BOTH grantee spellings.
+  let grant = await databaseAdapter.findOne('EquityGrant', { _id: grantId });
+  if (!grant) grant = await databaseAdapter.findOne('EquityGrant', { row_id: grantId });
+  if (!grant) return notFound();
+
+  const grantee = grant.stakeholderId || grant.employeeId;
+  const stakeholderKeys = [stakeholder.row_id, stakeholder._id, stakeholder.id, stakeholderId]
+    .filter((v) => v !== undefined && v !== null && v !== '');
+
+  if (!grantee || !stakeholderKeys.includes(grantee)) return notFound();
+
+  return true;
+}
+
+/**
  * GET /83b-status?companyId=xxx
  * Returns all equity grants with their 83(b) deadline status.
  */
@@ -177,6 +252,12 @@ router.post('/83b-remind', hasRole(ALLOWED_ROLES), async (req, res) => {
     // Issue #900: this SENDS AN EMAIL to the stakeholder — an externally
     // visible side effect on another company's person if left unchecked.
     if (!await assertGrantCompany(req, res, grantId)) return undefined;
+
+    // Issue #1729: #900 guarded the grantId and left the stakeholderId in the
+    // SAME request body unchecked, so the email could still be aimed at
+    // another tenant's employee by pairing it with a grant the caller owns.
+    // Both ids are caller-supplied; both must be proven.
+    if (!await assertStakeholderForGrant(req, res, stakeholderId, grantId)) return undefined;
 
     const result = await eightythreeBService.sendManualReminder(stakeholderId, grantId);
 

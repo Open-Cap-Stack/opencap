@@ -66,9 +66,20 @@ describe('83(b) Election Routes', () => {
     // Issue #1007: default the ownership lookup to a grant owned by the
     // caller's company, so the assertions below exercise the post-authorization
     // path. Set after clearAllMocks, which would otherwise wipe it.
-    databaseAdapter.findOne.mockResolvedValue({
-      _id: 'g1',
-      companyId: 'company-1',
+    //
+    // Issue #1729: this used to be a single `mockResolvedValue` returning one
+    // grant-shaped row for EVERY model, so the Stakeholder lookup also received
+    // a grant — a row with no `email` and no link to the `sh-1` the requests
+    // send. That shape cannot occur in production, and it is why the two
+    // /83b-remind cases below passed while the endpoint would mail a stranger.
+    // Dispatch on the model name instead, and give the grant a grantee, so the
+    // fixtures describe a reachable record. No assertion is weakened: the ids
+    // and companyId are unchanged.
+    databaseAdapter.findOne.mockImplementation(async (model) => {
+      if (model === 'Stakeholder') {
+        return { _id: 'sh-1', companyId: 'company-1', email: 'jane@test.com' };
+      }
+      return { _id: 'g1', companyId: 'company-1', stakeholderId: 'sh-1' };
     });
   });
 
