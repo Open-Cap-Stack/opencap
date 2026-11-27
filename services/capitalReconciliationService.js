@@ -267,7 +267,44 @@ async function reconcileCompany(companyId, options = {}) {
     results.transactionsProcessed += 1;
 
     try {
-      const txId = transaction.transactionId || transaction.row_id || transaction._id;
+      // #1897: `transactionId || row_id` ONLY — and the same two fields, in the
+      // same order, that accountingTransactionController's `transactionKey`
+      // reads. A row keyed on anything the reader cannot recompute is a row the
+      // reader can never join, so the transaction shows `reconciliation: null`
+      // forever while the row still counts toward the queue.
+      //
+      // The dropped `|| transaction._id` was dead either way: ZeroDB rows carry
+      // only `row_id`, never `_id`. Keeping it would have been a third spelling
+      // for the reader to miss.
+      const txId = transaction.transactionId || transaction.row_id;
+
+      // #1897: refuse a transaction we cannot key, rather than writing an
+      // unjoinable row. Two things went wrong when txId was undefined, and the
+      // second is the dangerous one:
+      //
+      //   1. `create({ accountingTransactionId: undefined })` wrote a row no
+      //      reader could ever find (`findByTransaction` returns null for a
+      //      falsy key, and the controller does not even ask when its own key
+      //      is falsy). Measured: row written, never joinable.
+      //
+      //   2. The idempotence lookup below DEGRADED INTO A COMPANY-WIDE MATCH.
+      //      `{ companyId, accountingTransactionId: undefined }` serialises to
+      //      `{"companyId":"..."}` — the undefined term vanishes (#1033's
+      //      shape) — so it matched the company's FIRST reconciliation row,
+      //      `existing` was truthy, and this transaction was silently skipped.
+      //      Measured: JSON.stringify drops the key entirely.
+      //
+      // So an unkeyable transaction either orphaned a row or was dropped with
+      // no record. Counting it as an error makes it visible in `results.errors`
+      // the way any other per-row failure is, which is what the caller already
+      // surfaces.
+      if (!txId) {
+        results.errors.push(
+          'Skipped a transaction with no transactionId or row_id: cannot key a '
+          + 'reconciliation row that the transactions endpoint could join back.'
+        );
+        continue;
+      }
 
       // IDEMPOTENCE. This runs after every sync, so it sees the same
       // transactions repeatedly. Creating a row per run would multiply the
