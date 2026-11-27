@@ -347,6 +347,63 @@ class DatabaseAdapter {
       // only a map entry can resolve them.
       Webhook: 'webhookId',
       WebhookDelivery: 'deliveryId',
+      // #1748 Finding 2 — the same fixed-list gap in four more models, all with
+      // raw-param write sites. 14 `findByIdAndUpdate`/`findByIdAndDelete` calls
+      // between them resolved to `null`, which since #1452 means "matched
+      // nothing": the SILENT variant, not the loud #818 throw.
+      //
+      // `ScheduledReport` (5 updates + 1 delete) is the user-visible one.
+      // Reproduced against the real adapter:
+      //
+      //   findOne({ scheduleId: 'RS-DEADBEEF' })  -> RS-DEADBEEF   (FILTER position works)
+      //   _resolveById('RS-DEADBEEF')             -> null
+      //   findByIdAndUpdate(scheduleId, paused)   -> null
+      //   stored status NOW                       -> 'active'      <- no error to the user
+      //
+      // So a user pauses a scheduled report, gets a 200, and it keeps emailing.
+      // `reportSchedulingService` reads `existing` via `findOne({ scheduleId })`
+      // first — which works — so the ownership check passes and the handler
+      // proceeds confidently to a write that does nothing. That read/write
+      // asymmetry is exactly what makes it silent.
+      ScheduledReport: 'scheduleId',
+      // `ReportExecution` records whether a scheduled run SUCCEEDED or FAILED
+      // (:612, :630). Silently not landing means the execution history — the
+      // only record of whether a report a customer relies on actually went out
+      // — is wrong.
+      //
+      // Mapped to its OWN `executionId`, not the `scheduleId` it also carries
+      // (models/ReportExecution.js:25-26). Same hazard as `WebhookDelivery`
+      // above: mapping a child to its parent's id resolves the wrong record.
+      ReportExecution: 'executionId',
+      // The two secondary-market models: 3 updates each, all raw params.
+      // `SecondaryTransaction` writes settlement and completion state; a
+      // silent no-op there leaves a share transfer recorded as still pending
+      // after it completed.
+      //
+      // `SecondaryMarketListing` carries `transactionId` only NESTED inside its
+      // `completedTransactions` array, never as a top-level field (checked —
+      // otherwise this entry could resolve a listing by a transaction's id).
+      SecondaryTransaction: 'transactionId',
+      SecondaryMarketListing: 'listingId',
+      // NOT ADDED, deliberately: `Invoice`. Its only two sites pass
+      // `billingRowKey(existing)` — an already-resolved row key, not a raw
+      // `INV-` — so there is no call site a map entry would fix. This is the
+      // false-positive class #1748's own ledger flags for `BulkMessage`: the
+      // detector cannot tell `findByIdAndUpdate('X', rowKey(row))` from
+      // `findByIdAndUpdate('X', req.params.id)`, so every candidate needs the
+      // per-call-site check rather than an entry added on the ledger's word.
+      //
+      // NOT ADDED: `ApiKey`. That is the partner-API-key store, escalated to an
+      // operator under #1020/#1023.
+      //
+      // NOT CHANGED HERE: the table names these four resolve to are SINGULAR
+      // (`scheduled_report`, `secondary_transaction`, `secondary_market_listing`,
+      // `report_execution`) from `_modelToTableName`'s pluralisation fallback,
+      // while the models declare the PLURAL forms. That split is #1023's
+      // subject and is blocked on an escalated credential. The two bugs are
+      // independent: a map entry does not fix the table split, and fixing the
+      // split would not make `RS-` resolvable. Do not "fix" it as a side effect
+      // of touching this map.
     };
     return map[modelName] || null;
   }

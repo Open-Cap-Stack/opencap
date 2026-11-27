@@ -514,42 +514,54 @@ describe('Business-id resolution guard (#964)', () => {
      *
      *   GENUINE, LATENT — the business id reaches a by-id call, but the route
      *   is unmounted or no row is ever created, so nothing is broken today.
-     *     ScheduledReport        — reportSchedulingController has no route (#1748)
-     *     ReportExecution        — same controller
      *     ScheduledTrigger       — service-internal, no route
-     *     SecondaryMarketListing — secondaryTransaction routes unmounted
-     *     SecondaryTransaction   — same
      *     TransferRequest        — controller in KNOWN_UNREFERENCED_CONTROLLERS
      *     InstalledIntegration   — reached via findOne in practice
      *
      *   GENUINE, NEEDS SEPARATE TRIAGE — live route, id from req.params.
      *     Investor        — investorController:178/265
      *     MessageTrigger  — messageTriggerController:63/425
-     *     Invoice         — billingService
      *     PaymentMethod   — billingService
      *     User            — triggerEngineService:573 (passes a recipientId, not
      *                       a minted id — likely a false pairing, unverified)
      *
+     *   ALREADY SAFE, second instance — see `Invoice` below under its entry.
+     *
      *   DO NOT TOUCH — overlaps the escalated partner-API-key work.
      *     ApiKey — see #1020/#1023, blocked on an expired credential
      *
-     * Tracked on #1748 Finding 2. Deliberately NOT fixed here: this issue is
-     * about #1642's resolver regression, and bundling 13 unrelated models into
-     * it would make the diff unreviewable and collide with other agents.
+     * ## FOUR MODELS LEFT THIS LEDGER BY BEING FIXED (#1748 Finding 2 part 2)
+     *
+     * `ScheduledReport`, `ReportExecution`, `SecondaryTransaction` and
+     * `SecondaryMarketListing` are now in `_businessIdField`, so the
+     * stale-entry test below removed them from here — which is the ledger
+     * working as designed, and is how I knew the entries had landed.
+     *
+     * Worth recording WHY they were in the LATENT bucket and are still worth
+     * fixing: 14 `findByIdAndUpdate`/`findByIdAndDelete` sites between them, all
+     * passing a RAW business id. The original triage said the two `Secondary*`
+     * models were reads only — that was a single-line-grep artifact (these calls
+     * span four lines, so `findByIdAndUpdate\('SecondaryMarketListing'` matched
+     * nothing). Re-counted multi-line: 5 updates + 1 delete on
+     * `ScheduledReport`, 3 updates each on the two `Secondary*`, 2 on
+     * `ReportExecution`. That mis-count is this guard's Finding 3 in miniature —
+     * a detector whose shape does not match the code's shape reports clean.
      */
     const KNOWN_UNMAPPED = [
       "ApiKey: 'apiKeyId'",
       "BulkMessage: 'bulkMessageId'",
       "InstalledIntegration: 'installationId'",
       "Investor: 'investorId'",
+      // ALREADY SAFE, and deliberately still ledgered rather than mapped: both
+      // sites pass `billingRowKey(existing)`, an already-resolved row key, so
+      // there is no call site a map entry would fix. Adding one would be a
+      // change nothing justifies, held in place only by this test. Second
+      // instance of the `BulkMessage` false-positive class, which is why the
+      // per-call-site check matters more than the ledger line.
       "Invoice: 'invoiceId'",
       "MessageTrigger: 'triggerId'",
       "PaymentMethod: 'methodId'",
-      "ReportExecution: 'executionId'",
-      "ScheduledReport: 'scheduleId'",
       "ScheduledTrigger: 'scheduleId'",
-      "SecondaryMarketListing: 'listingId'",
-      "SecondaryTransaction: 'transactionId'",
       "TransferRequest: 'requestId'",
       "User: 'userId'",
     ];
