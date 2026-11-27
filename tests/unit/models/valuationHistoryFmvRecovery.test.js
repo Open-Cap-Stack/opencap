@@ -210,9 +210,18 @@ describe('Issue #1216: valuation history must surface an FMV that is already sto
     await Valuation409A.getCompanyValuationHistory(COMPANY);
 
     // Tenancy must survive any change to this projection.
-    expect(findSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ companyId: COMPANY }),
-      expect.anything()
+    //
+    // Issue #2095: asserted on the QUERY only. The trailing
+    // `expect.anything()` required `find` to receive an options argument,
+    // which held only while this method delegated its `effectiveDate`
+    // ordering to the storage layer — a lexicographic string sort on a field
+    // that can hold 'March 15, 2026'. #2095 moved that sort in-process, so
+    // there is no options argument any more. Matching on the argument COUNT
+    // pinned the implementation rather than the tenancy this case exists for,
+    // and fixing the sort should not have to touch it.
+    expect(findSpy).toHaveBeenCalledTimes(1);
+    expect(findSpy.mock.calls[0][0]).toEqual(
+      expect.objectContaining({ companyId: COMPANY })
     );
   });
 });

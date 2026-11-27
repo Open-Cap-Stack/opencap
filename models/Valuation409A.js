@@ -830,7 +830,48 @@ const Valuation409A = {
      * @returns {Array} Valuation history
      */
     async getCompanyValuationHistory(companyId) {
-        const valuations = await this.find({ companyId }, { sort: { effectiveDate: -1 } });
+        // Issue #2095: ordered HERE by a parsed timestamp, not by passing
+        // `{ sort: { effectiveDate: -1 } }` — the same remedy #2081 applied to
+        // `findCurrentValuation` above, which was scoped to that one method
+        // and left this sibling with the identical root cause.
+        //
+        // Delegating the sort hands ordering to the storage layer, and both
+        // paths compare the raw value as a STRING: the remote one puts `sort`
+        // on the wire, and `zerodbService._localQuery` sorts with bare
+        // `<` / `>` on `row_data[key]` (zerodbService.js:2631-2638). That is
+        // correct for ISO dates and wrong for anything else, and
+        // `effectiveDate` can hold anything — declared `{ type: 'date' }`
+        // above, but a declared type is not enforced at the ZeroDB layer
+        // (#1189) and `receiveDraft` (:546) stores the caller's value verbatim
+        // from `req.body`. 'March 15, 2026' starts with 'M' (0x4D), above
+        // every ISO date's '2' (0x32), so it headed the list regardless of
+        // chronology.
+        //
+        // SEVERITY, so nobody re-reads this as worse than it is: this feeds
+        // the /valuations history / audit-trail list (#1216) — DISPLAY order.
+        // Unlike `findCurrentValuation` it selects no authoritative figure, so
+        // it mispriced nothing. Fixed because the cause is identical and sat
+        // unfixed beside the method just repaired for it.
+        //
+        // An unparseable or absent date sorts LAST, never "newest", via an
+        // explicit -Infinity rather than letting NaN into the comparator —
+        // #2081's reason: NaN comparisons are all false, which makes the
+        // comparator non-transitive and the order input-dependent.
+        //
+        // NOTE `findByCompany` (:686) keeps `{ sort: { createdAt: -1 } }` and
+        // is CORRECT: `createdAt` is written only by
+        // `ZeroDBModel._addTimestamps`, always via `new Date().toISOString()`,
+        // and this model never accepts a caller-supplied value for it. For
+        // equal-length ISO-8601 UTC strings, lexicographic IS chronological.
+        // Pinned by test so a sweep for this pattern does not "fix" it.
+        const fetched = await this.find({ companyId });
+
+        const asTime = (v) => {
+            const t = new Date(v && v.effectiveDate).getTime();
+            return Number.isFinite(t) ? t : -Infinity;
+        };
+        const valuations = [...fetched].sort((a, b) => asTime(b) - asTime(a));
+
         return valuations.map(v => ({
             valuationId: v.valuationId,
             status: v.status,
