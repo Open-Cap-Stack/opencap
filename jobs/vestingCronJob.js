@@ -10,12 +10,46 @@
  */
 const databaseAdapter = require('../services/databaseAdapter');
 const VestingCalculatorService = require('../services/vestingCalculatorService');
+// Issue #1745: rows from `databaseAdapter.find` carry `row_id` and NEVER `_id`
+// (`_findInZeroDB` unwraps as `{ ...row_data, row_id }`). Shared resolver rather
+// than a local copy — this class has been fixed one subsystem at a time in
+// #818, #1618, #1629, #1661, #1698, #1699 and #1714, and a local expression is
+// precisely how the next instance gets written (#984/#1148 drift).
+const { rowKey } = require('../utils/rowKey');
 const { v4: uuidv4 } = require('uuid');
 
 /**
  * Default cron schedule - daily at midnight
  */
 const JOB_SCHEDULE = '0 0 * * *';
+
+/**
+ * Issue #1745: the id to address a vesting schedule by.
+ *
+ * THE BUG THIS FIXES. `processSchedule` wrote through
+ * `findByIdAndUpdate('VestingSchedule', schedule._id, ...)`, and
+ * `databaseAdapter.find` never returns an `_id` — it unwraps rows as
+ * `{ ...row_data, row_id }` (databaseAdapter.js). So the id was `undefined`
+ * for every row the job read.
+ *
+ * That does not degrade into a wrong update; it throws. `findByIdAndUpdate`'s
+ * falsy-id guard (`if (!id) throw`, #818) runs BEFORE the
+ * `_id` -> `row_id` -> business-id fallback cascade, and the cascade only
+ * helps a truthy-but-wrong id. `processVestingSchedules` catches per schedule
+ * and increments `results.errors`, so the job reported success at the process
+ * level while updating ZERO schedules and vesting no shares at all.
+ *
+ * `scheduleId` is passed as the business-id fallback because `VestingSchedule`
+ * IS registered in `databaseAdapter._businessIdField` (as `scheduleId`), so
+ * `_resolveById` can resolve it. Checked rather than copied from a sibling:
+ * per #1666's correction, a model NOT in that map would make a business id a
+ * silent no-op instead of a loud throw, which is strictly worse (#1007).
+ *
+ * Ordering is rowKey's own — `row_id` first, business id last — which is
+ * correct here and deliberately NOT the business-id-first ordering #1618/#1629
+ * used for models registered differently.
+ */
+const scheduleKey = (schedule) => rowKey(schedule, ['scheduleId']);
 
 /**
  * Process all active vesting schedules
@@ -41,7 +75,13 @@ async function processVestingSchedules() {
         await processSchedule(schedule, results);
         results.processed++;
       } catch (error) {
-        console.error(`Error processing schedule ${schedule._id}:`, error);
+        // Issue #1745: identify the schedule by an id it actually carries.
+        // This read `schedule._id`, so every logged failure said
+        // "Error processing schedule undefined" — the job's only diagnostic
+        // output, useless at exactly the moment someone needs it.
+        console.error(
+          `Error processing schedule ${scheduleKey(schedule)}:`, error
+        );
         results.errors++;
       }
     }
@@ -90,10 +130,12 @@ async function processSchedule(schedule, results) {
     results.completed++;
   }
 
-  // Update schedule in database
+  // Update schedule in database. Issue #1745: see scheduleKey's docblock —
+  // this read `schedule._id`, which `databaseAdapter.find` never provides, so
+  // every update threw and no share was ever vested.
   await databaseAdapter.findByIdAndUpdate(
     'VestingSchedule',
-    schedule._id,
+    scheduleKey(schedule),
     updateData,
     { new: true }
   );
@@ -113,7 +155,11 @@ async function processSchedule(schedule, results) {
       });
       results.notifications++;
     } catch (notifError) {
-      console.error(`Error creating notification for schedule ${schedule._id}:`, notifError);
+      // Issue #1745: see the sibling log in processVestingSchedules.
+      console.error(
+        `Error creating notification for schedule ${scheduleKey(schedule)}:`,
+        notifError
+      );
     }
   }
 }
