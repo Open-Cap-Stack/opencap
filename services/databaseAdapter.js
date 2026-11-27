@@ -385,6 +385,40 @@ class DatabaseAdapter {
       // otherwise this entry could resolve a listing by a transaction's id).
       SecondaryTransaction: 'transactionId',
       SecondaryMarketListing: 'listingId',
+      // #1748 Finding 2, part 3. `MessageTrigger` is the only model in this
+      // family whose route is MOUNTED (app.js:1234 ->
+      // /api/v1/message-triggers), so unlike every entry above it this one was
+      // reachable in production rather than latent.
+      //
+      // models/MessageTrigger.js:137 mints `trg_${uuid}`, `createTrigger`
+      // returns the row so the client holds that id, and all NINE `:id`
+      // handlers resolve through `resolveOwnedTrigger` ->
+      // `findById('MessageTrigger', req.params.id)`. Without this entry every
+      // one of them — get, update, delete, activate, deactivate, test,
+      // history, fire — answered 404 on the only id the API hands out:
+      //
+      //   findOne({ triggerId: 'trg_…' })  -> the row     <- filter position
+      //   findById('trg_…')                -> null
+      //   GET|PUT|DELETE /:id              -> 404 "Trigger not found"
+      //
+      // This is the LOUD #1200/#1696 class, not the silent class above:
+      // `resolveOwnedTrigger` (#1102) resolves before every write and returns
+      // early on null, so nothing was mis-reported as success. The one silent
+      // site is triggerEngineService.js:687, whose own comment reads
+      // "`triggerId` is the business id — databaseAdapter._resolveById can look
+      // it up" — it could not, so the lastFiredAt/fireCount bookkeeping after a
+      // fire resolved to null and was swallowed by that site's catch. Finding
+      // 1's shape again: a fix written against a map entry nobody added.
+      //
+      // `triggerId` is this model's OWN id and its only one — the schema
+      // declares `triggerId` and `companyId` and nothing else ending in `Id`,
+      // so there is no parent id here to collide on. The neighbouring
+      // `ScheduledTrigger` DOES carry both its own `scheduleId` (`sched_…` /
+      // `delay_…`) and its parent's `triggerId`, which is the WebhookDelivery
+      // hazard live in triggerEngineService — but it is a separate table
+      // (`scheduled_triggers`) and is deliberately NOT mapped, because all five
+      // of its write sites already pass `rowKey(scheduled)`.
+      MessageTrigger: 'triggerId',
       // NOT ADDED, deliberately: `Invoice`. Its only two sites pass
       // `billingRowKey(existing)` — an already-resolved row key, not a raw
       // `INV-` — so there is no call site a map entry would fix. This is the
@@ -396,14 +430,28 @@ class DatabaseAdapter {
       // NOT ADDED: `ApiKey`. That is the partner-API-key store, escalated to an
       // operator under #1020/#1023.
       //
-      // NOT CHANGED HERE: the table names these four resolve to are SINGULAR
-      // (`scheduled_report`, `secondary_transaction`, `secondary_market_listing`,
-      // `report_execution`) from `_modelToTableName`'s pluralisation fallback,
-      // while the models declare the PLURAL forms. That split is #1023's
-      // subject and is blocked on an escalated credential. The two bugs are
-      // independent: a map entry does not fix the table split, and fixing the
-      // split would not make `RS-` resolvable. Do not "fix" it as a side effect
-      // of touching this map.
+      // NOT CHANGED HERE: four of the models above resolve to SINGULAR table
+      // names — `scheduled_report`, `secondary_transaction`,
+      // `secondary_market_listing` and `message_trigger` — from
+      // `_modelToTableName`'s pluralisation fallback, while the models declare
+      // the PLURAL forms. That split is #1023's subject and is blocked on an
+      // escalated credential. The two bugs are independent: a map entry does
+      // not fix the table split, and fixing the split would not make `RS-` or
+      // `trg_` resolvable. Do not "fix" it as a side effect of touching this
+      // map.
+      //
+      // `ReportExecution` is NOT in that list — it has an explicit
+      // `_modelToTableName` entry (`report_executions`) and is already correct,
+      // so a future #1023 fix must leave it alone. It was previously named here
+      // as singular; corrected after measuring rather than re-copying, since
+      // the assertion in tests/security/unmappedBusinessIdWrites.test.js
+      // already records the same correction.
+      //
+      // `message_trigger` is latent for the same reason the others are: nothing
+      // outside `models/` ever requires `models/MessageTrigger`, so every
+      // production path is adapter-only and self-consistent about which table
+      // it reads. That premise is asserted, not assumed, in
+      // tests/security/messageTriggerBusinessIdResolution.test.js.
     };
     return map[modelName] || null;
   }

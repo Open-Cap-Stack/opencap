@@ -559,8 +559,25 @@ describe('Business-id resolution guard (#964)', () => {
       // instance of the `BulkMessage` false-positive class, which is why the
       // per-call-site check matters more than the ledger line.
       "Invoice: 'invoiceId'",
-      "MessageTrigger: 'triggerId'",
+      // `MessageTrigger` was here and is now MAPPED (#1748 part 3). Removed
+      // because the stale-entry test below demands it — that test working as
+      // designed. Of everything on this ledger it was the only model whose
+      // route is MOUNTED (app.js:1234), so it was the one entry here that was
+      // reachable in production rather than latent. Its own suite is
+      // tests/security/messageTriggerBusinessIdResolution.test.js.
       "PaymentMethod: 'methodId'",
+      // ALREADY SAFE, and deliberately still ledgered rather than mapped: all
+      // five write sites pass `rowKey(scheduled)` (triggerEngineService
+      // :427 :439 :458 :474), so there is no call site a map entry would fix —
+      // the `BulkMessage`/`Invoice` false-positive class, third instance.
+      //
+      // If anyone ever does map it, the field must stay `scheduleId`: a
+      // `ScheduledTrigger` row carries BOTH its own `scheduleId` (`sched_…` /
+      // `delay_…`) and its PARENT `MessageTrigger`'s `triggerId`, so a
+      // `triggerId` entry would resolve a schedule by its parent and write the
+      // wrong record — the `WebhookDelivery` hazard, live in that file.
+      // Recorded because the bare ledger line does not say why this field and
+      // not the other one it carries.
       "ScheduledTrigger: 'scheduleId'",
       "TransferRequest: 'requestId'",
       "User: 'userId'",
