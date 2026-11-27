@@ -25,6 +25,82 @@ const { resolveTargetCompanyId, isPlatformRole } = require('../middleware/compan
 const DOCUMENTS_TABLE = 'documents';
 const EMBEDDINGS_TABLE = 'document_embeddings';
 
+/**
+ * Issue #2016: the five processing handlers in this file fetched a `documents`
+ * row by BARE `id` and returned its full extracted text — and
+ * `classifyDocument` additionally mutates the `documents` row itself
+ * (`documentType`, `tags`). None of them carried any tenancy.
+ *
+ * #1138 hardened this SAME controller and only its routed handlers. Measured:
+ * before this change every `companyId` reference in the file sat between lines
+ * 895 and 978 — the five routed CRUD handlers — and the five processing
+ * handlers above them had none.
+ *
+ * STILL UNROUTED, DELIBERATELY. `routes/v1/documentEmbeddingRoutes.js` declares
+ * five routes and all five point at the CRUD handlers; nothing in `routes/` or
+ * `app.js` reaches these. So this was a landmine rather than a live IDOR
+ * (`models/Company.js:673`: "an unscoped handler sitting in a controller is a
+ * landmine that detonates the day someone wires a route to it"), and the
+ * landmine is that the hole activates on a ONE-LINE change: add a route and a
+ * cross-tenant document reader is live for `manager` and `service_provider`,
+ * with no further review, in a controller that LOOKS hardened because eleven
+ * `companyId` references sit a few hundred lines below.
+ *
+ * NO ROUTE IS ADDED HERE, and a test asserts that, so wiring these up stays a
+ * deliberate separate decision — they drive PDF/Word/OCR extraction against
+ * `document.filePath`, and whether that pipeline should be tenant-facing is a
+ * product question. Nothing is deleted either, for the reason
+ * `graphAnalyticsController.js:395-401` gives about its own dormant endpoint:
+ * whether a feature is abandoned or merely paused is a product decision.
+ *
+ * A near-miss worth recording for the next person: grepping for
+ * `classifyDocument` in `routes/` DOES return a hit —
+ * `routes/v1/aiDocumentRoutes.js:141` — but that is
+ * `documentClassificationController.classifyDocument`, a DIFFERENT controller
+ * that happens to share the function name. The name alone suggests these are
+ * routed. They are not.
+ */
+const SCOPE_DENIED = { error: 'Access denied: no company scope for this request' };
+
+/**
+ * The company a caller is confined to, or `null` for a platform role meaning
+ * "no company filter" — deliberately cross-tenant, the platform tier (#1007).
+ *
+ * Returns `undefined` when the caller has no usable scope, which every handler
+ * refuses: `null` already means "unfiltered" below, so letting a scopeless
+ * caller through would reinstate the exact hole. Same three-way shape as
+ * `graphAnalyticsController.graphScopeFor`, for the same reason.
+ */
+const documentScopeFor = (req) => {
+  if (isPlatformRole(req.user?.role)) return null;
+  return resolveTargetCompanyId(req) || undefined;
+};
+
+/**
+ * Issue #2016: does `row` belong to `scopeCompanyId`?
+ *
+ * EXACT string comparison, not a filter term. ZeroDB substring-matches JSON
+ * string fields on reads (#979), so a filter for 'ainative-studio' also
+ * returns 'ainative-studio-team' rows and both are live tenants here — the
+ * in-memory comparison is what actually enforces the boundary.
+ *
+ * `null` scope is the platform tier and matches anything. A row whose own
+ * tenancy cannot be determined is REFUSED rather than allowed (#970) — the
+ * line the eight inline copies of this check got wrong.
+ *
+ * Exported so it is reachable from a test. #1930 recorded a correct helper
+ * that nothing called, which passed 28/28 against the bug fully restored; a
+ * guard that cannot be exercised directly is not a guard that has been tested.
+ */
+const isDocumentInScope = (row, scopeCompanyId) => {
+  if (!row || typeof row !== 'object') return false;
+  if (scopeCompanyId === null) return true;
+  if (scopeCompanyId === undefined) return false;
+  const owner = row.companyId;
+  if (owner === undefined || owner === null || owner === '') return false;
+  return String(owner) === String(scopeCompanyId);
+};
+
 // Configure OpenAI for text processing (updated for openai v4+)
 // Allow instantiation without API key for test environments
 let openai = null;
@@ -70,6 +146,14 @@ const extractDocumentText = async (req, res) => {
     const { documentId } = req.params;
     const { ocrLanguage = 'eng' } = req.body;
 
+    // Issue #2016: this returned the ENTIRE text of any document by id, with
+    // no tenancy. Documents here are cap tables, board minutes, SAFEs and 409A
+    // reports.
+    const scopeCompanyId = documentScopeFor(req);
+    if (scopeCompanyId === undefined) {
+      return res.status(403).json(SCOPE_DENIED);
+    }
+
     // Get document from ZeroDB
     const docResult = await zerodbService.queryTable(DOCUMENTS_TABLE, {
       filter: { id: documentId },
@@ -79,6 +163,14 @@ const extractDocumentText = async (req, res) => {
     const document = documents[0];
 
     if (!document) {
+      return res.status(404).json({ error: 'Document not found' });
+    }
+
+    // 404 rather than 403: a cross-company id must be indistinguishable from a
+    // nonexistent one, or the response itself enumerates other tenants'
+    // document ids. `middleware/companyScope.js:290` documents this as the
+    // reason the predicate is exported separately from `assertCompanyOwnership`.
+    if (!isDocumentInScope(document, scopeCompanyId)) {
       return res.status(404).json({ error: 'Document not found' });
     }
 
@@ -204,6 +296,13 @@ const performOCR = async (req, res) => {
     const { documentId } = req.params;
     const { language = 'eng', preprocessImage = true } = req.body;
 
+    // Issue #2016: unscoped read of any document plus a write to
+    // `document_embeddings` against it.
+    const scopeCompanyId = documentScopeFor(req);
+    if (scopeCompanyId === undefined) {
+      return res.status(403).json(SCOPE_DENIED);
+    }
+
     // Get document from ZeroDB
     const docResult = await zerodbService.queryTable(DOCUMENTS_TABLE, {
       filter: { id: documentId },
@@ -213,6 +312,11 @@ const performOCR = async (req, res) => {
     const document = documents[0];
 
     if (!document) {
+      return res.status(404).json({ error: 'Document not found' });
+    }
+
+    // 404, not 403 — see extractDocumentText above.
+    if (!isDocumentInScope(document, scopeCompanyId)) {
       return res.status(404).json({ error: 'Document not found' });
     }
 
@@ -327,6 +431,19 @@ const classifyDocument = async (req, res) => {
     const { documentId } = req.params;
     const { reclassify = false } = req.body;
 
+    // Issue #2016: this is the WRITE of the five. Below it updates
+    // `document_embeddings` AND the `documents` row itself (`documentType`,
+    // `tags`), so unscoped it was a cross-tenant mutation of another
+    // company's document record, not only a read of it. The guard goes here,
+    // before either write, rather than once per write — #1202 is this repo's
+    // case for a mutation whose only protection sits somewhere above it, and
+    // #1997's M4 measured that guarding one of two writes leaves the worse one
+    // reachable while a combined test assertion still passes.
+    const scopeCompanyId = documentScopeFor(req);
+    if (scopeCompanyId === undefined) {
+      return res.status(403).json(SCOPE_DENIED);
+    }
+
     // Get document from ZeroDB
     const docResult = await zerodbService.queryTable(DOCUMENTS_TABLE, {
       filter: { id: documentId },
@@ -336,6 +453,11 @@ const classifyDocument = async (req, res) => {
     const document = documents[0];
 
     if (!document) {
+      return res.status(404).json({ error: 'Document not found' });
+    }
+
+    // 404, not 403 — see extractDocumentText above.
+    if (!isDocumentInScope(document, scopeCompanyId)) {
       return res.status(404).json({ error: 'Document not found' });
     }
 
@@ -434,6 +556,13 @@ const generateDocumentSummary = async (req, res) => {
     const { documentId } = req.params;
     const { summaryType = 'extractive', maxLength = 200 } = req.body;
 
+    // Issue #2016: an AI summary of any document's contents, unscoped — a
+    // summary of a rival's board minutes is a leak of the minutes.
+    const scopeCompanyId = documentScopeFor(req);
+    if (scopeCompanyId === undefined) {
+      return res.status(403).json(SCOPE_DENIED);
+    }
+
     // Get document from ZeroDB
     const docResult = await zerodbService.queryTable(DOCUMENTS_TABLE, {
       filter: { id: documentId },
@@ -443,6 +572,11 @@ const generateDocumentSummary = async (req, res) => {
     const document = documents[0];
 
     if (!document) {
+      return res.status(404).json({ error: 'Document not found' });
+    }
+
+    // 404, not 403 — see extractDocumentText above.
+    if (!isDocumentInScope(document, scopeCompanyId)) {
       return res.status(404).json({ error: 'Document not found' });
     }
 
@@ -523,6 +657,28 @@ const batchProcessDocuments = async (req, res) => {
       return res.status(400).json({ error: 'Document IDs array is required' });
     }
 
+    // Issue #2016: THIS is the worst of the five, and it is why the three
+    // `*Internal` helpers had to change signature rather than being guarded
+    // at this level alone.
+    //
+    // It takes a client-supplied ARRAY of arbitrary document ids and routes
+    // each through helpers that receive only a `documentId` — no `req`, no
+    // company — so there was no scope available at the point of the fetch. A
+    // single request could name any number of other tenants' documents and
+    // get their extracted text, classifications and summaries back in one
+    // response, with per-id errors neatly separated so the caller learns
+    // exactly which ids exist.
+    //
+    // The scope is threaded INTO the helpers rather than filtered out of their
+    // results: `classifyDocumentInternal` and
+    // `generateDocumentSummaryInternal` WRITE before they return, so a
+    // post-hoc filter here would discard the response after the mutation had
+    // already landed on another tenant's row — the #1202 shape again.
+    const scopeCompanyId = documentScopeFor(req);
+    if (scopeCompanyId === undefined) {
+      return res.status(403).json(SCOPE_DENIED);
+    }
+
     const results = [];
     const errors = [];
 
@@ -532,19 +688,19 @@ const batchProcessDocuments = async (req, res) => {
 
         // Extract text
         if (operations.includes('extract')) {
-          const extractResult = await extractDocumentTextInternal(documentId);
+          const extractResult = await extractDocumentTextInternal(documentId, scopeCompanyId);
           result.operations.extract = extractResult;
         }
 
         // Classify document
         if (operations.includes('classify')) {
-          const classifyResult = await classifyDocumentInternal(documentId);
+          const classifyResult = await classifyDocumentInternal(documentId, scopeCompanyId);
           result.operations.classify = classifyResult;
         }
 
         // Generate summary
         if (operations.includes('summarize')) {
-          const summaryResult = await generateDocumentSummaryInternal(documentId);
+          const summaryResult = await generateDocumentSummaryInternal(documentId, scopeCompanyId);
           result.operations.summarize = summaryResult;
         }
 
@@ -758,7 +914,33 @@ function generateExtractiveSummary(text, maxLength) {
 
 // Internal processing functions for batch operations
 
-async function extractDocumentTextInternal(documentId) {
+/**
+ * Issue #2016: `scopeCompanyId` is a REQUIRED second parameter, not an
+ * optional one.
+ *
+ * An optional scope defaulting to "no filter" is how this hole would come
+ * back: a future caller that forgot to pass it would silently get the
+ * unscoped behaviour, and the signature would read as safe. So an omitted
+ * argument throws rather than defaulting, and `undefined` — the "caller has no
+ * usable scope" value from `documentScopeFor` — is refused by
+ * `isDocumentInScope`. Only an explicit `null` means platform-wide.
+ *
+ * Checked with `arguments.length` for the reason #1779 added the same check to
+ * `numericField`: `=== undefined` cannot distinguish "not passed" from
+ * "passed as undefined", and those must behave differently here.
+ */
+function requireScope(args, fnName) {
+  if (args.length < 2) {
+    throw new Error(
+      `${fnName} requires an explicit scopeCompanyId (issue #2016) — `
+      + 'pass null only for a platform role'
+    );
+  }
+}
+
+async function extractDocumentTextInternal(documentId, scopeCompanyId) {
+  requireScope(arguments, 'extractDocumentTextInternal');
+
   const docResult = await zerodbService.queryTable(DOCUMENTS_TABLE, {
     filter: { id: documentId },
     limit: 1
@@ -767,6 +949,12 @@ async function extractDocumentTextInternal(documentId) {
   const document = documents[0];
 
   if (!document) throw new Error('Document not found');
+
+  // Same message as the not-found case, deliberately: a cross-company id must
+  // be indistinguishable from a nonexistent one, and batchProcessDocuments
+  // reports these per-id to the caller, so a distinct message would enumerate
+  // other tenants' document ids one request at a time.
+  if (!isDocumentInScope(document, scopeCompanyId)) throw new Error('Document not found');
 
   const fileExtension = path.extname(document.filename || document.name || '').toLowerCase();
   let extractedText = '';
@@ -822,7 +1010,32 @@ async function extractDocumentTextInternal(documentId) {
   return { success: true, wordCount: extractedText.split(/\s+/).length };
 }
 
-async function classifyDocumentInternal(documentId) {
+async function classifyDocumentInternal(documentId, scopeCompanyId) {
+  requireScope(arguments, 'classifyDocumentInternal');
+
+  // Issue #2016: the DOCUMENT is fetched and scope-checked FIRST, before the
+  // embedding's text is read or anything is written.
+  //
+  // The original order read the embedding, then the document, and used the
+  // document only for `?.title`. That ordering matters for tenancy: the
+  // authoritative `companyId` lives on the `documents` row, and
+  // `document_embeddings` rows are keyed only by `documentId` — nothing writes
+  // a companyId onto the ones THESE helpers create (see
+  // extractDocumentTextInternal's insert, which carries documentId,
+  // extractedText and timestamps only). So the embedding cannot establish its
+  // own tenancy and the document must be consulted to establish it.
+  //
+  // Checking the document also makes the scope independent of whether an
+  // embedding happens to exist, which is caller-influenced state.
+  const docResult = await zerodbService.queryTable(DOCUMENTS_TABLE, {
+    filter: { id: documentId },
+    limit: 1
+  });
+  const document = (docResult.rows || docResult)[0];
+
+  if (!document) throw new Error('Document not found');
+  if (!isDocumentInScope(document, scopeCompanyId)) throw new Error('Document not found');
+
   const embResult = await zerodbService.queryTable(EMBEDDINGS_TABLE, {
     filter: { documentId },
     limit: 1
@@ -832,12 +1045,6 @@ async function classifyDocumentInternal(documentId) {
   if (!embedding || !embedding.extractedText) {
     throw new Error('Text extraction required first');
   }
-
-  const docResult = await zerodbService.queryTable(DOCUMENTS_TABLE, {
-    filter: { id: documentId },
-    limit: 1
-  });
-  const document = (docResult.rows || docResult)[0];
 
   const classification = await classifyDocumentText(embedding.extractedText, document?.title || '');
 
@@ -859,7 +1066,27 @@ async function classifyDocumentInternal(documentId) {
   return { success: true, classification: classification.category };
 }
 
-async function generateDocumentSummaryInternal(documentId) {
+async function generateDocumentSummaryInternal(documentId, scopeCompanyId) {
+  requireScope(arguments, 'generateDocumentSummaryInternal');
+
+  // Issue #2016: this helper never read the `documents` row at all — it worked
+  // purely from the embedding — so a document fetch is ADDED here solely to
+  // establish tenancy. `document_embeddings` rows are keyed by `documentId`
+  // and carry no companyId of their own on the ones these helpers create, so
+  // there was nothing on the row to check against.
+  //
+  // Added rather than inferred: deriving tenancy from the embedding would mean
+  // trusting a row whose tenancy is itself unestablished, which is #970's
+  // "indeterminable tenancy is denied" read backwards.
+  const docResult = await zerodbService.queryTable(DOCUMENTS_TABLE, {
+    filter: { id: documentId },
+    limit: 1
+  });
+  const document = (docResult.rows || docResult)[0];
+
+  if (!document) throw new Error('Document not found');
+  if (!isDocumentInScope(document, scopeCompanyId)) throw new Error('Document not found');
+
   const embResult = await zerodbService.queryTable(EMBEDDINGS_TABLE, {
     filter: { documentId },
     limit: 1
@@ -1016,5 +1243,13 @@ module.exports = {
   batchProcessDocuments,
 
   // File upload middleware
-  upload
+  upload,
+
+  // Issue #2016: exported so the tenancy predicate is reachable from a test
+  // directly, not only through five handlers. #1930 recorded a correct helper
+  // that nothing called, which passed 28/28 against the bug fully restored —
+  // so the helper gets its own assertions AND each call site is mutated
+  // separately.
+  documentScopeFor,
+  isDocumentInScope
 };
