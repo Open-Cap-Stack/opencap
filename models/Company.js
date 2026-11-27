@@ -137,6 +137,57 @@ const CLAIM_SENSITIVE_FIELDS = [
 // Create the base model
 const baseModel = createModel('companies', companySchema);
 
+/**
+ * Issue #1636 (item 3): FOUR models share the one physical `companies` table.
+ *
+ *   models/Company.js                companyId        (this file)
+ *   models/Migration.js              name             stamps + filters `_type: 'migration'`
+ *   models/integrationModel.js       IntegrationID    `_type: 'integration_module'`
+ *   models/investmentTrackerModel.js TrackID          `_type: 'investment_tracker'`
+ *
+ * The three secondaries each stamp and filter a `_type` discriminator; this
+ * file had no notion of it (0 occurrences). So unfiltered list reads returned
+ * migration records and integration modules as companies, into search results
+ * and analytics:
+ *
+ *   controllers/searchController.js:303,684  Company.find(filter)
+ *   services/financialDataService.js:714     Company.find(companyFilter)
+ *   services/similarityService.js:494        Company.find(companyId ? { companyId } : {})
+ *
+ * That last one sends `{}` when given no companyId — an empty filter over a
+ * shared table.
+ *
+ * 8th and last instance from the #1636 sweep — #1398 `securities` (the
+ * precedent this copies), #1613 `financial_reports`, #1626 `stakeholders`,
+ * #1636 items 1 `audit_logs` and 2 `valuations`, #1026, #1033.
+ *
+ * NARROWER than its siblings, and measured rather than assumed: NONE of the
+ * three secondaries carries a `companyId` at all (0 occurrences in each), so
+ * `findByCompanyId` was never exploitable. `investmentTrackerModel` has a
+ * `Company` field, but it is a free-text NAME rather than an id — which is what
+ * makes this table look more dangerous than it is.
+ *
+ * ON `companyId` DOUBLING AS THE TENANCY FIELD: #1636 raised that as a reason
+ * the predicate choice might be wrong here. It does not apply. On a `companies`
+ * row `companyId` is the row's own IDENTITY, not a pointer to an owning tenant,
+ * and it is `{ required: true, unique: true }` and auto-generated in `create`.
+ * Using it as the type predicate neither weakens nor duplicates a tenancy
+ * check — there is no tenancy check on this table to weaken.
+ *
+ * Keyed on PRESENCE rather than on `_type` because `create` below has never
+ * written `_type`: a `_type === 'company'` predicate would match NOTHING and
+ * make every company in the product invisible. Presence needs no migration and
+ * is correct for existing production rows immediately.
+ *
+ * FILTERED CLIENT-SIDE, as all the prior instances do: ZeroDB cannot filter
+ * inside `row_data` (documented at `ZeroDBModel._scanPagesFor`) and every field
+ * here lives there, so a type term in the query would be accepted and ignored.
+ */
+const isCompanyRow = (row) => Boolean(row && typeof row === 'object' && row.companyId);
+
+/** Keep only genuine company rows from a read of the shared table. */
+const onlyCompanies = (rows) => (Array.isArray(rows) ? rows.filter(isCompanyRow) : []);
+
 // Extended Company model with business logic
 const Company = {
     ...baseModel,
@@ -175,7 +226,10 @@ const Company = {
      * @returns {Object|null} Company or null
      */
     async findByCompanyId(companyId) {
-        return baseModel.findOne.call(baseModel, { companyId });
+        // #1636: never exploitable today (no foreign row carries a companyId),
+        // but it must stay that way if one ever gains the field.
+        const found = await baseModel.findOne.call(baseModel, { companyId });
+        return isCompanyRow(found) ? found : null;
     },
 
     /**
@@ -184,7 +238,7 @@ const Company = {
      * @returns {Array} Companies of given type
      */
     async findByType(type) {
-        return baseModel.find.call(baseModel, { CompanyType: type });
+        return onlyCompanies(await baseModel.find.call(baseModel, { CompanyType: type }));
     },
 
     /**
@@ -193,7 +247,7 @@ const Company = {
      * @returns {Array} Companies with the specified entity type
      */
     async findByEntityType(entityType) {
-        return baseModel.find.call(baseModel, { entityType });
+        return onlyCompanies(await baseModel.find.call(baseModel, { entityType }));
     },
 
     /**
@@ -355,9 +409,29 @@ const Company = {
     CLAIM_SENSITIVE_FIELDS,
 
     // Expose base model methods
-    find: baseModel.find.bind(baseModel),
-    findOne: baseModel.findOne.bind(baseModel),
-    findById: baseModel.findById.bind(baseModel),
+    //
+    // #1636: the three READ methods are wrapped, not bound straight through.
+    //
+    // This block is the AUTHORITATIVE definition — it sits after `...baseModel`
+    // and after every named finder, so anything defined earlier in this object
+    // literal is silently overwritten here. An override placed above would look
+    // correct, pass review, and do nothing. That exact mistake was made and
+    // caught by a test while fixing #1626; models/Stakeholder.js and
+    // models/Activity.js have the identical block.
+    //
+    // These generic reads are the ones that actually leaked:
+    // searchController.js:303,684, financialDataService.js:714 and
+    // similarityService.js:494 all call `Company.find(...)` directly.
+    find: async (query = {}, options = {}) =>
+        onlyCompanies(await baseModel.find.call(baseModel, query, options)),
+    findOne: async (query = {}, options = {}) => {
+        const found = await baseModel.findOne.call(baseModel, query, options);
+        return isCompanyRow(found) ? found : null;
+    },
+    findById: async (id, options = {}) => {
+        const found = await baseModel.findById.call(baseModel, id, options);
+        return isCompanyRow(found) ? found : null;
+    },
     updateOne: baseModel.updateOne.bind(baseModel),
     updateMany: baseModel.updateMany.bind(baseModel),
     findOneAndUpdate: baseModel.findOneAndUpdate.bind(baseModel),
