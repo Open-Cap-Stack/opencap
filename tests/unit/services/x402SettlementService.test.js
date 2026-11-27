@@ -878,6 +878,207 @@ describe('x402SettlementService', () => {
       expect(service.verifyPayment(encodeHeader(payload)).valid).toBe(true);
     });
 
+    /* -------------------------------------------------------------- *
+     * #1857 — a nonce is released only when nothing is in flight
+     *
+     * The pre-#1857 bug: both post-broadcast failure paths released the
+     * claimed nonce, so a payer's retry re-broadcast byte-identical
+     * calldata for an authorization already in the mempool.
+     *
+     * These cases assert the NONCE CACHE STATE and the BROADCAST COUNT
+     * after each failure mode. That is exactly what the suite above never
+     * did — "reports failure when the receipt never arrives" checks only
+     * the result code, which is why this survived #784's landing.
+     * -------------------------------------------------------------- */
+    describe('#1857 nonce release is conditional on nothing being in flight', () => {
+      const TX_HASH = `0x${'cd'.repeat(32)}`;
+
+      /**
+       * A transport that records broadcasts and lets the test choose how the
+       * receipt poll misbehaves — the two ways to fail AFTER broadcast.
+       *
+       * @param {'none'|'throw'} receiptMode 'none' => always null (poll
+       *        times out); 'throw' => the poll's RPC call rejects.
+       * @param {string[]} broadcasts Collected raw transactions.
+       */
+      function brokenReceiptRpc(receiptMode, broadcasts) {
+        const happy = happyRpc();
+        return (method, params) => {
+          if (method === 'eth_sendRawTransaction') {
+            broadcasts.push(params[0]);
+            return Promise.resolve({ data: { jsonrpc: '2.0', result: TX_HASH } });
+          }
+          if (method === 'eth_getTransactionReceipt') {
+            return receiptMode === 'throw'
+              ? Promise.reject(new Error('ECONNRESET'))
+              : Promise.resolve({ data: { jsonrpc: '2.0', result: null } });
+          }
+          return happy(method, params);
+        };
+      }
+
+      /** The from/nonce pair the cache keys on, read off a built payload. */
+      function idOf(payload) {
+        return [payload.payload.authorization.from, payload.payload.authorization.nonce];
+      }
+
+      it('keeps the nonce claimed when the receipt times out after broadcast', async () => {
+        process.env.X402_SETTLEMENT_TIMEOUT_MS = '1';
+        process.env.X402_RECEIPT_POLL_MS = '1';
+        const broadcasts = [];
+        mockRpc(brokenReceiptRpc('none', broadcasts));
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const payload = buildSignedPayload();
+        const settlement = await service.settlePayment(
+          service.verifyPayment(encodeHeader(payload))
+        );
+
+        expect(settlement.settled).toBe(false);
+        expect(settlement.code).toBe('SETTLEMENT_TIMEOUT');
+        expect(settlement.inFlight).toBe(true);
+        expect(settlement.transactionHash).toBe(TX_HASH);
+        expect(broadcasts).toHaveLength(1);
+        // The authorization is in the mempool, so it must NOT look reusable.
+        expect(service.isNonceSeen(...idOf(payload))).toBe(true);
+
+        delete process.env.X402_SETTLEMENT_TIMEOUT_MS;
+        delete process.env.X402_RECEIPT_POLL_MS;
+      });
+
+      it('refuses a retry of a timed-out authorization instead of re-broadcasting it', async () => {
+        process.env.X402_SETTLEMENT_TIMEOUT_MS = '1';
+        process.env.X402_RECEIPT_POLL_MS = '1';
+        const broadcasts = [];
+        mockRpc(brokenReceiptRpc('none', broadcasts));
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const payload = buildSignedPayload();
+        const header = encodeHeader(payload);
+        expect((await service.settlePayment(service.verifyPayment(header))).code)
+          .toBe('SETTLEMENT_TIMEOUT');
+        expect(broadcasts).toHaveLength(1);
+
+        // The payer honours the 402 and resends the same header. The
+        // on-chain check cannot see the unmined transaction, so the retained
+        // nonce is the ONLY thing that can stop a second broadcast.
+        const retry = service.verifyPayment(header);
+        expect(retry.valid).toBe(false);
+        expect(retry.code).toBe('PAYMENT_ALREADY_USED');
+        expect(broadcasts).toHaveLength(1);
+
+        delete process.env.X402_SETTLEMENT_TIMEOUT_MS;
+        delete process.env.X402_RECEIPT_POLL_MS;
+      });
+
+      it('keeps the nonce claimed when the receipt POLL throws after broadcast', async () => {
+        const broadcasts = [];
+        mockRpc(brokenReceiptRpc('throw', broadcasts));
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const payload = buildSignedPayload();
+        const settlement = await service.settlePayment(
+          service.verifyPayment(encodeHeader(payload))
+        );
+
+        expect(settlement.settled).toBe(false);
+        expect(broadcasts).toHaveLength(1);
+        expect(service.isNonceSeen(...idOf(payload))).toBe(true);
+      });
+
+      it('reports the transaction hash on the post-broadcast catch path', async () => {
+        // The worst pre-#1857 case: the nonce was freed AND the hash was
+        // dropped, so the payer could not even look up the transaction that
+        // might be taking their funds. The timeout path returned the hash;
+        // this path returned nothing, making the worse failure the less
+        // diagnosable one.
+        const broadcasts = [];
+        mockRpc(brokenReceiptRpc('throw', broadcasts));
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const settlement = await service.settlePayment(verifiedPayment());
+        expect(settlement.transactionHash).toBe(TX_HASH);
+        expect(settlement.inFlight).toBe(true);
+        expect(settlement.message).toMatch(/not known to have failed/i);
+      });
+
+      it('still frees the nonce for a failure BEFORE any broadcast', async () => {
+        // The release is narrowed, not removed. A chain-id mismatch is caught
+        // before a transaction exists, so retrying the same authorization is
+        // legitimate and must stay possible.
+        const broadcasts = [];
+        const wrongChain = happyRpc({ eth_chainId: '0x1' });
+        mockRpc((method, params) => {
+          if (method === 'eth_sendRawTransaction') {
+            broadcasts.push(params[0]);
+            return Promise.resolve({ data: { result: TX_HASH } });
+          }
+          return wrongChain(method, params);
+        });
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const payload = buildSignedPayload();
+        const settlement = await service.settlePayment(
+          service.verifyPayment(encodeHeader(payload))
+        );
+
+        expect(settlement.settled).toBe(false);
+        expect(settlement.code).toBe('SETTLEMENT_FAILED');
+        expect(settlement.inFlight).toBeUndefined();
+        expect(broadcasts).toHaveLength(0);
+        expect(service.isNonceSeen(...idOf(payload))).toBe(false);
+        // And the authorization genuinely verifies again.
+        expect(service.verifyPayment(encodeHeader(payload)).valid).toBe(true);
+      });
+
+      it('still frees the nonce when the broadcast itself is rejected', async () => {
+        // A rejected sendRawTransaction means nothing entered the mempool —
+        // the same situation as a pre-broadcast failure.
+        const happy = happyRpc();
+        mockRpc((method, params) => {
+          if (method === 'eth_sendRawTransaction') {
+            return Promise.reject(new Error('replacement transaction underpriced'));
+          }
+          return happy(method, params);
+        });
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const payload = buildSignedPayload();
+        const settlement = await service.settlePayment(
+          service.verifyPayment(encodeHeader(payload))
+        );
+
+        expect(settlement.settled).toBe(false);
+        expect(settlement.code).toBe('SETTLEMENT_FAILED');
+        expect(settlement.inFlight).toBeUndefined();
+        expect(service.isNonceSeen(...idOf(payload))).toBe(false);
+      });
+
+      it('still frees the nonce on a REVERT, which proves nothing moved', async () => {
+        // status 0 is the one post-broadcast outcome that is definitive: the
+        // transfer did not happen, so the authorization is reusable.
+        mockRpc(happyRpc({ eth_getTransactionReceipt: { status: '0x0' } }));
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+
+        const payload = buildSignedPayload();
+        const settlement = await service.settlePayment(
+          service.verifyPayment(encodeHeader(payload))
+        );
+
+        expect(settlement.code).toBe('SETTLEMENT_REVERTED');
+        expect(settlement.inFlight).toBeUndefined();
+        expect(service.isNonceSeen(...idOf(payload))).toBe(false);
+      });
+
+      it('does not mark a CONFIRMED settlement as in flight', async () => {
+        mockRpc(happyRpc());
+        process.env.X402_SETTLEMENT_PRIVATE_KEY = RELAYER_KEY;
+        const settlement = await service.settlePayment(verifiedPayment());
+        expect(settlement.settled).toBe(true);
+        expect(settlement.inFlight).toBeUndefined();
+      });
+    });
+
     it('rejects being handed an unverified payment', async () => {
       mockRpc(happyRpc());
       await expect(service.settlePayment({ valid: false })).rejects.toThrow(

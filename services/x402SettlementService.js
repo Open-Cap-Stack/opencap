@@ -65,6 +65,14 @@
  *     therefore NOT a cross-replica guarantee. The chain is. Never drop the
  *     on-chain submission on the theory that the cache suffices.
  *
+ *     There is one window where the cache is the ONLY layer that knows, and
+ *     it is the reason #1857 mattered: authorizationState() cannot see an
+ *     UNMINED transaction, so between broadcast and inclusion the chain-side
+ *     check answers "unused" for an authorization that is about to be spent.
+ *     Hence settlePayment() keeps a nonce claimed once broadcast, and
+ *     releases it only for failures that provably moved nothing. Releasing a
+ *     broadcast nonce defeats both layers at once.
+ *
  * Wire format verified against x402-foundation/x402: base64(JSON) X-Payment
  * header, v1 payload {x402Version, scheme, network, payload:{signature,
  * authorization}}; EIP-712 domain name/version for Base USDC are "USD Coin"
@@ -935,8 +943,31 @@ async function sendSettlementTransaction(calldata, terms) {
  *
  * MUST be called only with a successful verifyPayment() result. Returns
  * settled:true exclusively for a mined receipt with status 1 (invariant 1).
- * Failure paths release the claimed nonce UNLESS the failure itself proves
- * the authorization was already spent.
+ *
+ * NONCE RELEASE IS CONDITIONAL ON NOTHING BEING IN FLIGHT (#1857).
+ *
+ * A released nonce is an invitation to re-sign: the payer retries, and
+ * because `isAuthorizationUsedOnChain` cannot see an unmined transaction,
+ * the authoritative check answers "unused" for an authorization that is
+ * seconds from being spent. So release depends on which side of
+ * `eth_sendRawTransaction` the failure happened:
+ *
+ *   BEFORE broadcast (chain-id mismatch, nonce/fee lookup failure, a
+ *   rejected sendRawTransaction) -> RELEASE. Nothing is in flight and the
+ *   payer should be free to retry with the same authorization.
+ *
+ *   AFTER broadcast (receipt timeout, a transport failure while polling)
+ *   -> KEEP CLAIMED. The transaction may mine and move the funds. Re-signing
+ *   would hand the relayer a second identical transaction to pay gas on,
+ *   while the token contract lets only one of them succeed. The honest
+ *   answer is "broadcast, outcome unknown" plus the hash to reconcile with.
+ *
+ *   A REVERT -> RELEASE. status 0 proves no transfer occurred.
+ *
+ * Every post-broadcast result carries `transactionHash`, so a payer told
+ * their settlement is unresolved can always look it up. Before #1857 the
+ * catch path omitted it, which made the worse failure the less diagnosable
+ * one.
  *
  * @param {Object} verified The verifyPayment() success result.
  * @returns {Promise<{settled: boolean, transactionHash?: string, code?: string,
@@ -969,6 +1000,11 @@ async function settlePayment(verified) {
     };
   }
 
+  // Set the moment eth_sendRawTransaction returns a hash. From here on the
+  // authorization may be spent by a transaction we no longer control, so the
+  // nonce must stay claimed. See the release policy in the doc comment.
+  let broadcastTxHash;
+
   try {
     // Authoritative double-spend check before spending gas.
     if (await isAuthorizationUsedOnChain(authorization.from, authorization.nonce, terms)) {
@@ -984,16 +1020,27 @@ async function settlePayment(verified) {
 
     const calldata = encodeTransferWithAuthorization(authorization, signature, terms);
     const txHash = await sendSettlementTransaction(calldata, terms);
+    broadcastTxHash = txHash;
     const receipt = await waitForReceipt(txHash);
 
     if (!receipt) {
-      releaseNonce(authorization.from, authorization.nonce);
+      // Deliberately NOT released: the transaction is in the mempool and may
+      // still mine. Re-signing this authorization would only buy a second
+      // transaction the token contract will revert.
+      //
+      // Code kept as SETTLEMENT_TIMEOUT rather than renamed — it is accurate
+      // (the receipt genuinely timed out) and it is what an agent reads out
+      // of the 402 body. `inFlight` carries the new information instead, so
+      // the fix adds a signal rather than breaking one.
       return {
         settled: false,
         code: 'SETTLEMENT_TIMEOUT',
+        inFlight: true,
         message:
           `Settlement transaction ${txHash} was broadcast but not confirmed within `
-          + `${RECEIPT_TIMEOUT_MS}ms. The payment is NOT confirmed settled.`,
+          + `${RECEIPT_TIMEOUT_MS}ms. The payment is NOT confirmed settled, and it is `
+          + 'NOT known to have failed either — the transaction may still mine. Do not '
+          + 're-sign this authorization; check the transaction hash instead.',
         transactionHash: txHash,
       };
     }
@@ -1023,8 +1070,33 @@ async function settlePayment(verified) {
       amountAtomic: terms.amountAtomic,
     };
   } catch (err) {
-    // A transport/RPC failure leaves settlement genuinely unknown. Release
-    // the nonce so a retry is possible, and report failure — never success.
+    // A transport/RPC failure leaves settlement unknown — never success.
+    //
+    // Whether a retry is safe depends on which side of the broadcast we
+    // failed on, and `broadcastTxHash` is the only thing that knows. The
+    // pre-#1857 code released unconditionally, which meant a transport
+    // failure while POLLING FOR THE RECEIPT — i.e. strictly after the funds
+    // were already authorized to move — looked identical to one before the
+    // transaction existed.
+    if (broadcastTxHash) {
+      // Keep the nonce claimed, and hand back the hash. This used to be the
+      // one failure mode that dropped it, leaving the payer unable to look
+      // up the transaction that may be taking their money.
+      return {
+        settled: false,
+        code: 'SETTLEMENT_TIMEOUT',
+        inFlight: true,
+        message:
+          `Settlement transaction ${broadcastTxHash} was broadcast, but confirming it `
+          + `failed: ${err.message}. The payment is NOT confirmed settled, and it is `
+          + 'NOT known to have failed either. Do not re-sign this authorization; check '
+          + 'the transaction hash instead.',
+        transactionHash: broadcastTxHash,
+      };
+    }
+
+    // Nothing reached the chain, so a retry with the same authorization is
+    // legitimate and the nonce must not stay claimed against it.
     releaseNonce(authorization.from, authorization.nonce);
     return {
       settled: false,

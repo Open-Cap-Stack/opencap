@@ -217,6 +217,66 @@ describe('x402 payment settlement on GET /api/v1/exports/cap-table', () => {
       expect(response.status).toBe(402);
       expect(response.body.error.code).toBe('SETTLEMENT_REVERTED');
     });
+
+    /* -------------------------------------------------------------- *
+     * #1857 — an in-flight settlement must not read as "retry freely"
+     * -------------------------------------------------------------- */
+
+    it('tells the payer NOT to retry when the authorization is already broadcast', async () => {
+      // settlePayment reports inFlight when it broadcast but could not
+      // confirm. Both that and a pre-broadcast failure are a 402, so the
+      // status code alone cannot distinguish them — an agent that retries on
+      // every 402 would re-sign an authorization already in the mempool.
+      jest.spyOn(settlementService, 'verifyPayment').mockReturnValue({
+        valid: true,
+        authorization: { from: `0x${'11'.repeat(20)}`, nonce: `0x${'22'.repeat(32)}` },
+        signature: `0x${'33'.repeat(65)}`,
+        payer: `0x${'11'.repeat(20)}`,
+        terms: {},
+      });
+      jest.spyOn(settlementService, 'settlePayment').mockResolvedValue({
+        settled: false,
+        code: 'SETTLEMENT_TIMEOUT',
+        inFlight: true,
+        message: 'broadcast but not confirmed',
+        transactionHash: `0x${'ab'.repeat(32)}`,
+      });
+
+      const response = await request(app)
+        .get('/api/v1/exports/cap-table')
+        .set('X-Payment', 'anything');
+
+      expect(response.status).toBe(402);
+      expect(response.body.in_flight).toBe(true);
+      // The hash is the payer's only route to reconciling what happened.
+      expect(response.body.transaction).toBe(`0x${'ab'.repeat(32)}`);
+      expect(response.body.retry_guidance).toMatch(/do not re-send/i);
+      // And it still never serves the resource.
+      expect(databaseAdapter.find).not.toHaveBeenCalled();
+    });
+
+    it('does not claim in_flight for a failure that broadcast nothing', async () => {
+      jest.spyOn(settlementService, 'verifyPayment').mockReturnValue({
+        valid: true,
+        authorization: { from: `0x${'11'.repeat(20)}`, nonce: `0x${'22'.repeat(32)}` },
+        signature: `0x${'33'.repeat(65)}`,
+        payer: `0x${'11'.repeat(20)}`,
+        terms: {},
+      });
+      jest.spyOn(settlementService, 'settlePayment').mockResolvedValue({
+        settled: false,
+        code: 'SETTLEMENT_FAILED',
+        message: 'ECONNREFUSED',
+      });
+
+      const response = await request(app)
+        .get('/api/v1/exports/cap-table')
+        .set('X-Payment', 'anything');
+
+      expect(response.status).toBe(402);
+      expect(response.body.in_flight).toBeUndefined();
+      expect(response.body.retry_guidance).toBeUndefined();
+    });
   });
 
   /* ---------------------------------------------------------------- *

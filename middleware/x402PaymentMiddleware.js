@@ -180,9 +180,22 @@ function requirePaymentOrAuth() {
         // 2. Settle on-chain. Only a confirmed receipt counts.
         const settled = await settlement.settlePayment(verified);
         if (!settled.settled) {
-          return paymentRequired(settled.code, settled.message, {
-            transaction: settled.transactionHash,
-          });
+          // `in_flight` (#1857) distinguishes "we broadcast and do not yet
+          // know" from "nothing happened". Both are a 402 — the resource is
+          // not served either way — but only the second is safe to retry
+          // with the SAME authorization. Without this signal an agent that
+          // retries on every 402 re-signs an authorization already in the
+          // mempool, pays for one transfer, and is told twice it failed.
+          const extra = { transaction: settled.transactionHash };
+          if (settled.inFlight === true) {
+            extra.in_flight = true;
+            extra.retry_guidance =
+              'This authorization was broadcast on-chain and its outcome is not yet '
+              + 'known. Do NOT re-send the same X-Payment header; look up the '
+              + 'transaction hash, and sign a payment with a FRESH nonce only if that '
+              + 'transaction is confirmed to have failed.';
+          }
+          return paymentRequired(settled.code, settled.message, extra);
         }
 
         // 3. Settled. Tell the payer what we collected — they are charged
