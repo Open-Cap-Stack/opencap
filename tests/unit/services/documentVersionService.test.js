@@ -345,11 +345,25 @@ describe('DocumentVersionService', () => {
       const result = await documentVersionService.getLatestVersion(mockDocumentId);
 
       expect(result.versionNumber).toBe(3);
+      // Issue #2109: `limit: 1` deliberately REMOVED from this assertion.
+      //
+      // The wire sort is lexicographic — ZeroDB returns `versionNumber` as a
+      // string — so the single row it truncated to was v9 rather than v11, and
+      // once truncated there is nothing left to re-order. `getLatestVersion`
+      // now fetches the set and orders it in-process, so continuing to assert
+      // `limit: 1` would pin the very mechanism that caused the bug.
+      //
+      // The `sort` hint is still asserted: it remains the right instruction to
+      // the storage layer and keeps the intent legible at the call site. What
+      // changed is that correctness no longer DEPENDS on it — which is why the
+      // behavioural assertion above (returns the newest version) is the one
+      // that matters, and it is unchanged.
       expect(databaseAdapter.find).toHaveBeenCalledWith(
         'DocumentVersion',
         { documentId: mockDocumentId },
-        expect.objectContaining({ sort: { versionNumber: -1 }, limit: 1 })
+        expect.objectContaining({ sort: { versionNumber: -1 } })
       );
+      expect(databaseAdapter.find.mock.calls[0][2]).not.toHaveProperty('limit');
     });
 
     it('should return latest published version when specified', async () => {

@@ -29,6 +29,50 @@ const { numericField } = require('../utils/numericField');
 // #1618, #1629, this), and #1629's own comment names that drift as the reason.
 const { rowKey } = require('../utils/rowKey');
 
+/**
+ * Issue #2109: order versions HERE, by a coerced number, rather than trusting
+ * `{ sort: { versionNumber: -1 } }`.
+ *
+ * `models/DocumentVersion.js:27` declares `versionNumber` as a number, but a
+ * declared type is not enforced at the ZeroDB layer (#1189) and real rows come
+ * back as STRINGS (#1220). Both query paths then compared the raw value:
+ *
+ *   remote — `databaseAdapter.find` forwards `sort` to
+ *            `zerodbService.queryTable:750`, which puts it on the wire body for
+ *            ZeroDB to order over JSON text.
+ *   local  — `zerodbService._localQuery` sorted with bare `<` / `>`.
+ *
+ * So '11' ranked BELOW '9', and a descending sort over 11 versions gave
+ * 9,8,7,6,5,4,3,2,11,10,1.
+ *
+ * This is the third failure mode #1892 named and left open (see `createVersion`
+ * below). #1892 fixed the WRITE side — a bare `+ 1` that corrupted '3' to '31'.
+ * That stopped new corruption and did nothing about the ordering of legitimate
+ * values, so this reproduces on entirely clean data, from v10 onward.
+ *
+ * WHY IN-PROCESS AND NOT ONLY IN THE COMPARATOR. The local comparator is fixed
+ * too (#2109, zerodbService.js), which makes dev and tests agree with
+ * production instead of masking it. But in production the sort executes INSIDE
+ * ZeroDB, over JSON text, where neither the stored type nor the comparison can
+ * be corrected from this repo. A correctness-critical ordering therefore must
+ * not DEPEND on the wire sort. This is the same call #2075/#2062 made for
+ * `effectiveDate`, for the same reason.
+ *
+ * The `sort` option is kept on the queries. It is still the right hint for the
+ * storage layer, it makes the intent legible at the call site, and it means a
+ * single-row read returns a plausible row rather than an arbitrary one if this
+ * helper is ever bypassed. It is simply no longer load-bearing.
+ */
+const byVersionDesc = (versions) =>
+  [...(Array.isArray(versions) ? versions : [])].sort(
+    // numericField, not Number(): it rejects the trailing garbage parseFloat
+    // would accept and collapses a non-finite value to the fallback instead of
+    // letting NaN make the comparator non-transitive. `0` floors an unparseable
+    // version below every real one, which is where an unusable row belongs in a
+    // "newest first" ordering — the same call #1676 made for a missing key.
+    (a, b) => numericField(b && b.versionNumber, 0) - numericField(a && a.versionNumber, 0)
+  );
+
 class DocumentVersionService {
   /**
    * Calculate SHA-256 hash of file content for integrity verification
@@ -66,26 +110,40 @@ class DocumentVersionService {
       metadata = {}
     } = versionData;
 
-    // Get existing versions to determine version number
+    // Get existing versions to determine version number.
+    //
+    // Issue #2109: NO `limit: 1`. The wire sort is lexicographic, so the single
+    // row it truncates to is the wrong one — and once truncated there is nothing
+    // left to re-order. Fetching the set and ordering it here is what makes the
+    // allocation below correct. The `sort` hint is kept (see byVersionDesc).
     const existingVersions = await databaseAdapter.find(
       'DocumentVersion',
       { documentId },
-      { sort: { versionNumber: -1 }, limit: 1 }
+      { sort: { versionNumber: -1 } }
     );
 
-    const latestVersion = existingVersions && existingVersions.length > 0 ? existingVersions[0] : null;
+    const ordered = byVersionDesc(existingVersions);
+    const latestVersion = ordered.length > 0 ? ordered[0] : null;
     // Issue #1892: a BARE `+ 1` — no `|| 0` — so the one site in this file a
     // sweep for the guarded idiom could not match, and the most consequential:
-    // v3 became '31', then '311'. `sort: { versionNumber: -1 }` above decides
-    // which version is "current", and the corruption breaks it in TWO
-    // directions (measured; NOT the "longer always wins" rule I first assumed,
-    // since comparison is character-by-character):
+    // v3 became '31', then '311'. The ordering above decides which version is
+    // "current", and the corruption breaks it in TWO directions (measured; NOT
+    // the "longer always wins" rule I first assumed, since comparison is
+    // character-by-character):
     //   '91' > '9'  true   a corrupted v9 outranks its own source -> a STALE
     //                      version becomes current
     //   '31' > '4'  false  a corrupted v3 ranks below a genuine v4 -> the
     //                      NEWEST version becomes invisible
     //   '11' > '9'  false  and a genuine v11 ranks below a genuine v9 —
-    //                      #1220's comparison bug, present independently
+    //                      #1220's comparison bug
+    //
+    // Issue #2109 fixes that third mode, which #1892 named and deliberately
+    // left open. It is the one that needs NO corrupted row: on entirely clean
+    // data, from v10 onward, `latestVersion` was v9 and this allocated a SECOND
+    // v10 beside the existing one — so `getVersionByNumber(10)` became
+    // ambiguous and the sequence was permanently corrupted. A NEW corruption,
+    // introduced after #1892 closed the old one, which is why ordering and
+    // allocation had to be fixed together.
     //
     // Issue #1973: the `|| 1` is load-bearing for the same reason the comment
     // on `majorVersion` below says it is — and it was missing here, thirteen
@@ -97,10 +155,12 @@ class DocumentVersionService {
     // That is worse here than for `majorVersion`, which has no consumer beyond
     // display. Two things read `versionNumber`:
     //
-    //   - the `sort: { versionNumber: -1 }, limit: 1` query above, which is
-    //     what decides WHICH VERSION IS CURRENT. A new version numbered 1
-    //     instead of 2 does not sort to the top, so the version just uploaded
-    //     is not the one served.
+    //   - the ordering above, which is what decides WHICH VERSION IS CURRENT.
+    //     (#1973 described this as the `limit: 1` query; #2109 removed that
+    //     limit and moved the ordering into `byVersionDesc`, for the reason that
+    //     helper documents. The consequence is unchanged: a new version numbered
+    //     1 instead of 2 does not sort to the top, so the version just uploaded
+    //     is not the one served.)
     //   - the storage key below, `.../v${newVersionNumber}/...`, so the new
     //     version is written over the existing v1's path.
     //
@@ -204,8 +264,25 @@ class DocumentVersionService {
       sort: { versionNumber: -1 }
     });
 
+    // Issue #2109: order the returned page numerically rather than displaying
+    // the storage layer's lexicographic order.
+    //
+    // HONEST LIMIT, stated rather than glossed: this corrects the ORDER WITHIN
+    // the page, not which rows the page contains. When a caller paginates, the
+    // remote applies `skip`/`limit` against its own lexicographic ordering, so
+    // page 2 of a 15-version document may not hold the versions a numeric
+    // ordering would put there. Fixing that means either fetching the whole set
+    // before paginating (unbounded) or numeric ordering at the store (not
+    // available), so it is a separate decision about pagination semantics and
+    // not something to settle inside this fix.
+    //
+    // It is also not the harm this issue is about: the default `limit` is 100
+    // and a document's version count is far below that in practice, so the
+    // single-page case — which is every real call today — is now correct. The
+    // data-loss paths (`archiveOldVersions`, `getLatestVersion`,
+    // `createVersion`) do not paginate at all.
     return {
-      versions,
+      versions: byVersionDesc(versions),
       totalVersions: versions.length,
       documentId
     };
@@ -234,12 +311,18 @@ class DocumentVersionService {
       query.status = status;
     }
 
+    // Issue #2109: NO `limit: 1`, for the reason byVersionDesc documents — the
+    // wire sort is lexicographic, so the one row it truncates to is v9 rather
+    // than v11, and truncation leaves nothing to re-order. This is the method
+    // that defines "current version" for the whole subsystem: `restoreVersion`,
+    // `createVersion`'s allocation and every read-side caller inherit whatever
+    // it returns, so the newest content was invisible application-wide.
     const versions = await databaseAdapter.find('DocumentVersion', query, {
-      sort: { versionNumber: -1 },
-      limit: 1
+      sort: { versionNumber: -1 }
     });
 
-    return versions && versions.length > 0 ? versions[0] : null;
+    const ordered = byVersionDesc(versions);
+    return ordered.length > 0 ? ordered[0] : null;
   }
 
   /**
@@ -357,13 +440,19 @@ class DocumentVersionService {
       throw new Error('Version not found');
     }
 
-    // Get the latest version
+    // Get the latest version.
+    //
+    // Issue #2109: NO `limit: 1`, ordered here. A restore mints a NEW version
+    // numbered from this one, so a lexicographic "latest" of v9 would allocate
+    // a second v10 — the same collision `createVersion` had, on the path a user
+    // reaches precisely when they are trying to recover known-good content.
     const latestVersions = await databaseAdapter.find(
       'DocumentVersion',
       { documentId: versionToRestore.documentId },
-      { sort: { versionNumber: -1 }, limit: 1 }
+      { sort: { versionNumber: -1 } }
     );
-    const latestVersion = latestVersions && latestVersions.length > 0 ? latestVersions[0] : null;
+    const orderedLatest = byVersionDesc(latestVersions);
+    const latestVersion = orderedLatest.length > 0 ? orderedLatest[0] : null;
 
     // Download the content from the old version
     const downloadResult = await fileStorageService.downloadFile(
@@ -470,12 +559,24 @@ class DocumentVersionService {
   async archiveOldVersions(documentId, options = {}) {
     const { keepLatest = 5 } = options;
 
-    // Get all versions sorted by version number descending
-    const allVersions = await databaseAdapter.find(
+    // Get all versions, then order them HERE — issue #2109.
+    //
+    // THE DATA LOSS THIS FIXES. `.slice(keepLatest)` trusts the ordering to
+    // decide what gets archived, and the ordering was lexicographic. Measured
+    // over 11 clean versions with keepLatest = 5:
+    //
+    //   order     9, 8, 7, 6, 5, 4, 3, 2, 11, 10, 1
+    //   RETAINED  9, 8, 7, 6, 5
+    //   ARCHIVED  4, 3, 2, 11, 10, 1      <- v11 and v10, the two NEWEST
+    //
+    // So routine use of this endpoint archived the two newest versions of a
+    // legal document and kept four older ones. No corrupted row needed; it
+    // triggers on any document that reaches v10.
+    const allVersions = byVersionDesc(await databaseAdapter.find(
       'DocumentVersion',
       { documentId },
       { sort: { versionNumber: -1 } }
-    );
+    ));
 
     if (allVersions.length <= keepLatest) {
       return { archivedCount: 0 };

@@ -2626,6 +2626,40 @@ class ZeroDBService {
       // Missing keys sort LAST in both directions. Last rather than by `dir` is
       // deliberate: "no timestamp" is not "the oldest", and a `-1` sort meaning
       // "newest first" should not surface undated rows at the top of the page.
+      // Issue #2109: compare two numeric-looking operands NUMERICALLY.
+      //
+      // Every field here lives in `row_data`, and ZeroDB returns declared
+      // numeric columns as STRINGS (#1220, measured live) — the base model
+      // enforces neither declared types nor `required` (#1189). So a bare `<`
+      // compared '11' against '9' character-by-character and ranked a genuine
+      // v11 BELOW a genuine v9. Measured over 11 document versions, a
+      // descending sort gave 9,8,7,6,5,4,3,2,11,10,1 — which made
+      // `archiveOldVersions` archive the two NEWEST versions of a legal
+      // document while retaining four older ones.
+      //
+      // BOTH operands must be numeric-looking, not either. A mixed column
+      // ('10' alongside 'draft') must keep its existing string order:
+      // coercing one side would make the comparison depend on which half of
+      // the pair happened to be a number, which is not a valid comparator and
+      // would reorder genuine strings elsewhere in the application. This one
+      // comparator serves every sorted read, so widening it beyond
+      // number-vs-number would be a far larger regression than the bug.
+      //
+      // Deliberately NOT parsing dates here. ISO-8601 strings already sort
+      // correctly as text, and a non-ISO date is a different defect with a
+      // different fix — #2075 ordered those in-process by a parsed timestamp
+      // rather than teaching this comparator about date formats, and that
+      // separation is worth keeping.
+      //
+      // `Number.isFinite(Number(v))` and not `parseFloat`: parseFloat('1e5abc')
+      // is 100000, so it would silently accept a corrupted value as a confident
+      // number. Empty string is excluded explicitly — Number('') is 0, finite,
+      // so '' would otherwise sort as a numeric zero against real numbers
+      // instead of as the string it is.
+      const numericLike = (v) =>
+        (typeof v === 'number' || (typeof v === 'string' && v.trim() !== ''))
+        && Number.isFinite(Number(v));
+
       results.sort((a, b) => {
         for (const [key, dir] of sortKeys) {
           const av = a.row_data[key], bv = b.row_data[key];
@@ -2634,6 +2668,16 @@ class ZeroDBService {
           if (aMissing && bMissing) continue;
           if (aMissing) return 1;
           if (bMissing) return -1;
+
+          // Issue #2109: numeric comparison when, and only when, both sides are
+          // numbers. Falls through to the original string comparison otherwise.
+          if (numericLike(av) && numericLike(bv)) {
+            const an = Number(av), bn = Number(bv);
+            if (an < bn) return dir === -1 ? 1 : -1;
+            if (an > bn) return dir === -1 ? -1 : 1;
+            continue;
+          }
+
           if (av < bv) return dir === -1 ? 1 : -1;
           if (av > bv) return dir === -1 ? -1 : 1;
         }
