@@ -143,6 +143,55 @@ Three related traps, all hit for real during this session:
   shared checkout outside this project, is immediately visible to every other
   agent on the machine, and will never appear in your branch or PR.
 
+### 6. Check the MERGED HISTORY before claiming an issue, and again before the PR (issue #1838)
+
+A "starting work on #NNN" comment cannot prevent duplicate work. Measured on
+this repo: **~36 merges/hour to `main`**, and the window in which a PR is
+observably open is **17 seconds**. So:
+
+- `gh pr list --state open` never sees the competing PR — it does not exist
+  long enough.
+- `gh issue list` is stale the moment it returns.
+- A claim comment is **write-only** coordination: it informs a *future* reader,
+  not a concurrent one. On a real collision both agents claim before either can
+  see the other.
+- **`state: OPEN` is not evidence the work is outstanding.** Issues routinely
+  stay open after a fix merges — either the PR said `Refs` rather than `Fixes`
+  on purpose (a multi-part issue), or nobody closed it.
+
+The merged git history is the only signal that cannot be stale relative to the
+work, because it *is* the merge:
+
+```bash
+git fetch saas-backend main --quiet
+git log --oneline saas-backend/main | grep -E "\(#NNN[ )]"   # empty => genuinely unfixed
+```
+
+Run it **twice**: once before claiming, and again immediately before opening the
+PR. At ~36 merges/hour a 30-minute fix cycle spans ~18 merges, so a check that
+was clean at claim time is worth nothing at PR time.
+
+Three details in that command are load-bearing, each verified against real
+history rather than assumed:
+
+- **Grep the `--oneline` output, do not use `git log --grep`.** `--grep`
+  searches the commit BODY too, and bodies cite related issues constantly:
+  `--grep "#1602"` returns 53 commits and `--grep "(#1602)"` still returns 13,
+  against **1** real fix. Matching subjects only turns an unreadable result
+  into an actionable one.
+- **`[ )]`, not `)`.** Multi-part fixes are titled `(#1771 part 2)` and
+  `(#1764 item 3)`, so a `(#NNN)` pattern misses them — and multi-part issues
+  are exactly the ones that stay OPEN by design, i.e. where the issue state is
+  least informative. Worst possible place for a false negative.
+- **An empty result is the only "go" signal.** A non-empty one means read those
+  commits before writing anything.
+
+Related trap: if `gh pr create` reports *"a pull request for branch ... already
+exists"*, check whether that PR is for **your own** branch before concluding
+you were beaten to it — a hook in this repo can push and open the PR ahead of
+you. Edit the existing PR (`gh pr edit`) rather than creating a second one
+under a new branch name.
+
 ---
 
 ## Project Structure
