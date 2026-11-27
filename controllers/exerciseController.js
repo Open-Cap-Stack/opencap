@@ -10,6 +10,11 @@ const { assertCompanyOwnership, resolveTargetCompanyId,
   PLATFORM_ROLES,
   assertCompanyParam,
 } = require('../middleware/companyScope');
+// Issue #1761: the shared "what id do I address this row by?" resolver (#1661),
+// rather than a local copy — utils/rowKey's own docblock records that three
+// separate local copies of this expression are how the fifth instance of this
+// bug class gets written.
+const { rowKey } = require('../utils/rowKey');
 
 // Issue #1007/#1008: this file used to define its own
 // `ADMIN_ROLES = new Set(['admin','superadmin','super_admin'])`. 23 files carried
@@ -633,12 +638,55 @@ exports.generateForm3921 = async (req, res) => {
       formData
     );
 
-    // Update exercise request with Form 3921 reference
-    await ExerciseService.updateExerciseRequest(exerciseRequest._id, {
-      form3921Id: form3921._id,
-      form3921Generated: true,
-      form3921GeneratedAt: new Date()
-    });
+    // Issue #1761: this write records the filing, and BOTH of its ids used to
+    // be `undefined`.
+    //
+    // `exerciseRequest._id` — a ZeroDB row carries `row_id` and a business
+    // `exerciseRequestId`, never `_id` (CLAUDE.md lesson 1). `form3921._id` —
+    // `Form3921` is a ZeroDB model whose business id is `formId`
+    // (`models/Form3921.js:17`, generated `f3921_${uuid}` at `:120`).
+    //
+    // WHY THIS WAS WORSE THAN A LOST LINK. The duplicate guard 14 lines up
+    // (`if (exerciseRequest.form3921Generated)`) reads the field THIS write is
+    // the only thing that sets. The write never landed, so the flag stayed
+    // falsy forever, the guard never tripped, and `generateForm3921` above —
+    // which succeeds, being called before the broken write — filed another
+    // Form 3921 on every call. Unbounded duplicate IRS filings for one ISO
+    // exercise, each answered 201.
+    //
+    // #1700 fixed the identical `form3921Id` link on the service's own path
+    // (`services/exerciseService.js`), but this controller assembles it
+    // independently — the #984/#1148 duplicated-logic shape, where a
+    // correction to one copy never reaches the other.
+    const recorded = await ExerciseService.updateExerciseRequest(
+      rowKey(exerciseRequest, ['exerciseRequestId']),
+      {
+        form3921Id: rowKey(form3921, ['formId']),
+        form3921Generated: true,
+        form3921GeneratedAt: new Date()
+      }
+    );
+
+    // #1761: do NOT report success for a filing that was not recorded. #1700
+    // made `updateExerciseRequest` resolve first and return null on a miss, so
+    // a failed record is now detectable here — and answering 201 anyway is
+    // precisely what kept the duplicate-filing loop invisible. The `updateSAFE`
+    // lesson from #1560: a save the caller is told happened and that did not.
+    //
+    // 500 rather than 404: the Form 3921 row HAS been created at this point, so
+    // the request did not fail cleanly. The caller must know the system is in a
+    // state needing attention, not retry into another duplicate filing.
+    if (!recorded) {
+      console.error(
+        `[#1761] Form 3921 ${rowKey(form3921, ['formId'])} was created for exercise `
+        + `${rowKey(exerciseRequest, ['exerciseRequestId'])} but could NOT be recorded on the `
+        + 'exercise request; the duplicate guard will not trip on a retry'
+      );
+      return res.status(500).json({
+        error: 'Form 3921 was generated but could not be recorded on the exercise request',
+        form3921
+      });
+    }
 
     res.status(201).json({
       message: 'Form 3921 generated successfully',
