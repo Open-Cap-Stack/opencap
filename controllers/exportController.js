@@ -23,6 +23,10 @@ const {
   sharesHeld,
   totalShares: sumSharesHeld,
 } = require('../utils/stakeholderShares');
+// Issue #2010: `stakeholders` is a shared table and the adapter applies no
+// row-type predicate. See stakeholderRowsOnly below for why the predicate is
+// exclusion-of-investors and not stakeholderId presence.
+const { isInvestorRow } = require('../models/Investor');
 
 /**
  * Issue #1875 — the field names a Stakeholder row ACTUALLY carries.
@@ -109,6 +113,58 @@ function sharesFrom(row, group) {
     if (n !== undefined) return n;
   }
   return 0;
+}
+
+/**
+ * Issue #2010 — the stakeholder rows these exporters may emit.
+ *
+ * `stakeholders` is a SHARED physical table. `databaseAdapter` maps BOTH
+ * `'Stakeholder'` and `'Investor'` onto it (databaseAdapter.js:928/951,
+ * #1626/#1302) and applies NO row-type predicate anywhere — the only two
+ * `_type` mentions in that file are comment lines inside `_modelToTableName`
+ * explaining the discriminator it then does not apply. Across all 65 model
+ * names reached through the adapter, `stakeholders` is the ONLY aliased table
+ * (#2010 enumerated this mechanically), so this is the only read shape in this
+ * file that needs the predicate.
+ *
+ * So `find('Stakeholder', { companyId })` returned stakeholders AND investors,
+ * and both exporters emitted every investor as a row carrying name, email and
+ * type.
+ *
+ * WHY THIS IS COSMETIC AND STILL WORTH FIXING. `sharesFrom` returns 0 for an
+ * investor row — `models/Investor.js` declares none of the share fields — so
+ * `totalShares` and `fullyDilutedTotal` are NOT distorted and no ownership
+ * percentage moves. The defect is over-listing: a 3-stakeholder company's
+ * "cap table" arrives with six rows, half of them at 0 shares and 0.00%, and
+ * the recipient of that file cannot tell a 0-share investor line from a real
+ * stakeholder whose grant has not been recorded yet. These files get sent to
+ * auditors, acquirers and diligence rooms, where "why are these people on the
+ * cap table at zero" is a question that costs someone a day.
+ *
+ * THE PREDICATE IS EXCLUSION-OF-INVESTORS, and the obvious alternative is
+ * wrong. A `stakeholderId`-PRESENCE filter is right for resolving a row to
+ * read or mutate (#1626/#1658) but NOT for a census of who belongs on a cap
+ * table. A row predating the discriminator carries neither key field, is a
+ * real stakeholder in production, and presence-filtering silently drops it —
+ * so a real holder would VANISH from the export while the denominator kept
+ * their shares, quietly changing everyone else's percentages. That is a
+ * numeric error introduced by the fix, strictly worse than the cosmetic
+ * over-listing being fixed. (#1990 caught this with a control test rather than
+ * by reasoning, at 2-instead-of-3; recorded in #2005 and again here so it is
+ * not rediscovered a fourth time. A count and a lookup want different
+ * predicates on a shared table.)
+ *
+ * `isInvestorRow` is imported rather than reimplemented — #1626 records it and
+ * `isStakeholderRow` as the same idea written twice already, #1894 exported it
+ * for exactly this, and #984/#1148 are the standing lesson about a rule with
+ * more than one definition.
+ *
+ * Applied at the READ, before any denominator is computed, so a future column
+ * added below cannot reintroduce investor rows into a total. A correction
+ * applied after the fact is not a correction.
+ */
+function stakeholderRowsOnly(rows) {
+  return (Array.isArray(rows) ? rows : []).filter((row) => row && !isInvestorRow(row));
 }
 
 // ---------------------------------------------------------------------------
@@ -214,11 +270,17 @@ async function exportCapTable(req, res) {
     // `stakeholderId`. The previous code joined on `s.shareClassId`, i.e. on
     // `undefined`, against a map keyed by ZeroDB row id — two identifier spaces
     // neither of which the other side ever held.
-    const [stakeholders, shareClasses, issuances] = await Promise.all([
+    // Issue #2010: `stakeholderRowsOnly` drops the investor rows the shared
+    // `stakeholders` table returns through this same model name. Applied here,
+    // at the read, so the denominators computed below cannot include them.
+    // `ShareClass` and `SecurityIssuance` resolve to their own tables and are
+    // untouched.
+    const [stakeholderRows, shareClasses, issuances] = await Promise.all([
       databaseAdapter.find('Stakeholder', { companyId }),
       databaseAdapter.find('ShareClass', { companyId }),
       databaseAdapter.find('SecurityIssuance', { companyId }),
     ]);
+    const stakeholders = stakeholderRowsOnly(stakeholderRows);
 
     // Share class id -> display name.
     //
@@ -310,7 +372,12 @@ async function exportStakeholders(req, res) {
     const companyId = req.user.companyId;
     const format = resolveFormat(req.query);
 
-    const stakeholders = await databaseAdapter.find('Stakeholder', { companyId });
+    // Issue #2010: investor rows live in this same physical table under the
+    // same model name and must not appear as stakeholders. Filtered at the
+    // read, before `totalShares` is reduced.
+    const stakeholders = stakeholderRowsOnly(
+      await databaseAdapter.find('Stakeholder', { companyId })
+    );
 
     // Issue #1875: reads the declared field names (`totalGrantedShares`,
     // `totalVestedShares`, `totalUnvestedShares`, `totalEquityValue`) rather

@@ -15,6 +15,10 @@ const databaseAdapter = require('./databaseAdapter');
 // been fixed four times one subsystem at a time (#818, #1618, #1629, #1661).
 const { rowKey } = require('../utils/rowKey');
 const { numericField } = require('../utils/numericField');
+// Issue #2010: the shared-table row-type predicate, imported rather than
+// reimplemented. See the long note in getRecipientsByFilter for why it is
+// exclusion-of-investors and not stakeholderId presence.
+const { isInvestorRow } = require('../models/Investor');
 
 
 /**
@@ -116,11 +120,72 @@ async function getRecipientsByFilter(filter, companyId) {
       limit: 10000 // Max recipients per message
     });
 
+    // Issue #2010: `stakeholders` is a SHARED physical table. The adapter maps
+    // both `'Stakeholder'` and `'Investor'` onto it (databaseAdapter.js:928/951,
+    // #1626/#1302) and applies NO row-type predicate anywhere — the only two
+    // `_type` mentions in that file are comment lines inside
+    // `_modelToTableName` explaining the discriminator it then does not apply.
+    // So this read returned stakeholders AND investors, and a campaign named
+    // "all stakeholders" also emailed every investor at the company.
+    //
+    // WHY THIS SITE IS THE WORST OF THE THREE in the #2010 ledger, despite
+    // being the one with no wrong number: the other two over-list rows in a
+    // spreadsheet, where the reader can see what arrived. This one has an
+    // EXTERNALLY VISIBLE SIDE EFFECT — sendBulkMessage dispatches to whatever
+    // this returns, under the caller's sender identity. A founder drafting an
+    // internal note to employees cannot tell from the UI that it also went to
+    // the cap table's investors, and cannot unsend it.
+    //
+    // WHY EXCLUSION RATHER THAN A PRODUCT TOGGLE. The ledger flagged this as
+    // arguably wanting a decision, since an investor update plausibly SHOULD
+    // reach investors. Three things settle it toward exclusion:
+    //
+    //   1. Everything caller-facing here says stakeholders and only
+    //      stakeholders. `models/BulkMessage.js:17` enumerates the filter
+    //      types, and the only id list it carries is `stakeholderIds`; the
+    //      'custom' branch above queries `stakeholderId: { $in: ... }`, a
+    //      field an investor row does not have. So the narrow filters ALREADY
+    //      could not name an investor, and only 'all'/'role' leaked them — the
+    //      filter set was internally inconsistent, not deliberately inclusive.
+    //   2. Investor outreach has its own path, and it is the better one:
+    //      `services/investorCommunicationService.js` segments on investment
+    //      amount, date range, investor type and communication PREFERENCES,
+    //      and is the ONLY adapter call site in the repo that passes the
+    //      `_type: 'investor'` discriminator. Routing investors out of here
+    //      sends them to a service that respects their opt-outs; this one has
+    //      no concept of a communication preference at all, so reaching an
+    //      investor through here bypasses a consent signal that exists.
+    //   3. Silent inclusion is unfixable by the caller. A sender who wants
+    //      investors can send from the investor path; a sender who does not
+    //      has nothing in this API to say so with. Fail toward the smaller
+    //      audience — the same direction as #834/#970.
+    //
+    // THE PREDICATE IS EXCLUSION-OF-INVESTORS, and the obvious alternative is
+    // wrong. A `stakeholderId`-PRESENCE filter is right for resolving a row to
+    // read or mutate (#1626/#1658 — and it is what the 'custom' branch above
+    // legitimately does, because there the caller named specific ids) but it is
+    // NOT right for a CENSUS of who a campaign reaches. A row predating the
+    // discriminator carries neither key field, is a real stakeholder in
+    // production, and presence-filtering drops it — meaning a real employee
+    // silently stops receiving company announcements. That fails toward
+    // omitting a person who should be told, the fail-open direction here and
+    // strictly worse than the over-send being fixed. (#1990 caught exactly this
+    // with a control test rather than by reasoning, at 2-instead-of-3;
+    // recorded in #2005 and again here so it is not rediscovered a fourth
+    // time. A count and a lookup want different predicates on a shared table.)
+    //
+    // `isInvestorRow` is imported rather than reimplemented — #1626 records it
+    // and `isStakeholderRow` as the same idea written twice already, #1894
+    // exported it for exactly this, and #984/#1148 are the standing lesson
+    // about a rule with more than one definition.
+    //
     // Issue #1110, defence in depth: #979 found that ZeroDB read filters
     // substring-match rather than matching exactly, so a company id that is a
     // substring of another tenant's id could survive the query above. Re-check
     // each row in JS, where the comparison is exact and verifiable.
-    return (stakeholders || []).filter((s) => s && s.companyId === companyId);
+    return (stakeholders || []).filter(
+      (s) => s && s.companyId === companyId && !isInvestorRow(s)
+    );
   } catch (error) {
     console.error('Error fetching recipients:', error);
     return [];
