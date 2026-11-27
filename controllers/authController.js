@@ -48,7 +48,12 @@ const AINATIVE_API_URL = resolveAuthBaseUrl();
  */
 const {
   createState: createOAuthState,
-  verifyState: verifyOAuthState
+  verifyState: verifyOAuthState,
+  // #1780: the enforcement predicate, shared so the boot-time warning in
+  // config/validateEnv.js cannot disagree with these two gates about whether
+  // an unsigned state is refused. See its docblock for why a re-spelled
+  // presence check goes silent on REQUIRE_STATE=1.
+  isStateEnforced
 } = require('../utils/oauthState');
 
 const AINATIVE_STATE_SECRET_VAR = 'AINATIVE_OAUTH_STATE_SECRET';
@@ -1554,8 +1559,7 @@ const exchangeAINativeToken = async (req, res) => {
         ? verifyOAuthState(state, { envVar: AINATIVE_STATE_SECRET_VAR })
         : null;
 
-      const requireState = String(process.env.AINATIVE_OAUTH_REQUIRE_STATE || '')
-        .toLowerCase() === 'true';
+      const requireState = isStateEnforced();
 
       if (!verified && requireState) {
         console.warn('[auth #1751] rejected an exchange-token call with no verifiable state');
@@ -2033,8 +2037,7 @@ const ainativeOAuthCallback = async (req, res) => {
       ? verifyOAuthState(decodedState, { envVar: AINATIVE_STATE_SECRET_VAR })
       : null;
 
-    const requireState = String(process.env.AINATIVE_OAUTH_REQUIRE_STATE || '')
-      .toLowerCase() === 'true';
+    const requireState = isStateEnforced();
 
     if (!verified && requireState) {
       console.warn(

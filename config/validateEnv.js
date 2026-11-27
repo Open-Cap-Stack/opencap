@@ -219,6 +219,65 @@ function validateEnvironment() {
     }
   }
 
+  // Issue #1780: #1751 closed the AINative SSO login-CSRF hole, but gated
+  // ENFORCEMENT behind AINATIVE_OAUTH_REQUIRE_STATE — which is unset in
+  // production, so both doors still accept an unsigned or absent `state`:
+  //
+  //   GET  /api/v1/auth/callback/ainative   (authController, ainativeOAuthCallback)
+  //   POST /api/v1/auth/exchange-token      (authController, exchangeAINativeToken)
+  //
+  // The gate is deliberate and must NOT simply be switched on. The live
+  // frontend posts code/code_verifier with no state, so requiring one before
+  // the frontend routes through `ainativeOAuthStart` would turn a CSRF hole
+  // into a total SSO outage — strictly worse, and the #1007/#1688 shape where
+  // fail-closed is not automatically safe. Same ordering trap, and the same
+  // warn-not-error resolution, as the MERCURY_WEBHOOK_SECRET rule above.
+  //
+  // A WARNING, NOT AN ERROR, for that reason: erroring would fail the next boot
+  // to report a hole that cannot yet be safely closed. The required ordering is
+  // recorded on #1780 — frontend first, confirm a real login, then set the flag.
+  //
+  // Warning rather than staying silent is the point. Without it the residual
+  // lives only in a code comment on a CLOSED issue, which is where an
+  // unperformed operator step goes to die.
+  //
+  // THE PREDICATE IS IMPORTED, NOT RE-SPELLED. Both gates parse `=== 'true'`
+  // after lowercasing, so REQUIRE_STATE=1 / =yes / =on read as OFF. A
+  // hand-rolled `!process.env.AINATIVE_OAUTH_REQUIRE_STATE` here would go
+  // SILENT for exactly those values while the gates stayed open — an operator
+  // sets `=1`, sees no warning, and concludes it is closed. That is the trap
+  // the x402 rule above names: "a warning that disagrees with the thing it
+  // reports on is worse than none."
+  //
+  // Gated on AINative SSO actually being configured, for the reason the Mercury
+  // rule gives: warning about an unused integration is noise, and noisy
+  // warnings are how real ones get ignored.
+  const ainativeSsoConfigured = Boolean(
+    process.env.AINATIVE_OAUTH_CLIENT_ID || process.env.AINATIVE_OAUTH_CLIENT_SECRET
+  );
+  if (ainativeSsoConfigured) {
+    try {
+      // Required lazily for the same reason as ./x402 above: a config file must
+      // not be able to break startup by failing to import.
+      // eslint-disable-next-line global-require
+      const { isStateEnforced } = require('../utils/oauthState');
+      if (!isStateEnforced()) {
+        warnings.push(
+          'AINATIVE_OAUTH_REQUIRE_STATE is not enabled — GET /api/v1/auth/'
+          + 'callback/ainative and POST /api/v1/auth/exchange-token still accept '
+          + 'an absent or unsigned OAuth state, so the login-CSRF path #1751 '
+          + 'fixed remains open: a victim who loads a crafted URL is issued a '
+          + 'real OCS session for the ATTACKER\'s identity. Do NOT just set this '
+          + '— the frontend must route through the server-side start endpoint '
+          + 'first, or enabling it breaks SSO outright (see #1780 for the '
+          + 'required ordering).'
+        );
+      }
+    } catch (err) {
+      warnings.push(`Could not evaluate AINative OAuth state enforcement: ${err.message}`);
+    }
+  }
+
   // OAuth configuration validation (Issue #381)
   // If GOOGLE_CLIENT_ID is set, validate it's properly configured
   if (process.env.GOOGLE_CLIENT_ID) {

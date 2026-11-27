@@ -184,4 +184,35 @@ function verifyState(state, { envVar = 'OAUTH_STATE_SECRET', ttlMs = DEFAULT_TTL
   return payload;
 }
 
-module.exports = { createState, verifyState, DEFAULT_TTL_MS };
+/**
+ * Issue #1780: is an unsigned or absent `state` actually REFUSED, or merely
+ * logged?
+ *
+ * #1751 landed the signing and verification but gated enforcement behind
+ * `AINATIVE_OAUTH_REQUIRE_STATE`, deliberately and for a good reason: the live
+ * frontend posts `code`/`code_verifier` with no state, so requiring one before
+ * the frontend routes through `ainativeOAuthStart` would convert a CSRF hole
+ * into a total SSO outage — the #1007/#1688 shape, where fail-closed is not
+ * automatically safe.
+ *
+ * The flag is UNSET in production, so both doors still accept an unsigned
+ * state. That residual needs to be visible in the deploy log rather than only
+ * in a comment on a closed issue, which is what config/validateEnv.js now
+ * reports.
+ *
+ * WHY THIS IS A SHARED FUNCTION AND NOT A THIRD COPY OF THE EXPRESSION.
+ * The parse is `=== 'true'` after lowercasing, so `REQUIRE_STATE=1`, `=yes` and
+ * `=on` all read as OFF. A boot warning that spelled its own check as
+ * `!process.env.AINATIVE_OAUTH_REQUIRE_STATE` would go SILENT for exactly those
+ * values while the gates stayed open — an operator who set `=1`, saw no
+ * warning, and concluded the hole was closed. validateEnv's x402 rule records
+ * this trap in its own words: "a warning that disagrees with the thing it
+ * reports on is worse than none."
+ *
+ * So both enforcement sites in authController and the boot warning call this.
+ */
+function isStateEnforced() {
+  return String(process.env.AINATIVE_OAUTH_REQUIRE_STATE || '').toLowerCase() === 'true';
+}
+
+module.exports = { createState, verifyState, isStateEnforced, DEFAULT_TTL_MS };
