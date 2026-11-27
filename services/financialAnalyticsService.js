@@ -9,6 +9,122 @@
  */
 
 const databaseAdapter = require('./databaseAdapter');
+const { numericField } = require('../utils/numericField');
+
+/**
+ * Issue #1945: a stored operand, or `undefined` when the row does not carry it.
+ *
+ * The three ratio calculators below destructure 13 field names off a
+ * `FinancialReport` row. `models/financialReport.js` declares only two of them
+ * — `totalRevenue` and `netIncome` — and no writer anywhere sets the other
+ * eleven (`shareholdersEquity` and `costOfGoodsSold` have zero writers in the
+ * repo under ANY model; the rest live on BalanceSheet/IncomeStatement, which
+ * this service never loads).
+ *
+ * The original code destructured them with `= 0` defaults. For nine of the
+ * eleven ratios that was harmless, because the absent field was the
+ * DENOMINATOR and the `> 0` guard collapsed the ratio to `null`. But
+ * `grossMargin` and `operatingMargin` guard on `totalRevenue` — real, declared
+ * and always written — while dividing an ABSENT numerator defaulted to 0. The
+ * guard passed, the division ran, and both reported a hard `0`:
+ *
+ *     grossMargin: totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : null
+ *                  ^^^^ real, passes             ^^^^ absent -> 0
+ *
+ * Measured on a real row (revenue $1.25M, net income $350K): grossMargin 0,
+ * operatingMargin 0, netMargin 28. Net margin cannot exceed gross margin, so
+ * the pair is arithmetically impossible — but each number alone looks fine,
+ * which is why it survived.
+ *
+ * And a fabricated zero is strictly worse than a null here, because every
+ * downstream consumer gates on `!== null`: the zeros were consumed as data
+ * while honest nulls were skipped. Measured against benchmarks of
+ * {grossMargin:60, operatingMargin:20, netMargin:15, currentRatio:2}, the same
+ * company scored **33** instead of **100**, was reported "below" two
+ * benchmarks it had never measured, and was handed two priority-"high"
+ * improvement areas it could not act on. That is #1873's lesson — a fabricated
+ * figure beats no figure only until someone relies on it.
+ *
+ * `undefined` rather than `null` as the absent marker, so the `= 0` destructure
+ * defaults are removed and a missing field stays missing all the way to the
+ * guard. `numericField(value, undefined)` is the shared helper's documented way
+ * to ask for "absent stays absent" (#1779 added the `arguments.length` check
+ * precisely so an explicit `undefined` is not silently turned into 0).
+ *
+ * A GENUINE ZERO IS STILL A ZERO. Revenue exactly equal to COGS is a real 0%
+ * gross margin, and a company really can post a 0 operating income. This is a
+ * presence check, not a truthiness check, so `0` computes and only absence
+ * abstains — the distinction `||` would destroy.
+ *
+ * WHAT THIS DELIBERATELY DOES NOT DO. It does not invent a source for the
+ * eleven missing fields. Whether they should be read from BalanceSheet (whose
+ * `currentAssets` is a nested object, not the flat number these formulas
+ * expect), added to FinancialReport with a real writer, or left unmodelled is a
+ * product decision, and `shareholdersEquity` has no counterpart anywhere to
+ * derive from. Those nine ratios stay `null`, which was already the correct
+ * answer; what changes is that they now say WHICH field they needed.
+ */
+const operand = (value) => numericField(value, undefined);
+
+/**
+ * Issue #1945: `{ value, unavailable }` for one ratio.
+ *
+ * A ratio is computed only when every operand it needs is present. Otherwise it
+ * is `null` AND the names of the missing fields are recorded, so the caller can
+ * tell "not measurable, because the row carries no totalAssets" from
+ * "measured, and it came out null" — the distinction #1945 asks for and the
+ * one #1913 established the pattern for.
+ */
+const ratio = (operands, compute, denominatorName) => {
+  const missing = Object.entries(operands)
+    .filter(([, v]) => v === undefined)
+    .map(([k]) => k);
+
+  if (missing.length > 0) return { value: null, missing };
+
+  // The original guards were all `denominator > 0`, which did double duty: it
+  // stood in for a presence check (the job now done above) AND it kept a zero
+  // denominator from yielding Infinity. That second job is still real — a
+  // company genuinely can carry 0 current liabilities, or 0 revenue — so it is
+  // kept explicitly rather than lost in the refactor.
+  //
+  // The denominator is named rather than matched by value: two operands can
+  // legitimately hold the same number, and identifying it by value would then
+  // report the wrong field name.
+  if (denominatorName !== undefined && !(operands[denominatorName] > 0)) {
+    return { value: null, missing: [denominatorName] };
+  }
+
+  const value = compute();
+  // Belt and braces: operands are present and the denominator is positive, so
+  // this should be unreachable. A non-finite ratio must never be reported as a
+  // measured one.
+  if (!Number.isFinite(value)) return { value: null, missing: [] };
+  return { value, missing: null };
+};
+
+/**
+ * Issue #1945: assemble one category's ratios into the flat shape callers
+ * already consume, plus an `unavailable` map naming what each null needed.
+ *
+ * The flat keys are unchanged, so `_compareWithBenchmarks`,
+ * `_calculatePerformanceScore` and `_identifyImprovementAreas` keep working
+ * against `metrics[key]` exactly as before — they already skip `null`, which is
+ * what makes nulling the two fabricated zeros sufficient to fix the benchmark
+ * verdict without touching any of them.
+ */
+const assemble = (entries) => {
+  const out = {};
+  const unavailable = {};
+
+  for (const [name, { value, missing }] of Object.entries(entries)) {
+    out[name] = value;
+    if (missing) unavailable[name] = missing;
+  }
+
+  out.unavailable = unavailable;
+  return out;
+};
 
 class FinancialAnalyticsService {
   constructor() {
@@ -316,24 +432,31 @@ class FinancialAnalyticsService {
    * @returns {Object} Liquidity ratios
    */
   _calculateLiquidityRatios(data) {
-    const {
-      currentAssets = 0,
-      currentLiabilities = 0,
-      inventory = 0,
-      cash = 0
-    } = data;
+    // Issue #1945: no `= 0` defaults. None of these four is declared on
+    // FinancialReport, so every one of them is absent on every real row and a
+    // zero default would be a fabricated operand, not a neutral one.
+    const currentAssets = operand(data.currentAssets);
+    const currentLiabilities = operand(data.currentLiabilities);
+    const inventory = operand(data.inventory);
+    const cash = operand(data.cash);
 
-    return {
-      currentRatio: currentLiabilities > 0
-        ? currentAssets / currentLiabilities
-        : null,
-      quickRatio: currentLiabilities > 0
-        ? (currentAssets - inventory) / currentLiabilities
-        : null,
-      cashRatio: currentLiabilities > 0
-        ? cash / currentLiabilities
-        : null
-    };
+    return assemble({
+      currentRatio: ratio(
+        { currentAssets, currentLiabilities },
+        () => currentAssets / currentLiabilities,
+        'currentLiabilities'
+      ),
+      quickRatio: ratio(
+        { currentAssets, inventory, currentLiabilities },
+        () => (currentAssets - inventory) / currentLiabilities,
+        'currentLiabilities'
+      ),
+      cashRatio: ratio(
+        { cash, currentLiabilities },
+        () => cash / currentLiabilities,
+        'currentLiabilities'
+      )
+    });
   }
 
   /**
@@ -342,32 +465,45 @@ class FinancialAnalyticsService {
    * @returns {Object} Profitability ratios
    */
   _calculateProfitabilityRatios(data) {
-    const {
-      totalRevenue = 0,
-      grossProfit = 0,
-      operatingIncome = 0,
-      netIncome = 0,
-      totalAssets = 0,
-      shareholdersEquity = 0
-    } = data;
+    // Issue #1945: THIS is where the fabricated zero lived. `totalRevenue` and
+    // `netIncome` are real, declared, always-written fields; the other four are
+    // declared nowhere and written by nothing. Defaulting `grossProfit` and
+    // `operatingIncome` to 0 while guarding on the REAL `totalRevenue` is what
+    // produced a confident 0% gross margin on every company.
+    const totalRevenue = operand(data.totalRevenue);
+    const grossProfit = operand(data.grossProfit);
+    const operatingIncome = operand(data.operatingIncome);
+    const netIncome = operand(data.netIncome);
+    const totalAssets = operand(data.totalAssets);
+    const shareholdersEquity = operand(data.shareholdersEquity);
 
-    return {
-      grossMargin: totalRevenue > 0
-        ? (grossProfit / totalRevenue) * 100
-        : null,
-      operatingMargin: totalRevenue > 0
-        ? (operatingIncome / totalRevenue) * 100
-        : null,
-      netMargin: totalRevenue > 0
-        ? (netIncome / totalRevenue) * 100
-        : null,
-      returnOnAssets: totalAssets > 0
-        ? (netIncome / totalAssets) * 100
-        : null,
-      returnOnEquity: shareholdersEquity > 0
-        ? (netIncome / shareholdersEquity) * 100
-        : null
-    };
+    return assemble({
+      grossMargin: ratio(
+        { grossProfit, totalRevenue },
+        () => (grossProfit / totalRevenue) * 100,
+        'totalRevenue'
+      ),
+      operatingMargin: ratio(
+        { operatingIncome, totalRevenue },
+        () => (operatingIncome / totalRevenue) * 100,
+        'totalRevenue'
+      ),
+      netMargin: ratio(
+        { netIncome, totalRevenue },
+        () => (netIncome / totalRevenue) * 100,
+        'totalRevenue'
+      ),
+      returnOnAssets: ratio(
+        { netIncome, totalAssets },
+        () => (netIncome / totalAssets) * 100,
+        'totalAssets'
+      ),
+      returnOnEquity: ratio(
+        { netIncome, shareholdersEquity },
+        () => (netIncome / shareholdersEquity) * 100,
+        'shareholdersEquity'
+      )
+    });
   }
 
   /**
@@ -376,29 +512,43 @@ class FinancialAnalyticsService {
    * @returns {Object} Efficiency ratios
    */
   _calculateEfficiencyRatios(data) {
-    const {
-      totalRevenue = 0,
-      costOfGoodsSold = 0,
-      totalAssets = 0,
-      inventory = 0,
-      accountsReceivable = 0,
-      accountsPayable = 0
-    } = data;
+    // Issue #1945: of these six, only `totalRevenue` is declared. The other
+    // five are absent on every real row — and `costOfGoodsSold` has no writer
+    // anywhere in the repo under any model, so it is not even drift.
+    //
+    // These four ratios all guarded on their DENOMINATOR, which is why they
+    // already returned null rather than a fabricated number. The change here
+    // is that they now name the field they needed instead of being silently
+    // indistinguishable from a measured null.
+    const totalRevenue = operand(data.totalRevenue);
+    const costOfGoodsSold = operand(data.costOfGoodsSold);
+    const totalAssets = operand(data.totalAssets);
+    const inventory = operand(data.inventory);
+    const accountsReceivable = operand(data.accountsReceivable);
+    const accountsPayable = operand(data.accountsPayable);
 
-    return {
-      assetTurnover: totalAssets > 0
-        ? totalRevenue / totalAssets
-        : null,
-      inventoryTurnover: inventory > 0
-        ? costOfGoodsSold / inventory
-        : null,
-      receivablesTurnover: accountsReceivable > 0
-        ? totalRevenue / accountsReceivable
-        : null,
-      payablesTurnover: accountsPayable > 0
-        ? costOfGoodsSold / accountsPayable
-        : null
-    };
+    return assemble({
+      assetTurnover: ratio(
+        { totalRevenue, totalAssets },
+        () => totalRevenue / totalAssets,
+        'totalAssets'
+      ),
+      inventoryTurnover: ratio(
+        { costOfGoodsSold, inventory },
+        () => costOfGoodsSold / inventory,
+        'inventory'
+      ),
+      receivablesTurnover: ratio(
+        { totalRevenue, accountsReceivable },
+        () => totalRevenue / accountsReceivable,
+        'accountsReceivable'
+      ),
+      payablesTurnover: ratio(
+        { costOfGoodsSold, accountsPayable },
+        () => costOfGoodsSold / accountsPayable,
+        'accountsPayable'
+      )
+    });
   }
 
   /**
