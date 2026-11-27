@@ -760,7 +760,31 @@ class ZeroDBModel {
         // T0-6: Optimistic locking - check version and increment
         if (!options.skipVersionCheck && (rowHasVersion || versionlessButGuarded)) {
             // A versionless row is treated as version 0 and backfilled.
-            const expectedVersion = rowHasVersion ? doc.__v : 0;
+            //
+            // Issue #1659: `doc.__v` was used raw, so a non-numeric version
+            // corrupted or bricked the row:
+            //
+            //   - a STRING version CONCATENATED instead of incrementing —
+            //     "3" -> "31" -> "311" -> "3111", growing without bound. The
+            //     guard still functioned (strict !== on the same value), so
+            //     this was silent corruption rather than a fail-open.
+            //     Likewise 1.5 -> 2.5, true -> 2, [3] -> "31".
+            //   - NaN or an array version PERMANENTLY BRICKED the row: NaN is
+            //     never equal to itself, so the check refused the row's OWN
+            //     version, guardedMerge burned all its attempts, and that row
+            //     could never again be written through a guarded path.
+            //
+            // Coerced to a finite integer so arithmetic is arithmetic. A value
+            // that cannot be coerced is treated as 0 — the same synthesised
+            // baseline a versionless row gets — which REPAIRS a bricked row on
+            // its next guarded write rather than leaving it unwritable. That
+            // is the fail-closed direction: the write is still version-asserted
+            // from there on, and an unrecoverable row is strictly worse than a
+            // row whose counter restarts.
+            const rawVersion = rowHasVersion ? Number(doc.__v) : 0;
+            const expectedVersion = Number.isFinite(rawVersion)
+                ? Math.trunc(rawVersion)
+                : 0;
             updateData.__v = expectedVersion + 1;
 
             // If caller provided an expected version, verify it matches.
@@ -771,9 +795,22 @@ class ZeroDBModel {
             // write that backfills the version. That first write is permitted;
             // the comparison applies from the second write onward, once the
             // row actually carries a version to disagree about.
+            //
+            // Issue #1659: BOTH sides are normalised the same way, and this is
+            // load-bearing rather than tidiness. `guardedMerge` passes
+            // `expectedVersion: current.__v` — the RAW value it read off the
+            // row — so once the stored side is coerced above, comparing it to
+            // an uncoerced caller value would make a string `"7"` row conflict
+            // with its own version (`"7" !== 7`) on every attempt, bricking
+            // exactly the rows the coercion exists to repair. Normalising one
+            // side only would have turned a corruption bug into an outage.
+            const callerVersionRaw = Number(options.expectedVersion);
+            const callerVersion = Number.isFinite(callerVersionRaw)
+                ? Math.trunc(callerVersionRaw)
+                : options.expectedVersion;
             if (rowHasVersion
                 && options.expectedVersion !== undefined
-                && options.expectedVersion !== expectedVersion) {
+                && callerVersion !== expectedVersion) {
                 const error = new Error('Version conflict: document was modified by another request');
                 error.code = 'VERSION_CONFLICT';
                 error.expectedVersion = options.expectedVersion;
@@ -933,6 +970,30 @@ class ZeroDBModel {
             };
         }
 
+        // Issue #1659: this forces `skipVersionCheck: true` with the flag LAST,
+        // so it silently overrode a caller's own `expectedVersion` /
+        // `requireVersionGuard`. Proved: a deliberately stale
+        // `expectedVersion: 2` on a `__v: 5` row was applied, and `__v` was not
+        // even incremented.
+        //
+        // Per-document version assertion is genuinely meaningless here — the
+        // caller passed ONE expectedVersion for a set of rows at differing
+        // versions — so the right answer is to refuse the request, not to
+        // honour it per row and not to discard it. Silently ignoring a guard
+        // request is the #1550 shape, and is precisely how that defect stayed
+        // invisible: the caller believes it is protected and nothing says
+        // otherwise.
+        if (options.expectedVersion !== undefined || options.requireVersionGuard === true) {
+            const error = new Error(
+                'updateMany cannot honour optimistic locking: one expectedVersion '
+                + 'cannot apply to multiple rows at differing versions. Guard each '
+                + 'row with its own updateOne, or omit the guard options to accept '
+                + 'an unguarded bulk write.'
+            );
+            error.code = 'VERSION_GUARD_UNSUPPORTED';
+            throw error;
+        }
+
         let modifiedCount = 0;
         for (const doc of docs) {
             try {
@@ -976,8 +1037,21 @@ class ZeroDBModel {
             return null;
         }
 
-        // Update the document
-        await this.updateOne(query, update);
+        // Issue #1659: this called `this.updateOne(query, update)` with NO
+        // options, silently dropping a caller's `expectedVersion` /
+        // `requireVersionGuard` — so a caller that explicitly asked for
+        // optimistic locking got an unguarded write and was told it succeeded.
+        // `findByIdAndUpdate` delegates here, so it inherited the same hole.
+        //
+        // Forwarded rather than refused (unlike `updateMany` above): this
+        // operates on exactly ONE document, so a version assertion is
+        // meaningful and `updateOne` already implements it correctly. The
+        // caller's intent is honourable, it was just being discarded.
+        //
+        // `new`/`upsert` are this method's own options and are consumed above,
+        // so they are not forwarded as write options.
+        const { new: _ignoredNew, upsert: _ignoredUpsert, ...writeOptions } = options;
+        await this.updateOne(query, update, writeOptions);
 
         if (returnNew) {
             return this.findOne(query);

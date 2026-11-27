@@ -42,15 +42,98 @@
  * conditional on the row still being at the version the caller read, and
  * `updateOne` then re-reads to confirm its own increment landed, which catches a
  * concurrent writer that slipped in during the write itself. Of N concurrent
- * transitions, one finds the version unchanged and wins; the rest get
- * VERSION_CONFLICT.
+ * transitions, one finds the version unchanged and wins; the rest USUALLY get
+ * VERSION_CONFLICT — but see "The guarantee's actual limit (#1659)" below
+ * before relying on that: a writer whose whole cycle fits inside another's
+ * in-flight window is lost silently, and both callers are told they succeeded.
  *
  * This is not a database-level CAS and does not claim to be. It is a detector:
- * the loser of a race is told it lost instead of silently overwriting the
- * winner's decision. For a ledger of who owns what, converting a silent
- * last-write-wins into a surfaced conflict is the whole point — the caller can
- * retry or report, which it cannot do when the write it issued appeared to
- * succeed.
+ * it converts MOST silent last-write-wins outcomes into a surfaced conflict,
+ * so the caller can retry or report. For a ledger of who owns what, that is
+ * the point.
+ *
+ * ## The guarantee's actual limit (#1659) — READ THIS BEFORE CITING IT
+ *
+ * This comment used to say "the loser of a race is told it lost instead of
+ * silently overwriting the winner's decision", and #1264's issue text put it
+ * as "exactly one caller establishes the transition; the other gets a
+ * TRANSITION_CONFLICT instead of a false success".
+ *
+ * **That is stronger than what the code delivers, and the overclaim was
+ * repeated into eleven closed issues** (#1261, #1263, #1264, #1289, #1304,
+ * #1333, #1361, #1428, #1437, #1500, #1539). It is corrected here rather than
+ * left to be rediscovered.
+ *
+ * The version assertion and the write are NOT atomic. `ZeroDBModel.updateOne`
+ * reads the row, compares `__v`, then issues an unconditional whole-row PUT
+ * computed from that snapshot. The transport has no preconditions —
+ * `services/zerodbService.js` states it outright: *"ZeroDB has no
+ * compare-and-swap and no conditional PUT, so this cannot be a true CAS …
+ * detection-after-the-fact rather than prevention, which is the best available
+ * against a store with no preconditions."*
+ *
+ * So there is a window the width of one network round trip between the version
+ * check and the PUT landing. A writer whose COMPLETE read-merge-write cycle
+ * finishes inside another writer's window is erased by that writer's stale
+ * PUT, and **both callers are told they succeeded**.
+ *
+ * The `__wtok` write-identity token cannot close this, and it is important to
+ * understand why rather than assuming it is broken. The token detects a
+ * concurrent writer who lands AFTER your PUT: you read the row back and your
+ * token is gone. A writer who finishes entirely BEFORE your PUT is
+ * undetectable — your PUT still carries your own token, so your verifying read
+ * finds it and correctly concludes the stored row is the one you wrote. The
+ * token does exactly what it was designed for. The pre-PUT half of the window
+ * was never covered by anything.
+ *
+ * MEASURED, on a fully-versioned row (`__v: 7`, not the versionless
+ * first-write case #1550 documents), through the real `BoardResolution`
+ * model with only the HTTP transport stubbed and reproduced by three
+ * independent harnesses:
+ *
+ *     latency 0-0ms/hop, 120 trials : 0 lost
+ *     latency 1-4ms/hop, 120 trials : 6-13 lost, BOTH callers told success
+ *     latency 2-10ms/hop, 120 trials: 12-13 lost, BOTH callers told success
+ *
+ * **A conflict was surfaced in 0 of 360 trials.** The 0ms row is the
+ * diagnostic one: the window is exactly the in-flight time, which is why no
+ * in-process test has ever seen this. Production ZeroDB is a remote HTTPS API,
+ * so real latency is well above the 1-4ms band.
+ *
+ * ## What this means for a caller
+ *
+ * Treat a successful return as "the write was applied AND no conflict was
+ * detected" — not as "no concurrent write was lost". Specifically:
+ *
+ *   - A surfaced TRANSITION_CONFLICT is trustworthy: you really did lose.
+ *   - The ABSENCE of a conflict is NOT proof you were uncontended.
+ *   - Do not build an invariant on "exactly one of N callers succeeds".
+ *     Under concurrency, two callers can both succeed and one write can vanish.
+ *
+ * For anything where a lost write is unacceptable, the data must be
+ * reconstructible from an append-only source rather than depending on this
+ * guard — the approach #1261's `EquityGrant.recordExercise` and #974's
+ * TenderOffer counter already take by DERIVING totals from the underlying
+ * rows instead of maintaining a delta.
+ *
+ * ## Why this is documented rather than fixed
+ *
+ * Optimistic locking cannot be made correct on top of an unconditional
+ * whole-row PUT. The only true fix is a conditional write at the transport (an
+ * If-Match / compare-and-swap on `__v`), which needs ZeroDB-side support that
+ * does not exist today — `grep -rn 'If-Match|ifMatch|etag|if_version|
+ * expected_version|compare_and'` across `services/zerodbService.js` and
+ * `docs/zerodb*.md` returns nothing.
+ *
+ * A re-read immediately before the PUT would NARROW the window to the gap
+ * between that read and the PUT, at the cost of doubling the reads on every
+ * guarded write. That is a real improvement but not a fix, and shipping a
+ * partial guard believed total is exactly how the overclaim above happened —
+ * so it is deliberately not done here as a drive-by. Tracked in #1659.
+ *
+ * Per-row application-level serialisation is correct within one process and
+ * useless across the multiple instances this runs on, so it is not sufficient
+ * alone.
  *
  * ## Why callers must fold their payload into the transition
  *
@@ -80,6 +163,56 @@ class TransitionConflictError extends Error {
     this.name = 'TransitionConflictError';
     this.code = 'TRANSITION_CONFLICT';
     Object.assign(this, details);
+  }
+}
+
+/**
+ * Issue #1659: refuse a precondition that cannot be evaluated, instead of
+ * skipping it.
+ *
+ * `typeof precondition === 'function'` guarded both helpers, so any truthy
+ * NON-function silently disabled the precondition and let the write through
+ * unchecked. All 19 real call sites pass plain arrow functions, so this was
+ * latent — but a guard that quietly stops guarding when misconfigured is the
+ * #1550 shape, and the cost of refusing is this function.
+ *
+ * `undefined`/`null` remain legitimate: both helpers document the precondition
+ * as optional.
+ *
+ * @param {*} precondition
+ * @throws {TypeError} when present but not callable
+ */
+function assertUsablePrecondition(precondition) {
+  if (precondition === undefined || precondition === null) {
+    return;
+  }
+  if (typeof precondition !== 'function') {
+    throw new TypeError(
+      `precondition must be a function when provided, received ${typeof precondition}. `
+      + 'A non-callable precondition was previously IGNORED, performing the write unchecked.'
+    );
+  }
+}
+
+/**
+ * Issue #1659: refuse an `async` precondition rather than mis-reporting it.
+ *
+ * A promise is always truthy, so an `async (row) => ...` precondition refused
+ * EVERY transition with the uninformative message "[object Promise]" — the
+ * caller's own code looked correct and the error named nothing. Both helpers
+ * evaluate the precondition synchronously by design (it runs against an
+ * already-read row and needs no I/O), so this names the real mistake.
+ *
+ * @param {*} refusal - whatever the precondition returned
+ * @throws {TypeError} when it returned a thenable
+ */
+function assertNotThenable(refusal) {
+  if (refusal && typeof refusal.then === 'function') {
+    throw new TypeError(
+      'precondition must be synchronous: it returned a Promise, which is always '
+      + 'truthy and would refuse every attempt with "[object Promise]". Return a '
+      + 'string to refuse or null to allow.'
+    );
   }
 }
 
@@ -122,8 +255,18 @@ async function guardedTransition({
     throw new Error(notFoundMessage);
   }
 
+  // Issue #1659: `typeof precondition === 'function'` alone FAILED OPEN — a
+  // truthy non-function (a string, an object, a bound-method typo) skipped the
+  // precondition entirely and performed the transition unchecked, which is the
+  // one thing a guard must never do silently. Refusing is two lines.
+  assertUsablePrecondition(precondition);
+
   if (typeof precondition === 'function') {
     const refusal = precondition(current);
+    // An `async` precondition returns a Promise, which is always truthy, so it
+    // used to refuse EVERY transition with the message "[object Promise]"
+    // (#1659). Refused explicitly instead, naming the actual mistake.
+    assertNotThenable(refusal);
     if (refusal) {
       // A genuine precondition failure (wrong state), not a race. Thrown as a
       // plain Error so existing callers and tests that match on the domain
@@ -160,7 +303,11 @@ async function guardedTransition({
     }
   } catch (err) {
     if (err && (err.code === 'VERSION_CONFLICT' || err.code === 'TRANSITION_CONFLICT')) {
-      // Lost the race. Exactly one concurrent caller gets past this point.
+      // Lost the race, and detectably so. NOT "exactly one caller gets past
+      // this point": #1659 measured ~10% of two-way races where NEITHER
+      // caller reaches here and one write is lost silently. Reaching this
+      // point is reliable evidence you lost; not reaching it is not evidence
+      // you were uncontended.
       throw new TransitionConflictError(
         `Cannot transition to ${nextStatus}: the record was already modified by `
         + `another request (expected to be in ${current[statusField]})`,
@@ -212,6 +359,16 @@ async function guardedTransition({
  * both expected N+1 and both believed they had won, which made the assertion
  * useless for exactly this purpose.
  *
+ * #1659: the token closes the POST-PUT half of that window only. A writer
+ * whose entire read-merge-write cycle completes inside another writer's
+ * in-flight window is erased by the stale PUT and is NOT detected, so the
+ * retry never happens and both callers are told they succeeded. Measured at
+ * ~10% of two-way races at ordinary network latency, with a conflict surfaced
+ * in 0 of 360 trials. The full analysis is in the `guardedTransition`
+ * docblock above under "The guarantee's actual limit (#1659)"; it applies
+ * identically here, and for a MERGE the consequence is a legitimate vote or
+ * entry disappearing rather than a transition being double-applied.
+ *
  * @param {Object} params
  * @param {Object} params.model   - a ZeroDBModel-backed model
  * @param {Object} params.filter  - business-key filter identifying the row
@@ -233,6 +390,10 @@ async function guardedMerge({
   maxAttempts = 5,
   notFoundMessage = 'Record not found'
 }) {
+  // #1659: same fail-open as guardedTransition — a truthy non-function
+  // precondition silently skipped the check on every attempt.
+  assertUsablePrecondition(precondition);
+
   let lastConflict = null;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -246,6 +407,9 @@ async function guardedMerge({
 
     if (typeof precondition === 'function') {
       const refusal = precondition(current);
+      // #1659: see guardedTransition above — an async precondition would
+      // otherwise refuse every attempt with "[object Promise]".
+      assertNotThenable(refusal);
       if (refusal) {
         // A genuine precondition failure, not a race — do not retry it.
         throw new Error(refusal);

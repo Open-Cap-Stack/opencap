@@ -65,11 +65,22 @@ function makeModel(initialRow) {
       const versionlessButGuarded = callerWantsGuard && !rowHasVersion;
 
       if (!options.skipVersionCheck && (rowHasVersion || versionlessButGuarded)) {
-        const expectedVersion = rowHasVersion ? doc.__v : 0;
+        // #1659: mirrors the shipped gate's numeric coercion. Without it a
+        // string "3" CONCATENATED to "31" (growing without bound), and NaN
+        // permanently bricked the row by refusing its own version. Both sides
+        // of the comparison are normalised the same way — normalising only the
+        // stored side would make a "7" row conflict with itself, since
+        // guardedMerge passes `expectedVersion: current.__v` raw.
+        const rawVersion = rowHasVersion ? Number(doc.__v) : 0;
+        const expectedVersion = Number.isFinite(rawVersion) ? Math.trunc(rawVersion) : 0;
         updateData.__v = expectedVersion + 1;
+        const callerRaw = Number(options.expectedVersion);
+        const callerVersion = Number.isFinite(callerRaw)
+          ? Math.trunc(callerRaw)
+          : options.expectedVersion;
         if (rowHasVersion
           && options.expectedVersion !== undefined
-          && options.expectedVersion !== expectedVersion) {
+          && callerVersion !== expectedVersion) {
           const e = new Error('Version conflict: document was modified by another request');
           e.code = 'VERSION_CONFLICT';
           throw e;
@@ -263,7 +274,25 @@ describe('#1550 the mirror in this suite still matches the shipped gate', () => 
   });
 
   it('ZeroDBModel treats a versionless guarded row as version 0', () => {
-    expect(src).toMatch(/rowHasVersion \? doc\.__v : 0/);
+    // #1659 changed this expression from `rowHasVersion ? doc.__v : 0` to a
+    // coerced form, so the old literal no longer appears. Matching the
+    // SEMANTICS rather than the exact characters: the ternary must still key
+    // off `rowHasVersion` and still synthesise 0 for a versionless row.
+    //
+    // Loosened deliberately and no further. A ratchet pinned to exact source
+    // text fails on any reformat — the brittleness #1669 reports for a sibling
+    // guard — but one that checks nothing is worse. This still fails if the
+    // versionless-as-0 behaviour is removed, which is what #1550 needs pinned.
+    expect(src).toMatch(/rowHasVersion\s*\?\s*(?:Number\()?doc\.__v\)?\s*:\s*0/);
+  });
+
+  it('ZeroDBModel coerces __v numerically on both sides (#1659)', () => {
+    // A string version used to concatenate ("3" -> "31" -> "311") and NaN
+    // bricked the row. Both sides must be normalised: coercing only the stored
+    // side makes a "7" row conflict with its own version, because guardedMerge
+    // passes `expectedVersion: current.__v` raw.
+    expect(src).toMatch(/Number\.isFinite\(rawVersion\)/);
+    expect(src).toMatch(/Number\.isFinite\(callerVersionRaw\)/);
   });
 
   it('ZeroDBModel no longer gates the whole check on doc.__v alone', () => {
