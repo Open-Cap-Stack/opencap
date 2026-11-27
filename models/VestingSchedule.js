@@ -133,9 +133,101 @@ const VestingSchedule = {
     if (data.vestingStartDate) {
       const vestingStart = new Date(data.vestingStartDate);
 
-      if (data.cliffPeriodMonths > 0) {
+      /**
+       * Issue #2128: do the month arithmetic on NUMBERS. These dates are
+       * PERSISTED, so a string operand corrupts stored state rather than one
+       * response.
+       *
+       * This read `setMonth(getMonth() + (data.cliffPeriodMonths || 12))`.
+       * `:57-58` declare both periods `{ type: 'number' }` with non-zero
+       * defaults, but `|| N` guards ABSENCE, not type, and the ZeroDB base
+       * model enforces neither declared types nor defaults (#1189).
+       * `createVestingSchedule` spreads `...req.body` raw
+       * (controllers/vestingScheduleController.js:136-143), so a JSON client
+       * sending `"cliffPeriodMonths": "12"` arrived here verbatim — and
+       * `setMonth` ACCEPTS the concatenated numeric string as a month offset.
+       *
+       * MEASURED, standard 1-year cliff / 4-year vest:
+       *
+       *   start       getMonth  cliffDate stored  correct     endDate stored
+       *   2026-01-15  0         2027-01-15        2027-01-15  2030-01-15   OK
+       *   2026-03-15  2         2043-09-15        2027-03-15  2046-09-15   WRONG
+       *   2026-06-15  5         2068-09-15        2027-06-15  2071-09-15   WRONG
+       *   2026-11-15  10        2110-05-14        2027-11-15  2113-05-14   WRONG
+       *
+       * JANUARY STARTS WERE ACCIDENTALLY CORRECT — `getMonth()` is 0 and
+       * `0 + '12'` is `'012'`, which parses back to 12. That is almost
+       * certainly why this survived: anyone testing with a Jan 1 start saw the
+       * right answer, and the error is a function of the start MONTH rather
+       * than a constant offset (the same camouflage as #2113).
+       *
+       * CONSEQUENCE: no employee on an affected schedule ever reaches cliff,
+       * and the corrupt `vestingEndDate` feeds the vesting forecast and report
+       * event generation. Because the values are written, fixing this stops new
+       * corruption and does NOT repair existing rows — #2128 records that as a
+       * separate measurement rather than guessing a migration (#1365/#1409).
+       *
+       * THE DEFAULTS, and why they differ between the two fields — the #2117
+       * asymmetry, which applies identically on this write side:
+       *
+       *   cliffPeriodMonths    0 is LEGITIMATE and means "no cliff", handled by
+       *                        the `> 0` branch below. So the floor is `|| 12`
+       *                        ONLY inside the branch where it is already
+       *                        known positive, which makes it a no-op kept for
+       *                        symmetry with the declared default rather than a
+       *                        behaviour change.
+       *   vestingPeriodMonths  a DIVISOR downstream, so 0 is an arithmetic
+       *                        impossibility rather than a configuration. It
+       *                        takes a real `|| 48` floor, because
+       *                        `numericField(null, 48)` is 0 — Number(null) is
+       *                        finite, the #1973 trap. Without the floor an
+       *                        absent period would set vestingEndDate equal to
+       *                        the start and mark every grant instantly fully
+       *                        vested.
+       *
+       * The `> 0` guard is coerced too. It was a string comparison: `'0' > 0`
+       * is false, so a string zero took the no-cliff branch BY ACCIDENT. Now it
+       * is correct by construction.
+       *
+       * `Number(x)` + an explicit finite check rather than `numericField`,
+       * following this file's own stated convention (see the comment at the
+       * `isFullyVested` guard below, and #1428's hardened siblings at :351,
+       * :408, :473, :544, :579). That choice matters here for the same reason
+       * it does there: `numericField(null, 48)` returns 0 because
+       * `Number(null)` is finite, so the helper's fallback argument cannot
+       * express "absent means 48" on its own. Doing the presence test
+       * explicitly says what is meant, and avoids introducing a second idiom
+       * into a file that deliberately uses one.
+       *
+       * MEASURED semantics of the two expressions, stated because the
+       * asymmetry is deliberate and would otherwise read as an oversight:
+       *
+       *   value       cliffMonths   vestingMonths
+       *   undefined   12            48            both take the declared default
+       *   null        0             48
+       *   ''          0             48
+       *   []          0             48
+       *   '0' / 0     0             48
+       *   '12' / 12   12            12
+       *
+       * So for the CLIFF, every form of absence except `undefined` reads as
+       * "no cliff" — which is the SAFE reading of an ambiguous value, because
+       * it vests on the normal schedule from month one rather than withholding
+       * shares behind a cliff the holder may never have agreed to. That is the
+       * same call #2117 made for this field on the read side, and the two sides
+       * now agree.
+       *
+       * For the VESTING PERIOD there is no safe zero, so `> 0` is part of the
+       * presence test rather than a separate guard.
+       */
+      const rawCliff = Number(data.cliffPeriodMonths);
+      const cliffMonths = Number.isFinite(rawCliff) ? rawCliff : 12;
+      const rawVesting = Number(data.vestingPeriodMonths);
+      const vestingMonths = Number.isFinite(rawVesting) && rawVesting > 0 ? rawVesting : 48;
+
+      if (cliffMonths > 0) {
         const cliffDate = new Date(vestingStart);
-        cliffDate.setMonth(cliffDate.getMonth() + (data.cliffPeriodMonths || 12));
+        cliffDate.setMonth(cliffDate.getMonth() + cliffMonths);
         data.cliffDate = cliffDate.toISOString();
       } else {
         data.cliffDate = vestingStart.toISOString();
@@ -143,7 +235,7 @@ const VestingSchedule = {
 
       // Calculate vesting end date
       const endDate = new Date(vestingStart);
-      endDate.setMonth(endDate.getMonth() + (data.vestingPeriodMonths || 48));
+      endDate.setMonth(endDate.getMonth() + vestingMonths);
       data.vestingEndDate = endDate.toISOString();
     }
 
