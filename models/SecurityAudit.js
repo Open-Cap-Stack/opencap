@@ -138,6 +138,49 @@ function validateSecurityAudit(data) {
     };
 }
 
+/**
+ * Issue #1636: the mirror of models/Activity.js's guard.
+ *
+ * This model already names `_type: 'security_audit'` in every read, which looks
+ * sufficient and is not: ZeroDB cannot filter inside `row_data` (documented at
+ * `ZeroDBModel._scanPagesFor`) and `_type` lives there, so the term is accepted
+ * and then ignored. Reads of the shared `audit_logs` table therefore came back
+ * containing Activity rows, which have no `eventId`.
+ *
+ * The `_type` terms are KEPT in every query deliberately — they are correct,
+ * and become effective for free if ZeroDB ever gains `row_data` filtering. The
+ * predicate below is what enforces it today.
+ *
+ * Keyed on `eventId` presence to match `Activity.isActivityRow`: `eventId` is
+ * `required: true` here and is never written by `Activity` (0 occurrences,
+ * asserted in the test), so discrimination is exact in both directions.
+ *
+ * Applied through a single private `findAudits` helper rather than by wrapping
+ * each of the ~9 internal `baseModel.find(...)` call sites. Those sites are
+ * multi-line and each already post-filters by date/tenant, so wrapping them
+ * individually is where a stray paren silently changes behaviour — and it would
+ * leave the next added read unguarded by default. One seam is the thing to
+ * audit.
+ */
+const isSecurityAuditRow = (row) => Boolean(row && typeof row === 'object' && row.eventId);
+
+/** Keep only genuine security-audit rows from a read of the shared table. */
+const onlySecurityAudits = (rows) => (Array.isArray(rows) ? rows.filter(isSecurityAuditRow) : []);
+
+/**
+ * The single guarded read seam every method in this model goes through.
+ *
+ * Calls `baseModel.find` directly and must NEVER be rewritten to call itself —
+ * an earlier pass at this fix did exactly that and produced infinite recursion
+ * (`RangeError: Maximum call stack size exceeded`) on every aggregate.
+ * Worth recording because the new tests for this fix all PASSED through it:
+ * they exercise `find`/`findRecent`/`findByEventId`, not the aggregates, and it
+ * was `tests/security/securityAuditReadScope.test.js` — a pre-existing suite —
+ * that caught it against a clean-main baseline.
+ */
+const findAudits = async (query, options) =>
+    onlySecurityAudits(await baseModel.find(query, options));
+
 const SecurityAudit = {
     ...baseModel,
     EVENT_TYPES,
@@ -178,7 +221,8 @@ const SecurityAudit = {
      * @returns {Object|null} Security audit or null
      */
     async findByEventId(eventId) {
-        return baseModel.findOne({ eventId, _type: 'security_audit' });
+        const found = await baseModel.findOne({ eventId, _type: 'security_audit' });
+        return isSecurityAuditRow(found) ? found : null;
     },
 
     /**
@@ -191,7 +235,7 @@ const SecurityAudit = {
         const cutoff = new Date();
         cutoff.setDate(cutoff.getDate() - days);
 
-        const allAudits = await baseModel.find(
+        const allAudits = await findAudits(
             { 'userContext.userId': userId, _type: 'security_audit' },
             { sort: { timestamp: -1 } }
         );
@@ -219,7 +263,7 @@ const SecurityAudit = {
         const cutoff = new Date();
         cutoff.setDate(cutoff.getDate() - days);
 
-        const allAudits = await baseModel.find(
+        const allAudits = await findAudits(
             { eventType, _type: 'security_audit' },
             { sort: { timestamp: -1 } }
         );
@@ -236,7 +280,7 @@ const SecurityAudit = {
      * @returns {Array} Security audits at level
      */
     async findByLevel(level, limit = 100) {
-        return baseModel.find(
+        return findAudits(
             { level, _type: 'security_audit' },
             { sort: { timestamp: -1 }, limit }
         );
@@ -247,7 +291,7 @@ const SecurityAudit = {
      * @returns {Array} Unreviewed critical security audits
      */
     async getUnreviewedCritical(companyId) {
-        const rows = await baseModel.find(
+        const rows = await findAudits(
             { level: 'critical', reviewed: false, _type: 'security_audit' },
             { sort: { timestamp: -1 } }
         );
@@ -279,7 +323,7 @@ const SecurityAudit = {
             'security.rate_limit_exceeded'
         ];
 
-        const allAudits = await baseModel.find(
+        const allAudits = await findAudits(
             { _type: 'security_audit' },
             { sort: { timestamp: -1 } }
         );
@@ -306,7 +350,7 @@ const SecurityAudit = {
         const cutoff = new Date();
         cutoff.setDate(cutoff.getDate() - days);
 
-        const allAudits = await baseModel.find({ _type: 'security_audit' });
+        const allAudits = await findAudits({ _type: 'security_audit' });
         // Issue #1238/#1044: optional companyId confines the summary. Without
         // it, a per-company admin saw platform-wide event counts — which
         // discloses other tenants' activity volume and which security events
@@ -348,7 +392,7 @@ const SecurityAudit = {
         const cutoff = new Date();
         cutoff.setDate(cutoff.getDate() - days);
 
-        const allAudits = await baseModel.find(
+        const allAudits = await findAudits(
             { 'requestContext.ip': ip, _type: 'security_audit' },
             { sort: { timestamp: -1 } }
         );
@@ -413,7 +457,7 @@ const SecurityAudit = {
      * @returns {Array} Security audits
      */
     async find(query = {}, options = {}) {
-        return baseModel.find({ ...query, _type: 'security_audit' }, options);
+        return findAudits({ ...query, _type: 'security_audit' }, options);
     },
 
     /**
@@ -423,7 +467,8 @@ const SecurityAudit = {
      * @returns {Object|null} Security audit or null
      */
     async findOne(query = {}, options = {}) {
-        return baseModel.findOne({ ...query, _type: 'security_audit' }, options);
+        const found = await baseModel.findOne({ ...query, _type: 'security_audit' }, options);
+        return isSecurityAuditRow(found) ? found : null;
     },
 
     /**
@@ -444,7 +489,7 @@ const SecurityAudit = {
         const cutoff = new Date();
         cutoff.setDate(cutoff.getDate() - days);
 
-        const allAudits = await baseModel.find({ _type: 'security_audit' });
+        const allAudits = await findAudits({ _type: 'security_audit' });
         const toDelete = allAudits.filter(audit =>
             new Date(audit.timestamp) < cutoff
         );
