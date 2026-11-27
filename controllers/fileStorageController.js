@@ -19,6 +19,59 @@ const {
 } = require('../middleware/companyScope');
 
 /**
+ * Issue #1607: bound a presigned URL's lifetime in THIS application.
+ *
+ * `expiresIn` came straight from the query string as
+ * `parseInt(req.query.expiresIn, 10) || 3600` and was forwarded to ZeroDB's
+ * signing endpoint with no clamp at either layer. The authorization here is
+ * sound (#1074 — resolveOwnedFile runs before the mint), but this is the other
+ * dimension of the same risk the header comment above already identifies: a
+ * correctly-authorised signed URL with a 1000-year lifetime is a durable
+ * credential that outlives any session, password rotation, role change or
+ * offboarding of the user who minted it. Closer to #1218's
+ * long-lived-minted-credential concern than to an IDOR.
+ *
+ * Deliberately enforced here rather than relying on ZeroDB's own defaults.
+ * Whether ZeroDB clamps `expires_in` server-side could not be determined (no
+ * live credential), and an application should not depend on an external
+ * dependency for a security-relevant bound it can enforce for free. If ZeroDB
+ * does clamp, this changes nothing operationally and still removes the
+ * dependency.
+ *
+ * 24h rather than the 3600s default: long enough for a download link shared by
+ * email to survive a working day, short enough that a leaked URL is not a
+ * standing credential.
+ *
+ * Also fixes two inputs the issue does not name, both measured:
+ *   '-1'  -> parseInt gives -1, which is TRUTHY, so a negative expiry was
+ *            forwarded verbatim to a signing API.
+ *   '1e9' -> parseInt stops at the 'e' and yields 1, so a client meaning "a
+ *            billion" got a link that expired in ONE SECOND. Safe, but a
+ *            confusing failure rather than a safe one.
+ * Validating a range fixes both; capping only the top fixes neither.
+ */
+const DEFAULT_PRESIGNED_EXPIRY_SECONDS = 3600;
+const MIN_PRESIGNED_EXPIRY_SECONDS = 60;
+const MAX_PRESIGNED_EXPIRY_SECONDS = 24 * 60 * 60;
+
+/**
+ * @param {*} raw - req.query.expiresIn
+ * @returns {number} seconds, within [MIN, MAX]
+ */
+const resolvePresignedExpiry = (raw) => {
+  // Number() rather than parseInt: it refuses '1e9'-style and trailing-garbage
+  // input outright instead of silently truncating it to a different number.
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_PRESIGNED_EXPIRY_SECONDS;
+  }
+  const seconds = Math.floor(parsed);
+  if (seconds < MIN_PRESIGNED_EXPIRY_SECONDS) return MIN_PRESIGNED_EXPIRY_SECONDS;
+  if (seconds > MAX_PRESIGNED_EXPIRY_SECONDS) return MAX_PRESIGNED_EXPIRY_SECONDS;
+  return seconds;
+};
+
+/**
  * Issue #1596: return a metadata blob whose tenancy is SERVER-controlled.
  *
  * The caller may edit any user metadata they like; they may not choose which
@@ -229,7 +282,8 @@ exports.downloadFile = async (req, res) => {
 exports.getPresignedUrl = async (req, res) => {
   try {
     const { id } = req.params;
-    const expiresIn = parseInt(req.query.expiresIn, 10) || 3600;
+    // Issue #1607: clamped server-side — see resolvePresignedExpiry.
+    const expiresIn = resolvePresignedExpiry(req.query.expiresIn);
 
     // Issue #1074: authorize BEFORE minting a signed URL — the credential
     // outlives the request, so a cross-tenant mint cannot be walked back.
@@ -523,3 +577,9 @@ exports.searchFiles = async (req, res) => {
     res.status(500).json({ message: `Search failed: ${error.message}` });
   }
 };
+
+// Issue #1607: exported so tests assert against the named bound rather than a
+// duplicated literal — a test with its own copy of 24*60*60 would keep passing
+// if the real limit were widened.
+exports.MAX_PRESIGNED_EXPIRY_SECONDS = MAX_PRESIGNED_EXPIRY_SECONDS;
+exports.MIN_PRESIGNED_EXPIRY_SECONDS = MIN_PRESIGNED_EXPIRY_SECONDS;
