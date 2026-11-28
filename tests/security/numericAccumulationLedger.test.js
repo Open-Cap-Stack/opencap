@@ -853,7 +853,9 @@ const NUMERIC_FIELDS = declaredNumericFields();
 // #2096's fix (PR #2098) coerced SPVasset's getTotalValueBySPVID — re-measured
 // on the merged tree: 74 -> 73. (Coordinator re-derive: the sweep-merge of a
 // stranded PR skipped the author-side ledger pass.)
-const EXPECTED = 73;
+// secondaryTransactionService's 3 sites were coerced without the re-derive
+// (same gap as #2105's). Re-measured on main: 73 -> 70.
+const EXPECTED = 70;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -942,7 +944,6 @@ const PER_FILE_CAP = new Map([
   // :134-139 as "the whole reason this family hides". Left at 1 rather than
   // suppressed, so the entry stays visible if that derivation ever changes.
   ['services/safeConversionService.js', 1],
-  ['services/secondaryTransactionService.js', 3],
   ['services/stakeholderReportService.js', 3],
   ['models/EquityGrant.js', 2],
   ['models/investmentTrackerModel.js', 2],
