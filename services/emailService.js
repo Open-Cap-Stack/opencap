@@ -124,6 +124,155 @@ function layout(body, title) {
 </html>`;
 }
 
+// ─── Test/disposable recipient gate (#2138) ───────────────────────────────────
+
+/**
+ * Issue #2138: QA probes were hard-bouncing on the SHARED Resend account.
+ *
+ * The suppression list picked up ~8 OpenCapStack-originated hard bounces in one
+ * QA session (`ocs1825probe@opencapstack.com`, `ocs-probe-*@ainative.studio`,
+ * …). Hard-bounce rate is a sending-reputation signal against the shared
+ * `ainative.studio` domain, which is also what core's password resets and
+ * verification mail depend on, so our invented mailboxes degrade someone else's
+ * deliverability.
+ *
+ * ───────────────────────────────────────────────────────────────────────────────
+ * WHY THIS IS DELIBERATELY NARROW, and must stay narrow.
+ *
+ * core#11165 is the same gate built the other way round. A pattern that matched
+ * "test" loosely swallowed NINE real gmail users' password resets, and it did
+ * so SILENTLY, so the drop was invisible until the users complained. A missed
+ * bounce costs reputation points; a dropped password reset costs a user their
+ * account. The asymmetry sets the design rules:
+ *
+ *   1. Match on STRUCTURE, never on a substring of the whole address. A
+ *      disposable domain matches the domain (or a subdomain of it) exactly, so
+ *      `mailinator-partners.com` and `notmailinator.com` are untouched.
+ *   2. Harness localparts are recognised only on OUR OWN domains, and only in
+ *      the shapes our harnesses actually generate (`*probe*`, `ocs-probe-*`).
+ *      A `probe` inside someone's surname on a third-party domain is theirs.
+ *   3. PLUS-ADDRESSED ANYTHING PASSES, unconditionally. `*+toby@…`,
+ *      `*+developer@…` and `name+tag@gmail.com` are deliverable mailboxes and
+ *      this project's own documented QA convention. This rule is checked
+ *      FIRST, before any block list, and it is the rule that keeps #11165 from
+ *      happening here.
+ *   4. Fail OPEN on anything unparseable. A gate that blocks what it cannot
+ *      understand is #11165 with extra steps; `send()` and the transport
+ *      already surface a genuinely invalid address loudly (#1900).
+ *   5. Production only. A developer or CI harness sending to its own throwaway
+ *      mailbox is not the problem, and gating it would only teach people to
+ *      route around the gate.
+ *
+ * Widening this is how the outage happens. If a new probe shape bounces, change
+ * the probe — the issue's own QA-convention note says to use the plus-addressed
+ * real inboxes, which deliver — or add an exact entry to
+ * EMAIL_BLOCKED_RECIPIENT_PATTERNS. Do not loosen the patterns below.
+ *
+ * Pinned by tests/security/emailTestRecipientGate.test.js, whose negative
+ * controls (real inboxes, plus-addresses, and substring traps like
+ * `protests@gmail.com` / `kate.probert@acme.com`) go red if anyone does.
+ */
+
+/** Domains that exist to hand out throwaway inboxes; mail there is never real. */
+const DISPOSABLE_DOMAINS = [
+  'mailinator.com',
+  'temp-mail.org',
+  'tempmail.com',
+  'guerrillamail.com',
+  'sharklasers.com',
+  'yopmail.com',
+  '10minutemail.com',
+  'trashmail.com',
+  'dispostable.com',
+  'getnada.com',
+  'mailtothis.com',
+  'throwawaymail.com',
+  'maildrop.cc',
+  'fakeinbox.com',
+  'mintemail.com',
+];
+
+/** Domains we own, and so can recognise our own harness mailboxes on. */
+const OWN_DOMAINS = ['opencapstack.com', 'ainative.studio'];
+
+/**
+ * Localpart shapes our QA harnesses generate for mailboxes that DO NOT EXIST.
+ * Only applied on OWN_DOMAINS — on a domain we do not control, a localpart
+ * containing "probe" belongs to a person.
+ */
+const HARNESS_LOCALPARTS = [
+  /probe/, // ocs1825probe, ocs-probe-1126, qa-probe-7, probe
+  /^smoke[-_.]?test/,
+  /^harness[-_.]?/,
+];
+
+/** Split once, defensively; returns null for anything that is not an address. */
+function splitAddress(raw) {
+  if (typeof raw !== 'string') return null;
+  const addr = raw.trim().toLowerCase();
+  const at = addr.lastIndexOf('@');
+  if (at <= 0 || at === addr.length - 1) return null;
+  const localpart = addr.slice(0, at);
+  const domain = addr.slice(at + 1);
+  if (!domain.includes('.')) return null;
+  return { addr, localpart, domain };
+}
+
+/** True when `domain` is `suffix` or a subdomain of it — never a substring. */
+function domainMatches(domain, suffix) {
+  return domain === suffix || domain.endsWith(`.${suffix}`);
+}
+
+/**
+ * Operator-configured extras, read at send time so a redeploy is not needed to
+ * change them. Each comma-separated entry is either a bare domain or an exact
+ * address — never a substring and never a regex, so a config typo cannot widen
+ * into real mailboxes.
+ */
+function extraBlockedEntries() {
+  return (process.env.EMAIL_BLOCKED_RECIPIENT_PATTERNS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0 && s.includes('.'));
+}
+
+/**
+ * Why a recipient is refused, as a sentence for the log line, or `null` when it
+ * is allowed. Separate from the boolean so the refusal log can say WHICH rule
+ * fired — #11165's real cost was a drop with no trace.
+ */
+function blockedRecipientReason(raw) {
+  const parsed = splitAddress(raw);
+  if (!parsed) return null; // rule 4: fail open on anything unparseable
+  const { addr, localpart, domain } = parsed;
+
+  // Rule 3, checked FIRST: a plus-addressed inbox is a real inbox.
+  if (localpart.includes('+')) return null;
+
+  if (DISPOSABLE_DOMAINS.some((d) => domainMatches(domain, d))) {
+    return `${domain} is a known disposable-inbox domain`;
+  }
+
+  if (OWN_DOMAINS.some((d) => domainMatches(domain, d))
+      && HARNESS_LOCALPARTS.some((re) => re.test(localpart))) {
+    return `"${localpart}" is a test-harness mailbox shape on our own domain ${domain}`;
+  }
+
+  for (const entry of extraBlockedEntries()) {
+    if (entry === addr) return `${addr} is blocked by EMAIL_BLOCKED_RECIPIENT_PATTERNS`;
+    if (!entry.includes('@') && domainMatches(domain, entry)) {
+      return `${domain} is blocked by EMAIL_BLOCKED_RECIPIENT_PATTERNS`;
+    }
+  }
+
+  return null;
+}
+
+/** Boolean form of blockedRecipientReason, for callers that only need the gate. */
+function isBlockedTestRecipient(raw) {
+  return blockedRecipientReason(raw) !== null;
+}
+
 // ─── Core send (graceful skip when no key) ────────────────────────────────────
 
 /**
@@ -191,6 +340,28 @@ async function send(to, subject, html) {
     console.warn(`[Email] No RESEND_API_KEY set — skipping: ${subject} to ${to}`);
     return;
   }
+  // #2138: refuse clearly-test-shaped recipients in production before they can
+  // hard-bounce on the shared Resend account. LOUDLY, and as a throw — per
+  // #1900/#1917 a non-send must never return success-shaped, and per core#11165
+  // a silent skip is how nine real password resets went missing unnoticed. The
+  // `testRecipientRefused` flag keeps a gate refusal distinguishable from a
+  // transport rejection below, so logs can tell a block from a bounce.
+  if (process.env.NODE_ENV === 'production') {
+    const blockedReason = blockedRecipientReason(to);
+    if (blockedReason) {
+      const message =
+        `Refused to send "${subject}" to ${to} — ${blockedReason}. ` +
+        'Test probes must use a plus-addressed real inbox (e.g. ' +
+        'developer+probe@ainative.studio), which delivers, instead of an ' +
+        'invented mailbox on a real domain, which hard-bounces and costs the ' +
+        'shared sending domain reputation.';
+      console.error(`[Email] BLOCKED test-shaped recipient: ${message}`);
+      const err = new Error(message);
+      err.testRecipientRefused = true;
+      throw err;
+    }
+  }
+
   const transporter = getTransporter();
   const info = await transporter.sendMail({ from: resolveFrom(), to, subject, html });
 
@@ -928,6 +1099,14 @@ module.exports = {
   resolvePort,
   resolveUser,
   resolvePass,
+  /**
+   * Issue #2138: the recipient gate, exported so any future send path (or an
+   * operator script) can ask the same question `send()` asks, rather than
+   * growing a second, differently-worded copy of the patterns. The narrowness
+   * rules are documented at the definition; read them before editing.
+   */
+  isBlockedTestRecipient,
+  blockedRecipientReason,
   sendPasswordReset,
   sendCompanyClaimInvite,
   sendEmailVerification,

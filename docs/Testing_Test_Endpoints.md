@@ -636,6 +636,35 @@ This section documents all available API endpoints in the OpenCap application. E
    curl -b cookies.txt http://localhost:3000/api/v1/test/test-cookie-parser
    ```
 
+5. **Probe with a plus-addressed REAL inbox, never an invented mailbox** (#2138)
+
+   Any probe that exercises a path which sends mail — registration, password
+   reset, invites — must address a mailbox that actually exists:
+
+   ```bash
+   # Good: delivers, and the tag keeps the run identifiable
+   developer+probe1127@ainative.studio
+   toby+probe1127@opencapstack.com
+
+   # Bad: hard-bounces, and the bounce is charged to the SHARED
+   # ainative.studio sending reputation that core's password resets rely on
+   ocs1127probe@opencapstack.com
+   ocs-probe-1127@ainative.studio
+   ```
+
+   Invented mailboxes on a real domain hard-bounce. Resend counts hard-bounce
+   rate against the sending domain, that domain is shared, and so a throwaway
+   probe spends someone else's deliverability. One QA session put ~8 such
+   addresses on the suppression list, which is what #2138 is about.
+
+   In production, `emailService.send()` now refuses these shapes outright and
+   logs `[Email] BLOCKED test-shaped recipient` — the send throws rather than
+   returning quietly, so a blocked probe is visible instead of looking
+   delivered. The gate is deliberately narrow and plus-addresses always pass;
+   if you need an extra address or domain blocked, add an exact entry to
+   `EMAIL_BLOCKED_RECIPIENT_PATTERNS` rather than widening the patterns in
+   `services/emailService.js`.
+
 ## Troubleshooting
 
 ### Common Issues
