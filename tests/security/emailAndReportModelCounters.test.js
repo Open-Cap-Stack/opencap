@@ -189,7 +189,14 @@ describe('#1889 CustomReport.recordExecution increments relatively', () => {
     expect(update.executionCount).toBeUndefined();
     expect(update.$set?.executionCount).toBeUndefined();
     // The pre-fix concatenation of '7' + 1.
-    expect(JSON.stringify(update)).not.toContain('71');
+    //
+    // Issue #1387: scanned WITHOUT `$set.lastExecutedAt`. That field is the
+    // real wall clock, and a timestamp contains "71" often enough to fail
+    // this assertion on its own — observed in a full run as
+    // `"lastExecutedAt":"2026-12-02T21:12:21.171Z"`, with a correct $inc.
+    const { lastExecutedAt, ...restOfSet } = update.$set || {};
+    expect(lastExecutedAt).toBeTruthy();
+    expect(JSON.stringify({ ...update, $set: restOfSet })).not.toContain('71');
   });
 
   it('still records lastExecutedAt alongside the increment', async () => {

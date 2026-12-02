@@ -32,10 +32,18 @@ async function automateCartaFetch(jobId, companyName) {
   const creds = consume(jobId);
   if (!creds || !chromium) return null;
 
-  return Promise.race([
-    doAutomation(creds, companyName, jobId),
-    new Promise(resolve => setTimeout(() => resolve(null), TIMEOUT_MS))
-  ]);
+  // Issue #1387: the timeout is cleared once the race settles. Left running,
+  // every call held a live 3-minute timer after it had returned, which kept
+  // the process (or a jest worker without --forceExit) alive for 3 minutes.
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => resolve(null), TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([doAutomation(creds, companyName, jobId), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

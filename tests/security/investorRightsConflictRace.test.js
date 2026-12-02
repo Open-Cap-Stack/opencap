@@ -301,6 +301,65 @@ describe('#1717 — createRight must not let concurrent callers break its own in
     });
 
     /**
+     * Issue #1387. The winner used to tell racers from pre-existing rows by
+     * `effectiveDate >= ours`, so a racer whose date was even 1ms EARLIER
+     * than the winner's was treated as pre-existing and never withdrawn.
+     * The cases above start both callers in the same tick, so their
+     * `new Date()` calls normally share a millisecond — the defect only
+     * surfaced when full-suite CPU load pushed them across a boundary, which
+     * is why it showed up as an occasional red in the cases above rather
+     * than as a reproducible failure. Pinning the dates apart makes it
+     * deterministic: before the fix, 12 of 300 trials stored 120% with a 1ms
+     * gap, and a backdated grant (caller-supplied `effectiveDate`) is
+     * always "older" however far apart the requests are.
+     */
+    it.each([
+      ['1ms apart', 1],
+      ['one racer backdated a year', 365 * 24 * 60 * 60 * 1000],
+    ])('reconciles racers whose effectiveDates differ (%s)', async (_label, gapMs) => {
+      const base = Date.parse('2026-01-01T00:00:00Z');
+      const { noneAccepted, stores } = await raceRepeatedly(
+        () => ({ ...proRata('inv-a', 60), effectiveDate: new Date(base - gapMs) }),
+        () => ({ ...proRata('inv-b', 60), effectiveDate: new Date(base) }),
+        { trials: 150 }
+      );
+
+      expect(Math.max(...stores.map(storedPercentage))).toBeLessThanOrEqual(100);
+      expect(noneAccepted).toBe(0);
+    });
+
+    it('does not treat a FAILED pre-write read as "nothing existed" (#1387)', async () => {
+      // The racer/pre-existing split comes from what the pre-write read saw.
+      // A read databaseAdapter marked as failed returns [] — that must not
+      // turn every long-standing row into a "racer" the winner withdraws.
+      const existing = {
+        rightId: 'RIGHT-ZZZZZZZZ', // sorts AFTER any generated id, so ours wins
+        companyId: COMPANY,
+        investorId: 'inv-existing',
+        rightType: 'VETO_RIGHTS',
+        status: 'ACTIVE',
+        effectiveDate: new Date('2020-01-01'),
+        terms: { vetoScope: 'ALL_DECISIONS' }
+      };
+      const store = installStore({ rows: [existing] });
+      const realFind = databaseAdapter.find.getMockImplementation();
+      let calls = 0;
+      databaseAdapter.find.mockImplementation(async (...args) => {
+        calls += 1;
+        if (calls === 1) {
+          const failed = [];
+          Object.defineProperty(failed, 'queryFailed', { value: true, enumerable: false });
+          return failed;
+        }
+        return realFind(...args);
+      });
+
+      await service.createRight(veto('inv-new', 'ALL_DECISIONS'), 'user-a');
+
+      expect(store.find((r) => r.rightId === existing.rightId)).toBeTruthy();
+    });
+
+    /**
      * The aggregate measurement, and the one that states the fix's real
      * shape. A single trial of a probabilistic race is noise; this is what
      * makes the claim a number rather than an adjective.

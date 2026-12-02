@@ -3,12 +3,33 @@
  * Issue #640
  */
 
-// Mock playwright before requiring the service
+// Mock playwright before requiring the service.
+//
+// Issue #1387: NOT `{ virtual: true }`. playwright is a real, installed
+// dependency, and a virtual mock of a module that resolves is order-dependent
+// in Jest 29. The Resolver, and its module-ID cache, is shared by every test
+// file a worker runs, and that cache is keyed on (requiring file, request) —
+// it does not record whether a virtual mock was registered. So once an
+// earlier suite in the same worker has loaded the REAL service (anything that
+// requires app.js reaches it via dataRoomReconstructController ->
+// cartaConnector), `require('playwright')` from the service is cached as
+// node_modules/playwright, while a virtual mock here is registered under the
+// bare id 'playwright'. The two never meet and the service gets the real
+// browser:
+//
+//     [browserAutomation] Carta automation failed for job job-001:
+//       browserType.launch: Executable doesn't exist at .../headless_shell
+//
+// On a host with browsers installed it instead launches real Chromium against
+// app.carta.com — the "Exceeded timeout of 30000 ms" this suite was known for.
+// Measured: alone, 6/6; run in one worker after a one-line suite that only
+// requires the real service, 3 of 6 fail, every time. A non-virtual mock
+// resolves to the same absolute id from both sides, cached or not.
 jest.mock('playwright', () => ({
   chromium: {
     launch: jest.fn()
   }
-}), { virtual: true });
+}));
 
 // Mock credentialVault
 jest.mock('../../../services/credentialVault', () => ({
@@ -53,7 +74,7 @@ describe('browserAutomationService', () => {
       chromium: {
         launch: jest.fn()
       }
-    }), { virtual: true });
+    }));
 
     jest.mock('../../../services/credentialVault', () => ({
       consume: jest.fn(),
@@ -72,7 +93,7 @@ describe('browserAutomationService', () => {
     it('returns null if playwright cannot be loaded', async () => {
       jest.resetModules();
 
-      jest.doMock('playwright', () => { throw new Error('Module not found'); }, { virtual: true });
+      jest.doMock('playwright', () => { throw new Error('Module not found'); });
       jest.doMock('../../../services/credentialVault', () => ({
         consume: jest.fn().mockReturnValue({ email: 'a@b.com', password: 'pw' }),
         clear: jest.fn()
@@ -113,6 +134,23 @@ describe('browserAutomationService', () => {
 
       const result = await fetchPromise;
       expect(result).toBeNull();
+    });
+  });
+
+  describe('timeout is not left running (#1387)', () => {
+    it('clears its 3-minute timer once automation settles', async () => {
+      // Fake timers only so the pending-timer count is observable; nothing
+      // here waits on the clock.
+      jest.useFakeTimers();
+
+      const vault = require('../../../services/credentialVault');
+      vault.consume.mockReturnValue({ sessionCookie: 'sess_abc123' });
+      mockChromium.launch.mockRejectedValue(new Error('launch failed'));
+
+      const result = await automateCartaFetch('job-007', 'AcmeCo');
+
+      expect(result).toBeNull();
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 

@@ -167,6 +167,10 @@ class InvestorRightsService {
     if (conflicts.length > 0) {
       throw new Error(`Right conflict detected: ${conflicts.map(c => c.message).join(', ')}`);
     }
+    // Issue #1387: the rows this pre-write read saw are, by definition, the
+    // state that existed BEFORE this call wrote. Anything conflicting that
+    // appears after it is a racer. See `_resolveConflictWinner`.
+    const preExistingIds = conflicts.existingRightIds;
 
     const result = await databaseAdapter.create('InvestorRights', newRight);
 
@@ -245,7 +249,7 @@ class InvestorRightsService {
      */
     const postWriteConflicts = await this.checkConflicts(newRight);
     if (postWriteConflicts.length > 0) {
-      const { winner, losers } = await this._resolveConflictWinner(newRight);
+      const { winner, losers } = await this._resolveConflictWinner(newRight, preExistingIds);
 
       if (winner !== newRight.rightId) {
         // We lost: withdraw our own row and tell the caller it did not take.
@@ -290,10 +294,31 @@ class InvestorRightsService {
    * the conflict is a genuine pre-existing one, which the pre-write check
    * already refused.
    *
+   * Issue #1387: "predates this race" is decided by WHAT WE SAW, not by the
+   * clock. The rule used to be "`effectiveDate` at or after our own", which
+   * made the outcome depend on whether two callers' `new Date()` happened to
+   * land in the same millisecond. Measured with the two racers' dates forced
+   * 1ms apart (the earlier one losing, having finished before the later one
+   * wrote): 12 of 300 trials stored 120% pro-rata, because the winner judged
+   * the earlier loser "pre-existing" and left it in place. Two requests on two
+   * Railway instances are essentially never in the same millisecond, and
+   * `effectiveDate` is caller-supplied (a backdated grant is always "older"),
+   * so this was the production behaviour, not a test artefact — the suite
+   * only saw it when CPU load pushed the two `new Date()` calls across a
+   * millisecond boundary, which is why it read as a flake.
+   *
+   * So the caller passes the ids its pre-write `checkConflicts` read. That
+   * read happened before our write, and a row in it already coexisted with
+   * our grant without conflict (or the pre-write check would have refused),
+   * so it is pre-existing state and is never withdrawn. Every other row is a
+   * racer. Without that set (e.g. `checkConflicts` stubbed out) the old
+   * timestamp rule is kept as the fallback.
+   *
    * @param {Object} newRight - the row this call just wrote
+   * @param {Set<string>} [preExistingIds] - rightIds the pre-write read saw
    * @returns {Promise<{winner: string, losers: Object[]}>}
    */
-  async _resolveConflictWinner(newRight) {
+  async _resolveConflictWinner(newRight, preExistingIds) {
     const current = await databaseAdapter.find('InvestorRights', {
       companyId: newRight.companyId,
       rightType: newRight.rightType,
@@ -307,6 +332,13 @@ class InvestorRightsService {
     if (usable.length === 0) return { winner: newRight.rightId, losers: [] };
 
     const winner = usable.map(r => r.rightId).sort()[0];
+
+    if (preExistingIds instanceof Set) {
+      const losers = usable.filter(
+        r => r.rightId !== winner && !preExistingIds.has(r.rightId)
+      );
+      return { winner, losers };
+    }
 
     const ourTime = new Date(newRight.effectiveDate).getTime();
     const losers = usable.filter((r) => {
@@ -593,6 +625,19 @@ class InvestorRightsService {
       rightType,
       status: 'ACTIVE'
     }, {}) || [];
+
+    // Issue #1387: expose what this read saw, so `createRight` can tell
+    // pre-existing rows from racers without consulting the clock. Hidden, so
+    // the result still serialises (and compares) as a plain conflict list.
+    // Not exposed for a read databaseAdapter marked as FAILED: its empty list
+    // is not evidence that nothing existed, and treating it as such would let
+    // a winner withdraw long-standing rows as "racers".
+    if (Array.isArray(existingRights) && !existingRights.queryFailed) {
+      Object.defineProperty(conflicts, 'existingRightIds', {
+        value: new Set(existingRights.map(r => r && r.rightId).filter(Boolean)),
+        enumerable: false
+      });
+    }
 
     // Exclude the same investor's rights when updating
     const otherInvestorRights = (existingRights || []).filter(r => r.investorId !== investorId);
