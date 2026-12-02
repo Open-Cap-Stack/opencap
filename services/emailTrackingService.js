@@ -897,9 +897,91 @@ class EmailTrackingService {
     const cutoffDate = new Date();
     cutoffDate.setDate(cutoffDate.getDate() - retentionDays);
 
-    return await databaseAdapter.delete(this.MODEL_NAME, {
+    const primary = await databaseAdapter.delete(this.MODEL_NAME, {
       createdAt: { $lt: cutoffDate }
     });
+
+    // Issue #1676 residual: rows written before #1676 carry only `queuedAt`,
+    // and an absent `createdAt` satisfies no range bound, so the pass above can
+    // never match them. Sweep them in a second pass. See the method below.
+    const legacyCount = await this._sweepLegacyRowsByQueuedAt(cutoffDate);
+    if (!primary || typeof primary !== 'object') return primary;
+    if (legacyCount === 0) return primary;
+
+    const primaryCount = Number(primary.deleted_count) || 0;
+    return {
+      ...primary,
+      deleted_count: primaryCount + legacyCount,
+      legacy_deleted_count: legacyCount
+    };
+  }
+
+  /**
+   * Issue #1676 residual: delete rows that have NO `createdAt` and a `queuedAt`
+   * older than the cutoff.
+   *
+   * Why this is a separate pass and not one filter:
+   *   - `$or` is implemented by neither the local nor the remote matcher
+   *     (#2017), so `{ $or: [{ createdAt: … }, { queuedAt: … }] }` cannot be
+   *     relied on.
+   *   - `$exists` is implemented by neither either, so "createdAt is absent"
+   *     cannot be put on the wire.
+   *   - A plain `deleteRows({ queuedAt: { $lt } })` would also delete a CURRENT
+   *     row whose `createdAt` is inside the window but whose `queuedAt` is old.
+   *     For such a row `createdAt` is the authoritative retention field.
+   *
+   * So the pass READS `{ queuedAt: { $lt: cutoff } }`, then decides in JS. The
+   * remote read path does not verify range operators (by design, #1823: reads
+   * stay permissive), so the `queuedAt < cutoff` test is re-applied here rather
+   * than trusted. Each row that qualifies is deleted by its `row_id` alone.
+   *
+   * Candidates are collected over every page BEFORE anything is deleted, so the
+   * deletes cannot shift the offsets being paged over. The page count is
+   * capped; anything past the cap is picked up by the next scheduled run.
+   *
+   * @param {Date} cutoffDate
+   * @returns {Promise<number>} rows deleted
+   */
+  async _sweepLegacyRowsByQueuedAt(cutoffDate) {
+    const PAGE_SIZE = 100;
+    const MAX_PAGES = 50;
+    const cutoffMs = cutoffDate.getTime();
+
+    const hasNoCreatedAt = (row) => row.createdAt === undefined
+      || row.createdAt === null || row.createdAt === '';
+    const queuedBeforeCutoff = (row) => {
+      if (row.queuedAt === undefined || row.queuedAt === null || row.queuedAt === '') return false;
+      const ms = new Date(row.queuedAt).getTime();
+      return Number.isFinite(ms) && ms < cutoffMs;
+    };
+
+    const candidates = new Map();
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const rows = await databaseAdapter.find(
+        this.MODEL_NAME,
+        { queuedAt: { $lt: cutoffDate } },
+        { limit: PAGE_SIZE, skip: page * PAGE_SIZE }
+      );
+      if (!Array.isArray(rows) || rows.length === 0) break;
+
+      for (const row of rows) {
+        if (row && row.row_id && hasNoCreatedAt(row) && queuedBeforeCutoff(row)) {
+          candidates.set(String(row.row_id), row);
+        }
+      }
+      if (rows.length < PAGE_SIZE) break;
+      if (page === MAX_PAGES - 1) {
+        console.warn('[EmailTracking #1676] legacy retention sweep hit its page cap; '
+          + 'remaining rows will be swept on the next run', { pages: MAX_PAGES });
+      }
+    }
+
+    let deleted = 0;
+    for (const rowId of candidates.keys()) {
+      const result = await databaseAdapter.delete(this.MODEL_NAME, { row_id: rowId });
+      deleted += Number(result && result.deleted_count) || 0;
+    }
+    return deleted;
   }
 }
 
