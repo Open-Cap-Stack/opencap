@@ -151,6 +151,46 @@ const rolePermissions = {
 // Create the base model
 const baseModel = createModel('users', userSchema);
 
+// Issue #2162: every write through this model drops the affected rows from
+// authMiddleware's 60s user cache. Without this, authenticateToken kept
+// evaluating requests against the PRE-write row (role, companyId, status,
+// permissions) for up to a minute: a newly linked founder got 403s, and a
+// deactivated or demoted user kept their old access.
+//
+// Invalidation runs AFTER the write settles (success or failure — a write that
+// threw may still have landed), so a request racing the write cannot re-cache
+// the old row after the invalidation. Done here rather than in each controller
+// so a writer added later is covered without having to remember it.
+const userCache = require('../middleware/userCache');
+
+function invalidateFor(filter, result) {
+    // The returned row (findOneAndUpdate / findByIdAndUpdate / *Delete) names
+    // the user even when the filter does not.
+    const namedByResult = result && typeof result === 'object' && !Array.isArray(result)
+        ? userCache.invalidateCachedUser(result)
+        : false;
+    const namedByFilter = userCache.invalidateCachedUser(filter);
+    // A filter that names no single user (e.g. { companyId }, { userId: { $in } })
+    // could have touched anyone: clear rather than guess.
+    if (!namedByFilter && !namedByResult) userCache.clearUserCache();
+}
+
+function invalidatingWrite(method, { byId = false, many = false } = {}) {
+    return async function (first, ...rest) {
+        let result;
+        try {
+            result = await method(first, ...rest);
+            return result;
+        } finally {
+            if (many) {
+                userCache.clearUserCache();
+            } else {
+                invalidateFor(byId ? { _id: first, row_id: first, id: first } : first, result);
+            }
+        }
+    };
+}
+
 // Extended User model with business logic
 const User = {
     ...baseModel,
@@ -256,6 +296,8 @@ const User = {
      * @returns {Object} Update result
      */
     async updateLastLogin(userId) {
+        // lastLogin is not read by authMiddleware, so this write does not
+        // need to (and deliberately does not) invalidate the auth cache.
         return baseModel.updateOne.call(baseModel,
             { userId },
             { $set: { lastLogin: new Date().toISOString() } }
@@ -326,14 +368,14 @@ const User = {
     find: baseModel.find.bind(baseModel),
     findOne: baseModel.findOne.bind(baseModel),
     findById: baseModel.findById.bind(baseModel),
-    updateOne: baseModel.updateOne.bind(baseModel),
-    updateMany: baseModel.updateMany.bind(baseModel),
-    findOneAndUpdate: baseModel.findOneAndUpdate.bind(baseModel),
-    findByIdAndUpdate: baseModel.findByIdAndUpdate.bind(baseModel),
-    deleteOne: baseModel.deleteOne.bind(baseModel),
-    deleteMany: baseModel.deleteMany.bind(baseModel),
-    findOneAndDelete: baseModel.findOneAndDelete.bind(baseModel),
-    findByIdAndDelete: baseModel.findByIdAndDelete.bind(baseModel),
+    updateOne: invalidatingWrite(baseModel.updateOne.bind(baseModel)),
+    updateMany: invalidatingWrite(baseModel.updateMany.bind(baseModel), { many: true }),
+    findOneAndUpdate: invalidatingWrite(baseModel.findOneAndUpdate.bind(baseModel)),
+    findByIdAndUpdate: invalidatingWrite(baseModel.findByIdAndUpdate.bind(baseModel), { byId: true }),
+    deleteOne: invalidatingWrite(baseModel.deleteOne.bind(baseModel)),
+    deleteMany: invalidatingWrite(baseModel.deleteMany.bind(baseModel), { many: true }),
+    findOneAndDelete: invalidatingWrite(baseModel.findOneAndDelete.bind(baseModel)),
+    findByIdAndDelete: invalidatingWrite(baseModel.findByIdAndDelete.bind(baseModel), { byId: true }),
     countDocuments: baseModel.countDocuments.bind(baseModel),
     exists: baseModel.exists.bind(baseModel),
     distinct: baseModel.distinct.bind(baseModel),

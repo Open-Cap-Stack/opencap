@@ -10,6 +10,8 @@
 const crypto = require('crypto');
 const axios = require('axios');
 const zerodbService = require('../services/zerodbService');
+// Issue #2162: this file writes the users table directly, bypassing models/User.js.
+const { invalidateCachedUser } = require('../middleware/userCache');
 // Issue #1451: shared unwrap, so #1082's queryFailed marker is not discarded.
 const { unwrapRows, markRowsFailed } = require('../services/zerodbRowUnwrap');
 
@@ -264,6 +266,9 @@ async function upsertClerkUser(clerkUser, companyId) {
       filter: { userId: existing[0].userId || existing[0].id },
       update: safe,
     });
+    // This can set companyId / role (when previously unset), so authMiddleware
+    // must not keep serving the pre-sync row (#2162).
+    invalidateCachedUser(existing[0]);
     return 'updated';
   } else {
     const userId = `user_${crypto.randomUUID()}`;

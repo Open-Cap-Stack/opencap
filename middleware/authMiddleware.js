@@ -43,20 +43,14 @@ const TOKEN_BLACKLIST_TTL = 3600; // 1 hour TTL for blacklisted tokens
 let tokenBlacklist = new Map();
 
 // User lookup cache: Map<userId, { user, expiresAt }>
-// Prevents a ZeroDB query on every authenticated request (critical for free-tier rate limits)
-const USER_CACHE_TTL_MS = 60 * 1000; // 60 seconds
-const userCache = new Map();
+// Prevents a ZeroDB query on every authenticated request (critical for free-tier rate limits).
+// Issue #2162: lives in ./userCache so that every writer of the users table
+// (models/User.js, the direct zerodbService writers) can invalidate it.
+const userCache = require('./userCache');
 
 // Periodic cleanup of stale user cache entries (every 5 minutes)
 setInterval(() => {
-  const now = Date.now();
-  let purged = 0;
-  for (const [userId, entry] of userCache) {
-    if (entry.expiresAt <= now) {
-      userCache.delete(userId);
-      purged++;
-    }
-  }
+  const purged = userCache.purgeExpired();
   if (purged > 0) {
     console.log(`[AuthMiddleware] Purged ${purged} stale user cache entries`);
   }
@@ -64,14 +58,14 @@ setInterval(() => {
 
 async function findUserCached(userId) {
   const now = Date.now();
-  const cached = userCache.get(userId);
-  if (cached && cached.expiresAt > now) return cached.user;
+  const cached = userCache.getCachedUser(userId);
+  if (cached) return cached;
   // Retry up to 3 times on transient ZeroDB errors
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const user = await User.findOne({ userId });
-      if (user) userCache.set(userId, { user, expiresAt: now + USER_CACHE_TTL_MS });
+      if (user) userCache.setCachedUser(userId, user, now);
       return user;
     } catch (err) {
       const status = err.response?.status;
@@ -199,7 +193,7 @@ const authenticateToken = async (req, res, next) => {
       console.log(`Provisioning user from JWT: ${decoded.email}`);
       user = await provisionUserFromToken(decoded);
       // Cache the newly provisioned user
-      if (user) userCache.set(tokenUserId, { user, expiresAt: Date.now() + USER_CACHE_TTL_MS });
+      if (user) userCache.setCachedUser(tokenUserId, user);
     }
 
     // Agent tokens: type==='agent' in payload — authenticate without DB user lookup
@@ -602,6 +596,9 @@ module.exports = {
   validateAINativeToken,
   provisionAINativeUser,
   provisionUserFromToken,
+  // Issue #2162: drop a user's cached row after a write to it
+  invalidateCachedUser: userCache.invalidateCachedUser,
+  clearUserCache: userCache.clearUserCache,
   // Test helper — clears the in-memory user cache between test cases
-  __clearCacheForTesting: () => userCache.clear()
+  __clearCacheForTesting: () => userCache.clearUserCache()
 };

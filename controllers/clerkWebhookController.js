@@ -10,6 +10,8 @@
 
 const crypto = require('crypto');
 const zerodbService = require('../services/zerodbService');
+// Issue #2162: this file writes the users table directly, bypassing models/User.js.
+const { invalidateCachedUser } = require('../middleware/userCache');
 
 const { unwrapRows } = require('../services/zerodbRowUnwrap');
 const USERS_TABLE = 'users';
@@ -219,6 +221,7 @@ async function handleUserUpdated(clerkUser) {
     filter: { clerkId: clerkUser.id },
     update: { ...updates, clerkSynced: true },
   });
+  invalidateCachedUser({ clerkId: clerkUser.id });
 
   console.log(`Clerk user.updated: synced ${updates.email}`);
 }
@@ -233,6 +236,7 @@ async function handleUserDeleted(clerkUser) {
       updatedAt: new Date().toISOString(),
     },
   });
+  invalidateCachedUser({ clerkId: clerkUser.id });
 
   console.log(`Clerk user.deleted: soft-deleted user ${clerkUser.id}`);
 }
