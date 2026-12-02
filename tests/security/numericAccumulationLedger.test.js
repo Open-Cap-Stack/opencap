@@ -974,6 +974,121 @@ const PER_FILE_CAP = new Map([
   ['services/tenderOfferService.js', 1],
 ]);
 
+/**
+ * Issue #1911 item 1: SEVERITY-WHEN-ASSESSED, per finding.
+ *
+ * #1911's measurement: of the entries anyone traced downstream, roughly two in
+ * three were decision-affecting (an exercise cap, a suppression threshold, the
+ * version served as current) while reading like reporting chores — and
+ * nothing on the list distinguished "traced, harmless" from "never looked at".
+ * So every live finding is listed here with the severity it was assessed at:
+ *
+ *   UNASSESSED          listed by the detector; nobody has followed the value
+ *                       downstream. NOT "low severity" — unknown.
+ *   FALSE_POSITIVE      traced; the operand is not a stored string (computed
+ *                       in-process, or produced by coercing arithmetic).
+ *   REPORTING_ONLY      traced; a real defect whose wrong value only reaches a
+ *                       read-side response.
+ *   DECISION_AFFECTING  traced; the value gates a decision, is persisted, or
+ *                       sets a money/authorization figure. Fix these first.
+ *
+ * Anything other than UNASSESSED must name where it was assessed
+ * (`assessedIn: '#NNNN'`) and say why in `note`, so the claim can be checked.
+ *
+ * KEYED BY `file target += operand`, NOT BY LINE. Line-keyed entries rot the
+ * first time the file shifts (the DELIBERATE map's documented weakness), and
+ * this map is checked for exact coverage in both directions, so a fixed site
+ * fails here until its entry is removed — the same bookkeeping PER_FILE_CAP
+ * already asks for, at the same moment. `count` covers identical expressions
+ * at several lines (e.g. Investor.js's two `reduce(sum) += inv.amount`).
+ *
+ * Re-derived from a detector run on the tree this landed on (70 findings,
+ * 65 distinct keys), and re-checked after #1973's numericField change, which
+ * does not move it: numericField is a coercer here whatever its fallback does.
+ *
+ * KNOWN GAP, stated so the vocabulary is not over-read: a severity applies to
+ * the finding, and #1911 measured that this detector sees under half of a
+ * file's real defects (WaterfallAllocation: 8 of 17). An all-FALSE_POSITIVE
+ * file is not a clean file.
+ */
+const SEVERITY = new Map([
+  ["controllers/mercuryController.js totalInflows += txn.amount", { count: 1, severity: "UNASSESSED" }],
+  ["controllers/transactionController.js summary.totalAmount += txn.amount", { count: 1, severity: "UNASSESSED" }],
+  ["models/CashFlowStatement.js operatingCashFlow += operating.changeInAccountsPayable", { count: 1, severity: "UNASSESSED" }],
+  ["models/CashFlowStatement.js operatingCashFlow += operating.changeInAccountsReceivable", { count: 1, severity: "UNASSESSED" }],
+  ["models/CashFlowStatement.js operatingCashFlow += operating.changeInAccruedExpenses", { count: 1, severity: "UNASSESSED" }],
+  ["models/CashFlowStatement.js operatingCashFlow += operating.changeInDeferredRevenue", { count: 1, severity: "UNASSESSED" }],
+  ["models/CashFlowStatement.js operatingCashFlow += operating.changeInInventory", { count: 1, severity: "UNASSESSED" }],
+  ["models/CashFlowStatement.js operatingCashFlow += operating.changeInPrepaidExpenses", { count: 1, severity: "UNASSESSED" }],
+  ["models/CashFlowStatement.js operatingCashFlow += operating.otherWorkingCapitalChanges", { count: 1, severity: "UNASSESSED" }],
+  ["models/ConvertibleNote.js totalPrincipal += n.principalAmount", { count: 1, severity: "UNASSESSED" }],
+  ["models/DilutionCalculation.js reduce(total) += stakeholder.dilutionPercentage", { count: 1, severity: "UNASSESSED" }],
+  ["models/EquityGrant.js recognizedExpense += grant.asc718ExpenseRecognized", { count: 1, severity: "UNASSESSED" }],
+  ["models/EquityGrant.js totalExpense += grant.asc718ExpenseTotal", { count: 1, severity: "UNASSESSED" }],
+  ["models/FinancialForecast.js summary[line.metric].total += line.value", { count: 1, severity: "UNASSESSED" }],
+  ["models/investmentTrackerModel.js reduce(total) += tracker.CurrentValue", { count: 1, severity: "UNASSESSED" }],
+  ["models/investmentTrackerModel.js reduce(total) += tracker.EquityPercentage", { count: 1, severity: "UNASSESSED" }],
+  ["models/Investor.js reduce(sum) += inv.amount", { count: 2, severity: "UNASSESSED" }],
+  ["models/Investor.js reduce(total) += inv.equityPercentage", { count: 1, severity: "UNASSESSED" }],
+  ["models/Investor.js reduce(total) += inv.totalInvested", { count: 1, severity: "UNASSESSED" }],
+  ["models/Investor.js summary.byType[type].invested += inv.totalInvested", { count: 1, severity: "UNASSESSED" }],
+  ["models/Investor.js summary.totalInvested += inv.totalInvested", { count: 1, severity: "UNASSESSED" }],
+  ["models/Investor.js summary.totalShares += inv.totalShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/PreferredTerms.js preference += preferredTerms.accruedDividends", { count: 1, severity: "UNASSESSED" }],
+  ["models/RiskFactors.js reduce(sum) += f.riskScore", { count: 2, severity: "UNASSESSED" }],
+  ["models/SAFE.js reduce(total) += safe.investmentAmount", { count: 1, severity: "UNASSESSED" }],
+  ["models/ShareClass.js reduce(sum) += sc.outstandingShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/Stakeholder.js reduce(sum) += s.totalExercisedShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/Stakeholder.js reduce(sum) += s.totalForfeitedShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/Stakeholder.js reduce(sum) += s.totalGrantedShares", { count: 2, severity: "UNASSESSED" }],
+  ["models/Stakeholder.js reduce(sum) += s.totalUnvestedShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/Stakeholder.js reduce(sum) += s.totalVestedShares", { count: 2, severity: "UNASSESSED" }],
+  ["models/Stakeholder.js totalExercisedShares += grant.exercisedShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/Stakeholder.js totalUnvestedShares += grant.unvestedShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/Stakeholder.js totalVestedShares += grant.vestedShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/TaxCalculator.js reduce(sum) += calc.CalculatedTax", { count: 1, severity: "UNASSESSED" }],
+  ["models/TriggerHistory.js stats.totalRecipients += r.recipientCount", { count: 1, severity: "UNASSESSED" }],
+  ["models/TriggerHistory.js totalDuration += r.executionDurationMs", { count: 1, severity: "UNASSESSED" }],
+  ["models/ValuationDocument.js reduce(sum) += d.fileSize", { count: 1, severity: "UNASSESSED" }],
+  ["models/ValuationMethods.js reduce(sum) += m.weight", { count: 1, severity: "UNASSESSED" }],
+  ["models/Warrant.js reduce(sum) += w.remainingShares", { count: 1, severity: "UNASSESSED" }],
+  ["models/WebhookDelivery.js totalDuration += delivery.duration", { count: 1, severity: "UNASSESSED" }],
+  ["services/advancedAnalyticsService.js reduce(sum) += f.confidence", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1911", note: "`forecasts` is built a few lines above from Math.max(...) numbers; never read from the store" }],
+  ["services/advancedAnalyticsService.js reduce(sum) += r.totalRevenue", { count: 1, severity: "REPORTING_ONLY", assessedIn: "#1911", note: "LIVE DEFECT, contrary to #2035's note that both remaining entries are deliberate: rows come from FinancialReport.find, so `(r.totalRevenue || 0)` concatenates into report.revenue.total. Read-side report only; not fixed here" }],
+  ["services/documentClassificationService.js reduce(sum) += e.confidence", { count: 1, severity: "UNASSESSED" }],
+  ["services/financialAnalyticsService.js reduce(sum) += dp.value", { count: 1, severity: "UNASSESSED" }],
+  ["services/investmentSimilarityService.js totalAmount += metadata.amount", { count: 1, severity: "UNASSESSED" }],
+  ["services/performanceOptimizer.js byTable[tableName].totalDuration += query.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/performanceOptimizer.js fieldFrequency[compoundKey].totalDuration += query.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/performanceOptimizer.js fieldFrequency[key].totalDuration += query.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/performanceOptimizer.js patterns[pattern].totalDuration += query.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/performanceOptimizer.js performanceBySize[size].totalDuration += batch.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/performanceOptimizer.js querySignatures[signature].totalDuration += query.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/performanceOptimizer.js reduce(sum) += b.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/performanceOptimizer.js reduce(sum) += q.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/rlhfService.js ratingSum += fb.rating", { count: 2, severity: "UNASSESSED" }],
+  ["services/safeConversionService.js totalShares += calculation.sharesIssued", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#2034", note: "computed by SAFEConversion.calculateConversion via Math.floor(.../...), which coerces; detector cannot see provenance" }],
+  ["services/stakeholderReportService.js reduce(sum) += h.shares", { count: 1, severity: "UNASSESSED" }],
+  ["services/stakeholderReportService.js reduce(sum) += h.unvestedShares", { count: 1, severity: "UNASSESSED" }],
+  ["services/stakeholderReportService.js reduce(sum) += h.vestedShares", { count: 1, severity: "UNASSESSED" }],
+  ["services/tenderOfferService.js totalSharesAccepted += allocation.sharesAccepted", { count: 1, severity: "UNASSESSED" }],
+  ["services/zerodbMonitoringService.js byTable[tableName].totalDuration += query.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/zerodbMonitoringService.js fieldFrequency[key].totalDuration += op.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/zerodbMonitoringService.js patterns[pattern].totalDuration += query.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/zerodbMonitoringService.js querySignatures[signature].totalDuration += op.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+  ["services/zerodbMonitoringService.js reduce(sum) += q.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],
+]);
+
+/** Live findings grouped by line-independent key, with counts. */
+function findingsByKey(out) {
+  const byKey = new Map();
+  for (const entry of out) {
+    const key = entry.replace(/^([^:]+):\d+ /, '$1 ');
+    byKey.set(key, (byKey.get(key) || 0) + 1);
+  }
+  return byKey;
+}
+
 /** Findings grouped by file path, from the live scan. */
 function findingsByFile(out) {
   const byFile = new Map();
@@ -1159,6 +1274,44 @@ describe('#1811 the numeric-accumulation ledger', () => {
     // Cross-checking the total catches that.
     let sum = 0;
     for (const n of PER_FILE_CAP.values()) sum += n;
+    expect(sum).toBe(EXPECTED);
+  });
+
+  /**
+   * Issue #1911 item 1: every listed finding carries the severity it was
+   * ASSESSED at, so "traced, reporting-only" and "never looked at" stop
+   * reading alike. See SEVERITY for the vocabulary.
+   */
+  it('#1911: every live finding has a SEVERITY entry, with an exact count', () => {
+    const live = findingsByKey(currentFindings().out);
+    const problems = [];
+    for (const [key, count] of live) {
+      const entry = SEVERITY.get(key);
+      if (!entry) problems.push(`${key}: no SEVERITY entry (add one; UNASSESSED is a valid answer)`);
+      else if (entry.count !== count) problems.push(`${key}: SEVERITY says ${entry.count}, found ${count}`);
+    }
+    for (const key of SEVERITY.keys()) {
+      if (!live.has(key)) problems.push(`${key}: no longer found — remove its SEVERITY entry`);
+    }
+    expect(problems).toEqual([]);
+  });
+
+  it('#1911: SEVERITY uses the fixed vocabulary, and every assessment cites where it was made', () => {
+    for (const [key, entry] of SEVERITY) {
+      expect(`${key}: ${entry.severity}`).toMatch(
+        /: (UNASSESSED|FALSE_POSITIVE|REPORTING_ONLY|DECISION_AFFECTING)$/
+      );
+      if (entry.severity !== 'UNASSESSED') {
+        expect(`${key}: ${entry.assessedIn}`).toMatch(/: #\d+/);
+        expect(typeof entry.note).toBe('string');
+        expect(entry.note.length).toBeGreaterThan(20);
+      }
+    }
+  });
+
+  it('#1911: SEVERITY counts sum to EXPECTED', () => {
+    let sum = 0;
+    for (const entry of SEVERITY.values()) sum += entry.count;
     expect(sum).toBe(EXPECTED);
   });
 
