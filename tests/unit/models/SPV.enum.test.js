@@ -56,7 +56,7 @@ describe('SPV Model Status Enum Validation', () => {
   });
 
   describe('Status Enum Values (Issue #580 lifecycle)', () => {
-    const expectedStatuses = ['draft', 'in_review', 'raising', 'closing', 'wired', 'canceled'];
+    const expectedStatuses = ['draft', 'in_review', 'raising', 'closing', 'wired', 'wound_up', 'canceled'];
 
     it('should have status enum with all lifecycle values', () => {
       const enumValues = SPV.schema.Status.enum;
@@ -91,15 +91,15 @@ describe('SPV Model Status Enum Validation', () => {
       expect(SPV.schema.Status.enum).toContain('canceled');
     });
 
-    it('should have exactly 6 status values', () => {
-      expect(SPV.schema.Status.enum.length).toBe(6);
+    it('should have exactly 7 status values', () => {
+      expect(SPV.schema.Status.enum.length).toBe(7);
     });
   });
 
   describe('Constants', () => {
     it('should export VALID_STATUSES', () => {
       expect(SPV.VALID_STATUSES).toBeDefined();
-      expect(SPV.VALID_STATUSES).toEqual(['draft', 'in_review', 'raising', 'closing', 'wired', 'canceled']);
+      expect(SPV.VALID_STATUSES).toEqual(['draft', 'in_review', 'raising', 'closing', 'wired', 'wound_up', 'canceled']);
     });
 
     it('should export VALID_COMPLIANCE_STATUSES', () => {
@@ -205,7 +205,7 @@ describe('SPV Model Status Enum Validation', () => {
 
     it('should have getValidStatuses method', () => {
       expect(typeof SPV.getValidStatuses).toBe('function');
-      expect(SPV.getValidStatuses()).toEqual(['draft', 'in_review', 'raising', 'closing', 'wired', 'canceled']);
+      expect(SPV.getValidStatuses()).toEqual(['draft', 'in_review', 'raising', 'closing', 'wired', 'wound_up', 'canceled']);
     });
 
     it('should have getValidComplianceStatuses method', () => {

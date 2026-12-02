@@ -204,6 +204,18 @@ describe('#267 a status transition creates in-app notifications for real LPs', (
   });
 });
 
+describe('#2066 wound_up is announced to LPs', () => {
+  it('emails each real LP when an SPV moves to wound_up', async () => {
+    await controller._notifyLPsOfStatusChange({ ...SPV_ROW, Status: 'wound_up' }, 'wound_up');
+
+    expect(emailService.sendSPVStatusChange).toHaveBeenCalledTimes(2);
+    for (const [args] of emailService.sendSPVStatusChange.mock.calls) {
+      expect(args.status).toBe('wound_up');
+    }
+    expect(notificationsCreated()).toHaveLength(2);
+  });
+});
+
 describe('#267 internal pre-launch statuses must stay silent', () => {
   // 'draft' and 'in_review' are internal states an LP should not hear about.
   // The email loop already encodes that; the in-app path must not diverge.

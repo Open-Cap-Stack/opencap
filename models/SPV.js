@@ -10,7 +10,20 @@ const { v4: uuidv4 } = require('uuid');
 const { guardedTransition } = require('./base/guardedTransition');
 
 // Valid status values (lifecycle states for issue #580)
-const VALID_STATUSES = ['draft', 'in_review', 'raising', 'closing', 'wired', 'canceled'];
+//
+// Issue #2066: `wound_up` is a fund that ran its course and was closed down
+// through POST /spv/:id/close. It is distinct from both neighbours: `wired`
+// is the raise completing (capital deployed, fund still live) and `canceled`
+// is the deal falling through (LPs are told their money is coming back).
+// Before this member existed, closeSPV wrote `wired`, so a closed SPV could
+// not be told apart from one that had merely finished raising and a second
+// close could not be refused.
+//
+// Deliberately NOT spelled `closed`: that is a legacy spelling which
+// LEGACY_STATUS_MAP maps to `wired`, and rows carrying it are a migration
+// question (#2066 item 4), not something to reinterpret here.
+const WOUND_UP_STATUS = 'wound_up';
+const VALID_STATUSES = ['draft', 'in_review', 'raising', 'closing', 'wired', WOUND_UP_STATUS, 'canceled'];
 
 // Map legacy status values to new lifecycle states
 const LEGACY_STATUS_MAP = {
@@ -28,7 +41,10 @@ const TRANSITION_RULES = {
   in_review: ['raising', 'draft', 'canceled'],
   raising: ['closing', 'canceled'],
   closing: ['wired', 'canceled'],
-  wired: ['canceled'],
+  wired: [WOUND_UP_STATUS, 'canceled'],
+  // Issue #2066: terminal. validateTransition also exempts it from the
+  // "any -> canceled" shortcut — see there.
+  [WOUND_UP_STATUS]: [],
   canceled: []
 };
 
@@ -203,6 +219,7 @@ const SPV = {
     schema: spvSchema,
     validators,
     VALID_STATUSES,
+    WOUND_UP_STATUS,
     LEGACY_STATUS_MAP,
     TRANSITION_RULES,
     REQUIRED_STEPS_FOR_REVIEW,
@@ -253,6 +270,14 @@ const SPV = {
     validateTransition(fromStatus, toStatus) {
         if (!VALID_STATUSES.includes(toStatus)) {
             return { valid: false, reason: `Invalid target status '${toStatus}'. Must be one of: ${VALID_STATUSES.join(', ')}` };
+        }
+        // Issue #2066: a wound-up SPV is terminal with no exceptions. This is
+        // checked BEFORE the "any -> canceled" shortcut on purpose: `canceled`
+        // is the status whose LP email says any funds sent will be returned,
+        // so letting a wound-up fund through that shortcut would mail a refund
+        // notice after a completed wind-down.
+        if (fromStatus === WOUND_UP_STATUS) {
+            return { valid: false, reason: `SPV is '${WOUND_UP_STATUS}', which is terminal: no further status change is allowed` };
         }
         // "any -> canceled" is always allowed
         if (toStatus === 'canceled') {

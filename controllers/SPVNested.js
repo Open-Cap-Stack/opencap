@@ -188,11 +188,12 @@ const resolveOwnedSPV = async (req, res, id) => {
  * statement of what the old vocabulary meant: `closed -> wired`,
  * `liquidated -> canceled`. Reading the answer out of it means a future enum
  * change moves these with it, instead of silently re-opening exactly this bug.
- * A hard-coded `'wired'` here would be correct today and is the same shape of
- * landmine.
+ * (Issue #2066: closeSPV no longer writes `LEGACY_STATUS_MAP.closed`; it
+ * writes the model's `WOUND_UP_STATUS` — see woundUpStatus below. Only the
+ * liquidation target is still read from the map.)
  *
  * RESOLVED PER REQUEST, NOT AT MODULE LOAD. Reading
- * `SPV.LEGACY_STATUS_MAP.closed` at require() time couples this module's
+ * `SPV.LEGACY_STATUS_MAP` at require() time couples this module's
  * loadability to the shape of whatever `models/SPV` resolves to — and four
  * existing suites mock that module with only its I/O methods, so a
  * module-level read threw `Cannot read properties of undefined` before a
@@ -204,8 +205,77 @@ const resolveOwnedSPV = async (req, res, id) => {
  * tests/security/spvNestedStatusVocabulary.test.js pins the map's real targets
  * so a divergence between these two surfaces fails there.
  */
-const closedStatus = () => (SPV.LEGACY_STATUS_MAP && SPV.LEGACY_STATUS_MAP.closed) || 'wired';
 const liquidatedStatus = () => (SPV.LEGACY_STATUS_MAP && SPV.LEGACY_STATUS_MAP.liquidated) || 'canceled';
+
+/**
+ * Issue #2066: the status closeSPV writes — a fund that ran its course and was
+ * closed down. Read from the model (`SPV.WOUND_UP_STATUS`) for the same reason
+ * the two helpers above are; the fallback only covers an incomplete test mock.
+ *
+ * This REPLACES `LEGACY_STATUS_MAP.closed` as closeSPV's target. That map
+ * entry (`closed -> wired`) is left alone: it describes what the legacy
+ * spelling meant, and reinterpreting rows that carry it is #2066 item 4.
+ */
+const woundUpStatus = () => SPV.WOUND_UP_STATUS || 'wound_up';
+
+/**
+ * Issue #2066: why this SPV may not be wound up right now, as the HTTP
+ * response to send — or null when the close may proceed.
+ *
+ * Evaluated twice by closeSPV: once on the row `resolveOwnedSPV` read, and
+ * again inside `SPV.transitionTo` on the row the write asserts against, so a
+ * close that lands between the two is refused rather than repeated.
+ *
+ * Order matters:
+ *   1. Already wound up -> 409 SPV_ALREADY_WOUND_UP. This is the
+ *      idempotency refusal #2066 exists to make expressible.
+ *   2. Liquidated / canceled / legacy 'Closed' -> the 400 this endpoint has
+ *      always answered for those (pinned by #2033's tests).
+ *   3. Any other state the lifecycle does not allow to reach wound_up
+ *      (only `wired -> wound_up` is an edge) -> 409 SPV_CLOSE_NOT_ALLOWED.
+ *      Previously a raising or closing SPV "closed" by being written straight
+ *      to `wired`, which also skipped transitionStatus's admin-only
+ *      closing -> wired guard.
+ *
+ * 409 for 1 and 3 because the request is well-formed and the caller owns the
+ * SPV — the stored row is in a state this endpoint cannot act on, the same
+ * reading resolveOwnedSPV and liquidateSPV's conflict branch give 409.
+ */
+const closeRefusal = (row) => {
+  const target = woundUpStatus();
+  if (row.Status === target) {
+    return {
+      status: 409,
+      body: {
+        error: 'SPV_ALREADY_WOUND_UP',
+        message: 'This SPV has already been wound up. Closing is a one-time operation, so nothing was changed.',
+        SPVID: row.SPVID || null,
+      },
+    };
+  }
+  if (isAlreadyLiquidated(row)) {
+    return { status: 400, body: { message: 'SPV is already closed' } };
+  }
+  const from = typeof SPV.normalizeStatus === 'function'
+    ? SPV.normalizeStatus(row.Status)
+    : row.Status;
+  const transition = typeof SPV.validateTransition === 'function'
+    ? SPV.validateTransition(from, target)
+    : { valid: from === 'wired' };
+  if (!transition.valid) {
+    return {
+      status: 409,
+      body: {
+        error: 'SPV_CLOSE_NOT_ALLOWED',
+        message: `Only a wired SPV can be wound up; this SPV is '${row.Status}'. `
+          + 'To stop an SPV that has not finished raising, cancel it instead.',
+        currentStatus: row.Status,
+        SPVID: row.SPVID || null,
+      },
+    };
+  }
+  return null;
+};
 
 /**
  * Issue #2033: has this SPV already been LIQUIDATED?
@@ -227,22 +297,18 @@ const liquidatedStatus = () => (SPV.LEGACY_STATUS_MAP && SPV.LEGACY_STATUS_MAP.l
  * what liquidation is for — so refusing it would break the feature rather than
  * guard it.
  *
- * KNOWN RESIDUAL, deliberately not papered over. `VALID_STATUSES` has no
- * member meaning "wound up": `wired` is the raise closing and `canceled` is
- * the deal falling through. So an SPV closed through `closeSPV` (which writes
- * `wired`) is not distinguishable by status from one that merely finished
- * raising, and `closeSPV` is therefore idempotent rather than refusing. That
- * is harmless — closing twice writes the same status and moves no money —
- * but it means "has this been closed?" is not answerable from `Status` alone.
- * Fixing that properly needs a new enum member plus TRANSITION_RULES and
- * LP-email copy for it, which is a schema and customer-communication decision,
- * not a bug fix. Filed separately rather than guessed at here. Keying the
- * guard on `closedAt` instead was considered and rejected: that field is not
- * declared in spvSchema, so it is the very undeclared-field defect class
- * (#1873/#1906) this change exists to remove.
+ * WHY `wound_up` IS. Issue #2066: a wound-up SPV is terminal in
+ * TRANSITION_RULES, and liquidating it would re-mark its assets and re-run
+ * the distribution for a fund that has already been closed down.
+ *
+ * Keying any of this on `closedAt` instead was considered and rejected in
+ * #2033: that field is not declared in spvSchema, so it is the very
+ * undeclared-field defect class (#1873/#1906) these guards exist to remove.
  */
 const isAlreadyLiquidated = (spv) =>
-  spv.Status === liquidatedStatus() || spv.Status === 'Closed';
+  spv.Status === liquidatedStatus()
+  || spv.Status === woundUpStatus()
+  || spv.Status === 'Closed';
 
 /**
  * Issue #2033: which asset statuses count as DISPOSED for tax purposes.
@@ -634,7 +700,16 @@ exports.getSPVReport = async (req, res) => {
 };
 
 /**
- * Close an SPV
+ * Close (wind up) an SPV
+ *
+ * Issue #2066: moves a `wired` SPV with no active assets to the terminal
+ * `wound_up` status. A second close is refused with 409 SPV_ALREADY_WOUND_UP;
+ * any non-wired state is refused with 409 SPV_CLOSE_NOT_ALLOWED; a liquidated
+ * or canceled SPV keeps its 400. See closeRefusal.
+ *
+ * Sends no LP email (unchanged). PUT /:id/status wired -> wound_up does,
+ * through notifyLPsOfStatusChange.
+ *
  * @route POST /api/v1/spvs/:id/close
  * @param {string} req.params.id - SPV ID
  * @param {string} req.body.reason - Reason for closing
@@ -655,18 +730,13 @@ exports.closeSPV = async (req, res) => {
     const spv = await resolveOwnedSPV(req, res, id);
     if (!spv) return undefined;
 
-    // Issue #2033: refuse an SPV that has been liquidated or cancelled — there
-    // is nothing left to close, and `canceled` is terminal in
-    // TRANSITION_RULES. Previously compared against 'Closed', a value no
-    // lifecycle path produces, so this only matched a row this file wrote.
-    //
-    // Does NOT refuse an already-closed SPV, because `VALID_STATUSES` has no
-    // member distinguishing "wound up" from "finished raising" — see
-    // isAlreadyLiquidated's docblock. Re-closing writes the same status and
-    // moves no money, so idempotence is the honest behaviour here rather than
-    // a guard keyed on a field no schema declares.
-    if (isAlreadyLiquidated(spv)) {
-      return res.status(400).json({ message: 'SPV is already closed' });
+    // Issues #2033/#2066: refuse an SPV that is already wound up (409), was
+    // liquidated or cancelled (400), or has not reached `wired` (409). See
+    // closeRefusal. This is the fast refusal on the row just read; the same
+    // check runs again against the write-time row below.
+    const early = closeRefusal(spv);
+    if (early) {
+      return res.status(early.status).json(early.body);
     }
 
     // Check for active assets
@@ -678,18 +748,39 @@ exports.closeSPV = async (req, res) => {
       });
     }
 
-    // Issue #2033: write the status the SPV model declares for a closed SPV,
-    // not the undeclared 'Closed'. `LEGACY_STATUS_MAP.closed` is the model's
-    // own answer, so this stays correct if the enum changes.
-    const closedSPV = await SPV.findByIdAndUpdate(
-      spv._id,
-      {
-        Status: closedStatus(),
-        closureReason: reason,
-        closedAt: new Date()
-      },
-      { new: true }
-    );
+    // Issue #2066: write `wound_up` through the version-asserted transition
+    // (#2079's house pattern), with closeRefusal re-evaluated against the
+    // write-time row. A second close that raced past the check above is
+    // refused here instead of silently re-closing. Not atomic — see
+    // SPV.transitionTo's docblock (#1659/#1736) — so a surfaced conflict is
+    // trustworthy and its absence is not proof of none.
+    let writeRefusal = null;
+    let closedSPV;
+    try {
+      closedSPV = await SPV.transitionTo(
+        spv.SPVID,
+        woundUpStatus(),
+        (fresh) => {
+          writeRefusal = closeRefusal(fresh);
+          return writeRefusal ? writeRefusal.body.message : null;
+        },
+        { closureReason: reason, closedAt: new Date() }
+      );
+    } catch (error) {
+      if (writeRefusal) {
+        return res.status(writeRefusal.status).json(writeRefusal.body);
+      }
+      if (error && (error.code === 'TRANSITION_CONFLICT' || error.code === 'VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: 'SPV_CLOSE_CONFLICT',
+          message:
+            'This SPV was closed or modified by another request while this one '
+            + 'was in progress, so this request changed nothing. Re-read the SPV before retrying.',
+          SPVID: spv.SPVID || null
+        });
+      }
+      throw error;
+    }
 
     res.status(200).json({
       message: 'SPV closed successfully',

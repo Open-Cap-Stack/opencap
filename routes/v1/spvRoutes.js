@@ -104,7 +104,8 @@ router.get('/analytics', hasRole(['super_admin', 'admin', 'founder', 'manager', 
 
 /**
  * @route GET /api/spvs/status/:status
- * @desc Get SPVs by status (Active, Pending, Closed)
+ * @desc Get SPVs by lifecycle status (draft, in_review, raising, closing, wired,
+ *       wound_up, canceled)
  * @access Private
  */
 router.get('/status/:status', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), SPVController.getSPVsByStatus);
@@ -276,7 +277,9 @@ router.post('/:id/submit', hasRole(['super_admin', 'admin', 'founder', 'manager'
 
 /**
  * @route POST /api/spvs/:id/close
- * @desc Close an SPV
+ * @desc Wind up a wired SPV (wired -> wound_up, terminal). Refuses with 409
+ *       SPV_ALREADY_WOUND_UP on a second close and 409 SPV_CLOSE_NOT_ALLOWED
+ *       for any state other than wired (#2066)
  * @access Private
  */
 router.post('/:id/close', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), SPVNestedController.closeSPV);

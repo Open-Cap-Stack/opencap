@@ -1331,7 +1331,10 @@ exports.transitionStatus = async (req, res) => {
  * Never throws. Every call site runs after a successful write.
  */
 async function notifyLPsOfStatusChange(spv, targetStatus) {
-  const NOTIFIABLE = ['raising', 'closing', 'wired', 'canceled'];
+  // Issue #2066: `wound_up` is listed so a wind-down is announced. A status
+  // missing here is skipped silently, which would make a real lifecycle event
+  // the one LPs never hear about.
+  const NOTIFIABLE = ['raising', 'closing', 'wired', 'wound_up', 'canceled'];
   if (!NOTIFIABLE.includes(targetStatus)) return;
 
   try {

@@ -90,14 +90,14 @@ describe('SPV Model', () => {
     // VALID_STATUSES enum
     // -------------------------------------------------------------------------
     describe('VALID_STATUSES', () => {
-        const expectedStatuses = ['draft', 'in_review', 'raising', 'closing', 'wired', 'canceled'];
+        const expectedStatuses = ['draft', 'in_review', 'raising', 'closing', 'wired', 'wound_up', 'canceled'];
 
         it('exposes VALID_STATUSES array', () => {
             expect(Array.isArray(SPV.VALID_STATUSES)).toBe(true);
         });
 
-        it('has exactly 6 valid statuses', () => {
-            expect(SPV.VALID_STATUSES).toHaveLength(6);
+        it('has exactly 7 valid statuses', () => {
+            expect(SPV.VALID_STATUSES).toHaveLength(7);
         });
 
         expectedStatuses.forEach(status => {

@@ -15,6 +15,9 @@ jest.mock('../../../models/SPV', () => {
     VALID_STATUSES: actual.VALID_STATUSES,
     LEGACY_STATUS_MAP: actual.LEGACY_STATUS_MAP,
     TRANSITION_RULES: actual.TRANSITION_RULES,
+    WOUND_UP_STATUS: actual.WOUND_UP_STATUS,
+    validateTransition: actual.validateTransition,
+    normalizeStatus: actual.normalizeStatus,
     findById: jest.fn(),
     findOne: jest.fn(),
     findByIdAndUpdate: jest.fn(),
@@ -250,24 +253,21 @@ describe('SPV Nested Endpoints', () => {
   });
 
   describe('closeSPV', () => {
-    it('should close an active SPV without active assets', async () => {
+    it('should wind up a wired SPV without active assets', async () => {
       req.params = { id: '507f1f77bcf86cd799439011' };
       req.body = { reason: 'Investment objectives met' };
-      SPV.findById.mockResolvedValue(mockSPV);
+      // Issue #2066: only `wired -> wound_up` is a lifecycle edge, and the
+      // write goes through the version-asserted transitionTo (stubbed in
+      // beforeEach to re-read via findOne/findById).
+      const wired = { ...mockSPV, Status: 'wired' };
+      SPV.findById.mockResolvedValue(wired);
+      SPV.findOne.mockResolvedValue(wired);
       SPVAsset.find.mockResolvedValue([]);
-      // Issue #2033: this echoed back whatever the controller wrote and
-      // asserted 'Closed', a value SPV.VALID_STATUSES does not contain — a
-      // fixture agreeing with the bug. The mock now reflects the real write,
-      // and the assertion is made against the model's own enum.
-      SPV.findByIdAndUpdate.mockImplementation(async (_id, update) => ({
-        ...mockSPV,
-        ...update
-      }));
       await spvNestedController.closeSPV(req, res);
       expect(res.statusCode).toBe(200);
       const persisted = JSON.parse(res._getData()).spv.Status;
       expect(SPV.VALID_STATUSES).toContain(persisted);
-      expect(persisted).toBe(SPV.LEGACY_STATUS_MAP.closed);
+      expect(persisted).toBe(SPV.WOUND_UP_STATUS);
     });
 
     it('should return 400 when trying to close an SPV that was liquidated', async () => {
@@ -289,7 +289,7 @@ describe('SPV Nested Endpoints', () => {
     it('should return 400 when SPV has active assets', async () => {
       req.params = { id: '507f1f77bcf86cd799439011' };
       req.body = { reason: 'Testing' };
-      SPV.findById.mockResolvedValue(mockSPV);
+      SPV.findById.mockResolvedValue({ ...mockSPV, Status: 'wired' });
       SPVAsset.find.mockResolvedValue(mockAssets);
       await spvNestedController.closeSPV(req, res);
       expect(res.statusCode).toBe(400);

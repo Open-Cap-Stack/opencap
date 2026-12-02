@@ -871,7 +871,8 @@ exports.getInvestorSPVDetail = async (req, res) => {
 
 /**
  * SPV statuses during which an LP may still submit or revise a commitment.
- * 'draft'/'in_review' are pre-launch, 'wired'/'canceled' are terminal.
+ * 'draft'/'in_review' are pre-launch; 'wired' (raise complete), 'wound_up'
+ * (fund closed down, #2066) and 'canceled' are past the commitment window.
  */
 const COMMITTABLE_SPV_STATUSES = ['raising', 'closing'];
 

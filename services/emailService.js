@@ -789,6 +789,15 @@ const SPV_STATUS_COPY = {
     subject: (s) => `${s} has closed and been funded`,
     body: 'has closed and been fully funded. No further action is needed from you; your position will appear in your portfolio.',
   },
+  // Issue #2066: a fund that ran its course and was closed down. Plain and
+  // factual on purpose: it states the status change and where the records
+  // are, and makes no claim about distributions or amounts, which this
+  // notice has no figures for. Must never read like `canceled` below — that
+  // one tells LPs their money is coming back.
+  wound_up: {
+    subject: (s) => `${s} has been wound up`,
+    body: 'has been wound up and is now closed. No further activity is expected for this SPV. Your records for this investment remain available on your investor dashboard.',
+  },
   canceled: {
     subject: (s) => `${s} has been canceled`,
     body: 'has been canceled and will not proceed. Any funds you sent will be returned by the fund administrator.',

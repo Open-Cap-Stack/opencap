@@ -177,7 +177,7 @@ describe('sendSPVWireReceived', () => {
 
 describe('sendSPVStatusChange', () => {
   it('sends for each status an LP is entitled to hear about', async () => {
-    for (const status of ['raising', 'closing', 'wired', 'canceled']) {
+    for (const status of ['raising', 'closing', 'wired', 'wound_up', 'canceled']) {
       mockSendMail.mockClear();
       // eslint-disable-next-line no-await-in-loop
       await emailService.sendSPVStatusChange({
@@ -202,6 +202,39 @@ describe('sendSPVStatusChange', () => {
       to: 'lp@example.com', spvName: 'Alpha SPV', status: 'canceled',
     });
     expect(lastMail().html).toMatch(/returned/i);
+  });
+});
+
+describe('#2066 sendSPVStatusChange for wound_up', () => {
+  it('sends the wind-down copy verbatim', async () => {
+    await emailService.sendSPVStatusChange({
+      to: 'lp@example.com', lpName: 'LP One', spvName: 'Alpha SPV', status: 'wound_up',
+    });
+    const mail = lastMail();
+    expect(mail.subject).toBe('Alpha SPV has been wound up');
+    expect(mail.html).toContain(
+      'has been wound up and is now closed. No further activity is expected for this SPV. '
+      + 'Your records for this investment remain available on your investor dashboard.'
+    );
+  });
+
+  it('does not read as a cancellation or a refund notice', async () => {
+    // `canceled` is the status that tells LPs their money is coming back.
+    // A successful wind-down must not say anything like that.
+    await emailService.sendSPVStatusChange({
+      to: 'lp@example.com', spvName: 'Alpha SPV', status: 'wound_up',
+    });
+    const { subject, html } = lastMail();
+    expect(`${subject} ${html}`).not.toMatch(/cancel|refund|returned/i);
+  });
+
+  it('has copy for every LP-facing status in the model vocabulary', () => {
+    const { VALID_STATUSES } = jest.requireActual('../../../models/SPV');
+    const { SPV_STATUS_COPY } = emailService._spvInternals;
+    const internal = ['draft', 'in_review'];
+    for (const status of VALID_STATUSES.filter((s) => !internal.includes(s))) {
+      expect(SPV_STATUS_COPY).toHaveProperty(status);
+    }
   });
 });
 

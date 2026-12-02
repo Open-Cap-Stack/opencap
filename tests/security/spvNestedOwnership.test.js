@@ -38,11 +38,25 @@
 process.env.SKIP_DB_SETUP = 'true';
 process.env.NODE_ENV = 'test';
 
-jest.mock('../../models/SPV', () => ({
-  findById: jest.fn(),
-  findOne: jest.fn(),
-  findByIdAndUpdate: jest.fn(),
-}));
+jest.mock('../../models/SPV', () => {
+  // Issue #2066: closeSPV now validates the wired -> wound_up edge against the
+  // model and writes through the version-asserted `transitionTo`, so the real
+  // enum/validator are kept and `transitionTo` is part of the I/O surface the
+  // "no mutation" assertions below must watch.
+  const actual = jest.requireActual('../../models/SPV');
+  return {
+    VALID_STATUSES: actual.VALID_STATUSES,
+    LEGACY_STATUS_MAP: actual.LEGACY_STATUS_MAP,
+    TRANSITION_RULES: actual.TRANSITION_RULES,
+    WOUND_UP_STATUS: actual.WOUND_UP_STATUS,
+    validateTransition: actual.validateTransition,
+    normalizeStatus: actual.normalizeStatus,
+    findById: jest.fn(),
+    findOne: jest.fn(),
+    findByIdAndUpdate: jest.fn(),
+    transitionTo: jest.fn(),
+  };
+});
 jest.mock('../../models/SPVAssetModel', () => ({ find: jest.fn() }));
 jest.mock('../../models/SPVInvestment', () => ({ find: jest.fn() }));
 
@@ -60,7 +74,9 @@ const VICTIM_SPV = {
   SPVID: 'SPV-VICTIM',
   Name: 'VICTIM_SPV_MARKER',
   ParentCompanyID: VICTIM_CO,
-  Status: 'Active',
+  // Issue #2066: `wired` — the one state closeSPV may wind up — so the
+  // pre-write business rules all PASS and only ownership can refuse.
+  Status: 'wired',
 };
 
 const ATTACKER = { userId: 'atk', role: 'founder', companyId: ATTACKER_CO };
@@ -85,7 +101,10 @@ beforeEach(() => {
   jest.resetAllMocks();
   SPV.findById.mockResolvedValue(VICTIM_SPV);
   SPV.findOne.mockResolvedValue(VICTIM_SPV);
-  SPV.findByIdAndUpdate.mockResolvedValue({ ...VICTIM_SPV, Status: 'Closed' });
+  SPV.findByIdAndUpdate.mockResolvedValue({ ...VICTIM_SPV, Status: 'canceled' });
+  SPV.transitionTo.mockImplementation(async (_id, nextStatus, _pre, fields = {}) => (
+    { ...VICTIM_SPV, ...fields, Status: nextStatus }
+  ));
   SPVAsset.find.mockResolvedValue([]);        // no active assets -> close would succeed
   SPVInvestment.find.mockResolvedValue([]);
 });
@@ -107,13 +126,14 @@ describe('Issue #1085 — SPVNested company ownership', () => {
       // fixture (active SPV, no active assets), so without the ownership check
       // this call returned 200 and closed the fund.
       expect(SPV.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(SPV.transitionTo).not.toHaveBeenCalled();
     });
 
     it('closeSPV still works for the owning company', async () => {
       const res = await call('closeSPV', OWNER, { params: { id: 'SPV-VICTIM' } });
 
       expect(res.statusCode).toBe(200);
-      expect(SPV.findByIdAndUpdate).toHaveBeenCalled();
+      expect(SPV.transitionTo).toHaveBeenCalled();
     });
   });
 
@@ -157,6 +177,7 @@ describe('Issue #1085 — SPVNested company ownership', () => {
 
       expect(res.statusCode).toBe(404);
       expect(SPV.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(SPV.transitionTo).not.toHaveBeenCalled();
     });
 
     it('still allows a platform operator across companies', async () => {

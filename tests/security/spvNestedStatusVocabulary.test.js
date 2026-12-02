@@ -83,7 +83,9 @@ jest.mock('../../models/SPV', () => {
     VALID_STATUSES: actual.VALID_STATUSES,
     LEGACY_STATUS_MAP: actual.LEGACY_STATUS_MAP,
     TRANSITION_RULES: actual.TRANSITION_RULES,
+    WOUND_UP_STATUS: actual.WOUND_UP_STATUS,
     validateTransition: actual.validateTransition,
+    normalizeStatus: actual.normalizeStatus,
     findById: jest.fn(),
     findOne: jest.fn(),
     findByIdAndUpdate: jest.fn(),
@@ -192,8 +194,12 @@ beforeEach(() => {
   res = httpMocks.createResponse();
 });
 
-/** The status a legacy 'closed' maps to, read from the model, not assumed. */
-const terminalCloseStatus = () => SPV.LEGACY_STATUS_MAP.closed;
+/**
+ * The status closeSPV writes, read from the model, not assumed. Issue #2066:
+ * this was LEGACY_STATUS_MAP.closed (`wired`) until the model gained a member
+ * meaning "wound up".
+ */
+const terminalCloseStatus = () => SPV.WOUND_UP_STATUS;
 /** The status a legacy 'liquidated' maps to, read from the model. */
 const terminalLiquidateStatus = () => SPV.LEGACY_STATUS_MAP.liquidated;
 
@@ -202,21 +208,19 @@ describe('#2033 defect 1 — closeSPV/liquidateSPV must stay inside SPV.VALID_ST
     req.params = { id: 'SPV-2033' };
     req.body = { reason: 'Investment objectives met' };
     SPV.findById.mockResolvedValue(null);
-    SPV.findOne.mockResolvedValue(spvRow());
+    // Issue #2066: `wired` is the only state closeSPV may wind up.
+    SPV.findOne.mockResolvedValue(spvRow({ Status: 'wired' }));
     SPVAsset.find.mockResolvedValue([]); // no active assets
-    SPV.findByIdAndUpdate.mockImplementation(async (_id, update) => ({
-      ...spvRow(),
-      ...update,
-    }));
 
     await controller.closeSPV(req, res);
 
     expect(res.statusCode).toBe(200);
-    expect(SPV.findByIdAndUpdate).toHaveBeenCalledTimes(1);
-    const written = SPV.findByIdAndUpdate.mock.calls[0][1];
-    expect(SPV.VALID_STATUSES).toContain(written.Status);
-    // And specifically the state the model itself says 'closed' means.
-    expect(written.Status).toBe(terminalCloseStatus());
+    // Issue #2066: the close now goes through the version-asserted
+    // transition, so the status under test is that call's `nextStatus`.
+    expect(SPV.transitionTo).toHaveBeenCalledTimes(1);
+    const nextStatus = SPV.transitionTo.mock.calls[0][1];
+    expect(SPV.VALID_STATUSES).toContain(nextStatus);
+    expect(nextStatus).toBe(terminalCloseStatus());
   });
 
   it('liquidateSPV persists a Status that is a member of the declared enum', async () => {
@@ -244,16 +248,17 @@ describe('#2033 defect 1 — closeSPV/liquidateSPV must stay inside SPV.VALID_ST
     req.params = { id: 'SPV-2033' };
     req.body = { reason: 'done' };
     SPV.findById.mockResolvedValue(null);
-    SPV.findOne.mockResolvedValue(spvRow({ Status: 'closing' }));
+    SPV.findOne.mockResolvedValue(spvRow({ Status: 'wired' }));
     SPVAsset.find.mockResolvedValue([]);
-    SPV.findByIdAndUpdate.mockImplementation(async (_id, u) => ({ ...spvRow(), ...u }));
 
     await controller.closeSPV(req, res);
 
-    const written = SPV.findByIdAndUpdate.mock.calls[0][1];
+    const nextStatus = SPV.transitionTo.mock.calls[0][1];
     // THE FROZEN-ROW DEFECT: TRANSITION_RULES['Closed'] is undefined, so
-    // validateTransition refused every subsequent transition.
-    expect(SPV.TRANSITION_RULES).toHaveProperty(written.Status);
+    // validateTransition refused every subsequent transition. `wound_up` is
+    // terminal on purpose (#2066), but it is a DECLARED terminal — an entry
+    // with no edges — not an undeclared value outside the enum.
+    expect(SPV.TRANSITION_RULES).toHaveProperty(nextStatus);
   });
 
   it('liquidateSPV refuses an SPV already in the state liquidation produces (no double payout)', async () => {
@@ -275,25 +280,21 @@ describe('#2033 defect 1 — closeSPV/liquidateSPV must stay inside SPV.VALID_ST
     expect(SPV.findByIdAndUpdate).not.toHaveBeenCalled();
   });
 
-  it('closeSPV is idempotent on an already-closed SPV rather than corrupting it', async () => {
-    // KNOWN RESIDUAL, asserted rather than hidden. VALID_STATUSES has no
-    // member meaning "wound up" — `wired` is the raise completing — so an SPV
-    // closed through closeSPV is not distinguishable by status from one that
-    // merely finished raising. Re-closing therefore succeeds. What matters is
-    // that it stays INSIDE the enum and moves no money; the destructive
-    // operation is liquidation, guarded separately below.
+  it('closeSPV refuses an already-closed SPV rather than closing it again', async () => {
+    // Issue #2066 resolved the residual #2033 pinned here: the enum now has a
+    // member meaning "wound up", so a second close is refused (409) instead
+    // of silently re-writing the same status.
     req.params = { id: 'SPV-2033' };
     req.body = { reason: 'again' };
     SPV.findOne.mockResolvedValue(spvRow({ Status: terminalCloseStatus() }));
     SPVAsset.find.mockResolvedValue([]);
-    SPV.findByIdAndUpdate.mockImplementation(async (_id, u) => ({ ...spvRow(), ...u }));
 
     await controller.closeSPV(req, res);
 
-    expect(res.statusCode).toBe(200);
-    const written = SPV.findByIdAndUpdate.mock.calls[0][1];
-    expect(written.Status).toBe(terminalCloseStatus());
-    expect(SPV.VALID_STATUSES).toContain(written.Status);
+    expect(res.statusCode).toBe(409);
+    expect(res._getJSONData().error).toBe('SPV_ALREADY_WOUND_UP');
+    expect(SPV.transitionTo).not.toHaveBeenCalled();
+    expect(SPV.findByIdAndUpdate).not.toHaveBeenCalled();
   });
 
   it('liquidateSPV accepts a wired SPV — a completed raise is the ordinary input', async () => {
@@ -330,6 +331,7 @@ describe('#2033 defect 1 — closeSPV/liquidateSPV must stay inside SPV.VALID_ST
 
     expect(res.statusCode).toBe(400);
     expect(SPV.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(SPV.transitionTo).not.toHaveBeenCalled();
   });
 
   it('a legacy row literally stored as "Closed" is still refused', async () => {
