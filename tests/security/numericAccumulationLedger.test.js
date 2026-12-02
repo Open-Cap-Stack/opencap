@@ -1062,7 +1062,6 @@ const SEVERITY = new Map([
   ["models/Warrant.js reduce(sum) += w.remainingShares", { count: 1, severity: "UNASSESSED" }],
   ["models/WebhookDelivery.js totalDuration += delivery.duration", { count: 1, severity: "UNASSESSED" }],
   ["services/advancedAnalyticsService.js reduce(sum) += f.confidence", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1911", note: "`forecasts` is built a few lines above from Math.max(...) numbers; never read from the store" }],
-  ["services/advancedAnalyticsService.js reduce(sum) += r.totalRevenue", { count: 1, severity: "REPORTING_ONLY", assessedIn: "#1911", note: "LIVE DEFECT, contrary to #2035's note that both remaining entries are deliberate: rows come from FinancialReport.find, so `(r.totalRevenue || 0)` concatenates into report.revenue.total. Read-side report only; not fixed here" }],
   ["services/documentClassificationService.js reduce(sum) += e.confidence", { count: 1, severity: "UNASSESSED" }],
   ["services/financialAnalyticsService.js reduce(sum) += dp.value", { count: 1, severity: "UNASSESSED" }],
   ["services/investmentSimilarityService.js totalAmount += metadata.amount", { count: 1, severity: "UNASSESSED" }],
