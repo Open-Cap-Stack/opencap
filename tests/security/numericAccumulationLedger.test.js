@@ -855,7 +855,13 @@ const NUMERIC_FIELDS = declaredNumericFields();
 // stranded PR skipped the author-side ledger pass.)
 // secondaryTransactionService's 3 sites were coerced without the re-derive
 // (same gap as #2105's). Re-measured on main: 73 -> 70.
-const EXPECTED = 70;
+// #2163: advancedAnalyticsService `generateCustomReport` revenue total now
+// coerces via numericField. Detector-measured: 70 -> 69. This corrects #2035's
+// note above: that total (and the `revenues` arrays) were stored
+// FinancialReport reads, not locally-computed values. The array reads were
+// coerced too, but the detector cannot see them (row -> array -> reduce
+// dataflow); behavioural coverage is tests/security/analyticsRevenueCoercion.test.js.
+const EXPECTED = 69;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -934,7 +940,9 @@ const PER_FILE_CAP = new Map([
   ['services/performanceOptimizer.js', 8],
   ['models/CashFlowStatement.js', 7],
   ['models/Investor.js', 7],
-  ['services/advancedAnalyticsService.js', 2],  // #2035: was 6
+  // #2035: 6 -> 2. #2163: 2 -> 1 (the revenue total). The one remaining
+  // finding is `forecasts.reduce(... f.confidence)`, an in-process array.
+  ['services/advancedAnalyticsService.js', 1],
   ['services/zerodbMonitoringService.js', 5],
   // #2034: 3 -> 1. `getCompanyConversionSummary`'s two `+=` sites now coerce.
   // The ONE remaining finding is `:121 totalShares += calculation.sharesIssued`,

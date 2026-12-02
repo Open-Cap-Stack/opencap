@@ -255,7 +255,7 @@ class AdvancedAnalyticsService {
     }
 
     // Calculate growth rate
-    const revenues = reports.map(r => r.totalRevenue || 0);
+    const revenues = reports.map(r => numericField(r.totalRevenue));
     const firstRevenue = revenues[0];
     const lastRevenue = revenues[revenues.length - 1];
     const revenueGrowthRate = firstRevenue > 0
@@ -302,7 +302,7 @@ class AdvancedAnalyticsService {
       throw new Error('Insufficient data for forecasting');
     }
 
-    const revenues = reports.map(r => r.totalRevenue || 0);
+    const revenues = reports.map(r => numericField(r.totalRevenue));
 
     // Calculate growth rate using linear regression
     const n = revenues.length;
@@ -644,10 +644,10 @@ class AdvancedAnalyticsService {
 
     // Extract metric values
     const values = reports.map(r => {
-      if (metric === 'revenue') return r.totalRevenue || 0;
-      if (metric === 'expenses') return r.totalExpenses || 0;
-      if (metric === 'netIncome') return r.netIncome || 0;
-      return r.totalRevenue || 0;
+      if (metric === 'revenue') return numericField(r.totalRevenue);
+      if (metric === 'expenses') return numericField(r.totalExpenses);
+      if (metric === 'netIncome') return numericField(r.netIncome);
+      return numericField(r.totalRevenue);
     });
 
     // Calculate trend
@@ -865,8 +865,8 @@ class AdvancedAnalyticsService {
       if (!groups[key]) {
         groups[key] = { _id: { year, quarter }, revenues: [], netIncomes: [], count: 0 };
       }
-      groups[key].revenues.push(report.totalRevenue || 0);
-      groups[key].netIncomes.push(report.netIncome || 0);
+      groups[key].revenues.push(numericField(report.totalRevenue));
+      groups[key].netIncomes.push(numericField(report.netIncome));
       groups[key].count++;
     });
 
@@ -917,7 +917,7 @@ class AdvancedAnalyticsService {
 
           report.revenue = {
             data: revenueData,
-            total: revenueData.reduce((sum, r) => sum + (r.totalRevenue || 0), 0),
+            total: revenueData.reduce((sum, r) => sum + numericField(r.totalRevenue), 0),
             growth: this.calculateGrowthRate(revenueData)
           };
           break;
