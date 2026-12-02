@@ -1,7 +1,10 @@
 // app.js
+// Issue #2152: load .env BEFORE any other require. Modules read process.env
+// at require time (zerodbService's client did, before #2152), so anything
+// required ahead of this line sees the shell environment only, not .env.
+require('dotenv').config();
 const express = require("express");
 const crypto = require("crypto");
-const dotenv = require("dotenv");
 const fs = require("fs");
 const zerodbService = require('./services/zerodbService');
 const databaseAdapter = require('./services/databaseAdapter');
@@ -35,8 +38,6 @@ const {
 const { setupSwagger } = require('./middleware/swaggerDocs'); // OCAE-210: Import Swagger middleware
 const { databaseMonitor, metricsMiddleware } = require('./middleware/databaseMonitor'); // GitHub Issue #8: Database monitoring
 
-// Initialize dotenv to load environment variables
-dotenv.config();
 
 // Validate environment variables before anything else
 const { validateEnvironment } = require('./config/validateEnv');

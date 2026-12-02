@@ -94,17 +94,22 @@ const SERVICE = path.join(__dirname, '../../../services/zerodbService.js');
  * worth recording, since zerodbService is a singleton and any future test of
  * its constructor hits the same wall.
  */
+// Issue #2152: the service now resolves ZERODB_BASE_URL per request instead of
+// freezing it at require time, so the variable must stay set for as long as
+// the test uses the service — it is restored after each test, not straight
+// after the require.
+const ORIGINAL_BASE_URL = process.env.ZERODB_BASE_URL;
+afterEach(() => {
+  if (ORIGINAL_BASE_URL === undefined) delete process.env.ZERODB_BASE_URL;
+  else process.env.ZERODB_BASE_URL = ORIGINAL_BASE_URL;
+});
+
 const freshService = (baseUrl) => {
-  const prev = process.env.ZERODB_BASE_URL;
   if (baseUrl === undefined) delete process.env.ZERODB_BASE_URL;
   else process.env.ZERODB_BASE_URL = baseUrl;
 
   jest.resetModules();
-  const svc = require(SERVICE);
-
-  if (prev === undefined) delete process.env.ZERODB_BASE_URL;
-  else process.env.ZERODB_BASE_URL = prev;
-  return svc;
+  return require(SERVICE);
 };
 
 /**

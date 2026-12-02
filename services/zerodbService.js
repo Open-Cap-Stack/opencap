@@ -420,7 +420,14 @@ const { unwrapRows, queryDidFail } = require('./zerodbRowUnwrap');
 
 class ZeroDBService {
   constructor() {
-    this.baseURL = normalizeBaseURL(process.env.ZERODB_BASE_URL);
+    // Issue #2152: the base URL is resolved per request (see the `baseURL`
+    // getter and the request interceptor below), never frozen here. This
+    // constructor runs at REQUIRE time, and app.js required this module before
+    // dotenv had loaded `.env` — so a ZERODB_BASE_URL set only in `.env` was
+    // read as unset, the client was pinned to Cloud, and the project id (read
+    // later, after dotenv) was a local one: every init call 404'd against the
+    // wrong server. An explicitly assigned `baseURL` still wins.
+    this._baseURLOverride = null;
     this.projectId = null;
     this.token = process.env.AINATIVE_API_TOKEN || null;
     this.useLocalFallback = false;
@@ -436,6 +443,8 @@ class ZeroDBService {
     // Add request interceptor for authentication
     this.client.interceptors.request.use(
       (config) => {
+        // Issue #2152: read the base URL now, not at construction.
+        config.baseURL = this.baseURL;
         if (this.token) {
           config.headers.Authorization = `Bearer ${this.token}`;
         }
@@ -460,6 +469,18 @@ class ZeroDBService {
     );
   }
   
+  /**
+   * Issue #2152: the effective base URL — an explicit assignment if one was
+   * made, otherwise ZERODB_BASE_URL as it is NOW, not as it was at require time.
+   */
+  get baseURL() {
+    return this._baseURLOverride || normalizeBaseURL(process.env.ZERODB_BASE_URL);
+  }
+
+  set baseURL(value) {
+    this._baseURLOverride = value ? normalizeBaseURL(value) : null;
+  }
+
   /**
    * Retry a ZeroDB API call on transient 502/503/timeout errors.
    * @param {Function} fn - async function to call

@@ -1,4 +1,8 @@
 // server.js
+// Issue #2152: load .env BEFORE any other require. Modules read process.env
+// at require time (zerodbService's client did, before #2152), so anything
+// required ahead of this line sees the shell environment only, not .env.
+require('dotenv').config();
 const app = require('./app');
 
 const PORT = process.env.PORT || 3000;
