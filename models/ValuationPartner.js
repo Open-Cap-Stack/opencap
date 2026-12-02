@@ -169,10 +169,39 @@ const baseModel = createModel('valuations', schema);
  * means no migration, which matters because neither model has ever written
  * `_type`.
  */
-const isPartnerRow = (row) => Boolean(row && typeof row === 'object' && row.partnerId);
+/*
+ * Issue #1675: the mirror of Valuation409A's exclusion. The 409A update
+ * controller `$set`s the request body without stripping `partnerId`, so a
+ * valuation row can be made to carry one; a row carrying `valuationId` is
+ * refused here. NOT keyed on `companyId` in any form: global partners store
+ * `companyId: null` and must stay writable (#1675 trap 2).
+ */
+const isPartnerRow = (row) => Boolean(
+    row && typeof row === 'object' && !Array.isArray(row)
+    && row.partnerId && !row.valuationId
+);
 
 /** Keep only genuine partner rows from a read of the shared table. */
 const onlyPartners = (rows) => (Array.isArray(rows) ? rows.filter(isPartnerRow) : []);
+
+/**
+ * Issue #1675: register the SAME predicate on the write side.
+ *
+ * The write wrappers in this literal (#1658) were NOT enough:
+ * `updateMany`/`deleteMany` only checked that at least one row of this type
+ * matched and then handed the whole query to the base seam, which wrote EVERY
+ * matching row; and `findOneAndUpdate`/`findByIdAndUpdate`/`findOneAndDelete`/
+ * `findByIdAndDelete`/`save` reached the base instance with no check at all.
+ * The base seams resolve through the INSTANCE's `findOne`/`find`, so the guard
+ * has to be registered there.
+ *
+ * GUARDED CALL, as in models/Investor.js: some suites mock `createModel` with a
+ * partial stub lacking `setRowTypeGuard`, and a bare call would make this
+ * module unloadable there. A real `createModel` always provides it.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isPartnerRow);
+}
 
 // Extended ValuationPartner model with custom methods
 const ValuationPartner = {

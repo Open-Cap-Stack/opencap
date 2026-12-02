@@ -68,10 +68,41 @@ const baseModel = createModel('audit_logs', activitySchema);
  *      `activityId` and this file never writes `eventId` (0 occurrences each,
  *      asserted in the test), so discrimination is exact in both directions.
  */
-const isActivityRow = (row) => Boolean(row && typeof row === 'object' && row.activityId);
+/*
+ * Issue #1675: `activityId` presence ALONE does not identify the row type.
+ * `SecurityAudit.create` builds `{ ...data, _type: 'security_audit' }`, so an
+ * audit event recorded ABOUT an activity can carry that `activityId` — and
+ * matched `Activity.deleteOne({ activityId })`. `_type: 'security_audit'` has
+ * been stamped since 68644e3b and this model has never written `_type`, so a
+ * row positively stamped as a security audit is refused while every legacy
+ * activity row stays readable and writable.
+ */
+const isActivityRow = (row) => Boolean(
+    row && typeof row === 'object' && !Array.isArray(row)
+    && row.activityId && row._type !== 'security_audit'
+);
 
 /** Keep only genuine activity rows from a read of the shared table. */
 const onlyActivities = (rows) => (Array.isArray(rows) ? rows.filter(isActivityRow) : []);
+
+/**
+ * Issue #1675: register the SAME predicate on the write side.
+ *
+ * The write wrappers in this literal (#1658) were NOT enough:
+ * `updateMany`/`deleteMany` only checked that at least one row of this type
+ * matched and then handed the whole query to the base seam, which wrote EVERY
+ * matching row; and `findOneAndUpdate`/`findByIdAndUpdate`/`findOneAndDelete`/
+ * `findByIdAndDelete`/`save` reached the base instance with no check at all.
+ * The base seams resolve through the INSTANCE's `findOne`/`find`, so the guard
+ * has to be registered there.
+ *
+ * GUARDED CALL, as in models/Investor.js: some suites mock `createModel` with a
+ * partial stub lacking `setRowTypeGuard`, and a bare call would make this
+ * module unloadable there. A real `createModel` always provides it.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isActivityRow);
+}
 
 // Extended Activity model with business logic
 const Activity = {

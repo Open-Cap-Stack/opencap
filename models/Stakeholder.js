@@ -147,10 +147,43 @@ const baseModel = createModel('stakeholders', stakeholderSchema);
  * cannot be trusted while #1082's swallowed-404 marker and #1409's expired
  * credential are open.
  */
-const isStakeholderRow = (row) => Boolean(row && typeof row === 'object' && row.stakeholderId);
+/*
+ * Issue #1675: `stakeholderId` presence ALONE does not identify the row type.
+ * `Investor.create` builds `{ ...data, _type: 'investor' }`, so an investor
+ * created with a `stakeholderId` (linking it to its stakeholder record) carries
+ * one, and matched `Stakeholder.deleteOne({ stakeholderId })` exactly — the
+ * same shape as the SAFE conversion that carries `shareClassId` (#2142).
+ * `_type: 'investor'` has been stamped on every investor row since 68644e3b
+ * (see models/Investor.js), and this model has never written `_type`, so a row
+ * positively stamped as an investor is refused while every legacy stakeholder
+ * row stays readable and writable.
+ */
+const isStakeholderRow = (row) => Boolean(
+    row && typeof row === 'object' && !Array.isArray(row)
+    && row.stakeholderId && row._type !== 'investor'
+);
 
 /** Keep only genuine stakeholder rows from a read of the shared table. */
 const onlyStakeholders = (rows) => (Array.isArray(rows) ? rows.filter(isStakeholderRow) : []);
+
+/**
+ * Issue #1675: register the SAME predicate on the write side.
+ *
+ * The write wrappers in this literal (#1658) were NOT enough:
+ * `updateMany`/`deleteMany` only checked that at least one row of this type
+ * matched and then handed the whole query to the base seam, which wrote EVERY
+ * matching row; and `findOneAndUpdate`/`findByIdAndUpdate`/`findOneAndDelete`/
+ * `findByIdAndDelete`/`save` reached the base instance with no check at all.
+ * The base seams resolve through the INSTANCE's `findOne`/`find`, so the guard
+ * has to be registered there.
+ *
+ * GUARDED CALL, as in models/Investor.js: some suites mock `createModel` with a
+ * partial stub lacking `setRowTypeGuard`, and a bare call would make this
+ * module unloadable there. A real `createModel` always provides it.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isStakeholderRow);
+}
 
 // Extended Stakeholder model with business logic
 const Stakeholder = {

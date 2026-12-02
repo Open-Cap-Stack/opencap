@@ -244,10 +244,43 @@ const baseModel = createModel('valuations', schema);
  *      writes `partnerId` — 0 occurrences each, so discrimination is exact in
  *      both directions.
  */
-const isValuationRow = (row) => Boolean(row && typeof row === 'object' && row.valuationId);
+/*
+ * Issue #1675: `valuationId` presence ALONE does not identify the row type.
+ * Neither model in this table writes `_type`, and
+ * `valuationPartnerController.updatePartner` `$set`s the request body minus a
+ * deny-list that does not include `valuationId` — so a partner row can be made
+ * to carry one and match `Valuation409A.deleteOne({ valuationId })`. A row
+ * carrying `partnerId` (the partner's own key, which no valuation writes) is
+ * therefore refused, exactly as ShareClass refuses a row carrying
+ * `conversionId` (#2142). Mirrored in models/ValuationPartner.js, so a hybrid
+ * row is owned by NEITHER model rather than writable through both.
+ */
+const isValuationRow = (row) => Boolean(
+    row && typeof row === 'object' && !Array.isArray(row)
+    && row.valuationId && !row.partnerId
+);
 
 /** Keep only genuine 409A valuation rows from a read of the shared table. */
 const onlyValuations = (rows) => (Array.isArray(rows) ? rows.filter(isValuationRow) : []);
+
+/**
+ * Issue #1675: register the SAME predicate on the write side.
+ *
+ * The write wrappers in this literal (#1658) were NOT enough:
+ * `updateMany`/`deleteMany` only checked that at least one row of this type
+ * matched and then handed the whole query to the base seam, which wrote EVERY
+ * matching row; and `findOneAndUpdate`/`findByIdAndUpdate`/`findOneAndDelete`/
+ * `findByIdAndDelete`/`save` reached the base instance with no check at all.
+ * The base seams resolve through the INSTANCE's `findOne`/`find`, so the guard
+ * has to be registered there.
+ *
+ * GUARDED CALL, as in models/Investor.js: some suites mock `createModel` with a
+ * partial stub lacking `setRowTypeGuard`, and a bare call would make this
+ * module unloadable there. A real `createModel` always provides it.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isValuationRow);
+}
 
 // Extended Valuation409A model with custom methods
 const Valuation409A = {

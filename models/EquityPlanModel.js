@@ -42,6 +42,42 @@ const equityPlanSchema = {
 const baseModel = createModel('securities', equityPlanSchema);
 
 /**
+ * Issue #1675: this model shares the physical `securities` table with
+ * ShareClass, SAFE and SAFEConversion (#1398), and was the one model on that
+ * table with NO row-type predicate at all. It spreads `...baseModel`, so it
+ * EXPORTS every base write seam (updateOne/updateMany/deleteOne/deleteMany,
+ * findOneAnd*, findByIdAnd*, save) — `EquityPlan.deleteMany({ companyId })`
+ * deleted the company's share classes, SAFEs and conversions — and its reads
+ * only add a `_type` term, which ZeroDB accepts and ignores (it cannot filter
+ * inside `row_data`; see `ZeroDBModel._scanPagesFor`), so its reads leaked too.
+ *
+ * Keyed on the `_type` STAMP plus `planId`, unlike its siblings' key-presence
+ * predicates, because here the stamp is the positive identifier: `create` has
+ * written `_type: 'equity_plan'` (after the caller's data, so it cannot be
+ * overridden) since 68644e3b, the commit that created this model on ZeroDB, so
+ * there is no unstamped legacy window to strand. None of the other three
+ * models writes `_type` at all. `planId` presence alone would NOT do: nothing
+ * stops a share class reserved for a plan from carrying that plan's id.
+ */
+const isEquityPlanRow = (row) => Boolean(
+    row && typeof row === 'object' && !Array.isArray(row)
+    && row.planId && row._type === 'equity_plan'
+);
+
+/** Keep only genuine equity-plan rows from a read of the shared table. */
+const onlyEquityPlans = (rows) => (Array.isArray(rows) ? rows.filter(isEquityPlanRow) : []);
+
+/**
+ * Registered on the base INSTANCE, which is where the write seams (and the
+ * base findOne/findById) resolve their target. Guarded call, as in
+ * models/Investor.js, so a suite mocking `createModel` with a partial stub can
+ * still load this module.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isEquityPlanRow);
+}
+
+/**
  * Validate equity plan data
  * @param {Object} data - Equity plan data to validate
  * @returns {Object} Validation result with isValid and errors
@@ -125,10 +161,10 @@ const EquityPlan = {
         if (!PLAN_TYPES.includes(planType)) {
             throw new Error(`Invalid PlanType: ${planType}`);
         }
-        return baseModel.find(
+        return onlyEquityPlans(await baseModel.find(
             { PlanType: planType, _type: 'equity_plan' },
             options
-        );
+        ));
     },
 
     /**
@@ -137,7 +173,7 @@ const EquityPlan = {
      * @returns {Array} Active equity plans
      */
     async findActive(options = {}) {
-        const allPlans = await baseModel.find({ _type: 'equity_plan' }, options);
+        const allPlans = onlyEquityPlans(await baseModel.find({ _type: 'equity_plan' }, options));
         const now = new Date();
         return allPlans.filter(plan =>
             !plan.endDate || new Date(plan.endDate) > now
@@ -151,7 +187,7 @@ const EquityPlan = {
      * @returns {Array} Equity plans with participant
      */
     async findByParticipant(participantId, options = {}) {
-        const allPlans = await baseModel.find({ _type: 'equity_plan' }, options);
+        const allPlans = onlyEquityPlans(await baseModel.find({ _type: 'equity_plan' }, options));
         return allPlans.filter(plan =>
             plan.participants && plan.participants.includes(participantId)
         );
@@ -240,7 +276,7 @@ const EquityPlan = {
      * @returns {Array} Equity plans
      */
     async find(query = {}, options = {}) {
-        return baseModel.find({ ...query, _type: 'equity_plan' }, options);
+        return onlyEquityPlans(await baseModel.find({ ...query, _type: 'equity_plan' }, options));
     },
 
     /**
@@ -255,11 +291,14 @@ const EquityPlan = {
 
     /**
      * Count equity plans matching query
+     *
+     * Issue #1675: counted through the guarded read — a transport count cannot
+     * be post-filtered, so it would include share classes and SAFEs.
      * @param {Object} query - Query filter
      * @returns {number} Count
      */
     async countDocuments(query = {}) {
-        return baseModel.countDocuments({ ...query, _type: 'equity_plan' });
+        return (await EquityPlan.find(query)).length;
     }
 };
 

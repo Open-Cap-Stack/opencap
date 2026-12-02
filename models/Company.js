@@ -183,10 +183,44 @@ const baseModel = createModel('companies', companySchema);
  * inside `row_data` (documented at `ZeroDBModel._scanPagesFor`) and every field
  * here lives there, so a type term in the query would be accepted and ignored.
  */
-const isCompanyRow = (row) => Boolean(row && typeof row === 'object' && row.companyId);
+/*
+ * Issue #1675: `companyId` presence ALONE does not identify the row type.
+ * The three secondaries never write `companyId` THEMSELVES, but
+ * `integrationModel` and `investmentTrackerModel` build `{ ...data, _type }`
+ * from a request body (and Migration from its caller), so a module scoped to a
+ * company carries `companyId` — and matched `Company.deleteOne({ companyId })`
+ * exactly. Each secondary has stamped its `_type` since it was created on
+ * ZeroDB, and this model has never written one, so a row positively stamped as
+ * a secondary is refused while every legacy (unstamped) company stays readable
+ * and writable.
+ */
+const COMPANY_TABLE_FOREIGN_TYPES = new Set(['migration', 'integration_module', 'investment_tracker']);
+const isCompanyRow = (row) => Boolean(
+    row && typeof row === 'object' && !Array.isArray(row)
+    && row.companyId && !COMPANY_TABLE_FOREIGN_TYPES.has(row._type)
+);
 
 /** Keep only genuine company rows from a read of the shared table. */
 const onlyCompanies = (rows) => (Array.isArray(rows) ? rows.filter(isCompanyRow) : []);
+
+/**
+ * Issue #1675: register the SAME predicate on the write side.
+ *
+ * The write wrappers in this literal (#1658) were NOT enough:
+ * `updateMany`/`deleteMany` only checked that at least one row of this type
+ * matched and then handed the whole query to the base seam, which wrote EVERY
+ * matching row; and `findOneAndUpdate`/`findByIdAndUpdate`/`findOneAndDelete`/
+ * `findByIdAndDelete`/`save` reached the base instance with no check at all.
+ * The base seams resolve through the INSTANCE's `findOne`/`find`, so the guard
+ * has to be registered there.
+ *
+ * GUARDED CALL, as in models/Investor.js: some suites mock `createModel` with a
+ * partial stub lacking `setRowTypeGuard`, and a bare call would make this
+ * module unloadable there. A real `createModel` always provides it.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isCompanyRow);
+}
 
 // Extended Company model with business logic
 const Company = {
