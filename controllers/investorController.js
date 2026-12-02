@@ -135,7 +135,8 @@ const denyInvestorAccess = (res) =>
  * `stakeholders` and has **no `_type` predicate whatever**
  * (`grep -n "_type" services/databaseAdapter.js` returns only two comment
  * lines, both in `_modelToTableName` explaining the discriminator it then does
- * not apply). So `findById('Investor', x)` is an untyped lookup by row_id.
+ * not apply). So `findById('Investor', x)` is an untyped lookup by row_id
+ * (and, since #1748's follow-up, by the `investorId` business id as well).
  *
  * That is #1675's lesson one layer out: a clean model-level row-type suite is
  * not evidence this path is safe, because the whole controller resolves past
@@ -366,9 +367,16 @@ exports.updateInvestor = async (req, res) => {
       return denyInvestorAccess(res);
     }
 
+    // Issue #1748: write by the key of the row resolved and checked above, not
+    // by the raw path param — the same rule #1894 applied to deleteInvestor.
+    // With `Investor` now resolvable by its `inv_…` business id, the param has
+    // more than one resolvable spelling, so re-resolving it inside
+    // findByIdAndUpdate would no longer be guaranteed to land on the row the
+    // guard approved.
+    const resolvedKey = existing.row_id || existing._id || req.params.id;
     const investor = await databaseAdapter.findByIdAndUpdate(
       'Investor',
-      req.params.id,
+      resolvedKey,
       {
         investorId,
         investmentAmount,

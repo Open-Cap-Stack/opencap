@@ -573,7 +573,6 @@ describe('Business-id resolution guard (#964)', () => {
      *                              WebhookDelivery child-by-parent hazard.
      *
      *   GENUINE, NEEDS SEPARATE TRIAGE — live route, id from req.params.
-     *     Investor        — investorController:178/265
      *     MessageTrigger  — messageTriggerController:63/425
      *     PaymentMethod   — billingService
      *     User            — triggerEngineService:573 (passes a recipientId, not
@@ -582,7 +581,20 @@ describe('Business-id resolution guard (#964)', () => {
      *   ALREADY SAFE, second instance — see `Invoice` below under its entry.
      *
      *   DO NOT TOUCH — overlaps the escalated partner-API-key work.
-     *     ApiKey — see #1020/#1023, blocked on an expired credential
+     *     ApiKey — see #1020/#1023, blocked on an expired credential.
+     *              Also ALREADY SAFE (safe: rowKey): all eight by-id sites in
+     *              services/partnerApiService.js pass `rowKey(apiKey)`, an
+     *              already-resolved row key, so a map entry would fix no call
+     *              site even once the escalation clears.
+     *
+     * ## `Investor` LEFT THIS LEDGER BY BEING FIXED (#1748 follow-up)
+     *
+     * It was GENUINE, NEEDS SEPARATE TRIAGE (investorController's
+     * `resolveInvestorRow` -> `findById('Investor', req.params.id)`, so every
+     * `/investors/:id` handler 404'd on the `inv_…` id the API hands out). Held
+     * back because `Investor` shares `stakeholders` with `Stakeholder`; #1894
+     * put a row-type check in front of that path, so it is now mapped. See
+     * tests/security/investorBusinessIdResolution.test.js.
      *
      * ## FOUR MODELS LEFT THIS LEDGER BY BEING FIXED (#1748 Finding 2 part 2)
      *
@@ -602,10 +614,13 @@ describe('Business-id resolution guard (#964)', () => {
      * a detector whose shape does not match the code's shape reports clean.
      */
     const KNOWN_UNMAPPED = [
+      // DO NOT TOUCH (#1020/#1023), and safe: rowKey — every by-id site in
+      // services/partnerApiService.js passes `rowKey(apiKey)`.
       "ApiKey: 'apiKeyId'",
       "BulkMessage: 'bulkMessageId'",
       "InstalledIntegration: 'installationId'",
-      "Investor: 'investorId'",
+      // `Investor` was here and is now MAPPED (#1748 follow-up). Removed
+      // because the stale-entry test below demands it.
       // ALREADY SAFE, and deliberately still ledgered rather than mapped: both
       // sites pass `billingRowKey(existing)`, an already-resolved row key, so
       // there is no call site a map entry would fix. Adding one would be a

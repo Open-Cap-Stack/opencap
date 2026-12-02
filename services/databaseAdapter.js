@@ -447,6 +447,25 @@ class DatabaseAdapter {
       // half is fixed in integrationMarketplaceService's `findInstallation`, and
       // both halves are load-bearing — each has a test that fails without it.
       IntegrationMarketplaceItem: 'integrationId',
+      // #1748 follow-up: `models/Investor.js` mints `inv_<uuid>` and the
+      // investor API returns that `investorId` to clients, but without this
+      // entry `findById('Investor', 'inv_…')` resolved to null and every
+      // `/investors/:id` handler answered 404 on the only id it hands out.
+      //
+      // Held back until #1894, deliberately: `Investor` shares the
+      // `stakeholders` table with `Stakeholder` (#1626), so a new resolution
+      // path into that table needed a row-type check in front of it. That is
+      // now `resolveInvestorRow` (controllers/investorController.js), which
+      // type-checks with `isInvestorRow` and tenancy-checks before any read or
+      // write. Independently, this lookup can only return a row whose
+      // `investorId` equals the id, and `isInvestorRow` keys on that field's
+      // presence, which `Stakeholder` never writes, so it cannot surface a
+      // stakeholder row in the first place.
+      //
+      // `investorId` is the model's OWN id (`required`, `unique`). It is not a
+      // parent key carried by a child row, so the `WebhookDelivery` hazard does
+      // not apply. Pinned by tests/security/investorBusinessIdResolution.test.js.
+      Investor: 'investorId',
       // NOT ADDED, deliberately: `Invoice`. Its only two sites pass
       // `billingRowKey(existing)` — an already-resolved row key, not a raw
       // `INV-` — so there is no call site a map entry would fix. This is the

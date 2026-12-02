@@ -253,12 +253,16 @@ describe('#1894 allow cases — weighted equally, because over-denial removes a 
     const filters = zerodbService.deleteRows.mock.calls.map((c) => JSON.stringify(c[1]));
     expect(filters.some((f) => f.includes('zrow_inv'))).toBe(true);
 
-    // The premise of the weakness, asserted rather than asserted-in-prose: one
-    // resolvable spelling. If this becomes non-null, rewrite the test above as
-    // a real divergence case.
+    // #1748 follow-up: `Investor` is now mapped to `investorId`, so the param
+    // HAS a second resolvable spelling. The real divergence case this comment
+    // asked for (delete and update by the `inv_…` id, asserting the write is
+    // addressed by the resolved row key) lives in
+    // tests/security/investorBusinessIdResolution.test.js, whose harness can
+    // resolve a row_data field. This suite's seed cannot (row_data filters
+    // match nothing here), so this test stays the row_id-spelling control.
     // eslint-disable-next-line global-require
     const databaseAdapter = require('../../services/databaseAdapter');
-    expect(databaseAdapter._businessIdField('Investor')).toBeNull();
+    expect(databaseAdapter._businessIdField('Investor')).toBe('investorId');
   });
 
   it('a real investor row still UPDATES', async () => {
@@ -341,10 +345,12 @@ describe('the fixture cannot make these pass vacuously', () => {
     const databaseAdapter = require('../../services/databaseAdapter');
 
     expect(databaseAdapter._modelToTableName('Investor')).toBe('stakeholders');
-    // And the adapter still has no type predicate of its own — deliberately
-    // unchanged by this fix (~122 models share that code path). If this ever
-    // becomes non-null, the controller guard is belt-and-braces rather than
-    // the only boundary, which is a better world but a different change.
-    expect(databaseAdapter._businessIdField('Investor')).toBeNull();
+    // The adapter still has no TYPE predicate of its own — deliberately
+    // unchanged (~122 models share that code path), so the controller guard
+    // remains the boundary. #1748's follow-up DID add a business-id map entry,
+    // which is a resolution path, not a type predicate: it can only return a
+    // row carrying `investorId`, and every result still passes through
+    // `resolveInvestorRow`'s type check.
+    expect(databaseAdapter._businessIdField('Investor')).toBe('investorId');
   });
 });
