@@ -362,15 +362,95 @@ class BillingService {
       limit
     });
 
-    const totalCount = await databaseAdapter.count('Invoice', query);
+    const datedCount = await databaseAdapter.count('Invoice', query);
+
+    // Issue #1676 residual: invoices written before #1680 carry no
+    // `createdAt`, so the range above can never match them. Find them by
+    // `issueDate` and append them AFTER the dated rows, the same place the
+    // local comparator puts a row with no sort key (#1676 part 4). Every dated
+    // invoice was written after every legacy one, so this is also the true
+    // newest-first order.
+    const legacy = (startDate || endDate)
+      ? await this._findLegacyInvoicesByIssueDate(companyId, { status, startDate, endDate })
+      : [];
+
+    const pageRows = Array.isArray(invoices) ? invoices : [];
+    let pageInvoices = invoices;
+    if (legacy.length > 0) {
+      const legacyStart = Math.max(0, skip - (Number(datedCount) || 0));
+      const room = Math.max(0, limit - pageRows.length);
+      pageInvoices = pageRows.concat(legacy.slice(legacyStart, legacyStart + room));
+    }
+
+    const totalCount = (Number(datedCount) || 0) + legacy.length;
     const totalPages = Math.ceil(totalCount / limit);
 
     return {
-      invoices,
+      invoices: pageInvoices,
       totalCount,
       currentPage: page,
       totalPages
     };
+  }
+
+  /**
+   * Issue #1676 residual: invoices with NO `createdAt` whose `issueDate` is in
+   * the requested range, newest first.
+   *
+   * Both Invoice writers (`createInvoice` and the Stripe `invoice.paid`
+   * handler) always set `issueDate`, defaulting to the creation time, so it is
+   * the honest proxy for a legacy row. Nothing is backfilled.
+   *
+   * Same constraints as the email_tracking legacy sweep (PR #2143):
+   *   - no `$or` / `$exists` on the wire: neither matcher implements them
+   *     (#2017), so the pass reads `{ companyId, issueDate: range }` only;
+   *   - the remote read path does not verify range operators (#1823), so the
+   *     range, the exact tenant, the status and the absence of `createdAt` are
+   *     all re-checked here;
+   *   - a row that HAS `createdAt` is never taken from this pass: for it
+   *     `createdAt` is authoritative and the primary pass already decided.
+   *
+   * @private
+   */
+  static async _findLegacyInvoicesByIssueDate(companyId, { status, startDate, endDate }) {
+    const PAGE_SIZE = 100;
+    const MAX_PAGES = 50;
+    const startMs = startDate ? new Date(startDate).getTime() : -Infinity;
+    const endMs = endDate ? new Date(endDate).getTime() : Infinity;
+
+    const issueDateRange = {};
+    if (startDate) issueDateRange.$gte = new Date(startDate);
+    if (endDate) issueDateRange.$lte = new Date(endDate);
+    const query = { companyId, issueDate: issueDateRange };
+    if (status) query.status = status;
+
+    const isBlank = (v) => v === undefined || v === null || v === '';
+    const issuedMs = (row) => (isBlank(row.issueDate) ? NaN : new Date(row.issueDate).getTime());
+
+    const found = new Map();
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const rows = await databaseAdapter.find('Invoice', query, {
+        limit: PAGE_SIZE,
+        skip: page * PAGE_SIZE
+      });
+      if (!Array.isArray(rows) || rows.length === 0) break;
+
+      for (const row of rows) {
+        if (!row || !isBlank(row.createdAt)) continue;
+        if (String(row.companyId) !== String(companyId)) continue;
+        if (status && row.status !== status) continue;
+        const ms = issuedMs(row);
+        if (!Number.isFinite(ms) || ms < startMs || ms > endMs) continue;
+        found.set(String(row.row_id || row.invoiceId), row);
+      }
+      if (rows.length < PAGE_SIZE) break;
+      if (page === MAX_PAGES - 1) {
+        console.warn('[Invoice #1676] legacy issueDate pass hit its page cap; '
+          + 'older legacy invoices are omitted from this range', { pages: MAX_PAGES });
+      }
+    }
+
+    return [...found.values()].sort((a, b) => issuedMs(b) - issuedMs(a));
   }
 
   /**
