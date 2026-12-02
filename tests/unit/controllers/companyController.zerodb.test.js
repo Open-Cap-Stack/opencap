@@ -14,7 +14,14 @@ jest.mock('../../../services/zerodbService', () => ({
   projectId: 'test-project-123'
 }));
 
+// Issue #2148: createCompany links its creator through the User model (by
+// userId), not through a raw updateRows on 'users'.
+jest.mock('../../../models/User', () => ({
+  updateOne: jest.fn()
+}));
+
 const zerodbService = require('../../../services/zerodbService');
+const User = require('../../../models/User');
 const companyController = require('../../../controllers/Company');
 
 describe('Company Controller - ZeroDB Migration', () => {
@@ -1005,20 +1012,39 @@ describe('Company Controller - ZeroDB Migration', () => {
 
       zerodbService.queryTable.mockResolvedValue([]); // no duplicate
       zerodbService.insertRow.mockResolvedValue({ data: [createdCompany] });
-      zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
+      User.updateOne.mockResolvedValue({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
 
       await companyController.createCompany(mockReq, mockRes);
 
       expect(mockRes.status).toHaveBeenCalledWith(201);
-      // Verify that the user's record was updated with the new companyId
-      expect(zerodbService.updateRows).toHaveBeenCalledWith(
-        'users',
+      // Verify that the user's record was updated with the new companyId,
+      // addressed by the business userId the row carries (#2148) — the row's
+      // `_id` is a separate uuid, so `{ _id: 'user-1' }` matched nothing.
+      expect(User.updateOne).toHaveBeenCalledWith(
+        { userId: 'user-1' },
         expect.objectContaining({
-          filter: { _id: 'user-1' },
-          update: expect.objectContaining({
-            companyId: expect.any(String)
-          })
+          companyId: expect.any(String)
         })
+      );
+      expect(zerodbService.updateRows).not.toHaveBeenCalledWith('users', expect.anything());
+      expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ companyLinked: true }));
+    });
+
+    it('reports companyLinked:false when no user row was modified (#2148)', async () => {
+      mockReq.body = { ...onboardingData };
+      mockReq.user = { userId: 'user-1', role: 'employee', companyId: null };
+
+      zerodbService.queryTable.mockResolvedValue([]);
+      zerodbService.insertRow.mockResolvedValue({
+        rows: [{ _id: 'zerodb-new-id', companyId: 'company-123', CompanyName: 'My New Startup', CompanyType: 'startup' }]
+      });
+      User.updateOne.mockResolvedValue({ acknowledged: true, matchedCount: 0, modifiedCount: 0 });
+
+      await companyController.createCompany(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(201);
+      expect(mockRes.json).toHaveBeenCalledWith(
+        expect.objectContaining({ companyLinked: false, tokenRefreshRequired: false })
       );
     });
 
@@ -1034,7 +1060,8 @@ describe('Company Controller - ZeroDB Migration', () => {
       await companyController.createCompany(mockReq, mockRes);
 
       expect(mockRes.status).toHaveBeenCalledWith(201);
-      // Should NOT have called updateRows for users table
+      // Should NOT have touched the users table
+      expect(User.updateOne).not.toHaveBeenCalled();
       expect(zerodbService.updateRows).not.toHaveBeenCalledWith(
         'users',
         expect.anything()
@@ -1049,7 +1076,7 @@ describe('Company Controller - ZeroDB Migration', () => {
       zerodbService.insertRow.mockResolvedValue({
         rows: [{ _id: 'zerodb-new-id', companyId: 'company-123', CompanyName: 'My New Startup', CompanyType: 'startup' }]
       });
-      zerodbService.updateRows.mockRejectedValue(new Error('User update failed'));
+      User.updateOne.mockRejectedValue(new Error('User update failed'));
 
       await companyController.createCompany(mockReq, mockRes);
 

@@ -8,6 +8,7 @@ const zerodbService = require('../services/zerodbService');
 // factories — so a pure helper reached through it is absent in any of them.
 const rowUnwrap = require('../services/zerodbRowUnwrap');
 const emailService = require('../services/emailService');
+const User = require('../models/User');
 const {
   isCompanyScopeSatisfied,
   isPlatformRole,
@@ -266,22 +267,49 @@ exports.createCompany = async (req, res) => {
           userUpdate.role = 'founder';
         }
         try {
-          await zerodbService.updateRows('users', {
-            filter: { _id: linkableUserId },
-            update: userUpdate
-          });
-          companyLinked = true;
-          emailService.sendOnboardingComplete({
-            to: req.user.email,
-            firstName: req.user.name?.split(' ')[0],
-            companyName: CompanyName
-          }).catch(err => console.error('Failed to send onboarding complete email:', err.message));
+          // Issue #2148: address the row by the key it actually carries.
+          //
+          // This was `updateRows('users', { filter: { _id: linkableUserId } })`.
+          // `linkableUserId` is `req.user.userId` whenever one exists — the
+          // BUSINESS id (`<emailprefix>_<ts>`, `user_<uuid>`, ...) that the
+          // JWT carries and authMiddleware loads the user by — while the row's
+          // `_id` is an independent uuidv4 written by ZeroDBModel.create. The
+          // two never coincide for a user this app created, so the filter
+          // matched nothing, updateRows resolved `{ modified_count: 0 }`, and
+          // the handler reported a link that never happened. Every other
+          // user-by-JWT-id lookup already keys on `userId` first (authController
+          // refresh/me paths, authMiddleware.findUserCached); this now does too,
+          // through the same model, falling back to `_id` only for a legacy row
+          // that has no `userId` at all.
+          const userKey = req.user.userId
+            ? { userId: req.user.userId }
+            : { _id: linkableUserId };
+          const result = await User.updateOne(userKey, userUpdate);
+          const modified = result?.modifiedCount ?? result?.modified_count;
+          // Only an observed single-row write counts as a link. 0 means the
+          // user row was not found under that key; >1 would mean the key is
+          // not unique — neither is a state the client should be told is done.
+          companyLinked = modified === 1;
+          if (!companyLinked) {
+            console.error(
+              `[#2148] Company ${newCompanyId} was created but linking its creator ` +
+              `(${JSON.stringify(userKey)}) modified ${modified} user rows, not 1; ` +
+              'reporting companyLinked:false.'
+            );
+          }
         } catch (userUpdateError) {
           // The company row exists, so failing the request would tell the
           // caller their company was not created when it was — and a retry
           // would hit the duplicate check. Reported via `companyLinked: false`
           // instead.
           console.error('Failed to update user after company creation:', userUpdateError.message);
+        }
+        if (companyLinked) {
+          emailService.sendOnboardingComplete({
+            to: req.user.email,
+            firstName: req.user.name?.split(' ')[0],
+            companyName: CompanyName
+          }).catch(err => console.error('Failed to send onboarding complete email:', err.message));
         }
       }
     }

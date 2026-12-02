@@ -49,25 +49,66 @@ jest.mock('../../services/zerodbService', () => ({
   deleteRows: jest.fn(),
 }));
 
-jest.mock('../../models/User', () => ({
-  findById: jest.fn(),
-  findOne: jest.fn(),
-  findByIdAndUpdate: jest.fn(),
-  updateOne: jest.fn(),
-}));
+/**
+ * Issue #2148: the User model is backed by an in-memory store whose rows have
+ * the shape a real ZeroDB store holds. This file previously used a fixture
+ * where `userId === _id === 'u_new'` and an `updateRows` mock that answered
+ * `{ modifiedCount: 1 }` for ANY filter, so linking by the wrong key passed
+ * every test here while silently linking nobody in a real store.
+ *
+ * Real rows (registerUser -> User.create -> ZeroDBModel.create): `userId` is
+ * the business id that goes into the JWT (`<emailprefix>_<ts>`), `_id` is an
+ * independent uuidv4 written by ZeroDBModel.create, and `row_id` is ZeroDB's
+ * own row key. `updateOne` here matches EXACTLY on every query key, as the
+ * model's exact-match post-filter does, and reports how many rows it modified.
+ */
+jest.mock('../../models/User', () => {
+  const store = { rows: [] };
+  const matches = (row, query) => Object.entries(query).every(([k, v]) => row[k] === v);
+  return {
+    __store: store,
+    findById: jest.fn(),
+    findOne: jest.fn(async (query) => store.rows.find((r) => matches(r, query)) || null),
+    findByIdAndUpdate: jest.fn(),
+    updateOne: jest.fn(async (query, update) => {
+      const row = store.rows.find((r) => matches(r, query));
+      if (!row) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
+      Object.assign(row, update.$set || update);
+      return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+    }),
+  };
+});
 
 const zerodbService = require('../../services/zerodbService');
 const User = require('../../models/User');
 const companyController = require('../../controllers/Company');
 
-/** A freshly-registered self-signup user: authenticated, no company, no role. */
-const SCOPELESS = {
-  userId: 'u_new', id: 'u_new', _id: 'u_new',
-  email: 'founder@newco.example', companyId: null, role: 'founder',
-};
+/** The stored users row for a freshly-registered self-signup user. */
+const storedRow = (overrides = {}) => ({
+  row_id: '932b4ddb-e58f-4fe0-8086-570dfae7f660',
+  _id: '6210f9eb-85ad-4656-a942-e8e9a54a14eb',
+  userId: 'founder_6lksfo',
+  email: 'founder@newco.example',
+  role: 'investor',
+  companyId: null,
+  ...overrides,
+});
+
+/** req.user exactly as middleware/authMiddleware.js builds it from a row. */
+const reqUserFor = (row) => ({
+  userId: row.userId,
+  _id: row._id || row.userId,
+  email: row.email,
+  role: row.role,
+  permissions: [],
+  companyId: row.companyId || null,
+});
+
+/** A freshly-registered self-signup user: authenticated, no company. */
+let SCOPELESS;
 
 /** A user who already belongs to a company. */
-const SCOPED = { ...SCOPELESS, userId: 'u_old', id: 'u_old', _id: 'u_old', companyId: 'COMP-EXISTING' };
+let SCOPED;
 
 function mockReqRes(user, body = {}) {
   return {
@@ -78,43 +119,107 @@ function mockReqRes(user, body = {}) {
 
 const bodyOf = (res) => res.json.mock.calls[0][0];
 
-/**
- * The companyId written onto the user row, if any.
- *
- * NOTE: createCompany links via `zerodbService.updateRows('users', ...)`, NOT
- * via the User model. #1321's table says POST /companies "creates the company
- * row but does not link the creating user to it" — that is the one row of its
- * analysis that is wrong, and a test asserting on `User.findByIdAndUpdate`
- * would have passed vacuously while reporting the feature as missing.
- */
-const linkedCompanyId = () => {
-  for (const [table, payload] of zerodbService.updateRows.mock.calls) {
-    if (table !== 'users') continue;
-    const update = payload?.update || {};
-    if (update.companyId !== undefined) return update.companyId;
-  }
-  return undefined;
-};
+/** The scopeless user's row as it is now persisted. */
+const persistedScopeless = () => User.__store.rows.find((r) => r.email === 'founder@newco.example');
 
-/** The role written onto the user row during linkage, if any. */
-const linkedRole = () => {
-  for (const [table, payload] of zerodbService.updateRows.mock.calls) {
-    if (table !== 'users') continue;
-    const update = payload?.update || {};
-    if (update.role !== undefined) return update.role;
-  }
-  return undefined;
-};
+/** The companyId PERSISTED on the creating user's row (not merely requested). */
+const linkedCompanyId = () => persistedScopeless()?.companyId ?? undefined;
+
+/** The role PERSISTED on the creating user's row. */
+const linkedRole = () => persistedScopeless()?.role;
 
 beforeEach(() => {
   jest.clearAllMocks();
+  const scopelessRow = storedRow();
+  const scopedRow = storedRow({
+    row_id: 'r-old', _id: 'b3f0c1d2-0000-4000-8000-000000000001', userId: 'old_abc123',
+    email: 'old@existing.example', role: 'founder', companyId: 'COMP-EXISTING',
+  });
+  User.__store.rows = [scopelessRow, scopedRow];
+  SCOPELESS = reqUserFor(scopelessRow);
+  SCOPED = reqUserFor(scopedRow);
   // No duplicate company exists.
   zerodbService.queryTable.mockResolvedValue({ data: [] });
   zerodbService.insertRow.mockImplementation(async (_t, row) => ({ data: [{ row_id: 'r1', row_data: row }] }));
-  zerodbService.updateRows.mockResolvedValue({ modifiedCount: 1 });
-  User.findByIdAndUpdate.mockResolvedValue({ ...SCOPELESS, companyId: 'COMP-NEW' });
-  User.updateOne.mockResolvedValue({ modifiedCount: 1 });
-  User.findById.mockResolvedValue({ ...SCOPELESS });
+  zerodbService.updateRows.mockResolvedValue({ modified_count: 0, matched_count: 0 });
+  User.findById.mockResolvedValue(null);
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  console.error.mockRestore?.();
+});
+
+describe('#2148 the link must use the key the stored users row actually carries', () => {
+  it('the fixture models the real store: row _id is NOT the JWT userId', () => {
+    // Guard against this file regressing to the fixture that hid #2148.
+    const row = persistedScopeless();
+    expect(row._id).not.toBe(row.userId);
+    expect(SCOPELESS.userId).toBe(row.userId);
+  });
+
+  it('persists companyId and founder role on the row addressed by the JWT userId', async () => {
+    const { req, res } = mockReqRes(SCOPELESS, { name: 'NewCo', companyType: 'startup' });
+    await companyController.createCompany(req, res);
+
+    const body = bodyOf(res);
+    expect(linkedCompanyId()).toBe(body.companyId);
+    expect(linkedRole()).toBe('founder');
+    expect(User.updateOne).toHaveBeenCalledWith(
+      { userId: 'founder_6lksfo' },
+      expect.objectContaining({ companyId: body.companyId })
+    );
+  });
+
+  it('reports companyLinked:true only because the row was actually modified', async () => {
+    const { req, res } = mockReqRes(SCOPELESS, { name: 'NewCo', companyType: 'startup' });
+    await companyController.createCompany(req, res);
+
+    expect(bodyOf(res).companyLinked).toBe(true);
+    expect(bodyOf(res).tokenRefreshRequired).toBe(true);
+  });
+
+  it('reports companyLinked:false and logs when no users row matched', async () => {
+    // THE BUG: the write matched nothing, and the handler still said
+    // companyLinked/tokenRefreshRequired true because it never read the result.
+    User.__store.rows = [];
+    const { req, res } = mockReqRes(SCOPELESS, { name: 'NewCo', companyType: 'startup' });
+    await companyController.createCompany(req, res);
+
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(bodyOf(res).companyLinked).toBe(false);
+    expect(bodyOf(res).tokenRefreshRequired).toBe(false);
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/#2148/));
+  });
+
+  it('does not report a link when the store reports anything other than exactly one row', async () => {
+    User.updateOne.mockResolvedValueOnce({ acknowledged: true, matchedCount: 2, modifiedCount: 2 });
+    const { req, res } = mockReqRes(SCOPELESS, { name: 'NewCo', companyType: 'startup' });
+    await companyController.createCompany(req, res);
+
+    expect(bodyOf(res).companyLinked).toBe(false);
+  });
+
+  it('never addresses the users row through the raw updateRows({ _id: <JWT userId> }) shape', async () => {
+    const { req, res } = mockReqRes(SCOPELESS, { name: 'NewCo', companyType: 'startup' });
+    await companyController.createCompany(req, res);
+
+    const usersWrites = zerodbService.updateRows.mock.calls.filter(([t]) => t === 'users');
+    expect(usersWrites).toEqual([]);
+  });
+
+  it('falls back to the row _id only for a legacy row that has no userId', async () => {
+    const legacy = storedRow({ userId: undefined, email: 'founder@newco.example' });
+    delete legacy.userId;
+    User.__store.rows = [legacy];
+    const user = { _id: legacy._id, email: legacy.email, role: 'investor', companyId: null };
+
+    const { req, res } = mockReqRes(user, { name: 'NewCo', companyType: 'startup' });
+    await companyController.createCompany(req, res);
+
+    expect(User.updateOne).toHaveBeenCalledWith({ _id: legacy._id }, expect.any(Object));
+    expect(bodyOf(res).companyLinked).toBe(true);
+  });
 });
 
 describe('#1321 a scopeless user who creates a company becomes linked to it', () => {
@@ -167,7 +272,9 @@ describe('#1321 the linkage must not become a way to re-point an existing user',
     const { req, res } = mockReqRes(SCOPED, { name: 'ThrowawayCo', companyType: 'startup' });
     await companyController.createCompany(req, res);
 
-    expect(linkedCompanyId()).toBeUndefined();
+    expect(User.updateOne).not.toHaveBeenCalled();
+    const scopedRow = User.__store.rows.find((r) => r.userId === SCOPED.userId);
+    expect(scopedRow.companyId).toBe('COMP-EXISTING');
   });
 
   it('still lets an already-scoped user create a company', async () => {
@@ -205,7 +312,7 @@ describe('#1321 a failed linkage must not silently orphan the user', () => {
     // The company row exists; failing the request would tell the caller their
     // company was not created when it was, and a retry would hit the duplicate
     // check. Report success with the linkage flagged as not done.
-    zerodbService.updateRows.mockRejectedValue(new Error('zerodb down'));
+    User.updateOne.mockRejectedValueOnce(new Error('zerodb down'));
 
     const { req, res } = mockReqRes(SCOPELESS, { name: 'NewCo', companyType: 'startup' });
     await companyController.createCompany(req, res);
@@ -214,7 +321,7 @@ describe('#1321 a failed linkage must not silently orphan the user', () => {
   });
 
   it('does not claim the user was linked when the write failed', async () => {
-    zerodbService.updateRows.mockRejectedValue(new Error('zerodb down'));
+    User.updateOne.mockRejectedValueOnce(new Error('zerodb down'));
 
     const { req, res } = mockReqRes(SCOPELESS, { name: 'NewCo', companyType: 'startup' });
     await companyController.createCompany(req, res);
@@ -241,18 +348,14 @@ describe('#1321 the end-to-end property the issue asks to be asserted', () => {
   // state with a non-null companyId through public API calls alone — the
   // property that is currently false and that no existing test covers."
   it('a scopeless user reaches a non-null companyId via POST /companies alone', async () => {
-    let persisted = { ...SCOPELESS };
-    zerodbService.updateRows.mockImplementation(async (table, payload) => {
-      if (table === 'users') persisted = { ...persisted, ...(payload?.update || {}) };
-      return { modifiedCount: 1 };
-    });
-
-    expect(persisted.companyId).toBeNull();
+    expect(persistedScopeless().companyId).toBeNull();
 
     const { req, res } = mockReqRes(SCOPELESS, { name: 'NewCo', companyType: 'startup' });
     await companyController.createCompany(req, res);
 
-    expect(persisted.companyId).toBeTruthy();
-    expect(persisted.companyId).not.toBeNull();
+    // Asserted on the PERSISTED row, keyed the way the store keys it — not on
+    // what the handler asked for, which is how #2148 stayed green.
+    expect(persistedScopeless().companyId).toBeTruthy();
+    expect(persistedScopeless().companyId).not.toBeNull();
   });
 });
