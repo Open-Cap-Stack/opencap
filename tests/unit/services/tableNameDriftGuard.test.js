@@ -120,7 +120,6 @@ const KNOWN_DRIFT = {
   MaterialEvent: 'material_event',
   MessageTrigger: 'message_trigger',
   ModelScenario: 'model_scenario',
-  Payment: 'payment',
   PaymentMethod: 'payment_method',
   PendingExtraction: 'pending_extraction',
   ReconstructionJob: 'reconstruction_job',
@@ -313,7 +312,9 @@ describe('#1023 — model table names must agree with databaseAdapter', () => {
 
     // 77 when this guard was written; 76 after #1302 fixed Investor while it
     // was in review. Each decrement should correspond to a landed migration.
-    expect(drifted).toHaveLength(76);
+    // 75 after #2166 mapped Payment -> payments (no adapter writer existed, so
+    // nothing needed migrating).
+    expect(drifted).toHaveLength(75);
   });
 
   it('#1590: the scanner reads declarations, not comments', () => {

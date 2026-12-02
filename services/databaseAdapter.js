@@ -994,6 +994,14 @@ class DatabaseAdapter {
       // — strictly worse. See controllers/integrationController.js.
       'IntegrationModule': 'companies',
       'InvestmentTracker': 'companies',
+      // Issue #2166 (#1023's class, one model at a time): `Payment` fell
+      // through to the singular `payment`, a table nothing writes, while
+      // paymentService and models/Payment.js both write `payments`. So
+      // BillingService.getPaymentHistory was always empty. Safe to correct
+      // without #1023's migration: no adapter call ever WROTE under this model
+      // name (the only adapter callers were getPaymentHistory's find/count),
+      // so `payment` holds no app-written rows to orphan.
+      'Payment': 'payments',
       'Transaction': 'transactions',
       'Security': 'securities',
       'Valuation': 'valuations',

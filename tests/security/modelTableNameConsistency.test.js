@@ -71,7 +71,9 @@ const KNOWN_MISMATCHES = new Set([
   // mapping alone would have made that leak live.
   'IncomeStatement', 'InvestorCommunication', 'Invoice', 'KYCAuditLog',
   'KYCVerification', 'MaterialEvent', 'MessageTrigger', 'Migration', 'ModelScenario',
-  'Payment', 'PaymentMethod', 'PendingExtraction', 'ReconstructionJob', 'ReportFilter',
+  // 'Payment' REMOVED by #2166: now mapped to 'payments', the table
+  // paymentService and models/Payment.js write.
+  'PaymentMethod', 'PendingExtraction', 'ReconstructionJob', 'ReportFilter',
   'RiskFactors', 'Rule701Disclosure', 'SAFE', 'SAFEConversion', 'SPVDocument',
   'SPVInvestment', 'SPVInvestor', 'SPVasset', 'ScheduledReport', 'SecondaryMarketListing',
   'SecondaryTransaction', 'SecurityAudit', 'Settings', 'StakeholderReport',
