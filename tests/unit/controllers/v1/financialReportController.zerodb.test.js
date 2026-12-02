@@ -725,15 +725,69 @@ describe('Financial Report Controller (ZeroDB)', () => {
             // tests/security/financialReportZerodbScope.test.js. This test
             // already pinned the filter's shape, so leaving it company-blind
             // would let a revert pass the file that looks most relevant.
-            companyId: 'company-123',
-            $or: expect.arrayContaining([
-              { reportingPeriod: expect.any(Object) }
-            ])
+            companyId: 'company-123'
           })
         })
       );
+      // Issue #2017 site 3: this used to require a `$or` of `$regex` terms on
+      // the wire — a filter ZeroDB implements neither half of. The keyword is
+      // matched in JS now, so the wire filter is the tenant term alone.
+      expect(zerodbService.queryTable.mock.calls[0][1].filter).toEqual({ companyId: 'company-123' });
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith(searchResults);
+    });
+
+    describe('keyword matching in JS (#2017 site 3)', () => {
+      const rows = [
+        { id: 'r1', companyId: 'company-123', reportingPeriod: 'Q2 2024', reportType: 'quarterly', notes: '' },
+        { id: 'r2', companyId: 'company-123', reportingPeriod: 'FY 2024', reportType: 'annual', notes: 'Strong q2 2024 close' },
+        { id: 'r3', companyId: 'company-123', reportingPeriod: 'Q3 2024', reportType: 'quarterly', notes: 'EMEA' },
+        { id: 'r4', companyId: 'company-999', reportingPeriod: 'Q2 2024', reportType: 'quarterly', notes: 'other tenant' }
+      ];
+
+      const search = async (q) => {
+        mockReq.query = { q };
+        zerodbService.queryTable.mockResolvedValue(rows);
+        await financialReportController.searchFinancialReports(mockReq, mockRes);
+        return mockRes.json.mock.calls[0][0].map((r) => r.id);
+      };
+
+      it('finds a keyword in any of reportingPeriod / reportType / notes, case-insensitively', async () => {
+        expect(await search('q2 2024')).toEqual(['r1', 'r2']);
+      });
+
+      it('matches on reportType', async () => {
+        expect(await search('ANNUAL')).toEqual(['r2']);
+      });
+
+      it('excludes rows that match on no searched field', async () => {
+        expect(await search('emea')).toEqual(['r3']);
+        mockRes.json.mockClear();
+        expect(await search('nothing-matches')).toEqual([]);
+      });
+
+      it('never returns another company row, even one that matches the keyword', async () => {
+        const ids = await search('q2 2024');
+        expect(ids).not.toContain('r4');
+        expect(JSON.stringify(mockRes.json.mock.calls)).not.toContain('other tenant');
+      });
+
+      it('scans up to the documented row cap rather than the 100-row default', async () => {
+        const { KEYWORD_SEARCH_SCAN_LIMIT } = require('../../../../utils/keywordSearch');
+        await search('q2');
+        expect(zerodbService.queryTable.mock.calls[0][1].limit).toBe(KEYWORD_SEARCH_SCAN_LIMIT);
+      });
+
+      it('signals a capped scan with a response header', async () => {
+        const { KEYWORD_SEARCH_SCAN_LIMIT } = require('../../../../utils/keywordSearch');
+        mockRes.set = jest.fn().mockReturnThis();
+        mockReq.query = { q: 'q' };
+        zerodbService.queryTable.mockResolvedValue(
+          Array.from({ length: KEYWORD_SEARCH_SCAN_LIMIT }, (_, i) => ({ id: `x${i}`, companyId: 'company-123', reportingPeriod: 'Q1' }))
+        );
+        await financialReportController.searchFinancialReports(mockReq, mockRes);
+        expect(mockRes.set).toHaveBeenCalledWith('X-Search-Scan-Truncated', 'true');
+      });
     });
 
     it('should return 400 for missing search query', async () => {

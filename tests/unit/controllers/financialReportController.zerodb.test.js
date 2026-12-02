@@ -192,32 +192,33 @@ describe('Financial Report Controller - Search Regex Escaping', () => {
     };
   });
 
-  it('should escape regex special characters in search query', async () => {
+  // Issue #2017 site 3. These two cases used to read the `$regex` string out
+  // of `filter.$or[0]` — i.e. they asserted the shape of a filter ZeroDB cannot
+  // execute (it implements neither `$or` nor `$regex`). The match now runs in
+  // JS as a literal case-insensitive substring test, so "escaping" is asserted
+  // as what it was for: metacharacters in `q` match themselves.
+  it('matches regex special characters in the query literally', async () => {
     req.query = { q: 'Q1 (2026)' };
-
-    zerodbService.queryTable.mockResolvedValue([]);
+    zerodbService.queryTable.mockResolvedValue([
+      { reportId: 'A', companyId: 'company-1', reportingPeriod: 'Q1 (2026)' },
+      { reportId: 'B', companyId: 'company-1', reportingPeriod: 'Q1 2026' }
+    ]);
 
     await controller.searchFinancialReports(req, res);
 
-    // Verify the filter passed to queryTable has escaped regex
-    const queryArgs = zerodbService.queryTable.mock.calls[0][1];
-    const regexUsed = queryArgs.filter.$or[0].reportingPeriod.$regex;
-    expect(regexUsed).toBe('Q1 \\(2026\\)');
+    expect(res.json.mock.calls[0][0].map((r) => r.reportId)).toEqual(['A']);
+    expect(JSON.stringify(zerodbService.queryTable.mock.calls[0][1].filter)).not.toMatch(/\$or|\$regex/);
   });
 
-  it('should escape all dangerous regex chars', async () => {
+  it('does not let a pattern-like query match everything', async () => {
     req.query = { q: '.*+?^${}()|[]\\' };
-
-    zerodbService.queryTable.mockResolvedValue([]);
+    zerodbService.queryTable.mockResolvedValue([
+      { reportId: 'A', companyId: 'company-1', reportingPeriod: 'Q1 2026', notes: 'anything' }
+    ]);
 
     await controller.searchFinancialReports(req, res);
 
-    const queryArgs = zerodbService.queryTable.mock.calls[0][1];
-    const regexUsed = queryArgs.filter.$or[0].reportingPeriod.$regex;
-    // All special chars should be escaped
-    expect(regexUsed).not.toContain('.*');
-    expect(regexUsed).toContain('\\.');
-    expect(regexUsed).toContain('\\*');
+    expect(res.json.mock.calls[0][0]).toEqual([]);
   });
 });
 

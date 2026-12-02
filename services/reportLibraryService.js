@@ -15,6 +15,7 @@ const { isValidEmailFormat } = require('../utils/emailFormat');
 // Issue #1889: ZeroDB returns numeric fields as STRINGS (#1220) and `+`
 // concatenates. #1784 made this the single definition of the rule.
 const { numericField } = require('../utils/numericField');
+const { KEYWORD_SEARCH_SCAN_LIMIT, rowMatchesKeyword } = require('../utils/keywordSearch');
 
 /**
  * Default report categories
@@ -388,17 +389,31 @@ class ReportLibraryService {
       templateQuery.categoryId = filters.categoryId;
     }
 
+    // Issue #2017 (site 2). This used to add
+    //   templateQuery.$or = [{ name: { $regex } }, { description: { $regex } }]
+    // and ZeroDB implements neither `$or` nor `$regex`: the local matcher
+    // returned zero templates and the remote post-filter returned every active
+    // one, whatever the term. The store now gets equality terms only and the
+    // keyword is matched in JS — see utils/keywordSearch.js.
+    //
+    // Scan bound: a search reads at most KEYWORD_SEARCH_SCAN_LIMIT templates
+    // (the unparameterised read is silently capped at 100). `scanTruncated`
+    // reports when that bound was reached, so a possibly-partial result is
+    // never presented as complete. The non-search listing is unchanged.
+    //
+    // Tenancy is unchanged: this service has no company term (templates are a
+    // shared library); the controller filters `reports` per caller with
+    // canReadTemplate (#918) AFTER this returns, and recomputes counts.
+    const findOptions = { sort: { name: 1 } };
     if (filters.search) {
-      const searchRegex = { $regex: filters.search, $options: 'i' };
-      templateQuery.$or = [
-        { name: searchRegex },
-        { description: searchRegex }
-      ];
+      findOptions.limit = KEYWORD_SEARCH_SCAN_LIMIT;
     }
 
-    const templates = await databaseAdapter.find('ReportTemplate', templateQuery, {
-      sort: { name: 1 }
-    });
+    const scanned = (await databaseAdapter.find('ReportTemplate', templateQuery, findOptions)) || [];
+
+    const templates = filters.search
+      ? scanned.filter((t) => rowMatchesKeyword(t, filters.search, ['name', 'description']))
+      : scanned;
 
     // Group templates by category
     const templatesByCategory = {};
@@ -415,7 +430,8 @@ class ReportLibraryService {
         reportCount: (templatesByCategory[cat.categoryId] || []).length
       })),
       reports: templates,
-      totalCount: templates.length
+      totalCount: templates.length,
+      ...(filters.search ? { scanTruncated: scanned.length >= KEYWORD_SEARCH_SCAN_LIMIT } : {})
     };
   }
 

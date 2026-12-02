@@ -147,15 +147,26 @@ describe('#1124 searchFinancialReports', () => {
     expect(filterSent().companyId).toBe(OWN);
   });
 
-  it('puts companyId OUTSIDE the $or so it narrows rather than widens', async () => {
-    // Adding it as a fourth $or branch would have made the search match MORE,
-    // not less — a correct-looking edit that reads as a fix in review.
+  it('sends companyId as the whole wire filter, with no $or to widen it (#2017)', async () => {
+    // Pre-#2017 this asserted companyId sat OUTSIDE a three-branch $or, so it
+    // conjoined rather than became a fourth alternative. The $or is gone — the
+    // keyword is matched in JS because ZeroDB implements neither $or nor
+    // $regex — so the tenant term is now the entire store filter.
     await controller.searchFinancialReports(req('founder', { query: { q: 'margin' } }), makeRes());
 
-    const f = filterSent();
-    expect(f.companyId).toBe(OWN);
-    expect(f.$or).toHaveLength(3);
-    expect(JSON.stringify(f.$or)).not.toContain('companyId');
+    expect(filterSent()).toEqual({ companyId: OWN });
+  });
+
+  it('a keyword that matches another tenant row still never returns it (#2017)', async () => {
+    zerodbService.queryTable.mockResolvedValue(
+      envelope([wrapped(VICTIM), wrapped(OWN, { notes: 'unrelated' }), wrapped(OWN)])
+    );
+
+    const res = makeRes();
+    await controller.searchFinancialReports(req('founder', { query: { q: 'acme' } }), res);
+
+    expect(payload(res)).toHaveLength(1);
+    expect(payload(res)[0].companyId).toBe(OWN);
   });
 
   it('does not return another tenant notes even when the store hands them over', async () => {
@@ -223,10 +234,20 @@ describe('#1124 searchFinancialReports', () => {
     expect(res.status).toHaveBeenCalledWith(400);
   });
 
-  it('still escapes regex metacharacters (the handler existing job)', async () => {
-    await controller.searchFinancialReports(req('founder', { query: { q: 'Q1 (2026)' } }), makeRes());
+  it('still treats regex metacharacters literally (the handler existing job)', async () => {
+    // Pre-#2017 this read the escaped `$regex` out of `filter.$or[0]` — the
+    // shape of a filter ZeroDB cannot execute. The match is now a literal JS
+    // substring test, so the escaping's purpose is asserted directly.
+    zerodbService.queryTable.mockResolvedValue(envelope([
+      wrapped(OWN, { reportId: 'hit', reportingPeriod: 'Q1 (2026)' }),
+      wrapped(OWN, { reportId: 'miss', reportingPeriod: 'Q1 2026', notes: 'n/a' })
+    ]));
 
-    expect(filterSent().$or[0].reportingPeriod.$regex).toBe('Q1 \\(2026\\)');
+    const res = makeRes();
+    await controller.searchFinancialReports(req('founder', { query: { q: 'Q1 (2026)' } }), res);
+
+    expect(payload(res).map((r) => r.reportId)).toEqual(['hit']);
+    expect(JSON.stringify(filterSent())).not.toMatch(/\$or|\$regex/);
   });
 });
 

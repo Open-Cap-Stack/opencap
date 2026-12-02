@@ -6,6 +6,7 @@
  */
 
 const zerodbService = require('../../services/zerodbService');
+const { KEYWORD_SEARCH_SCAN_LIMIT, rowMatchesKeyword } = require('../../utils/keywordSearch');
 const {
   resolveTargetCompanyId,
   isCompanyScopeSatisfied,
@@ -637,32 +638,38 @@ const searchFinancialReports = async (req, res) => {
       return res.status(200).json([]);
     }
 
-    // Escape regex special characters to prevent injection
-    const escapedQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-    // Build search filter using regex-like pattern. companyId sits OUTSIDE the
-    // $or so it conjoins with it rather than becoming a fourth alternative —
-    // adding it as another $or branch would have widened the search instead of
-    // narrowing it, which is the kind of correct-looking edit that reads as a
-    // fix in review.
-    const filter = {
-      companyId,
-      $or: [
-        { reportingPeriod: { $regex: escapedQ, $options: 'i' } },
-        { reportType: { $regex: escapedQ, $options: 'i' } },
-        { notes: { $regex: escapedQ, $options: 'i' } }
-      ]
-    };
-
+    // Issue #2017 (site 3). This sent
+    //   { companyId, $or: [{ reportingPeriod: { $regex } }, { reportType: ... },
+    //                      { notes: ... }] }
+    // and ZeroDB implements neither `$or` nor `$regex`: the local matcher
+    // returned nothing and the remote post-filter returned the company's first
+    // 100 reports, whatever `q` was. The wire filter is now the tenant term
+    // ALONE — companyId still conjoins, it simply has nothing to conjoin with —
+    // and the keyword is matched in JS as a literal, case-insensitive
+    // substring (which is what the old escaping was approximating).
+    //
+    // Scan bound: at most KEYWORD_SEARCH_SCAN_LIMIT of the company's reports
+    // are read per search (newest first, so a capped scan drops the oldest).
+    // The response is a bare array, so a capped scan is reported with the
+    // X-Search-Scan-Truncated header rather than a changed body shape.
     const financialReports = await zerodbService.queryTable('financial_reports', {
-      filter,
-      sort: { reportDate: -1 }
+      filter: { companyId },
+      sort: { reportDate: -1 },
+      limit: KEYWORD_SEARCH_SCAN_LIMIT
     });
 
     // Unwrap and enforce exact company equality. This handler previously
     // returned the raw ZeroDB envelope, which is why the post-filter has to
-    // unwrap first — see the note on unwrapRows.
-    const reports = filterRowsToCompany(unwrapRows(financialReports), companyId);
+    // unwrap first — see the note on unwrapRows. Tenancy is decided BEFORE
+    // the keyword match, so another tenant's row can never be matched in.
+    const scanned = unwrapRows(financialReports);
+    const reports = filterRowsToCompany(scanned, companyId).filter((r) =>
+      rowMatchesKeyword(r, q, ['reportingPeriod', 'reportType', 'notes'])
+    );
+
+    if (scanned.length >= KEYWORD_SEARCH_SCAN_LIMIT && typeof res.set === 'function') {
+      res.set('X-Search-Scan-Truncated', 'true');
+    }
 
     return res.status(200).json(reports);
   } catch (error) {

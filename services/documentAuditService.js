@@ -9,6 +9,7 @@
 
 const databaseAdapter = require('./databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
+const { KEYWORD_SEARCH_SCAN_LIMIT, rowMatchesKeyword, paginateMatches } = require('../utils/keywordSearch');
 
 // Action types for document audit
 const ACTION_TYPES = [
@@ -616,20 +617,60 @@ class DocumentAuditService {
       }
     }
 
+    const limit = searchParams.limit || 100;
+    const skip = searchParams.skip || 0;
+
+    // Issue #1979 defect 2 / #2017 site 4. A keyword used to add
+    //   query.$or = [{ 'metadata.reason': { $regex } }, { 'actor.email': ... },
+    //                { 'actor.name': ... }]
+    // and ZeroDB implements neither `$or` nor `$regex`: zero entries on the
+    // local path, every entry on the remote one — and `hasMore` lied on both,
+    // because `count()` was handed the same unexecutable filter.
+    //
+    // Now: read the scoped set (the remaining equality/range terms, no `$or`,
+    // no store-side paging), decide tenancy in JS, match the keyword in JS,
+    // and page the MATCHED set so `total`/`hasMore` describe what the caller
+    // can actually page through. Paging the raw set first would return the
+    // wrong N entries — a sparse match set would come back with empty pages.
+    //
+    // Scan bound: at most KEYWORD_SEARCH_SCAN_LIMIT entries (newest first)
+    // are read per keyword search. `pagination.scanTruncated` reports when the
+    // bound was reached, so a possibly-partial trail is never presented as
+    // complete. The non-keyword path below is unchanged.
     if (searchParams.keyword) {
-      query.$or = [
-        { 'metadata.reason': { $regex: searchParams.keyword, $options: 'i' } },
-        { 'actor.email': { $regex: searchParams.keyword, $options: 'i' } },
-        { 'actor.name': { $regex: searchParams.keyword, $options: 'i' } }
-      ];
+      const scanned = (await databaseAdapter.find('DocumentAuditTrail', query, {
+        sort: { timestamp: -1 },
+        limit: KEYWORD_SEARCH_SCAN_LIMIT
+      })) || [];
+
+      // Tenancy BEFORE the keyword match, so another tenant's entry can never
+      // be matched in or counted.
+      const matched = DocumentAuditService.scopeEntriesToCompany(
+        scanned,
+        searchParams.companyId
+      ).filter((entry) => rowMatchesKeyword(
+        entry,
+        searchParams.keyword,
+        ['metadata.reason', 'actor.email', 'actor.name']
+      ));
+
+      const paged = paginateMatches(matched, { skip, limit }, 100);
+
+      return {
+        results: paged.page,
+        pagination: {
+          total: paged.total,
+          limit,
+          skip,
+          hasMore: paged.hasMore,
+          scanTruncated: scanned.length >= KEYWORD_SEARCH_SCAN_LIMIT
+        }
+      };
     }
 
     const queryOptions = {
       sort: { timestamp: -1 }
     };
-
-    const limit = searchParams.limit || 100;
-    const skip = searchParams.skip || 0;
 
     queryOptions.limit = limit;
     queryOptions.skip = skip;

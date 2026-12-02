@@ -207,10 +207,81 @@ describe('ReportLibraryService', () => {
         expect(result).toHaveProperty('reports');
       });
 
-      it('should filter by search term', async () => {
-        databaseAdapter.find.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
-        await ReportLibraryService.getLibrary({ search: 'balance' });
-        expect(databaseAdapter.find).toHaveBeenCalledWith('ReportTemplate', expect.objectContaining({ $or: expect.any(Array) }), expect.any(Object));
+      // Issue #2017 site 2. The previous case here asserted only that a `$or`
+      // was BUILT (`expect.objectContaining({ $or: expect.any(Array) })`) and
+      // returned its fixture regardless of the filter, so it passed green on a
+      // search that ZeroDB cannot execute. These assert which templates come
+      // BACK for a term instead.
+      describe('keyword search (#2017 site 2)', () => {
+        const templates = [
+          { templateId: 'T1', categoryId: 'CAT-001', name: 'Balance Sheet', description: 'Assets and liabilities' },
+          { templateId: 'T2', categoryId: 'CAT-001', name: 'Income Statement', description: 'P&L incl. balance adjustments' },
+          { templateId: 'T3', categoryId: 'CAT-002', name: 'Cap Table Summary', description: 'Ownership by class' }
+        ];
+
+        const run = async (filters) => {
+          databaseAdapter.find
+            .mockResolvedValueOnce([{ categoryId: 'CAT-001' }, { categoryId: 'CAT-002' }])
+            .mockResolvedValueOnce(templates);
+          return ReportLibraryService.getLibrary(filters);
+        };
+
+        it('sends no $or (or any $regex) to the store', async () => {
+          await run({ search: 'balance' });
+          const [table, query, options] = databaseAdapter.find.mock.calls[1];
+          expect(table).toBe('ReportTemplate');
+          expect(query).toEqual({ status: 'active' });
+          expect(JSON.stringify(query)).not.toMatch(/\$or|\$regex/);
+          expect(options.limit).toBeGreaterThan(100);
+        });
+
+        it('returns templates matching on name OR description, case-insensitively', async () => {
+          const result = await run({ search: 'BALANCE' });
+          expect(result.reports.map((t) => t.templateId)).toEqual(['T1', 'T2']);
+          expect(result.totalCount).toBe(2);
+        });
+
+        it('excludes non-matching templates', async () => {
+          const result = await run({ search: 'ownership' });
+          expect(result.reports.map((t) => t.templateId)).toEqual(['T3']);
+        });
+
+        it('returns nothing for a term no template contains', async () => {
+          const result = await run({ search: 'nonexistent' });
+          expect(result.reports).toEqual([]);
+          expect(result.totalCount).toBe(0);
+        });
+
+        it('derives reportCount from the MATCHED set', async () => {
+          const result = await run({ search: 'balance' });
+          const counts = Object.fromEntries(result.categories.map((c) => [c.categoryId, c.reportCount]));
+          expect(counts).toEqual({ 'CAT-001': 2, 'CAT-002': 0 });
+        });
+
+        it('keeps categoryId as a store-side equality term alongside the search', async () => {
+          await run({ search: 'balance', categoryId: 'CAT-001' });
+          expect(databaseAdapter.find.mock.calls[1][1]).toEqual({ status: 'active', categoryId: 'CAT-001' });
+        });
+
+        it('treats regex metacharacters literally', async () => {
+          const result = await run({ search: 'P&L incl.' });
+          expect(result.reports.map((t) => t.templateId)).toEqual(['T2']);
+          const none = await run({ search: '.*' });
+          expect(none.reports).toEqual([]);
+        });
+
+        it('flags scanTruncated when the scan hit its row cap', async () => {
+          const { KEYWORD_SEARCH_SCAN_LIMIT } = require('../../../utils/keywordSearch');
+          const full = Array.from({ length: KEYWORD_SEARCH_SCAN_LIMIT }, (_, i) => ({
+            templateId: `T${i}`, categoryId: 'CAT-001', name: `Report ${i}`
+          }));
+          databaseAdapter.find.mockResolvedValueOnce([]).mockResolvedValueOnce(full);
+          const result = await ReportLibraryService.getLibrary({ search: 'report' });
+          expect(result.scanTruncated).toBe(true);
+
+          const small = await run({ search: 'balance' });
+          expect(small.scanTruncated).toBe(false);
+        });
       });
     });
   });

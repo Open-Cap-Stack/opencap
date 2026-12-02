@@ -548,27 +548,125 @@ describe('DocumentAuditService', () => {
       );
     });
 
-    it('should support keyword search', async () => {
-      const searchParams = {
-        keyword: 'admin'
-      };
+    // Issue #1979 defect 2 / #2017 site 4. The previous case asserted only
+    // that a `$or` of `$regex` terms was BUILT and passed to the adapter — a
+    // filter ZeroDB implements neither half of, so the real search returned
+    // zero rows locally and every row remotely while this stayed green. These
+    // assert which entries come BACK and what the pagination says about them.
+    describe('keyword search (#1979 defect 2)', () => {
+      const CO = 'company-789';
+      const entry = (auditId, over = {}) => ({
+        auditId,
+        actionType: 'viewed',
+        actor: { userId: 'u', email: 'someone@example.com', name: 'Someone' },
+        metadata: { companyId: CO },
+        ...over
+      });
 
-      databaseAdapter.find.mockResolvedValue([]);
-      databaseAdapter.count.mockResolvedValue(0);
+      it('sends no $or / $regex to the store and no store-side paging', async () => {
+        databaseAdapter.find.mockResolvedValue([]);
 
-      await DocumentAuditService.searchAuditTrail(searchParams);
+        await DocumentAuditService.searchAuditTrail({ keyword: 'admin', companyId: CO, limit: 10, skip: 20 });
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith(
-        'DocumentAuditTrail',
-        expect.objectContaining({
-          $or: expect.arrayContaining([
-            { 'metadata.reason': expect.any(Object) },
-            { 'actor.email': expect.any(Object) },
-            { 'actor.name': expect.any(Object) }
-          ])
-        }),
-        expect.any(Object)
-      );
+        const [table, query, options] = databaseAdapter.find.mock.calls[0];
+        expect(table).toBe('DocumentAuditTrail');
+        expect(query).toEqual({ 'metadata.companyId': CO });
+        expect(JSON.stringify(query)).not.toMatch(/\$or|\$regex/);
+        expect(options.skip).toBeUndefined();
+        const { KEYWORD_SEARCH_SCAN_LIMIT } = require('../../../utils/keywordSearch');
+        expect(options.limit).toBe(KEYWORD_SEARCH_SCAN_LIMIT);
+        expect(options.sort).toEqual({ timestamp: -1 });
+        // total comes from the matched set, not a count() given the same
+        // filter the find could not honour either.
+        expect(databaseAdapter.count).not.toHaveBeenCalled();
+      });
+
+      it('finds a keyword in metadata.reason, actor.email or actor.name, case-insensitively', async () => {
+        databaseAdapter.find.mockResolvedValue([
+          entry('by-reason', { metadata: { companyId: CO, reason: 'ADMIN override' } }),
+          entry('by-email', { actor: { email: 'admin@acme.test', name: 'X' } }),
+          entry('by-name', { actor: { email: 'x@y.z', name: 'Site Admin' } }),
+          entry('miss')
+        ]);
+
+        const result = await DocumentAuditService.searchAuditTrail({ keyword: 'admin', companyId: CO });
+
+        expect(result.results.map((e) => e.auditId)).toEqual(['by-reason', 'by-email', 'by-name']);
+        expect(result.pagination.total).toBe(3);
+        expect(result.pagination.hasMore).toBe(false);
+      });
+
+      it('excludes entries that match on none of the searched fields', async () => {
+        databaseAdapter.find.mockResolvedValue([
+          entry('a', { actionType: 'admin' }), // actionType is not a searched field
+          entry('b', { documentId: 'admin-doc' })
+        ]);
+
+        const result = await DocumentAuditService.searchAuditTrail({ keyword: 'admin', companyId: CO });
+
+        expect(result.results).toEqual([]);
+        expect(result.pagination.total).toBe(0);
+        expect(result.pagination.hasMore).toBe(false);
+      });
+
+      it('never returns another company entry, even one that matches the keyword', async () => {
+        databaseAdapter.find.mockResolvedValue([
+          entry('mine', { metadata: { companyId: CO, reason: 'wire transfer' } }),
+          entry('theirs', { metadata: { companyId: 'company-other', reason: 'wire transfer' } }),
+          entry('untenanted', { metadata: { reason: 'wire transfer' } })
+        ]);
+
+        const result = await DocumentAuditService.searchAuditTrail({ keyword: 'wire', companyId: CO });
+
+        expect(result.results.map((e) => e.auditId)).toEqual(['mine']);
+        // The other tenant's match must not leak into the count either.
+        expect(result.pagination.total).toBe(1);
+      });
+
+      it('paginates AFTER filtering: page 2 is correct when matches are sparse', async () => {
+        // 12 rows, matches at positions 1, 4, 7, 10 (every third). Paging the
+        // raw set first (skip 2, limit 2 => rows 2-3) would return no match at
+        // all; paging the matched set returns the 3rd and 4th match.
+        const rows = Array.from({ length: 12 }, (_, i) =>
+          entry(`e${i}`, i % 3 === 1 ? { metadata: { companyId: CO, reason: `needle ${i}` } } : {})
+        );
+        databaseAdapter.find.mockResolvedValue(rows);
+
+        const page1 = await DocumentAuditService.searchAuditTrail({ keyword: 'needle', companyId: CO, limit: 2, skip: 0 });
+        expect(page1.results.map((e) => e.auditId)).toEqual(['e1', 'e4']);
+        expect(page1.pagination).toEqual({ total: 4, limit: 2, skip: 0, hasMore: true, scanTruncated: false });
+
+        const page2 = await DocumentAuditService.searchAuditTrail({ keyword: 'needle', companyId: CO, limit: 2, skip: 2 });
+        expect(page2.results.map((e) => e.auditId)).toEqual(['e7', 'e10']);
+        expect(page2.pagination).toEqual({ total: 4, limit: 2, skip: 2, hasMore: false, scanTruncated: false });
+      });
+
+      it('flags scanTruncated when the scan hit its row cap', async () => {
+        const { KEYWORD_SEARCH_SCAN_LIMIT } = require('../../../utils/keywordSearch');
+        databaseAdapter.find.mockResolvedValue(
+          Array.from({ length: KEYWORD_SEARCH_SCAN_LIMIT }, (_, i) => entry(`e${i}`))
+        );
+
+        const result = await DocumentAuditService.searchAuditTrail({ keyword: 'someone', companyId: CO, limit: 5 });
+
+        expect(result.results).toHaveLength(5);
+        expect(result.pagination.total).toBe(KEYWORD_SEARCH_SCAN_LIMIT);
+        expect(result.pagination.scanTruncated).toBe(true);
+      });
+
+      it('leaves the non-keyword path on store-side paging + count, unchanged', async () => {
+        databaseAdapter.find.mockResolvedValue([entry('a')]);
+        databaseAdapter.count.mockResolvedValue(1);
+
+        await DocumentAuditService.searchAuditTrail({ companyId: CO, limit: 10, skip: 5 });
+
+        expect(databaseAdapter.find).toHaveBeenCalledWith(
+          'DocumentAuditTrail',
+          { 'metadata.companyId': CO },
+          { sort: { timestamp: -1 }, limit: 10, skip: 5 }
+        );
+        expect(databaseAdapter.count).toHaveBeenCalled();
+      });
     });
 
     it('should handle empty search params', async () => {
