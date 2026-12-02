@@ -339,6 +339,9 @@ exports.updateStakeholderById = async (req, res) => {
     delete updates._id;
     delete updates.row_id;
     delete updates.stakeholderId;
+    // Server-owned discriminator of the shared `stakeholders` table: setting
+    // `_type: 'investor'` would turn this row into an investor for both models.
+    delete updates._type;
 
     let stakeholder = await Stakeholder.findByIdAndUpdate(
       req.params.id,

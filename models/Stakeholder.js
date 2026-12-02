@@ -253,6 +253,10 @@ const Stakeholder = {
             tags: [],
             ...data
         };
+        // `_type` is the shared table's discriminator and is server-owned: a
+        // caller-supplied `_type: 'investor'` would make this row an investor
+        // to Investor.isInvestorRow and invisible to isStakeholderRow.
+        delete dataWithDefaults._type;
 
         return baseModel.create.call(baseModel, dataWithDefaults);
     },

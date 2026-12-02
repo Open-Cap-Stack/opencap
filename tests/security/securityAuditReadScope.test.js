@@ -35,20 +35,22 @@ const VICTIM = 'spacetime-industries';
 
 // Prefixed `mock` so jest's module-factory hoisting rule permits the
 // reference inside jest.mock below.
+// Each row carries `_type: 'security_audit'`, as SecurityAudit.create stamps
+// it on every persisted row (isSecurityAuditRow requires it).
 const mockROWS = [
   {
-    eventId: 'e-own', companyId: OWN, level: 'critical', reviewed: false,
+    eventId: 'e-own', companyId: OWN, level: 'critical', reviewed: false, _type: 'security_audit',
     eventType: 'auth.login.failure', timestamp: new Date().toISOString(),
     userContext: { userId: 'u-own', userEmail: 'own@example.com' },
   },
   {
-    eventId: 'e-victim', companyId: VICTIM, level: 'critical', reviewed: false,
+    eventId: 'e-victim', companyId: VICTIM, level: 'critical', reviewed: false, _type: 'security_audit',
     eventType: 'auth.login.failure', timestamp: new Date().toISOString(),
     userContext: { userId: 'u-victim', userEmail: 'VICTIM_EMAIL@example.com' },
   },
   {
     // A genuinely pre-auth event: a failed login before any company is known.
-    eventId: 'e-anon', companyId: null, level: 'critical', reviewed: false,
+    eventId: 'e-anon', companyId: null, level: 'critical', reviewed: false, _type: 'security_audit',
     eventType: 'auth.login.failure', timestamp: new Date().toISOString(),
     userContext: { userId: 'anonymous', userEmail: 'unknown' },
   },

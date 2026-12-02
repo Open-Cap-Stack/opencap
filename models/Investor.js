@@ -166,7 +166,30 @@ function validateInvestor(data) {
  * `Stakeholder.isStakeholderRow` and for the same reason: `investorId` is
  * `required: true` here and is never written by `Stakeholder`.
  */
-const isInvestorRow = (row) => Boolean(row && typeof row === 'object' && row.investorId);
+/*
+ * Follow-up to #2159: `investorId` presence ALONE does not identify the row
+ * type. stakeholderController.createStakeholder passes `{ ...req.body }` to
+ * Stakeholder.create, which spreads it, so a stakeholder row can carry an
+ * `investorId` — and it then passed this guard on every write seam.
+ *
+ * Positive identification is `_type === 'investor'`, but it cannot be the
+ * whole predicate: the "stamped since 68644e3b" claim above holds for
+ * `Investor.create` only. investorController.createInvestor and the bulk
+ * import write through `databaseAdapter.create('Investor', ...)`, which
+ * bypasses `create` below and stamps nothing, so UNSTAMPED genuine investor
+ * rows exist and are still being written. Those rows never carry
+ * `stakeholderId`, while every row Stakeholder.create writes does. So an
+ * unstamped row is an investor only when it lacks that stakeholder-only
+ * marker; a stamped investor linked to a stakeholder (`stakeholderId` +
+ * `_type: 'investor'`) is still an investor. Stakeholder writers strip a
+ * client-supplied `_type`, so the stamp cannot be forged from there.
+ */
+const isInvestorRow = (row) => Boolean(
+    row && typeof row === 'object' && !Array.isArray(row) && row.investorId && (
+        row._type === 'investor'
+        || ((row._type === undefined || row._type === null) && !row.stakeholderId)
+    )
+);
 
 /** Keep only genuine investor rows from a read of the shared table. */
 const onlyInvestors = (rows) => (Array.isArray(rows) ? rows.filter(isInvestorRow) : []);

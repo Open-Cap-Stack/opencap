@@ -162,7 +162,23 @@ function validateSecurityAudit(data) {
  * leave the next added read unguarded by default. One seam is the thing to
  * audit.
  */
-const isSecurityAuditRow = (row) => Boolean(row && typeof row === 'object' && row.eventId);
+/*
+ * Follow-up to #2159: `eventId` presence ALONE does not identify the row type.
+ * controllers/activityController.js createActivity writes
+ * `{ ...stripTenancyFields(req.body), companyId }`, so an activity row can carry
+ * an `eventId`, and it then passed this guard on every write seam.
+ *
+ * Positive identification is safe here with NO legacy branch: every audit row
+ * ever persisted was written by `create` below, which stamps
+ * `_type: 'security_audit'` AFTER `...data` (so a caller cannot override it).
+ * Rows were only persisted at all from #1243 (securityAuditLogger ->
+ * `model.create`), and the stamp predates that (68644e3b). Activity writers
+ * strip a client-supplied `_type`, so the stamp cannot be forged from there.
+ */
+const isSecurityAuditRow = (row) => Boolean(
+    row && typeof row === 'object' && !Array.isArray(row)
+    && row.eventId && row._type === 'security_audit'
+);
 
 /** Keep only genuine security-audit rows from a read of the shared table. */
 const onlySecurityAudits = (rows) => (Array.isArray(rows) ? rows.filter(isSecurityAuditRow) : []);
@@ -544,3 +560,4 @@ const SecurityAudit = {
 };
 
 module.exports = SecurityAudit;
+module.exports.isSecurityAuditRow = isSecurityAuditRow;

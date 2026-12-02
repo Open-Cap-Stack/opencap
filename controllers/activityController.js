@@ -146,6 +146,10 @@ exports.createActivity = async (req, res) => {
     // the row would be pinned to the caller under one name and to the victim
     // under another (#1203).
     const payload = { ...stripTenancyFields(req.body, req.user), companyId };
+    // `_type` is the shared `audit_logs` table's discriminator and is
+    // server-owned: `_type: 'security_audit'` would make this row a
+    // SecurityAudit row to that model's guard.
+    delete payload._type;
 
     const activity = await databaseAdapter.create('Activity', payload);
     res.status(201).send(activity);
@@ -280,6 +284,7 @@ exports.updateActivity = async (req, res) => {
     // a tenancy field. Two write handlers disagreeing about that is how the
     // next sweep misses one.
     const updates = stripTenancyFields(req.body, req.user);
+    if (updates && typeof updates === 'object') delete updates._type; // server-owned discriminator, see createActivity
 
     const activity = await databaseAdapter.findByIdAndUpdate(
       'Activity',

@@ -316,7 +316,11 @@ describe('#1675 remainder — Investor and SecurityAudit register a write guard'
       expect(deletedRowIds(writes)).toContain('row-no-type');
     });
 
-    it('SecurityAudit keys on eventId presence, matching its read filter', async () => {
+    it('SecurityAudit requires the _type stamp, matching its read filter', async () => {
+      // Tightened after #2159: an `eventId` alone is not an audit row, because
+      // an activity written from a request body can carry one. Every persisted
+      // audit row is stamped by SecurityAudit.create, so an unstamped row is
+      // never a genuine audit event (see models/SecurityAudit.js).
       const { writes } = await withStubbedTransport(
         [securityAuditRow({ _type: undefined, row_id: 'row-audit-no-type' })],
         async () => {
@@ -325,7 +329,7 @@ describe('#1675 remainder — Investor and SecurityAudit register a write guard'
         }
       );
 
-      expect(deletedRowIds(writes)).toContain('row-audit-no-type');
+      expect(deletedRowIds(writes)).not.toContain('row-audit-no-type');
     });
   });
 });
