@@ -11,7 +11,11 @@ const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const databaseAdapter = require('../../services/databaseAdapter');
 const { v4: uuidv4 } = require('uuid');
-const { assertCompanyOwnership, stripTenancyFields } = require('../../middleware/companyScope');
+const {
+  assertCompanyOwnership,
+  stripTenancyFields,
+  COMPANY_ID_ALIASES,
+} = require('../../middleware/companyScope');
 // Issue #1057: the PUT and DELETE guards are shared across the three board
 // route files rather than written out six times. See
 // middleware/boardRouteGuards.js for why, and for the misleading comment #847
@@ -173,7 +177,10 @@ router.post('/:id/vote', hasRole(BOARD_ROLES), async (req, res) => {
       return res.status(403).json({ error: 'Access denied: no voter identity on token' });
     }
 
-    // `resolveOwnedBoardRecord` accepts an `_id`, a `row_id` or the business id;
+    // `resolveOwnedBoardRecord` accepts an `_id`, a `row_id` or the business id
+    // (the last only since #2173 added BoardResolution to databaseAdapter's
+    // `_businessIdField` map — before that this comment was false and every
+    // vote by resolutionId 404'd in production);
     // the model's filter is keyed on `resolutionId`, so pass the resolved
     // record's business id rather than the raw URL parameter. This is #1560's
     // lesson (six SAFE handlers passed the raw URL id straight to the write and
@@ -190,11 +197,21 @@ router.post('/:id/vote', hasRole(BOARD_ROLES), async (req, res) => {
       });
     }
 
+    // Issue #2173: the ownership check above passed on THIS row, but the write
+    // re-selects by `{ resolutionId }`, which is not tenant-scoped: POST
+    // honours a client-supplied resolutionId and ZeroDB substring-matches, so
+    // `RES-1` also selects another company's `RES-1ABCDEF0`. Pin the write to
+    // the tenancy field the authorised row actually carries.
+    const tenancyKey = COMPANY_ID_ALIASES.find(
+      (k) => existing[k] !== undefined && existing[k] !== null && existing[k] !== ''
+    );
+    const scope = tenancyKey ? { [tenancyKey]: existing[tenancyKey] } : {};
+
     const updated = await BoardResolution.recordResolutionVote(resolutionId, {
       voterId,
       vote: req.body?.vote,
       voterName: req.body?.voterName,
-    });
+    }, scope);
 
     return res.status(200).json(updated);
   } catch (error) {

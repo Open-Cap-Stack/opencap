@@ -209,7 +209,9 @@ describe('Issue #1539 — POST /board-resolutions/:id/vote', () => {
 
       expect(BoardResolution.recordResolutionVote).toHaveBeenCalledWith(
         RES_ID,
-        expect.objectContaining({ voterId: 'u-self', vote: 'against' })
+        expect.objectContaining({ voterId: 'u-self', vote: 'against' }),
+        // #2173: the write is pinned to the authorised row's tenancy.
+        { companyId: OWN }
       );
       const passed = BoardResolution.recordResolutionVote.mock.calls[0][1];
       expect(passed.voterId).not.toBe('u-other-director');
@@ -240,9 +242,9 @@ describe('Issue #1539 — POST /board-resolutions/:id/vote', () => {
       await vote(req('admin', { id: ID, body: { vote: 'for' } }), res);
 
       expect(BoardResolution.recordResolutionVote)
-        .toHaveBeenCalledWith(RES_ID, expect.anything());
+        .toHaveBeenCalledWith(RES_ID, expect.anything(), { companyId: OWN });
       expect(BoardResolution.recordResolutionVote)
-        .not.toHaveBeenCalledWith(ID, expect.anything());
+        .not.toHaveBeenCalledWith(ID, expect.anything(), expect.anything());
     });
 
     it('refuses a legacy row with no resolutionId instead of writing to a filter that matches nothing', async () => {

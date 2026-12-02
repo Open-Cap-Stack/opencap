@@ -186,9 +186,14 @@ const BoardResolution = {
    * @param {string} voteData.voterId - who is voting (required; the merge key)
    * @param {string} voteData.vote    - one of VOTE_TYPES
    * @param {string} [voteData.voterName]
+   * @param {Object} [scope] - extra exact-key constraints ANDed into the write
+   *   filter. Issue #2173: the route passes the resolved row's tenancy field,
+   *   because `{ resolutionId }` alone is not tenant-scoped — POST honours a
+   *   client-supplied resolutionId and ZeroDB substring-matches string
+   *   filters, so `RES-1` also matches another company's `RES-1ABCDEF0`.
    * @returns {Promise<Object>} the resolution after the vote
    */
-  async recordResolutionVote(resolutionId, voteData = {}) {
+  async recordResolutionVote(resolutionId, voteData = {}, scope = {}) {
     // Validated before touching the row: a malformed vote is the caller's
     // error regardless of what the record looks like.
     if (!voteData.voterId) {
@@ -200,7 +205,7 @@ const BoardResolution = {
 
     return guardedMerge({
       model: baseModel,
-      filter: { resolutionId },
+      filter: { ...scope, resolutionId },
       notFoundMessage: 'Resolution not found',
 
       // Re-checked on every attempt, so a resolution withdrawn by a concurrent

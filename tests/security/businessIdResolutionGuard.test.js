@@ -127,6 +127,8 @@ const PREFIXES = {
   reportId: 'RPT-1764100000000-AB12CD',
   webhookId: 'WH-ABCD1234',
   deliveryId: 'DEL-ABCD1234',
+  // #2173: the exact id measured 404ing in production.
+  resolutionId: 'RES-9865D0EF',
 };
 
 function deriveCasesFromMap() {
@@ -226,6 +228,10 @@ describe('Business-id resolution guard (#964)', () => {
       expect(covered).toContain('EquityPlanReport');  // #1696
       expect(covered).toContain('Webhook');           // #1748
       expect(covered).toContain('WebhookDelivery');   // #1748
+      // #2173: absent from the map, so every /board-resolutions/:id route —
+      // including the vote CastVoteModal posts — 404'd on `RES-…` in production.
+      expect(covered).toContain('BoardResolution');
+      expect(databaseAdapter._businessIdField('BoardResolution')).toBe('resolutionId');
     });
 
     it('does not map WebhookDelivery to its PARENT webhook id', () => {

@@ -466,6 +466,20 @@ class DatabaseAdapter {
       // parent key carried by a child row, so the `WebhookDelivery` hazard does
       // not apply. Pinned by tests/security/investorBusinessIdResolution.test.js.
       Investor: 'investorId',
+      // #2173: `POST /board-resolutions` mints `RES-XXXXXXXX` and returns it,
+      // opencap-frontend's CastVoteModal (#438) votes by it, and the vote
+      // handler's own comment said `resolveOwnedBoardRecord` resolved it — but
+      // with no entry here every `/board-resolutions/:id` handler (GET, vote,
+      // PUT, DELETE) answered 404 on it in production. A ninth recurrence of
+      // this fixed-list gap, hidden because the route suite mocked `findById`.
+      //
+      // `resolutionId` is the model's OWN id and `board_resolution` holds only
+      // resolutions, so the `WebhookDelivery` parent-key hazard does not apply.
+      // Tenancy is unchanged: every caller resolves through
+      // `resolveOwnedBoardRecord`, which runs `assertCompanyOwnership` on the
+      // row whichever id found it. Pinned by
+      // tests/security/boardResolutionBusinessIdRoutes.test.js.
+      BoardResolution: 'resolutionId',
       // NOT ADDED, deliberately: `Invoice`. Its only two sites pass
       // `billingRowKey(existing)` — an already-resolved row key, not a raw
       // `INV-` — so there is no call site a map entry would fix. This is the
