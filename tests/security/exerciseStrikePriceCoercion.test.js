@@ -225,12 +225,17 @@ describe('#1809 a ZeroDB string strikePrice must not block an exercise', () => {
     it('proves the gap in the bare helper, so the extra gate is justified by measurement', () => {
       const bare = (raw) => numericField(raw, null);
 
-      // The shapes the bare call gets WRONG — each would price at $0.
-      expect(bare(null)).toBe(0);
-      expect(bare('')).toBe(0);
-      expect(bare('   ')).toBe(0);
+      // Since #1973 (option B) the helper itself returns the fallback for the
+      // ABSENT shapes, so these four no longer price at $0 even bare:
+      expect(bare(null)).toBeNull();
+      expect(bare('')).toBeNull();
+      expect(bare('   ')).toBeNull();
+      expect(bare([])).toBeNull();
+
+      // The one shape the bare call still gets WRONG is a boolean — a
+      // wrong-typed value, not an absence, which #1973 deliberately left to
+      // Number(). That alone keeps the typeof gate load-bearing.
       expect(bare(false)).toBe(0);
-      expect(bare([])).toBe(0);
 
       // …and the ones it already gets right, which is why `undefined` and
       // garbage are refused either way. Said explicitly to keep the claim

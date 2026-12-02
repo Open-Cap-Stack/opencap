@@ -94,18 +94,17 @@ const { numericField } = require('../../utils/numericField');
 const ABSENT_SHAPES = [undefined, null, '', 'garbage', NaN];
 
 describe('#1892 the numericField/|| interaction that nearly shipped an off-by-one', () => {
-  it('numericField alone does NOT preserve a non-zero default for null or empty string', () => {
-    // The premise of the `|| 1` wrapper used in the fixes. Asserted rather
-    // than described, because this is the single most likely thing for a
-    // later "simplification" to remove — and removing it reintroduces a
-    // silent off-by-one on a version number, not a crash.
+  it('numericField alone now preserves a non-zero default for null or empty string (#1973)', () => {
+    // Was the premise of the `|| 1` wrapper: before #1973's option B,
+    // `numericField(null, 1)` was 0. Flipped deliberately when that landed —
+    // the helper now returns the fallback for absent values itself, so the
+    // wrapper is redundant for absence and only matters for a stored 0.
     expect(numericField(undefined, 1)).toBe(1);
     expect(numericField('garbage', 1)).toBe(1);
-    // ...but these two are FINITE under Number(), so the fallback never fires:
-    expect(Number(null)).toBe(0);
-    expect(Number('')).toBe(0);
-    expect(numericField(null, 1)).toBe(0);
-    expect(numericField('', 1)).toBe(0);
+    expect(numericField(null, 1)).toBe(1);
+    expect(numericField('', 1)).toBe(1);
+    // A stored 0 is a value, not an absence — the case a floor still covers.
+    expect(numericField(0, 1)).toBe(0);
   });
 
   it('the (numericField(x, 1) || 1) shape yields 1 for every absent shape', () => {

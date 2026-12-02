@@ -213,15 +213,10 @@ const ScheduledTrigger = {
      * are coerced here, not just the counter.
      *
      * The `maxAttempts` fallback needs more than `numericField`'s second
-     * argument, and a test caught me getting this wrong first time.
-     *
-     * `numericField(null, 3)` returns **0**, not 3 — `Number(null)` is `0`,
-     * which is finite, so the fallback never fires. Same for `''` and `[]`.
-     * A row with `maxAttempts: null` would therefore yield a limit of 0, and
-     * `attempts >= 0` is true on the very first failure, disabling the
-     * trigger immediately. That is precisely the "worse bug introduced by the
-     * fix" that utils/numericField's header warns about (it cost #1779 a $0
-     * MFN cap), and the fallback argument alone does not prevent it.
+     * argument. Before #1973, `numericField(null, 3)` returned 0 and a null
+     * limit disabled the trigger on its first failure; option B fixed that in
+     * the helper. What the helper deliberately does NOT do is replace a
+     * STORED 0 (or a negative), which would still mean "never attempt".
      *
      * So a non-POSITIVE limit falls back to the schema default
      * (`{ type: 'number', default: 3 }`, declared above). A limit of 0 or less

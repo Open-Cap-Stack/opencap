@@ -25,12 +25,11 @@ const { numericField } = require('../utils/numericField');
 /**
  * A share class's conversion ratio, defaulting to 1:1.
  *
- * Issue #1962: `numericField(x, 1)` is NOT a drop-in for `(x || 1)`. The
- * helper returns its fallback only when `Number(value)` is non-finite, and
- * `Number(null)` is `0` — finite — so `numericField(null, 1)` is **0**, not 1.
- * Same for `''` and `[]`. A preferred class storing `conversionRatio: null`
- * (the natural way to record a plain 1:1) therefore converted to ZERO common
- * shares.
+ * Issue #1962: before #1973, `numericField(null, 1)` was **0**, not 1 (and
+ * likewise for `''` and `[]`), so a preferred class storing
+ * `conversionRatio: null` — the natural way to record a plain 1:1 — converted
+ * to ZERO common shares. #1973's option B now returns the fallback for those
+ * absent values in the helper itself.
  *
  * A ratio of 0 is also not a meaningful conversion ratio — it means the class
  * converts to nothing — so a non-positive value falls back to 1 rather than

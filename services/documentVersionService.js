@@ -145,28 +145,19 @@ class DocumentVersionService {
     // introduced after #1892 closed the old one, which is why ordering and
     // allocation had to be fixed together.
     //
-    // Issue #1973: the `|| 1` is load-bearing for the same reason the comment
-    // on `majorVersion` below says it is — and it was missing here, thirteen
-    // lines above that comment, in the same function. `numericField`'s fallback
-    // fires only when `Number(x)` is NON-finite, and `Number(null)`,
-    // `Number('')` and `Number([])` are all `0`, so a nullish stored
-    // `versionNumber` gave `0 + 1` = 1 rather than advancing.
+    // Issue #1973: a nullish stored `versionNumber` used to give `0 + 1` = 1
+    // here — `numericField(null, 1)` was 0 — so the new version collided with
+    // v1 in both the ordering above (which decides WHICH VERSION IS CURRENT)
+    // and the `.../v${newVersionNumber}/...` storage key below. #2111 patched
+    // it with a `|| 1` floor.
     //
-    // That is worse here than for `majorVersion`, which has no consumer beyond
-    // display. Two things read `versionNumber`:
-    //
-    //   - the ordering above, which is what decides WHICH VERSION IS CURRENT.
-    //     (#1973 described this as the `limit: 1` query; #2109 removed that
-    //     limit and moved the ordering into `byVersionDesc`, for the reason that
-    //     helper documents. The consequence is unchanged: a new version numbered
-    //     1 instead of 2 does not sort to the top, so the version just uploaded
-    //     is not the one served.)
-    //   - the storage key below, `.../v${newVersionNumber}/...`, so the new
-    //     version is written over the existing v1's path.
-    //
-    // So it collided with the existing version in both the ordering and the
-    // object store, rather than merely being mislabelled.
-    const newVersionNumber = latestVersion ? (numericField(latestVersion.versionNumber, 1) || 1) + 1 : 1;
+    // #1973's option B moved "absent means the fallback" into numericField, so
+    // the floor is gone: it guarded only absence, and a stored 0 is impossible
+    // for this field — `models/DocumentVersion.js` rewrites a falsy
+    // versionNumber to 1 on create, and this service only ever writes 1 or
+    // latest + 1. `tests/security/numericFieldFallbackLedger.test.js` records
+    // that decision; `numericFieldFallbackCallers.test.js` drives it.
+    const newVersionNumber = latestVersion ? numericField(latestVersion.versionNumber, 1) + 1 : 1;
 
     // Calculate semantic version
     let majorVersion = 1;
@@ -174,15 +165,14 @@ class DocumentVersionService {
 
     if (latestVersion) {
       if (majorVersionBump) {
-        // The `|| 1` is load-bearing: numericField's fallback fires only when
-        // Number(x) is NON-finite, and Number(null)/Number('') are both 0 —
-        // finite. So numericField(x, 1) alone is 0 for null/'' where (x || 1)
-        // was 1, silently renumbering a document's history. Caught by mutation
-        // testing on #1889, not by review.
-        majorVersion = (numericField(latestVersion.majorVersion, 1) || 1) + 1;
+        // #1889 needed a `|| 1` here because numericField(null, 1) was 0;
+        // since #1973 the helper returns the fallback for null/''/[] itself,
+        // and majorVersion is never written as 0 (create starts it at 1), so
+        // the floor guarded nothing else and was removed.
+        majorVersion = numericField(latestVersion.majorVersion, 1) + 1;
         minorVersion = 0;
       } else {
-        majorVersion = numericField(latestVersion.majorVersion, 1) || 1;
+        majorVersion = numericField(latestVersion.majorVersion, 1);
         minorVersion = numericField(latestVersion.minorVersion) + 1;
       }
     }
@@ -462,10 +452,10 @@ class DocumentVersionService {
 
     // Create new version with restored content
     // Issue #1892: the restore path carried the same bare `+ 1`.
-    // Issue #1973: and it was still missing the `|| 1` that the `majorVersion`
-    // line below carries, so the same nullish-to-1 collapse applied here —
-    // including the `v${newVersionNumber}` file key built on the next line.
-    const newVersionNumber = latestVersion ? (numericField(latestVersion.versionNumber, 1) || 1) + 1 : 1;
+    // Issue #1973: the same nullish-to-1 collapse applied here, including the
+    // `v${newVersionNumber}` file key on the next line; numericField's
+    // fallback now covers it (see createVersion).
+    const newVersionNumber = latestVersion ? numericField(latestVersion.versionNumber, 1) + 1 : 1;
     const fileKey = `opencap/documents/${versionToRestore.documentId}/v${newVersionNumber}/${versionToRestore.originalFilename}`;
 
     // Upload restored content
@@ -490,7 +480,7 @@ class DocumentVersionService {
       // wrote the stored STRING straight back into a field declared
       // `type: 'number'` — propagating it one more generation and making the
       // next bump's arithmetic wrong.
-      majorVersion: latestVersion ? (numericField(latestVersion.majorVersion, 1) || 1) : 1,
+      majorVersion: latestVersion ? numericField(latestVersion.majorVersion, 1) : 1,
       minorVersion: latestVersion ? numericField(latestVersion.minorVersion) + 1 : 0,
       storageReference: {
         provider: 'zerodb',

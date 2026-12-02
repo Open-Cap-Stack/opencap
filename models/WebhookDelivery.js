@@ -168,9 +168,9 @@ const WebhookDelivery = {
     const attempts = numericField(delivery.attempts);
 
     // A non-positive limit falls back to the documented default, for the same
-    // reason as models/ScheduledTrigger.js: `numericField(null, 3)` is 0 (not
-    // 3 — `Number(null)` is finite), and a limit of 0 means "never retry",
-    // which is not what an unreadable limit should mean.
+    // reason as models/ScheduledTrigger.js: since #1973 numericField maps an
+    // absent limit to the default itself, but a STORED 0 or negative still
+    // comes back as-is, and a limit of 0 means "never retry".
     const storedMax = numericField(maxRetries, DEFAULT_MAX_RETRIES);
     const limit = storedMax > 0 ? storedMax : DEFAULT_MAX_RETRIES;
 

@@ -627,12 +627,11 @@ const SignatureRequestModel = {
         // counterparty's inbox on a live signature request, not just a wrong
         // stored number.
         //
-        // Floor the limit at 1 rather than passing it as a numericField
-        // fallback: `numericField(null, 3)` returns 0, NOT 3, because
-        // `Number(null)` is 0 and finite, so the fallback never fires — the
-        // trap this helper's own header warns about. A limit of 0 would make
-        // `remindersSent >= 0` true immediately and block the FIRST reminder,
-        // a worse bug than the one being fixed.
+        // Floor the limit rather than relying on a numericField fallback
+        // alone. Since #1973 the helper does map an absent limit to its
+        // fallback, but a STORED 0 still comes back as 0, and a limit of 0
+        // would make `remindersSent >= 0` true immediately and block the
+        // FIRST reminder. The `> 0` guard covers both.
         const configuredMax = numericField(request.settings?.maxReminders, 0);
         const maxReminders = configuredMax > 0 ? configuredMax : 3;
         if (numericField(signer.remindersSent, 0) >= maxReminders) {

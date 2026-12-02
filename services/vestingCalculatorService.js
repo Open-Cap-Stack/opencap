@@ -111,6 +111,14 @@
  * because it vests on the normal schedule from month one rather than
  * withholding shares behind a cliff the holder may never have agreed to.
  *
+ * #1973 (option B) changed numericField so an absent value reaches the
+ * fallback. For the PERIOD that is exactly the intent: an absent period is now
+ * 48 in the helper, and the `|| 48` floor stays only for a STORED 0, which
+ * would still divide by zero. For the CLIFF it would have changed the reading
+ * above from "no cliff" to "12 months" on the read side alone, out of step
+ * with `models/VestingSchedule.js`'s write side — so the cliff deliberately
+ * keeps its pre-#1973 rule (see `withNumericPeriods`).
+ *
  * Contrast #2113's `postTerminationExercisePeriodDays`, where 0 is likewise
  * legitimate but absence had to be distinguished from zero with an explicit
  * presence check, because there the two have opposite consequences. So the
@@ -162,11 +170,23 @@ function withNumericPeriods(schedule) {
     // cliff period in timeline"). A floor here broke all three — caught by
     // running the existing suite, not by review.
     //
-    // So an absent cliff and a zero cliff are genuinely indistinguishable once
-    // `Number()` has collapsed them, and 0 is the SAFE reading of that
-    // ambiguity: it vests on the normal schedule from month one rather than
-    // withholding shares behind a cliff the holder may not have agreed to.
-    cliffPeriodMonths: numericField(schedule.cliffPeriodMonths, 12),
+    // Issue #1973: DELIBERATELY NOT `numericField(x, 12)`. Option B makes
+    // that return 12 for a null/''/[] cliff, where this line used to return 0
+    // ("no cliff") — and the WRITE side, `models/VestingSchedule.js` create,
+    // still reads null/''/[] as 0 and stores `cliffDate = vestingStart` for
+    // such rows. Changing only this read side would compute a 12-month cliff
+    // for schedules whose stored cliffDate says there is none, i.e. withhold
+    // shares from employees already shown as vesting. So this mirrors the
+    // write side's own rule (`Number()` + finite check, 12 only when
+    // non-finite) and the two sides agree by construction. Whether an absent
+    // cliff SHOULD mean 12 is a product decision for both sides together,
+    // flagged on #1973's PR rather than taken here.
+    // Inline rather than a named helper: a named Number()+isFinite helper is
+    // the second definition #1784's guard forbids, and this is not a general
+    // coercion rule — it is one field matching one writer.
+    cliffPeriodMonths: Number.isFinite(Number(schedule.cliffPeriodMonths))
+      ? Number(schedule.cliffPeriodMonths)
+      : 12,
     // `vestingPeriodMonths` DOES get the floor: it is a divisor
     // (`:354`, `:202`, `:211`), so 0 is not a configuration but an arithmetic
     // impossibility — it yields Infinity/NaN rather than any schedule. There is

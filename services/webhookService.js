@@ -500,10 +500,10 @@ class WebhookService {
     // 240,000 ms — survived only by the 1-hour `maxDelay` clamp.
     const newAttempts = numericField(delivery.attempts, 0) + 1;
     const configuredMaxRetries = numericField(webhook.retryConfig?.maxRetries, 0);
-    // Floored, not passed as a numericField fallback: `numericField(null, 3)`
-    // returns 0, NOT 3, because `Number(null)` is 0 and finite so the fallback
-    // never fires. A limit of 0 would make `newAttempts >= 0` true on the
-    // first retry and abandon every delivery immediately — worse than the bug.
+    // Floored, not only passed as a numericField fallback: since #1973 an
+    // absent limit would reach a fallback, but a STORED 0 still comes back as
+    // 0, and a limit of 0 would make `newAttempts >= 0` true on the first
+    // retry and abandon every delivery immediately.
     const maxRetries = configuredMaxRetries > 0 ? configuredMaxRetries : 3;
 
     const payloadString = JSON.stringify(delivery.payload);
@@ -626,8 +626,9 @@ class WebhookService {
     // Issue #1892: `retryConfig` comes off the stored webhook row, so both of
     // these are strings, and this method is also reachable from callers other
     // than `_retryDelivery` — so it coerces for itself rather than trusting
-    // its caller. Both limits are floored instead of being passed as
-    // numericField fallbacks: `numericField(null, 3)` returns 0, not 3.
+    // its caller. Both limits are floored rather than passed as numericField
+    // fallbacks, because a STORED 0 is not absent (#1973) and must still
+    // mean the default here.
     const attempts = numericField(rawAttempts, 0);
     const configuredDelay = numericField(retryConfig?.retryDelay, 0);
     const baseDelay = configuredDelay > 0 ? configuredDelay : 60000;

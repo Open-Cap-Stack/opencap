@@ -82,40 +82,40 @@ process.env.NODE_ENV = 'test';
 
 const { numericField } = require('../../utils/numericField');
 
-describe('#1973 the premise: numericField does not fall back on nullish', () => {
-  // Pinned first, so this suite documents WHY rather than only that. If a
-  // future change to numericField makes the fallback fire on nullish (option B
-  // in #1973), these flip and the guard below becomes redundant rather than
-  // wrong — which is the signal to revisit, not a failure.
-  test.each([
-    [null, 0],
-    ['', 0],
-    [[], 0],
-  ])('numericField(%p, 1) is %p — finite, so the fallback does NOT fire', (input, expected) => {
-    expect(numericField(input, 1)).toBe(expected);
-  });
+/*
+ * ================================================================
+ * AFTER #1973's DECISION (option B)
+ * ================================================================
+ *
+ * numericField now returns its fallback for null/''/[] itself, so the bare
+ * `numericField(x.versionNumber, 1) + 1` is correct and the `|| 1` floors were
+ * removed from documentVersionService (a stored 0 is impossible for this
+ * field: models/DocumentVersion.js rewrites a falsy versionNumber to 1). This
+ * suite was written expecting exactly that flip — "the guard becomes
+ * provably redundant rather than quietly wrong" — and now pins the new shape.
+ * The decision itself is recorded in numericFieldFallbackLedger.test.js.
+ */
 
+describe('#1973 the premise, after option B: numericField falls back on nullish', () => {
   test.each([
+    [null],
+    [''],
+    [[]],
     [undefined],
     ['abc'],
-  ])('numericField(%p, 1) IS 1 — non-finite, so the fallback fires', (input) => {
+  ])('numericField(%p, 1) is 1', (input) => {
     expect(numericField(input, 1)).toBe(1);
+  });
+
+  test('a stored 0 is still a value, not an absence', () => {
+    expect(numericField(0, 1)).toBe(0);
   });
 });
 
 describe('#1973 versionNumber must not collapse to 1 for a nullish stored value', () => {
-  /**
-   * The computation under test, extracted verbatim in both forms so the
-   * divergence is the subject rather than a side effect. The service is not
-   * imported here because `createVersion` performs file hashing and an upload;
-   * those are exercised by documentVersionService.test.js. What this suite
-   * pins is the arithmetic, which is where the defect lives.
-   */
-  const unguarded = (latest) => (latest ? numericField(latest.versionNumber, 1) + 1 : 1);
-  const guarded = (latest) => (latest ? (numericField(latest.versionNumber, 1) || 1) + 1 : 1);
+  /** The computation as documentVersionService now writes it. */
+  const next = (latest) => (latest ? numericField(latest.versionNumber, 1) + 1 : 1);
 
-  // DB-shaped: a DocumentVersion row as ZeroDB returns it, with the string
-  // versionNumber #1892 measured in real rows alongside the nullish cases.
   const row = (versionNumber) => ({
     versionId: 'DV-7F3A91C2',
     documentId: 'DOC-1',
@@ -129,50 +129,30 @@ describe('#1973 versionNumber must not collapse to 1 for a nullish stored value'
     ['null', null],
     ["'' (empty string)", ''],
     ['[] (empty array)', []],
-  ])('a stored versionNumber of %s must advance to 2, not collapse to 1', (_label, stored) => {
-    const latest = row(stored);
-
-    // The defect, stated as the contrast that makes it unambiguous.
-    expect(unguarded(latest)).toBe(1);
-    expect(guarded(latest)).toBe(2);
+  ])('a stored versionNumber of %s advances to 2, not 1', (_label, stored) => {
+    expect(next(row(stored))).toBe(2);
   });
 
-  test('colliding on 1 breaks the "which version is current" sort, not just the label', () => {
-    // `sort: { versionNumber: -1 }, limit: 1` picks the current version. Two
-    // rows both numbered 1 make that query's answer arbitrary — the NEW
-    // version is not guaranteed to be returned as current.
-    const existing = row(1);
-    const next = unguarded(row(null));
-
-    expect(next).toBe(existing.versionNumber);
-  });
-
-  test('and it collides in the object store, because the number is in the file key', () => {
+  test('so it no longer collides with v1 in the sort or the object store', () => {
     const key = (n) => `opencap/documents/DOC-1/v${n}/spa.pdf`;
-
-    // The new version would be written to the existing version's path.
-    expect(key(unguarded(row(null)))).toBe(key(1));
-    expect(key(guarded(row(null)))).toBe(key(2));
+    expect(next(row(null))).not.toBe(row(1).versionNumber);
+    expect(key(next(row(null)))).toBe(key(2));
   });
 
   test.each([
     ['a genuine number', 5, 6],
     ['the string #1892 measured in real rows', '5', 6],
-    ['a missing field (fallback legitimately fires)', undefined, 2],
-  ])('%s is unaffected by the guard', (_label, stored, expected) => {
-    // The guard must be a no-op on every value that already worked. A fix that
-    // changed these would be trading one wrong number for another.
-    expect(guarded(row(stored))).toBe(expected);
-    expect(unguarded(row(stored))).toBe(expected);
+    ['a missing field', undefined, 2],
+  ])('%s is unaffected', (_label, stored, expected) => {
+    expect(next(row(stored))).toBe(expected);
   });
 
   test('no latest version still starts at 1', () => {
-    // The `: 1` branch is correct and must stay: a first version IS 1.
-    expect(guarded(null)).toBe(1);
+    expect(next(null)).toBe(1);
   });
 });
 
-describe('#1973 both sites in documentVersionService carry the guard', () => {
+describe('#1973 both versionNumber sites in documentVersionService use the helper directly', () => {
   const fs = require('fs');
   const path = require('path');
 
@@ -181,43 +161,16 @@ describe('#1973 both sites in documentVersionService carry the guard', () => {
     'utf8'
   );
 
-  /**
-   * A source-level assertion, not a behavioural one, and deliberately so: the
-   * two call sites sit inside `createVersion` and `restoreVersion`, both of
-   * which hash a buffer and upload to storage. Reaching the arithmetic
-   * behaviourally would mean standing up the whole upload path to assert on
-   * one addition, and a future refactor of the upload would then look like a
-   * regression in this guard.
-   *
-   * The risk of a source check is that it ages out when syntax shifts, so it
-   * is written to fail CLOSED: it first asserts the unguarded shape is absent,
-   * then asserts the guarded shape is present the expected number of times. If
-   * someone rewrites the expression in a form neither regex matches, the second
-   * assertion fails rather than passing vacuously.
-   */
-  test('the bare, unguarded versionNumber shape appears nowhere', () => {
-    // `numericField(<anything>.versionNumber, 1) + 1` with no `|| 1` between.
-    const bare = /numericField\(\s*[^,)]*\.versionNumber\s*,\s*1\s*\)\s*\+/g;
-
-    expect(src.match(bare)).toBeNull();
+  test('createVersion and restoreVersion both allocate numericField(x.versionNumber, 1) + 1', () => {
+    // Exact count, so losing one site to a rewrite fails here rather than
+    // hiding behind the other (how the original defect hid).
+    const shape = /numericField\(\s*[^,)]*\.versionNumber\s*,\s*1\s*\)\s*\+\s*1/g;
+    expect(src.match(shape) || []).toHaveLength(2);
   });
 
-  test('both versionNumber sites use the guarded form', () => {
-    const guardedShape = /\(\s*numericField\(\s*[^,)]*\.versionNumber\s*,\s*1\s*\)\s*\|\|\s*1\s*\)\s*\+\s*1/g;
-    const hits = src.match(guardedShape) || [];
-
-    // createVersion and restoreVersion. Pinned as an exact count so that
-    // removing one — the actual bug this fixes — fails here even if the other
-    // survives, which is how the original defect hid.
-    expect(hits).toHaveLength(2);
-  });
-
-  test('the sibling majorVersion guard that documented the trap is still there', () => {
-    // #1889's guard, whose own comment explains the mechanism. Pinned because
-    // a "consistency cleanup" that strips `|| 1` as redundant noise is exactly
-    // the regression, and it would otherwise go green.
-    expect(src).toMatch(
-      /\(\s*numericField\(\s*[^,)]*\.majorVersion\s*,\s*1\s*\)\s*\|\|\s*1\s*\)/
-    );
+  test('neither site regains a fallback other than 1', () => {
+    // A fallback of 0 here would reintroduce the collision for absent values.
+    expect(src).not.toMatch(/numericField\(\s*[^,)]*\.versionNumber\s*,\s*0\s*\)\s*\+\s*1/);
+    expect(src).not.toMatch(/numericField\(\s*[^,)]*\.versionNumber\s*\)\s*\+\s*1/);
   });
 });
