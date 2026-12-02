@@ -331,14 +331,25 @@ class InvestorRightsService {
 
     if (usable.length === 0) return { winner: newRight.rightId, losers: [] };
 
-    const winner = usable.map(r => r.rightId).sort()[0];
-
     if (preExistingIds instanceof Set) {
-      const losers = usable.filter(
-        r => r.rightId !== winner && !preExistingIds.has(r.rightId)
-      );
-      return { winner, losers };
+      // Issue #2155: the winner is chosen among the RACERS only. A
+      // pre-existing row already coexisted validly with this grant, so it is
+      // not a party to the conflict; letting it "win" on a lower rightId made
+      // every racer withdraw — two overlapping concurrent grants became zero
+      // whenever an unrelated older row of the type sorted first.
+      const racers = usable.filter(r => !preExistingIds.has(r.rightId));
+      if (!racers.some(r => r.rightId === newRight.rightId)) {
+        // Our own row not visible yet: never self-withdraw on a partial read.
+        return { winner: newRight.rightId, losers: [] };
+      }
+      const racerWinner = racers.map(r => r.rightId).sort()[0];
+      return {
+        winner: racerWinner,
+        losers: racers.filter(r => r.rightId !== racerWinner)
+      };
     }
+
+    const winner = usable.map(r => r.rightId).sort()[0];
 
     const ourTime = new Date(newRight.effectiveDate).getTime();
     const losers = usable.filter((r) => {
@@ -620,11 +631,26 @@ class InvestorRightsService {
     const { companyId, rightType, terms, investorId } = newRight;
 
     // Find existing active rights of the same type for this company
-    const existingRights = await databaseAdapter.find('InvestorRights', {
+    const readRights = await databaseAdapter.find('InvestorRights', {
       companyId,
       rightType,
       status: 'ACTIVE'
     }, {}) || [];
+
+    // Issue #2155: the question is whether `newRight` conflicts with OTHER
+    // rows. After `createRight` has written it, this read returns the new row
+    // too, and comparing a grant with itself always "conflicts" for a scoped
+    // veto (same vetoScope) and for a board seat that fills the last seat
+    // (its own seats counted twice). That phantom conflict sent a lone,
+    // valid grant into race resolution, where it withdrew itself whenever an
+    // unrelated older row had a lower rightId. Exclude it by rightId; a
+    // dry-run check (no rightId yet) is unaffected.
+    const existingRights = Array.isArray(readRights) && newRight.rightId
+      ? readRights.filter(r => !(r && r.rightId === newRight.rightId))
+      : readRights;
+    if (readRights.queryFailed && existingRights !== readRights) {
+      Object.defineProperty(existingRights, 'queryFailed', { value: true, enumerable: false });
+    }
 
     // Issue #1387: expose what this read saw, so `createRight` can tell
     // pre-existing rows from racers without consulting the clock. Hidden, so
@@ -652,11 +678,23 @@ class InvestorRightsService {
         if (r.terms?.assignedSeats) assignedSeats += r.terms.assignedSeats;
       });
 
+      // Issue #2155: the seats this grant asks for count too. Checking only
+      // "already full" let 2 + 2 seats onto a 3-seat board; that was refused
+      // only by accident, when the post-write re-check counted the new row
+      // against itself AND an older row happened to sort lower by rightId.
+      const requestedSeats = Number(terms?.assignedSeats) || 0;
+
       // If trying to add a new board seat and all are assigned
       if (assignedSeats >= totalSeats && totalSeats > 0) {
         conflicts.push({
           type: 'BOARD_SEAT_LIMIT',
           message: 'All board seats are already assigned',
+          existingRights: existingRights.map(r => r.rightId)
+        });
+      } else if (totalSeats > 0 && requestedSeats > 0 && assignedSeats + requestedSeats > totalSeats) {
+        conflicts.push({
+          type: 'BOARD_SEAT_LIMIT',
+          message: `Board seat grant would exceed total seats (${assignedSeats + requestedSeats} of ${totalSeats})`,
           existingRights: existingRights.map(r => r.rightId)
         });
       }
