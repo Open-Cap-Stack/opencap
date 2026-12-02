@@ -10,7 +10,18 @@ paths:
       tags:
         - Authentication
       summary: Register a new user
-      description: Create a new user account with email and password
+      description: |
+        Create a new user account with email and password.
+
+        **Server-controlled fields (issue #2141).** Self-registration never lets the
+        caller choose their own authorization state. `role` and `companyId` in the
+        request body are ignored as a deliberate security control (#851, #1197):
+        every self-registered account starts as `investor` with `companyId: null`.
+        The one exception is `role: accountant` together with a valid
+        `accountantInviteCode`. Company membership is granted only through an
+        employee invite or the company-claim flow. Discarded fields are listed in
+        the response's `ignoredFields` and logged server-side; the request is not
+        rejected, so older clients that still send a role keep working.
       operationId: registerUser
       requestBody:
         required: true
@@ -19,10 +30,15 @@ paths:
             schema:
               type: object
               required:
+                - firstName
+                - lastName
                 - email
                 - password
-                - name
               properties:
+                firstName:
+                  type: string
+                lastName:
+                  type: string
                 email:
                   type: string
                   format: email
@@ -30,10 +46,22 @@ paths:
                 password:
                   type: string
                   format: password
-                  description: User's password
-                name:
+                  description: At least 8 characters with upper, lower, digit and special character
+                confirmPassword:
                   type: string
-                  description: User's full name
+                  format: password
+                  description: Optional; must match password when provided
+                accountantInviteCode:
+                  type: string
+                  description: Required only with role accountant
+                role:
+                  type: string
+                  description: |
+                    Server-controlled. Ignored (reported in `ignoredFields`) unless it is
+                    `accountant` with a valid `accountantInviteCode`.
+                companyId:
+                  type: string
+                  description: Server-controlled. Always ignored on self-registration (reported in `ignoredFields`).
       responses:
         '201':
           description: User created successfully
@@ -48,6 +76,23 @@ paths:
                     type: string
                   token:
                     type: string
+                    nullable: true
+                  ignoredFields:
+                    type: array
+                    description: Request fields discarded as server-controlled (empty when none).
+                    items:
+                      type: string
+                      enum: [role, companyId]
+                  user:
+                    type: object
+                    properties:
+                      role:
+                        type: string
+                        description: investor, or accountant via the invite path
+                      companyId:
+                        type: string
+                        nullable: true
+                        description: Always null for self-registration
         '400':
           $ref: '#/components/responses/BadRequest'
         '409':

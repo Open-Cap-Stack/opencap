@@ -325,6 +325,23 @@ const registerUser = async (req, res) => {
       role = 'accountant';
     }
 
+    // Issue #2141: discarding `role` and `companyId` is a deliberate security
+    // control (#851, #1197), but it used to be SILENT — the response was
+    // identical whether the caller sent nothing, a typo, or an escalation
+    // attempt. Rejecting with a 400 would break live clients (the accountant
+    // signup page sends `role`, and older clients still do), so the fields stay
+    // ignored and are now reported: listed in the response as `ignoredFields`
+    // and logged, so the control is visible to the caller and auditable.
+    const ignoredFields = [];
+    if (requestedRole !== undefined && role !== requestedRole) ignoredFields.push('role');
+    if (req.body.companyId !== undefined) ignoredFields.push('companyId');
+    if (ignoredFields.length > 0) {
+      console.warn(
+        `[#2141] Self-registration ignored server-controlled field(s): ${ignoredFields.join(', ')}. `
+        + `New accounts always start as '${SELF_REGISTRATION_ROLE}' with no company.`
+      );
+    }
+
     // Check if user already exists
     const existingUser = await User.findOne({ email });
     if (existingUser) {
@@ -560,6 +577,8 @@ const registerUser = async (req, res) => {
       // Issue #1488: disambiguates the two cases where verificationEmailSent
       // is false for opposite reasons. See the note above the send block.
       verificationStatus,
+      // Issue #2141: request fields that were deliberately discarded.
+      ignoredFields,
       userId: user.userId || user._id,
       token,
       ainativeToken: token,

@@ -1356,7 +1356,33 @@
                       "type": "string"
                     },
                     "token": {
-                      "type": "string"
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "ignoredFields": {
+                      "type": "array",
+                      "description": "Request fields discarded as server-controlled (empty when none).",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "role",
+                          "companyId"
+                        ]
+                      }
+                    },
+                    "user": {
+                      "type": "object",
+                      "properties": {
+                        "role": {
+                          "type": "string",
+                          "description": "investor, or accountant via the invite path"
+                        },
+                        "companyId": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "Always null for self-registration"
+                        }
+                      }
                     }
                   }
                 }
@@ -1377,7 +1403,7 @@
             }
           }
         },
-        "description": "Create a new user account with email and password",
+        "description": "Create a new user account with email and password.\n\n**Server-controlled fields (issue #2141).** Self-registration never lets the\ncaller choose their own authorization state. `role` and `companyId` in the\nrequest body are ignored as a deliberate security control (#851, #1197):\nevery self-registered account starts as `investor` with `companyId: null`.\nThe one exception is `role: accountant` together with a valid\n`accountantInviteCode`. Company membership is granted only through an\nemployee invite or the company-claim flow. Discarded fields are listed in\nthe response's `ignoredFields` and logged server-side; the request is not\nrejected, so older clients that still send a role keep working.\n",
         "requestBody": {
           "required": true,
           "content": {
@@ -1385,11 +1411,18 @@
               "schema": {
                 "type": "object",
                 "required": [
+                  "firstName",
+                  "lastName",
                   "email",
-                  "password",
-                  "name"
+                  "password"
                 ],
                 "properties": {
+                  "firstName": {
+                    "type": "string"
+                  },
+                  "lastName": {
+                    "type": "string"
+                  },
                   "email": {
                     "type": "string",
                     "format": "email",
@@ -1398,11 +1431,24 @@
                   "password": {
                     "type": "string",
                     "format": "password",
-                    "description": "User's password"
+                    "description": "At least 8 characters with upper, lower, digit and special character"
                   },
-                  "name": {
+                  "confirmPassword": {
                     "type": "string",
-                    "description": "User's full name"
+                    "format": "password",
+                    "description": "Optional; must match password when provided"
+                  },
+                  "accountantInviteCode": {
+                    "type": "string",
+                    "description": "Required only with role accountant"
+                  },
+                  "role": {
+                    "type": "string",
+                    "description": "Server-controlled. Ignored (reported in `ignoredFields`) unless it is\n`accountant` with a valid `accountantInviteCode`.\n"
+                  },
+                  "companyId": {
+                    "type": "string",
+                    "description": "Server-controlled. Always ignored on self-registration (reported in `ignoredFields`)."
                   }
                 }
               }
