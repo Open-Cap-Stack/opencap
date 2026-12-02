@@ -94,16 +94,45 @@ const baseModel = createModel('securities', shareClassSchema);
  *
  * Keyed on the PRESENCE of `shareClassId` rather than on a `_type` value, for
  * three reasons: it needs no migration, so existing rows are fixed immediately;
- * `shareClassId` is `required` in this schema and is not a field the other
- * three models write; and `findByType` already survived this bug by
- * accidentally post-filtering on `classType`, so making the boundary explicit
- * is what stops the next caller inheriting the accident. If a `_type` backfill
- * lands later, this predicate is the single place to tighten.
+ * `shareClassId` is `required` in this schema; and `findByType` already
+ * survived this bug by accidentally post-filtering on `classType`, so making
+ * the boundary explicit is what stops the next caller inheriting the accident.
+ * If a `_type` backfill lands later, this predicate is the single place to
+ * tighten.
+ *
+ * Issue #1675: `shareClassId` presence ALONE is not a discriminator. A SAFE
+ * conversion (models/SAFEConversion.js) also writes `shareClassId` into this
+ * table — it is that schema's REQUIRED output field, naming the class the
+ * conversion issued shares into. So a conversion for SC-1 carries
+ * `shareClassId: 'SC-1'` and matched `ShareClass.deleteOne({ shareClassId:
+ * 'SC-1' })` exactly. Rows carrying `conversionId` (the conversion's own key,
+ * which no share class writes) are therefore rejected too.
  */
-const isShareClassRow = (row) => Boolean(row && row.shareClassId);
+const isShareClassRow = (row) => Boolean(row && row.shareClassId && !row.conversionId);
 
 /** Keep only genuine share-class rows from a read of the shared table. */
 const onlyShareClasses = (rows) => (Array.isArray(rows) ? rows.filter(isShareClassRow) : []);
+
+/**
+ * Issue #1675: register the SAME predicate on the write side.
+ *
+ * The exported `updateOne`/`updateMany`/`deleteOne`/`deleteMany` (and the
+ * findOneAndUpdate/findByIdAndDelete-style wrappers built on them) are the base instance's,
+ * bound below. They resolve their target through the INSTANCE's
+ * `findOne`/`find`, which never saw `isShareClassRow` — so a `{ companyId }`
+ * `deleteMany` deleted every SAFE, SAFE conversion and equity plan the company
+ * had. Registering the read predicate makes the base seams skip foreign rows,
+ * and makes the base `findOne`/`findById` skip them too, so reads and writes
+ * cannot drift apart.
+ *
+ * GUARDED CALL, as in models/Investor.js: suites such as
+ * tests/unit/models/ShareClass.comprehensive.test.js mock `createModel` with a
+ * partial stub lacking `setRowTypeGuard`, and a bare call would make the module
+ * unloadable there. A real `createModel` always provides it.
+ */
+if (typeof baseModel.setRowTypeGuard === 'function') {
+    baseModel.setRowTypeGuard(isShareClassRow);
+}
 
 // Extended ShareClass model with business logic
 const ShareClass = {
