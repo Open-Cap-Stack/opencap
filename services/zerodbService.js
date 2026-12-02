@@ -2081,16 +2081,47 @@ class ZeroDBService {
       return data.length;
     }
     try {
-      // Issue #1033: countRows does not normalise, so the raw filter goes on
-      // the wire — same evaporation, and a wrong count is how #875's
-      // pagination silently reported another tenant's totals.
-      this._reportVanishedFilter(tableName, filter, filter, 'countRows');
+      // Issue #2149: the filter is normalised exactly as queryTable normalises
+      // it, so a count and the listing it paginates (paymentService, rlhf
+      // feedback) apply the same predicate. Before this, countRows sent the
+      // raw filter — a boolean constraint went out as a JSON boolean here and
+      // as the string 'true' from queryTable.
+      const normalizedFilter = this._normalizeFilterForZeroDB(filter);
 
+      // Issue #1033: same evaporation check as the other read paths, against
+      // what will actually be serialised — a wrong count is how #875's
+      // pagination silently reported another tenant's totals.
+      this._reportVanishedFilter(tableName, filter, normalizedFilter, 'countRows');
+
+      // Issue #2149: use Cloud's dedicated count endpoint.
+      //
+      // This POSTed to `/query` and returned `response.data.count`. Cloud's
+      // `/query` answers MongoQueryResponse — `{ total, skip, limit, has_more,
+      // filter_summary, execution_time_ms, data }` — with no `count`, so every
+      // remote count was `undefined`. `DocumentFolder.hasChildren` /
+      // `hasDocuments` compare `count > 0`, so a NON-empty folder validated as
+      // empty and could be deleted; payment pagination got `NaN` pages.
+      //
+      // `POST /tables/{t}/count` takes the same MongoQueryRequest body and
+      // answers CountRowsFilteredResponse `{ count, table, filter_summary }`,
+      // where `count` is a required integer — a real count of every match,
+      // not a page of rows.
       const response = await this.client.post(
-        `/api/v1/projects/${this.projectId}/database/tables/${tableName}/query`,
-        { filter }
+        `/api/v1/projects/${this.projectId}/database/tables/${tableName}/count`,
+        { filter: normalizedFilter }
       );
-      return response.data.count;
+      const count = response?.data?.count;
+      // Fail loudly. Returning a non-number is what made this bug silent: every
+      // caller does arithmetic or a `> 0` comparison on it, and `undefined`
+      // flows through both without an error.
+      if (typeof count !== 'number' || !Number.isFinite(count)) {
+        throw new Error(
+          `[ZeroDB #2149] countRows on '${tableName}': the count response carried no ` +
+          `numeric 'count' (got ${JSON.stringify(response?.data)?.slice(0, 200)}). ` +
+          'Refusing to return a non-number count.'
+        );
+      }
+      return count;
     } catch (error) {
       console.error('Error counting rows:', error.message);
       throw error;

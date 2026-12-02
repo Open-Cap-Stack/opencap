@@ -754,11 +754,67 @@ describe('ZeroDB Service — Extended Coverage', () => {
       expect(count).toBe(2);
     });
 
-    it('returns count from API in remote mode', async () => {
-      mockAxiosInstance.post.mockResolvedValue({ data: { count: 42 } });
+    // Issue #2149: shapes copied from ZeroDB Cloud's published OpenAPI spec.
+    // The old test mocked `/query` as answering `{ count: 42 }`, which Cloud
+    // never does — that mock is why countRows returned undefined remotely for
+    // every caller while this suite stayed green.
+    const CLOUD_QUERY_RESPONSE = {          // MongoQueryResponse
+      total: 42, skip: 0, limit: 1, has_more: true,
+      filter_summary: { fields: [], operators: [], filter_count: 0 },
+      execution_time_ms: 1.2, data: [{ row_id: 'r1', row_data: {} }]
+    };
+    const cloudCountResponse = (count, table = 'orders') => ({   // CountRowsFilteredResponse
+      count, table, filter_summary: { fields: [], operators: [], filter_count: 0 }
+    });
 
-      const count = await zerodbService.countRows('orders', {});
+    it('returns count from the dedicated /count endpoint in remote mode', async () => {
+      mockAxiosInstance.post.mockResolvedValue({ data: cloudCountResponse(42) });
+
+      const count = await zerodbService.countRows('orders', { status: 'open' });
+
       expect(count).toBe(42);
+      expect(mockAxiosInstance.post).toHaveBeenCalledWith(
+        '/api/v1/projects/test-project-123/database/tables/orders/count',
+        { filter: { status: 'open' } }
+      );
+    });
+
+    it('returns 0 (a number) for an empty match, not a falsy stand-in', async () => {
+      mockAxiosInstance.post.mockResolvedValue({ data: cloudCountResponse(0) });
+      await expect(zerodbService.countRows('orders', { status: 'none' })).resolves.toBe(0);
+    });
+
+    it('throws rather than returning undefined when the response carries no numeric count', async () => {
+      // E.g. a server answering with the /query shape: `total`, no `count`.
+      mockAxiosInstance.post.mockResolvedValue({ data: CLOUD_QUERY_RESPONSE });
+      await expect(zerodbService.countRows('orders', {})).rejects.toThrow(/#2149/);
+    });
+
+    it('throws on a non-numeric count', async () => {
+      mockAxiosInstance.post.mockResolvedValue({ data: cloudCountResponse('42') });
+      await expect(zerodbService.countRows('orders', {})).rejects.toThrow(/#2149/);
+    });
+
+    it('normalises the filter exactly as queryTable does, so a count matches the listing it paginates', async () => {
+      mockAxiosInstance.post.mockResolvedValue({ data: cloudCountResponse(3) });
+
+      await zerodbService.countRows('interactions', { hasError: true, n: { $gte: 2 } });
+
+      expect(mockAxiosInstance.post).toHaveBeenCalledWith(
+        expect.stringMatching(/\/tables\/interactions\/count$/),
+        { filter: zerodbService._normalizeFilterForZeroDB({ hasError: true, n: { $gte: 2 } }) }
+      );
+      expect(mockAxiosInstance.post.mock.calls[0][1].filter.hasError).toBe('true');
+    });
+
+    it('still reports a filter whose constraint evaporates on the wire (#1033)', async () => {
+      const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockAxiosInstance.post.mockResolvedValue({ data: cloudCountResponse(7) });
+
+      await zerodbService.countRows('orders', { companyId: undefined });
+
+      expect(spy).toHaveBeenCalledWith(expect.stringMatching(/#1033\] countRows/));
+      spy.mockRestore();
     });
 
     it('throws on API error in remote mode', async () => {
