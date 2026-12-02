@@ -215,4 +215,53 @@ function isStateEnforced() {
   return String(process.env.AINATIVE_OAUTH_REQUIRE_STATE || '').toLowerCase() === 'true';
 }
 
-module.exports = { createState, verifyState, isStateEnforced, DEFAULT_TTL_MS };
+/**
+ * Issue #2157: bind a signed state to the browser that started the flow.
+ *
+ * A signed state proves only that THIS SERVER minted it, not that the browser
+ * presenting it is the one it was minted for. The start endpoint is
+ * unauthenticated, so an attacker can mint their own valid state, finish the
+ * provider login with their own account, and plant code+state in a victim's
+ * browser. That is login CSRF, and a signature check alone does not stop it.
+ *
+ * The standard fix is a random nonce in an HttpOnly cookie, with its SHA-256 in
+ * the signed state. Only the browser holding the cookie can complete the flow.
+ * The hash, not the nonce, goes in the state because the state passes through
+ * URLs, logs and the provider, and the cookie value must not.
+ */
+function hashBindingNonce(nonce) {
+  return crypto.createHash('sha256').update(String(nonce)).digest('base64url');
+}
+
+function createBrowserBinding() {
+  const nonce = crypto.randomBytes(32).toString('base64url');
+  return { nonce, hash: hashBindingNonce(nonce) };
+}
+
+/**
+ * Classify the binding between a verified state payload and the cookie nonce.
+ * Never throws on attacker input.
+ *
+ * @returns {'ok'|'unbound'|'missing'|'mismatch'}
+ *   unbound  - the state carries no `bind` claim (minted before #2157)
+ *   missing  - the state is bound but the request has no cookie
+ *   mismatch - the cookie belongs to a different flow (or a different browser)
+ */
+function checkBrowserBinding(payload, cookieNonce) {
+  const bind = payload && typeof payload.bind === 'string' ? payload.bind : null;
+  if (!bind) return 'unbound';
+  if (typeof cookieNonce !== 'string' || !cookieNonce) return 'missing';
+  const a = Buffer.from(hashBindingNonce(cookieNonce));
+  const b = Buffer.from(bind);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return 'mismatch';
+  return 'ok';
+}
+
+module.exports = {
+  createState,
+  verifyState,
+  isStateEnforced,
+  createBrowserBinding,
+  checkBrowserBinding,
+  DEFAULT_TTL_MS
+};

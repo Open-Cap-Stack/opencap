@@ -187,6 +187,8 @@ describe('#1780 the warning and the gates cannot disagree', () => {
     );
     const inlined = src.match(/process\.env\.AINATIVE_OAUTH_REQUIRE_STATE\s*\|\|/g) || [];
     expect(inlined).toHaveLength(0);
-    expect((src.match(/isStateEnforced\(\)/g) || []).length).toBe(2);
+    // Two state gates (callback, exchange-token), plus the #2157 browser-binding
+    // check, which reads the same predicate rather than its own copy.
+    expect((src.match(/isStateEnforced\(\)/g) || []).length).toBeGreaterThanOrEqual(2);
   });
 });

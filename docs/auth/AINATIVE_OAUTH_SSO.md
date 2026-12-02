@@ -64,14 +64,17 @@ for why a client-chosen state and a client-chosen verifier protected nobody.
 User clicks "Sign in with AINative"
         │
         ▼
-Browser is sent to the OCS backend, which begins the flow:
-  GET /api/v1/auth/oauth/ainative/start
+Frontend calls the OCS backend (credentialed XHR), which begins the flow:
+  GET /api/v1/auth/oauth/ainative/start   ->  200 { authorizeUrl }
         │
         │   server-side: generates an S256 PKCE verifier (never leaves the
         │   server), and an HMAC-SHA256-signed, 10-minute `state` carrying
-        │   that verifier inside the signature
+        │   that verifier inside the signature. #2157: also sets the
+        │   `ocs_ainative_oauth` cookie (HttpOnly, SameSite=Lax, Secure in
+        │   production, Path=/api/v1/auth, 10 min) holding a random nonce whose
+        │   SHA-256 is the state's `bind` claim
         ▼
-302 to: api.ainative.studio/v1/oauth/authorize
+Browser navigates to: api.ainative.studio/v1/oauth/authorize
   ?client_id=...&redirect_uri=<from API_HOST, never the Host header>
   &response_type=code&state=<signed>&code_challenge=...&code_challenge_method=S256
         │
@@ -82,8 +85,16 @@ User logs in on AINative login page
 AINative redirects the browser back to the OCS backend:
   GET /api/v1/auth/callback/ainative?code=...&state=<signed>
         │
-        │   server-side: VERIFIES the state signature and TTL, and takes the
-        │   PKCE verifier from the verified payload rather than from the request
+        │   server-side: VERIFIES the state signature and TTL, and that the
+        │   binding cookie matches the state's `bind` claim (#2157). It does
+        │   NOT mint a session here: it redirects to
+        │   <FRONTEND_URL>/auth/ainative/callback?code=...&state=...
+        ▼
+Frontend checks `state` equals the one this tab stored at start, then
+  POST /api/v1/auth/exchange-token { code, state }   (withCredentials)
+        │
+        │   server-side: verifies signature, TTL and the binding cookie again,
+        │   consumes the cookie, takes the PKCE verifier from the signed payload
         ▼
 Backend exchanges code for access_token (server-side, with client_secret)
   POST api.ainative.studio/v1/oauth/token
@@ -98,7 +109,8 @@ Backend resolves user profile:
 Match or provision OCS user by email
         │
         ▼
-Issue OCS JWT + refresh token
+Issue OCS JWT + refresh token in the exchange-token RESPONSE BODY
+(never in a URL — #2157)
         │
         ▼
 Frontend stores tokens, redirects:
@@ -181,12 +193,13 @@ Accurate current state:
 
 | path | CSRF-bound? |
 |---|---|
-| `GET /api/v1/auth/oauth/ainative/start` → `/api/v1/auth/callback/ainative` | **Yes.** The server mints an HMAC-SHA256-signed, 10-minute state and the callback verifies it. |
+| `GET /api/v1/auth/oauth/ainative/start` → `/callback/ainative` → `/exchange-token` | **Only with `AINATIVE_OAUTH_REQUIRE_STATE=true`.** A valid signature alone is NOT enough: `/start` is unauthenticated, so an attacker can mint their own valid state and plant it, with their own code, in a victim's browser (#2157). The state is therefore also bound to the initiating browser by the `ocs_ainative_oauth` cookie, and both the callback and exchange-token compare them. With the flag unset, a missing or mismatched binding is logged and accepted. |
 | `/callback/ainative` with a legacy unsigned state | **No**, while `AINATIVE_OAUTH_REQUIRE_STATE` is unset. Accepted for compatibility, logged loudly. |
 | `POST /auth/exchange-token` with no `state` | **No**, same flag, same reason. |
 
-**`AINATIVE_OAUTH_REQUIRE_STATE=true` is what closes it.** Until it is set, only
-the server-initiated path is protected. The flag exists because there was no
+**`AINATIVE_OAUTH_REQUIRE_STATE=true` is what closes it.** Until it is set, no
+path is protected against a determined attacker, because the unsigned and
+unbound branches are still accepted. The flag exists because there was no
 server-side initiation endpoint when #1751 was filed — the frontend chose
 `state` itself, so requiring a signature in one step would have rejected every
 genuine login. Flip it once clients use `GET /api/v1/auth/oauth/ainative/start` (#1780).
@@ -208,8 +221,10 @@ choose it; it is now generated server-side and carried inside the signed state.
 - `controllers/authController.js`
   - `ainativeOAuthStart()` — mints the server-side PKCE verifier and the signed
     state; the entry point of the CSRF-bound flow (#1751)
-  - `ainativeOAuthCallback()` — verifies the state, exchanges the code, issues
-    the OCS JWT + refresh token
+  - `ainativeOAuthCallback()` — verifies the state and its browser binding,
+    then hands `code`+`state` back to the frontend (signed path, #2157), or,
+    for a legacy unsigned state with the flag off, exchanges the code and
+    redirects with the tokens in the URL (legacy only)
   - `exchangeAINativeToken()` — the JSON variant of the same exchange; honours a
     signed state when supplied
 - `utils/oauthState.js` — `createState` / `verifyState` (HMAC-SHA256,

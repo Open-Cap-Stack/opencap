@@ -234,3 +234,38 @@ describe('Issue #1751 — utils/oauthState', () => {
     });
   });
 });
+
+describe('#2157 browser binding', () => {
+  const { createBrowserBinding, checkBrowserBinding } = require('../../../utils/oauthState');
+
+  it('a fresh binding matches its own nonce', () => {
+    const b = createBrowserBinding();
+    expect(checkBrowserBinding({ bind: b.hash }, b.nonce)).toBe('ok');
+  });
+
+  it('the hash does not reveal the nonce', () => {
+    const b = createBrowserBinding();
+    expect(b.hash).not.toBe(b.nonce);
+    expect(b.hash).not.toContain(b.nonce);
+  });
+
+  it('another browser\'s nonce is a mismatch', () => {
+    const mine = createBrowserBinding();
+    const theirs = createBrowserBinding();
+    expect(checkBrowserBinding({ bind: mine.hash }, theirs.nonce)).toBe('mismatch');
+  });
+
+  it('no cookie is missing, no claim is unbound', () => {
+    const b = createBrowserBinding();
+    expect(checkBrowserBinding({ bind: b.hash }, undefined)).toBe('missing');
+    expect(checkBrowserBinding({ bind: b.hash }, '')).toBe('missing');
+    expect(checkBrowserBinding({ codeVerifier: 'v' }, b.nonce)).toBe('unbound');
+    expect(checkBrowserBinding(null, b.nonce)).toBe('unbound');
+  });
+
+  it('never throws on a hostile cookie or claim (length mismatch, non-string)', () => {
+    expect(checkBrowserBinding({ bind: 'short' }, 'x'.repeat(500))).toBe('mismatch');
+    expect(checkBrowserBinding({ bind: { evil: 1 } }, 'x')).toBe('unbound');
+    expect(checkBrowserBinding({ bind: 'abc' }, ['a'])).toBe('missing');
+  });
+});

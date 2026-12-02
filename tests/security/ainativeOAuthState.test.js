@@ -99,13 +99,23 @@ const mkRes = () => {
   res.redirect = (u) => { res.redirects.push(u); return res; };
   res.status = (c) => { res.statusCode = c; return res; };
   res.json = (b) => { res.body = b; return res; };
+  res.cookie = (name, value) => { res.setCookies = { ...(res.setCookies || {}), [name]: value }; return res; };
+  res.clearCookie = () => res;
   return res;
 };
+
+/**
+ * #2157: /start also sets a browser-binding cookie, and a signed state is only
+ * honoured when presented with it. These helpers play "the same browser":
+ * whatever cookie the last /start set is sent back on the next request.
+ */
+let browserCookies = {};
 
 /** A callback request. `host` is attacker-controlled on a real request. */
 const mkReq = (query, host = 'evil.attacker.test') => ({
   query,
   body: {},
+  cookies: browserCookies,
   headers: {},
   get: (h) => (h.toLowerCase() === 'host' ? host : undefined)
 });
@@ -128,8 +138,20 @@ const mintedClaims = (ctx, url) => {
 const serverMintedState = async (ctx) => {
   const res = mkRes();
   await ctx.controller.ainativeOAuthStart({ query: {}, body: {}, headers: {} }, res);
+  browserCookies = res.setCookies || {};
   return new URL(res.body.authorizeUrl).searchParams.get('state');
 };
+
+/** The same browser redeeming code+state at exchange-token (#2157 flow). */
+const exchangeAs = async (ctx, body) => {
+  const res = mkRes();
+  await ctx.controller.exchangeAINativeToken(
+    { body, cookies: browserCookies, headers: {}, get: () => undefined }, res
+  );
+  return res;
+};
+
+beforeEach(() => { browserCookies = {}; });
 
 describe('Issue #1751 — AINative OAuth state verification', () => {
   describe('ENFORCED (AINATIVE_OAUTH_REQUIRE_STATE=true)', () => {
@@ -186,14 +208,20 @@ describe('Issue #1751 — AINative OAuth state verification', () => {
       // The case that makes the enforcement safe to turn on. Weighted equally
       // with the refusals: a guard that blocks the attack and the users is not
       // a fix.
+      //
+      // #2157: the callback now hands code+state back to the frontend (no
+      // session token in the URL), and the same browser redeems them at
+      // exchange-token, which returns the session in the response body.
       await withController(async (ctx) => {
         const state = await serverMintedState(ctx);
         const url = await callbackRedirect(ctx, { code: 'REAL_CODE', state });
+        expect(url).toContain('/auth/ainative/callback?code=REAL_CODE');
+        expect(url).not.toContain('token=');
 
-        const claims = mintedClaims(ctx, url);
-        expect(claims).not.toBeNull();
-        expect(claims.email).toBe('attacker@evil.test'); // the stubbed profile
-        expect(url).toContain('refreshToken=');
+        const res = await exchangeAs(ctx, { code: 'REAL_CODE', state });
+        expect(res.statusCode).toBe(200);
+        expect(ctx.jwt.decode(res.body.accessToken).email).toBe('attacker@evil.test'); // the stubbed profile
+        expect(res.body.refreshToken).toBeTruthy();
       }, ON);
     });
 
@@ -203,7 +231,7 @@ describe('Issue #1751 — AINative OAuth state verification', () => {
       // in a form a third party can pick.
       await withController(async (ctx) => {
         const state = await serverMintedState(ctx);
-        await callbackRedirect(ctx, { code: 'REAL_CODE', state });
+        await exchangeAs(ctx, { code: 'REAL_CODE', state });
 
         const tokenCall = ctx.posts.find((p) => p.url.includes('/oauth/token'));
         expect(tokenCall.params.get('code_verifier')).toBeTruthy();
@@ -243,7 +271,7 @@ describe('Issue #1751 — AINative OAuth state verification', () => {
     it('a server-minted state is verified and used even with the flag off', async () => {
       await withController(async (ctx) => {
         const state = await serverMintedState(ctx);
-        await callbackRedirect(ctx, { code: 'REAL_CODE', state });
+        await exchangeAs(ctx, { code: 'REAL_CODE', state });
 
         const tokenCall = ctx.posts.find((p) => p.url.includes('/oauth/token'));
         expect(tokenCall.params.get('code_verifier')).toBeTruthy();
@@ -308,11 +336,7 @@ describe('Issue #1751 — AINative OAuth state verification', () => {
       // it, so a signed one must win over anything in the body.
       await withController(async (ctx) => {
         const state = await serverMintedState(ctx);
-        const res = mkRes();
-        await ctx.controller.exchangeAINativeToken({
-          body: { code: 'C', code_verifier: 'ATTACKER_VERIFIER', state },
-          headers: {}, get: () => undefined
-        }, res);
+        await exchangeAs(ctx, { code: 'C', code_verifier: 'ATTACKER_VERIFIER', state });
 
         const tokenCall = ctx.posts.find((p) => p.url.includes('/oauth/token'));
         expect(tokenCall.params.get('code_verifier')).not.toBe('ATTACKER_VERIFIER');

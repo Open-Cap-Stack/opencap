@@ -53,10 +53,54 @@ const {
   // config/validateEnv.js cannot disagree with these two gates about whether
   // an unsigned state is refused. See its docblock for why a re-spelled
   // presence check goes silent on REQUIRE_STATE=1.
-  isStateEnforced
+  isStateEnforced,
+  createBrowserBinding,
+  checkBrowserBinding,
+  DEFAULT_TTL_MS: OAUTH_STATE_TTL_MS
 } = require('../utils/oauthState');
 
 const AINATIVE_STATE_SECRET_VAR = 'AINATIVE_OAUTH_STATE_SECRET';
+
+/**
+ * Issue #2157: the cookie that binds an AINative OAuth state to the browser
+ * that called /start. HttpOnly, so page script cannot read or plant it.
+ * SameSite=Lax, so it is still sent on the top-level redirect back from
+ * AINative and on the same-site credentialed XHR from opencapstack.com. Path
+ * covers /oauth/ainative/start, /callback/ainative and /exchange-token.
+ *
+ * Production topology, checked rather than assumed: the frontend's axios
+ * client calls https://api.opencapstack.com/api/v1 directly (NEXT_PUBLIC_API_URL
+ * is baked in by its Dockerfile), so this is a host-only cookie on the API host,
+ * which is the same host the AINative redirect_uri lands on.
+ */
+const AINATIVE_BIND_COOKIE = 'ocs_ainative_oauth';
+const ainativeBindCookieOptions = () => ({
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'lax',
+  path: '/api/v1/auth',
+  maxAge: OAUTH_STATE_TTL_MS
+});
+
+/**
+ * Issue #2157: is this verified state being presented by the browser it was
+ * minted for? Returns true when it is safe to proceed. When it is not, the
+ * caller refuses if enforcement is on. When enforcement is off, it is logged
+ * and accepted, the same rollout contract as the unsigned-state branch.
+ */
+function ainativeBindingAllows(req, verified, where) {
+  const binding = checkBrowserBinding(verified, req.cookies && req.cookies[AINATIVE_BIND_COOKIE]);
+  if (binding === 'ok') return true;
+  if (isStateEnforced()) {
+    console.warn(`[auth #2157] ${where}: refused a signed state not bound to this browser (${binding})`);
+    return false;
+  }
+  console.warn(
+    `[auth #2157] ${where}: signed state is not bound to this browser (${binding}); ` +
+    'accepting because AINATIVE_OAUTH_REQUIRE_STATE is off. This request is NOT CSRF-protected.'
+  );
+  return true;
+}
 
 /**
  * Issue #1233 — the claim that makes a password-reset token distinguishable
@@ -1650,6 +1694,20 @@ const exchangeAINativeToken = async (req, res) => {
         );
       }
 
+      // Issue #2157: a valid signature is not enough. /start is
+      // unauthenticated, so an attacker can mint their own valid state. It
+      // must also be bound to THIS browser's cookie. The cookie is consumed
+      // here whatever the outcome: one flow, one redemption.
+      if (verified) {
+        if (typeof res.clearCookie === 'function') {
+          const { maxAge, ...clearOpts } = ainativeBindCookieOptions();
+          res.clearCookie(AINATIVE_BIND_COOKIE, clearOpts);
+        }
+        if (!ainativeBindingAllows(req, verified, 'exchange-token')) {
+          return res.status(400).json({ message: 'Invalid or missing OAuth state' });
+        }
+      }
+
       const effectiveVerifier = verified?.codeVerifier || code_verifier;
 
       // Issue #1751: `redirect_uri` was `redirect_uri || <server default>`, so
@@ -2051,10 +2109,17 @@ const ainativeOAuthStart = async (req, res) => {
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
 
+    // Issue #2157: bind the state to this browser. The nonce goes in an
+    // HttpOnly cookie and only its hash goes in the signed state, so a state
+    // the attacker mints for themselves cannot be completed by anyone else.
+    const binding = createBrowserBinding();
+
     const state = createOAuthState(
-      { codeVerifier, flow: 'ainative_login' },
+      { codeVerifier, flow: 'ainative_login', bind: binding.hash },
       { envVar: AINATIVE_STATE_SECRET_VAR }
     );
+
+    res.cookie(AINATIVE_BIND_COOKIE, binding.nonce, ainativeBindCookieOptions());
 
     const authorizeUrl = `${AINATIVE_API_URL}/v1/oauth/authorize?${new URLSearchParams({
       response_type: 'code',
@@ -2133,9 +2198,32 @@ const ainativeOAuthCallback = async (req, res) => {
       );
     }
 
-    const codeVerifier = verified
-      ? (verified.codeVerifier || null)
-      : (decodedState.includes(':') ? decodedState.split(':').slice(1).join(':') : null);
+    if (verified) {
+      // Issue #2157: refuse an attacker-minted state planted in this browser
+      // as early as possible. The binding cookie is NOT cleared here, because
+      // exchange-token, which actually mints the session, checks it again.
+      if (!ainativeBindingAllows(req, verified, 'callback')) {
+        return res.redirect(`${frontendUrl}/login?error=invalid_state`);
+      }
+
+      // Issue #2157 (b): do not put a session token in a URL. A verified
+      // state only comes from /start, which only the new frontend calls, and
+      // that frontend redeems code+state with a credentialed POST to
+      // /auth/exchange-token. That POST re-checks the binding and returns the
+      // tokens in the response body. Exchanging the code here and redirecting
+      // with ?token= would put a 24h access token and a 7d refresh token in
+      // browser history and request logs. It would also keep alive the
+      // frontend pattern of accepting a session from a URL, which is
+      // injectable on its own.
+      const back = new URLSearchParams({ code, state: decodedState });
+      return res.redirect(`${frontendUrl}/auth/ainative/callback?${back.toString()}`);
+    }
+
+    // Only the legacy unsigned branch reaches here (a verified state returned
+    // above), so the verifier is the client-chosen `<nonce>:<verifier>` suffix.
+    const codeVerifier = decodedState.includes(':')
+      ? decodedState.split(':').slice(1).join(':')
+      : null;
 
     const callbackUri = ainativeCallbackUri();
     const tokenParams = {
