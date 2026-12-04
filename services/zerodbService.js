@@ -431,6 +431,47 @@ const compareRange = (op, actual, bound) => {
   }
 };
 
+/**
+ * Issue #2127: the ONE equality predicate both matchers use, so they cannot
+ * drift on type coercion again.
+ *
+ * `row_data` is JSON TEXT and ZeroDB returns a column declared `type: 'number'`
+ * as a STRING (#1220, measured live; the base model enforces neither declared
+ * types nor `required`, #1189). So a filter carrying a real `3` — which is what
+ * callers deliberately send, e.g. `documentVersionController.js:217-220`
+ * coercing its path param with `parseInt` — must match a stored `'3'`.
+ *
+ * The REMOTE post-filter `_rowMatchesFilterExactly` has always compared this
+ * way and its comment states the reason ("row_data is JSON text and a numeric 7
+ * may arrive as '7'"). The LOCAL engine's `_localMatchesFilter` ended in a bare
+ * `actual === value` and therefore DISAGREED with it about the same row and the
+ * same filter — the #1624/#1260 divergence shape, a predicate corrected in one
+ * matcher and not revisited in the other.
+ *
+ * `String(a) === String(b)` and NOT `==`, and not `Number()` on both sides:
+ *
+ *  - `==` would make `'' == 0` and `false == 0` true, collapsing genuinely
+ *    distinct stored values together. A filter for `0` must not match an empty
+ *    string.
+ *  - `Number()` on both sides would coerce every non-numeric string to NaN, and
+ *    NaN !== NaN, so two identical strings would stop matching.
+ *
+ * `String()` keeps `0`, `''` and `false` distinct from one another while making
+ * the numeric/text pair match, which is the property both matchers need. An
+ * ABSENT field still fails against any real value, which is the call both
+ * matchers already documented.
+ *
+ * Its one honest limit, measured against unmodified main and therefore
+ * PRE-EXISTING on the remote path rather than introduced by this helper: a
+ * stored `null` matches the literal string `'null'`, and an absent field
+ * matches the literal string `'undefined'`. Narrowing that would change every
+ * read in the application and belongs to a separate issue; both directions are
+ * pinned in BOTH matchers by
+ * `tests/security/localEngineNumericFilterCoercion.test.js` so the next reader
+ * does not mistake it for a regression from the coercion fix.
+ */
+const filterValuesEqual = (actual, value) => String(actual) === String(value);
+
 // Issue #1326: the row unwrap and failure-marker helpers live in
 // services/zerodbRowUnwrap.js, NOT here, because 108 test files mock this
 // module with hand-written factories — a pure helper reached through it is
@@ -1445,7 +1486,12 @@ class ZeroDBService {
       // on every real row, so every dotted-key filter matched nothing.
       const fromData = resolveFilterPath(data, key);
       const rowVal = fromData !== undefined ? fromData : resolveFilterPath(row, key);
-      return String(rowVal) === String(val);
+      // Issue #2127: routed through the shared `filterValuesEqual` rather than
+      // keeping a second inline `String(a) === String(b)`. Identical behaviour —
+      // this was already the tolerant side — but the local matcher now calls
+      // the same function, so the two cannot drift on type coercion the way
+      // they just did.
+      return filterValuesEqual(rowVal, val);
     });
   }
 
@@ -1722,6 +1768,36 @@ class ZeroDBService {
     );
   }
 
+  /**
+   * Issue #2127: the boolean/number asymmetry here is DELIBERATE, and this
+   * comment records the measurement so the next reader does not re-derive it.
+   *
+   * #2127 asked whether a NUMBER going onto the wire as a JSON number — while
+   * the stored `row_data` value is TEXT (#1220) — makes
+   * `getVersionByNumber` 404 for every existing version. It filed itself as a
+   * known unknown because the answer looked like it depended on ZeroDB's
+   * remote text-comparison semantics.
+   *
+   * It does not. The answer is in this repo: the remote matches JSON string
+   * fields by SUBSTRING, which is why #979 added the read post-filter
+   * `_rowMatchesFilterExactly` in the first place. The remote's own matching
+   * therefore only ever BROADENS the candidate set, and the post-filter that
+   * narrows it compares `String(a) === String(b)` — measured, a numeric filter
+   * against a string-stored value matches. So a numeric filter cannot cause a
+   * false 404 on this path.
+   *
+   * Numbers are consequently NOT stringified here. Doing so would change what
+   * every remote query sends, on the strength of a guess about semantics #2127
+   * explicitly could not determine — and the boolean branch below is itself
+   * only justified by a claim this measurement cannot confirm. Changing a live
+   * wire format needs a credentialed measurement, not a symmetry argument.
+   *
+   * What #2127 DID turn up is a real divergence on the LOCAL engine, where
+   * `_localMatchesFilter` compared strictly and so disagreed with the remote
+   * post-filter about the same row. Fixed there, via the shared
+   * `filterValuesEqual`. `tests/security/localEngineNumericFilterCoercion.test.js`
+   * pins both halves, including this asymmetry.
+   */
   _normalizeFilterForZeroDB(filter) {
     if (!filter || typeof filter !== 'object') return filter;
 
@@ -2673,8 +2749,21 @@ class ZeroDBService {
         ? fromData
         : resolveFilterPath(wrapper, key);
       if (value && typeof value === 'object' && !Array.isArray(value)) {
-        if (value.$in) return value.$in.includes(actual);
-        if (value.$ne) return actual !== value.$ne;
+        // Issue #2127: `$in` and `$ne` compare through the SAME coercion as the
+        // equality branch below, because `Array.prototype.includes` and `!==`
+        // are both strict and `row_data` holds a declared numeric as TEXT
+        // (#1220).
+        //
+        // `$ne` is the one that matters most, and it is not merely a fidelity
+        // bug: with a strict `!==`, `{ v: { $ne: 3 } }` returned TRUE for the
+        // row whose `v` is `'3'`, so the row the caller asked to EXCLUDE was
+        // included. Measured against `_localUpdate` over a two-row store before
+        // the fix: `modified_count: 2`, both rows touched. That is #818's
+        // "the filter degrades to match everything" shape on a WRITE path —
+        // the same failure #1823 added `verifyRangeOperators` to prevent for
+        // the range operators, in the branch that fix did not reach.
+        if (value.$in) return value.$in.some((v) => filterValuesEqual(actual, v));
+        if (value.$ne) return !filterValuesEqual(actual, value.$ne);
         // Issue #1823: routed through `compareRange`, which normalises a
         // string/Date operand pair before comparing. A bare `<` coerces a Date
         // to epoch ms and an ISO string to NaN, and every NaN comparison is
@@ -2693,7 +2782,18 @@ class ZeroDBService {
         if ('$lte' in value) return compareRange('$lte', actual, value.$lte);
         if (value.$regex) return new RegExp(value.$regex, value.$options || '').test(actual);
       }
-      return actual === value;
+      // Issue #2127: the same comparison the REMOTE post-filter has always
+      // used. A bare `actual === value` made the two matchers disagree about
+      // the same row and the same filter — a numeric filter (which callers
+      // deliberately send, e.g. documentVersionController's `parseInt`) missed
+      // a stored `'3'`, so a read returned nothing and an update or delete was
+      // a silent no-op REPORTING SUCCESS. See `filterValuesEqual`.
+      //
+      // Booleans are affected here too, despite `_normalizeFilterForZeroDB`
+      // stringifying them: `queryTable`'s local branch returns before the
+      // normaliser ever runs, so this matcher sees the raw `true` against a
+      // stored `'true'` — the very value the normaliser puts on the wire.
+      return filterValuesEqual(actual, value);
     });
   }
 
