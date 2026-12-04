@@ -547,12 +547,63 @@ const registerUser = async (req, res) => {
         verificationSent = true;
         verificationStatus = 'sent';
       } catch (err) {
-        if (err && err.permanentRejection) {
+        /**
+         * Issue #1488 residual: #2139's RECIPIENT GATE refusal belongs here
+         * too, not in the transient fallback below.
+         *
+         * #2136 (item 2) wrote this branch when the only failures reaching it
+         * were transport failures, so "not permanentRejection" meant "a
+         * transport problem that may clear". #2139 then added a gate at
+         * `emailService.send`'s chokepoint that refuses a clearly-test-shaped
+         * recipient BEFORE the transport is touched, throwing with
+         * `testRecipientRefused` and — correctly, since no SMTP code exists —
+         * no `permanentRejection`. So a gate refusal fell through to the
+         * fallback and auto-activated the account, issuing a usable 24h token
+         * for an address the gate guarantees will never be contacted.
+         *
+         * That is #1488's original finding reappearing through a new door, and
+         * measured, not inferred: with NODE_ENV=production and a key set,
+         * `sendEmailVerification` to `ocs-probe-1@ainative.studio` throws
+         * `testRecipientRefused=true, permanentRejection=false` and took the
+         * activate branch. #2138 was filed because ~8 such addresses reached
+         * the shared account in one session, so the path has real traffic.
+         *
+         * IT IS THE PERMANENT CASE, AND MORE DEFINITIVELY SO THAN A 550. A 550
+         * is the remote server's opinion; a gate refusal is our own
+         * deterministic decision, a pure function of the address, returning the
+         * identical answer on every future attempt. There is no mailbox to
+         * strand, so #514/#851's "do not create an unreachable account"
+         * reasoning inverts exactly as it does for a permanent rejection.
+         *
+         * TWO REASONS, ONE OUTCOME, BUT DISTINCT `verificationStatus` VALUES.
+         * Item (1) exists because a single overloaded value could not be
+         * attributed from outside; collapsing these two into `address_rejected`
+         * would repeat that mistake in miniature. `address_rejected` tells a
+         * signup form to re-prompt for the address — the user mistyped it.
+         * `recipient_blocked` is OUR policy refusing a test-shaped mailbox, and
+         * re-prompting is the wrong advice: the address is well-formed and the
+         * operator, not the user, has to act. Keeping them separate is also
+         * what lets a dashboard count gate blocks without inflating the
+         * "mistyped address" rate.
+         */
+        const undeliverable = err && (err.permanentRejection || err.testRecipientRefused);
+        if (undeliverable) {
+          const blocked = Boolean(err.testRecipientRefused);
           console.error(
-            `[#1488] Registration refused for ${user.email}: the address was permanently `
-            + `rejected (${err.responseCode || '5xx'}), so no verification is possible. `
-            + `Detail: ${err.message}`
+            blocked
+              ? `[#1488] Registration refused for ${user.email}: the recipient gate (#2138) `
+                + `refuses this address, so no verification mail can be sent. `
+                + `Detail: ${err.message}`
+              : `[#1488] Registration refused for ${user.email}: the address was permanently `
+                + `rejected (${err.responseCode || '5xx'}), so no verification is possible. `
+                + `Detail: ${err.message}`
           );
+          // Best-effort and logged, for item (2)'s reason: the account is
+          // created before the send is attempted, so refusing without cleanup
+          // would leave the address permanently claimed by an account that can
+          // never be activated, and a corrected retry would hit "User already
+          // exists". Failing to clean up must not turn the refusal into a 500 —
+          // the refusal is still the right answer to the caller.
           try {
             await User.deleteOne({ userId: user.userId || user._id });
           } catch (cleanupErr) {
@@ -563,10 +614,12 @@ const registerUser = async (req, res) => {
           }
           return res.status(400).json({
             success: false,
-            message:
-              'We could not deliver a verification email to that address, so the account '
-              + 'was not created. Please check the email address and try again.',
-            verificationStatus: 'address_rejected'
+            message: blocked
+              ? 'That email address cannot be used to register. Please use a different '
+                + 'address, or contact support if you believe this is a mistake.'
+              : 'We could not deliver a verification email to that address, so the account '
+                + 'was not created. Please check the email address and try again.',
+            verificationStatus: blocked ? 'recipient_blocked' : 'address_rejected'
           });
         }
 
