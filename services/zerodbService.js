@@ -197,6 +197,25 @@ const markQueryFailedPreservingShape = (result, errorCode, tableName) => {
 const isRowNotFound = (error) => {
   if (!error) return false;
   if (error.response?.status === 404) return true;
+  // Issue #2175: a 422 from the `/rows/<id>` endpoint means the id is not a
+  // UUID, so it cannot name a row — the same conclusion as a 404, reached by
+  // the remote's path validator instead of by a lookup. Treating it as a real
+  // fault is what turned a business-id DELETE into HTTP 500 in production
+  // (measured on backend a380455b: `DELETE /board-resolutions/RES-CCDF6BF2` ->
+  // 500 "Request failed with status code 422", row not deleted).
+  //
+  // The primary fix is in databaseAdapter: the write paths now resolve the id
+  // to a real row_id BEFORE building a row URL, so this case should no longer
+  // be reachable from there. This stays as the backstop for the other direct
+  // callers of the row endpoint (apiKeyController, securityIssuanceController)
+  // and for any future one, because the failure mode it prevents — a malformed
+  // id raising a 500 instead of reporting no match — is the expensive one.
+  //
+  // Narrow on purpose: only a 422, which FastAPI uses exclusively for request
+  // validation. A 400 is NOT included — that is a semantic rejection of a
+  // well-formed request, and laundering it into "nothing matched" would be the
+  // #1082/#1326 mistake this helper's own docstring warns about.
+  if (error.response?.status === 422) return true;
   const notFoundText = /not found/i;
   const detail = error.response?.data?.detail;
   if (typeof detail === 'string' && notFoundText.test(detail)) return true;
@@ -1200,7 +1219,11 @@ class ZeroDBService {
       try {
         existing = await this._withRetry(() => this.client.get(base));
       } catch (error) {
-        if (error.response?.status === 404) return { deleted_count: 0 };
+        // Issue #2175: `isRowNotFound` rather than a bare `status === 404`, so
+        // this agrees with the three other places that make this judgement
+        // (and so a 422 on a non-UUID id is a no-match here too). The bare
+        // check is exactly the drift its docstring was written to prevent.
+        if (isRowNotFound(error)) return { deleted_count: 0 };
         throw error;
       }
       if (!this._rowMatchesFilterExactly(existing?.data || {}, extraTerms)) {
@@ -1213,7 +1236,32 @@ class ZeroDBService {
       }
     }
 
-    await this.client.delete(base);
+    // Issue #2175: the single-term case had NO error handling at all — it went
+    // straight to `client.delete`, so an id the row endpoint rejects (422) or
+    // does not know (404) raised out of `deleteRows` instead of reporting a
+    // no-match. That is what `databaseAdapter.findByIdAndDelete` landed on when
+    // handed a business id, and what turned a failed delete into HTTP 500 while
+    // leaving the adapter's own business-id resolution unreached.
+    //
+    // A no-match is the honest answer for both: the caller named a row the
+    // store does not have, which is what every other non-matching filter in
+    // this method returns. `deleted_count: 0` then lets the caller's id
+    // resolution continue (or its `if (!row) return 404` fire), where a throw
+    // let neither happen. Anything else — auth, timeout, 5xx — still raises,
+    // because reporting an unconfirmed delete as a no-op is the #1326 mistake.
+    try {
+      await this._withRetry(() => this.client.delete(base));
+    } catch (error) {
+      if (isRowNotFound(error)) {
+        console.warn(
+          `[ZeroDB #2175] ${tableName}/${filter.row_id}: the row endpoint rejected or `
+          + 'did not find this id, so nothing was deleted. Reporting 0 deleted rather '
+          + "than raising, so the caller's id resolution can continue."
+        );
+        return { deleted_count: 0 };
+      }
+      throw error;
+    }
     return { deleted_count: 1 };
   }
 

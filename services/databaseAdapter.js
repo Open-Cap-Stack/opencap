@@ -646,26 +646,39 @@ class DatabaseAdapter {
     try {
       const startTime = Date.now();
       const tableName = this._modelToTableName(modelName);
-      // Try _id first, fall back to row_id for ZeroDB compatibility
-      let result = await this._updateInZeroDB(tableName, { _id: id }, update);
-      if ((!result || result.modified_count === 0) && id) {
-        result = await this._updateInZeroDB(tableName, { row_id: id }, update);
+
+      // Issue #2175: resolve FIRST, for the same reason as findByIdAndDelete
+      // below — see the long note there. This path reaches the row endpoint
+      // through `updateRows`' #1623 fast path -> `_readModifyWriteRow`, whose
+      // opening GET tolerates a 404 (#953) but did NOT tolerate the 422 a
+      // non-UUID path segment produces, so a business-id PUT threw out of here
+      // too and the controller rendered it as HTTP 400. Same single root cause;
+      // found by #2175's suite rather than reported, because the live report
+      // only exercised DELETE.
+      const row = await this._resolveById(modelName, id);
+      const internalId = row?.row_id || row?._id;
+
+      let result = null;
+      if (internalId) {
+        result = await this._updateInZeroDB(tableName, { row_id: internalId }, update);
+        if (!result || result.modified_count === 0) {
+          result = await this._updateInZeroDB(tableName, { _id: internalId }, update);
+        }
       }
 
-      // Issue #964: if neither internal column matched, the caller may have
-      // passed the BUSINESS id — the one the API returned to them. Resolve it
-      // to the real row and write by that row's internal key, so the update
-      // targets exactly one record rather than re-filtering on a prefixed
-      // string that ZeroDB would substring-match.
+      // The raw-id attempts are KEPT, unconditionally, as the fallback for an
+      // id `_resolveById` cannot see. It reads through `/query`, so a store or
+      // test double that answers nothing for a bare id filter would otherwise
+      // lose the direct path entirely. They are now LAST rather than first,
+      // which is the whole fix: a business id reaches them only when nothing
+      // resolved, i.e. when there is no row to damage, and `isRowNotFound` in
+      // zerodbService now reads the resulting 422 as "no such row" instead of
+      // letting it escape as a 500.
       if (!result || result.modified_count === 0) {
-        const row = await this._resolveById(modelName, id);
-        const internalId = row?.row_id || row?._id;
-        if (internalId && internalId !== id) {
-          result = await this._updateInZeroDB(tableName, { row_id: internalId }, update);
-          if (!result || result.modified_count === 0) {
-            result = await this._updateInZeroDB(tableName, { _id: internalId }, update);
-          }
-        }
+        result = await this._updateInZeroDB(tableName, { _id: id }, update);
+      }
+      if (!result || result.modified_count === 0) {
+        result = await this._updateInZeroDB(tableName, { row_id: id }, update);
       }
 
       this._recordMetric(Date.now() - startTime, true);
@@ -732,25 +745,64 @@ class DatabaseAdapter {
     try {
       const startTime = Date.now();
       const tableName = this._modelToTableName(modelName);
-      // Try _id first, then fall back to row_id (ZeroDB uses row_id as primary key)
-      let result = await this._deleteInZeroDB(tableName, { _id: id });
+
+      // Issue #2175: RESOLVE FIRST, then delete by the resolved row's internal
+      // key. This used to go the other way round — `{ _id: id }`, then
+      // `{ row_id: id }`, and only then #964's business-id resolution — which
+      // made the business-id leg DEAD CODE and answered HTTP 500.
+      //
+      // Measured live (production, backend a380455b, 2026-12-02):
+      //   DELETE /board-resolutions/<row_id>      -> 200, deleted
+      //   DELETE /board-resolutions/RES-CCDF6BF2  -> 500 "Request failed with
+      //                                              status code 422", row kept
+      //
+      // Why the old order could not work: `zerodbService.deleteRows` takes the
+      // #1623 fast path whenever the filter carries a `row_id` key, and that
+      // path issues `DELETE /tables/<t>/rows/<id>` DIRECTLY. The path segment
+      // must be a UUID, so a `RES-`/`INV-` business id gets a 422 — a throw,
+      // not a zero count, so it escaped this whole `try` block and the
+      // resolution below never ran. The business-id delete has therefore never
+      // worked for any model in `_businessIdField` (Investor, Webhook,
+      // ScheduledReport, ReportExecution, Secondary*, MessageTrigger,
+      // BoardResolution), while GET/PUT/vote on the same ids work since #2174.
+      //
+      // Resolving first is strictly better than tolerating the 422, for three
+      // reasons:
+      //   1. No malformed id ever reaches the DESTRUCTIVE endpoint. Tolerating
+      //      the error would fire a bad request at the store on every
+      //      business-id delete and then recover; not sending it is the fix.
+      //   2. `_resolveById` re-checks EXACT equality on the business-id leg
+      //      (:540-544), because ZeroDB substring-matches — so `RES-CCDF`
+      //      cannot delete `RES-CCDF6BF2`. The old `{ _id: id }` /
+      //      `{ row_id: id }` attempts carried no such check.
+      //   3. One round trip for the common case instead of two failures first.
+      //
+      // The raw `_id`/`row_id` attempts are KEPT, unconditionally — just moved
+      // AFTER the resolution instead of before it. They are still needed for an
+      // id `_resolveById` cannot see: it reads through `/query`, which cannot
+      // evaluate a `row_id` term server-side (#1624), so a store or test double
+      // that answers nothing for a bare id filter would otherwise lose the
+      // direct path. Reordering rather than gating them on the id's SHAPE is
+      // deliberate — guessing which strings are row ids would silently stop
+      // resolving ids that work today, a worse failure than the one being
+      // fixed. Ordering alone is sufficient: a business id now reaches the row
+      // endpoint only when nothing resolved, i.e. when there is no row to
+      // damage, and `isRowNotFound` reads the 422 as "no such row".
+      const row = await this._resolveById(modelName, id);
+      const internalId = row?.row_id || row?._id;
+
+      let result = null;
+      if (internalId) {
+        result = await this._deleteInZeroDB(tableName, { row_id: internalId });
+        if (!result || result.deleted_count === 0) {
+          result = await this._deleteInZeroDB(tableName, { _id: internalId });
+        }
+      }
+      if (!result || result.deleted_count === 0) {
+        result = await this._deleteInZeroDB(tableName, { _id: id });
+      }
       if (!result || result.deleted_count === 0) {
         result = await this._deleteInZeroDB(tableName, { row_id: id });
-      }
-
-      // Issue #964: same business-id resolution as findByIdAndUpdate. Resolving
-      // to the row's internal key first matters even more for a delete: the
-      // business ids are prefixed strings and ZeroDB substring-matches, so
-      // deleting by the raw business id could match more than one row.
-      if (!result || result.deleted_count === 0) {
-        const row = await this._resolveById(modelName, id);
-        const internalId = row?.row_id || row?._id;
-        if (internalId && internalId !== id) {
-          result = await this._deleteInZeroDB(tableName, { row_id: internalId });
-          if (!result || result.deleted_count === 0) {
-            result = await this._deleteInZeroDB(tableName, { _id: internalId });
-          }
-        }
       }
 
       this._recordMetric(Date.now() - startTime, true);

@@ -383,8 +383,19 @@ describe('Database Adapter Service', () => {
 
         const result = await databaseAdapter.findByIdAndUpdate('User', '123', { name: 'Updated' });
 
+        // Issue #2175: the write is addressed by the RESOLVED row's `row_id`,
+        // not by the caller's raw id. The adapter now resolves the id before
+        // writing (it used to try `{ _id: id }` and `{ row_id: id }` first,
+        // which sent a prefixed business id to ZeroDB's row endpoint, got a 422
+        // and raised — HTTP 500 on DELETE, 400 on PUT).
+        //
+        // `row_id: '123'` rather than `_id: '123'` is the same row either way:
+        // the mocked re-read below returns one row whose `row_id` and `_id` are
+        // both '123'. This case is about the RETURN SHAPE, per the note above,
+        // so the filter is asserted as "an internal key of the resolved row"
+        // rather than pinned to one spelling.
         expect(zerodbService.updateRows).toHaveBeenCalledWith('users', {
-          filter: { _id: '123' },
+          filter: { row_id: '123' },
           update: { name: 'Updated' }
         });
         expect(result).toMatchObject({ _id: '123', name: 'Updated' });

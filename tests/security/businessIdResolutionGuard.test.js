@@ -315,11 +315,18 @@ describe('Business-id resolution guard (#964)', () => {
   describe('findByIdAndUpdate resolves the business id', () => {
     it('writes by the row internal key, not the business id', async () => {
       seedRow('Termination', 'terminationId', 'TERM-2026-4821');
-      // The internal-column attempts miss; only the resolved write succeeds.
-      zerodbService.updateRows
-        .mockResolvedValueOnce({ modified_count: 0 })
-        .mockResolvedValueOnce({ modified_count: 0 })
-        .mockResolvedValueOnce({ modified_count: 1 });
+      // Issue #2175: this used to queue three responses — two zero-modified
+      // misses for the `{ _id: id }` and `{ row_id: id }` attempts the adapter
+      // made BEFORE resolving, then the success. Those two attempts are gone:
+      // sending a prefixed business id to the row endpoint is what answered 422
+      // and turned a business-id write into an HTTP 500/400, so the adapter now
+      // resolves FIRST and the resolved write is the only call.
+      //
+      // The property this test exists for is unchanged and still asserted
+      // below: whatever filter finally writes must carry an INTERNAL key, never
+      // the prefixed business id that ZeroDB would substring-match. Only the
+      // number of attempts it takes to get there changed.
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
 
       const result = await databaseAdapter.findByIdAndUpdate(
         'Termination', 'TERM-2026-4821', { status: 'extended' }
@@ -345,6 +352,17 @@ describe('Business-id resolution guard (#964)', () => {
       expect([INTERNAL_ROW_ID, INTERNAL_UNDERSCORE_ID]).toContain(
         lastFilter.row_id || lastFilter._id
       );
+
+      // Issue #2175: and NO call may carry the raw business id, not just the
+      // last one. The old order's first two attempts did exactly that — the
+      // `{ row_id: 'TERM-2026-4821' }` one reached ZeroDB's row endpoint and
+      // 422'd, which is the whole defect. Asserting only the last filter could
+      // not see it.
+      for (const [, opts] of zerodbService.updateRows.mock.calls) {
+        const f = opts.filter || {};
+        expect(f.row_id).not.toBe('TERM-2026-4821');
+        expect(f._id).not.toBe('TERM-2026-4821');
+      }
     });
 
     it('still refuses a falsy id outright (#818)', async () => {
@@ -357,10 +375,11 @@ describe('Business-id resolution guard (#964)', () => {
   describe('findByIdAndDelete resolves the business id', () => {
     it('deletes by the row internal key, not the business id', async () => {
       seedRow('Termination', 'terminationId', 'TERM-2026-4821');
-      zerodbService.deleteRows
-        .mockResolvedValueOnce({ deleted_count: 0 })
-        .mockResolvedValueOnce({ deleted_count: 0 })
-        .mockResolvedValueOnce({ deleted_count: 1 });
+      // Issue #2175: one call, not three — see the note on the update case
+      // above. The pre-resolution `{ row_id: 'TERM-2026-4821' }` attempt this
+      // chain was shaped around is the call that 422'd in production, taking
+      // the whole delete down with HTTP 500.
+      zerodbService.deleteRows.mockResolvedValue({ deleted_count: 1 });
 
       const result = await databaseAdapter.findByIdAndDelete('Termination', 'TERM-2026-4821');
 
@@ -369,6 +388,14 @@ describe('Business-id resolution guard (#964)', () => {
       expect([INTERNAL_ROW_ID, INTERNAL_UNDERSCORE_ID]).toContain(
         lastFilter.row_id || lastFilter._id
       );
+
+      // No DELETE may be addressed by the raw business id — the destructive
+      // counterpart of the update assertion above.
+      for (const [, opts] of zerodbService.deleteRows.mock.calls) {
+        const f = opts.filter || {};
+        expect(f.row_id).not.toBe('TERM-2026-4821');
+        expect(f._id).not.toBe('TERM-2026-4821');
+      }
     });
 
     it('still refuses a falsy id outright (#818 was a real data-loss incident)', async () => {
