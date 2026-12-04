@@ -110,6 +110,56 @@ async function loadOwnedRow(req, res, companyId) {
   return found;
 }
 
+/**
+ * Verify a caller-supplied capital record: it must exist AND belong to this
+ * company. Returns `{ ok: true }` on success, or sends the refusal and returns
+ * `{ ok: false }`.
+ *
+ * Extracted for #1897 so `linkMatch` and `createReconciliation` cannot drift.
+ * Both accept the same caller-supplied `capitalRecordType`/`capitalRecordId`
+ * pair and both write an audited RECONCILED association from it, so a
+ * correction to one check must reach the other — four hand-copied validations
+ * is the drift #984 documents.
+ *
+ * `capitalRecordId` is caller-supplied, so without this a founder could attach
+ * their transaction to a rival's SAFE and the result would be a confirmed,
+ * audited association pointing across a tenant boundary into someone else's
+ * cap table.
+ */
+async function verifyCapitalRecord(res, companyId, capitalRecordType, capitalRecordId) {
+  if (!VALID_CAPITAL_RECORD_TYPES.includes(capitalRecordType)) {
+    res.status(400).json({
+      success: false,
+      error: `Invalid capitalRecordType. Must be one of: ${VALID_CAPITAL_RECORD_TYPES.join(', ')}`
+    });
+    return { ok: false };
+  }
+
+  const binding = LINKABLE_RECORD_MODELS[capitalRecordType];
+  if (!binding) {
+    // A declared type with no verified mapping yet. Refusing is the honest
+    // answer: linking without being able to confirm the record exists and is
+    // ours would be exactly the cross-tenant write this check prevents.
+    res.status(400).json({
+      success: false,
+      error: `Linking ${capitalRecordType} records is not supported yet — only ${Object.keys(LINKABLE_RECORD_MODELS).join(', ')} can be verified today.`
+    });
+    return { ok: false };
+  }
+
+  const record = await binding.model.findOne({ [binding.idField]: capitalRecordId });
+  // Exact comparison, same #979 reason as loadOwnedRow: ZeroDB
+  // substring-matches string fields, so 'ainative-studio' also matches
+  // 'ainative-studio-team'. A foreign record answers exactly as an absent one,
+  // so ids cannot be probed across tenants.
+  if (!record || String(record.companyId ?? '') !== String(companyId)) {
+    res.status(404).json({ success: false, error: 'Capital record not found' });
+    return { ok: false };
+  }
+
+  return { ok: true };
+}
+
 /** Trim a caller-supplied note to something storable. */
 const sanitizeNote = (value) =>
   (typeof value === 'string' && value.trim() ? value.trim().slice(0, 2000) : undefined);
@@ -432,33 +482,8 @@ exports.linkMatch = async (req, res) => {
         error: 'capitalRecordType and capitalRecordId are both required'
       });
     }
-    if (!VALID_CAPITAL_RECORD_TYPES.includes(capitalRecordType)) {
-      return res.status(400).json({
-        success: false,
-        error: `Invalid capitalRecordType. Must be one of: ${VALID_CAPITAL_RECORD_TYPES.join(', ')}`
-      });
-    }
-
-    const binding = LINKABLE_RECORD_MODELS[capitalRecordType];
-    if (!binding) {
-      // A declared type with no verified mapping yet. Refusing is the honest
-      // answer: linking without being able to confirm the record exists and is
-      // ours would be exactly the cross-tenant write this check prevents.
-      return res.status(400).json({
-        success: false,
-        error: `Linking ${capitalRecordType} records is not supported yet — only ${Object.keys(LINKABLE_RECORD_MODELS).join(', ')} can be verified today.`
-      });
-    }
-
-    const record = await binding.model.findOne({ [binding.idField]: capitalRecordId });
-    if (!record) {
-      return res.status(404).json({ success: false, error: 'Capital record not found' });
-    }
-    // Exact comparison, same #979 reason as above.
-    if (String(record.companyId ?? '') !== String(companyId)) {
-      // Same answer as absent, so ids cannot be probed across tenants.
-      return res.status(404).json({ success: false, error: 'Capital record not found' });
-    }
+    const verified = await verifyCapitalRecord(res, companyId, capitalRecordType, capitalRecordId);
+    if (!verified.ok) return;
 
     const updated = await CapitalReconciliation.recordDecision(found.reconciliationId, companyId, {
       status: 'RECONCILED',
@@ -472,6 +497,141 @@ exports.linkMatch = async (req, res) => {
     });
 
     return res.json({ success: true, data: updated });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * POST /api/v1/capital-reconciliation
+ * Issue #1897 (epic #759 MVP acceptance criterion 6).
+ *
+ * Create a reconciliation row for a transaction the matcher never produced one
+ * for, optionally linking it to a capital record in the same call.
+ *
+ * WHY THIS IS NEEDED, stated precisely, because PR #1905 narrowed the premise.
+ *
+ * The other four write actions are keyed by `reconciliationId` and go through
+ * `loadOwnedRow`, which 404s unless a row already exists. #1905 measured that
+ * `reconcileCompany` does create an `UNMATCHED` row for every transaction it
+ * processes — so for a transaction the matcher HAS seen, `/link` already works
+ * and no new endpoint is needed. That part of #1897's body was wrong, and the
+ * fix it shipped was a different one (refusing an unkeyable transaction).
+ *
+ * What remains is the transaction with NO row at all.
+ * `GET /integrations/quickbooks/transactions` (#1683) reports exactly that as
+ * `UNRECONCILED` with `reconciliation: null`, and it is reachable: a
+ * transaction imported before the matcher first ran, one whose
+ * `reconcileCompany` pass errored partway, or one #1905 itself now refuses to
+ * key. For those, all four endpoints 404 and criterion 6 is unmet — the
+ * dashboard (opencap-frontend#432) has to grey the action out with an
+ * "Awaiting next sync" tooltip rather than wire a button that would 404.
+ *
+ * THIS IS THE FIRST HANDLER ON THIS SURFACE THAT CREATES A ROW. `loadOwnedRow`
+ * is where every sibling's tenancy guard lives, and it does not apply when
+ * there is no row to load, so the equivalent checks are made explicitly:
+ *
+ *   - `companyId` comes from the TOKEN via `requireCompany`, never from the
+ *     body. Taking it from the body would be #1161/#1162's reassignment shape
+ *     at creation time: a caller could mint an audited row, carrying their own
+ *     `matchedBy`, into another tenant's reconciliation queue.
+ *   - the transaction must exist AND be ours, compared exactly (#979).
+ *   - the capital record, when named, goes through the same
+ *     `verifyCapitalRecord` the `/link` path uses.
+ *
+ * #764'S GUARANTEE IS PRESERVED: this creates a reconciliation ROW, never a
+ * capital RECORD. A row is a statement about a bank transaction; it does not
+ * mint a SAFE, a note, or any equity. The tests assert `SAFE.create` and
+ * `ConvertibleNote.create` are never called.
+ *
+ * A SECOND ROW IS REFUSED (409), not silently created. Two rows describing one
+ * transaction would double-count real money against the cap table — the same
+ * consequence #1304 fixed for duplicate `accounting_transactions` rows. The
+ * refusal returns the existing `reconciliationId`, so the caller can go
+ * straight to `/link` instead of having to discover it.
+ */
+exports.createReconciliation = async (req, res) => {
+  try {
+    const companyId = requireCompany(req, res);
+    if (!companyId) return;
+
+    const { accountingTransactionId, capitalRecordType, capitalRecordId } = req.body || {};
+
+    if (!accountingTransactionId) {
+      return res.status(400).json({
+        success: false,
+        error: 'accountingTransactionId is required'
+      });
+    }
+
+    // A row naming a record must say which kind, or the link cannot be
+    // resolved back to a table later. The model enforces this too; refusing
+    // here keeps the error a 400 with a usable message rather than a 500 from
+    // a thrown model validation.
+    if (capitalRecordId && !capitalRecordType) {
+      return res.status(400).json({
+        success: false,
+        error: 'capitalRecordType is required when capitalRecordId is set'
+      });
+    }
+    if (capitalRecordType && !capitalRecordId) {
+      return res.status(400).json({
+        success: false,
+        error: 'capitalRecordId is required when capitalRecordType is set'
+      });
+    }
+
+    // The transaction must exist and be ours. Exact comparison for #979's
+    // reason, and a foreign transaction answers exactly as an absent one so
+    // transaction ids cannot be enumerated across tenants.
+    const transaction = await AccountingTransaction.findOne({
+      transactionId: accountingTransactionId,
+      companyId,
+    });
+    if (!transaction || String(transaction.companyId ?? '') !== String(companyId)) {
+      return res.status(404).json({ success: false, error: 'Transaction not found' });
+    }
+
+    // Already reconciled-or-queued? Send them to /link rather than adding a
+    // duplicate row for the same money.
+    const existing = await CapitalReconciliation.findByTransaction(accountingTransactionId, companyId);
+    if (existing && String(existing.companyId ?? '') === String(companyId)) {
+      return res.status(409).json({
+        success: false,
+        error: 'A reconciliation row already exists for this transaction. '
+          + 'Use POST /capital-reconciliation/:id/link to change its association.',
+        reconciliationId: existing.reconciliationId,
+      });
+    }
+
+    if (capitalRecordType) {
+      const verified = await verifyCapitalRecord(res, companyId, capitalRecordType, capitalRecordId);
+      if (!verified.ok) return;
+    }
+
+    // A row created with a verified record IS a human decision, so it lands
+    // RECONCILED and carries the actor — the same end state `/link` produces,
+    // reached in one call instead of two. Without a record it is the neutral
+    // UNMATCHED the matcher would have written, which the queue then shows and
+    // the other four endpoints can act on.
+    const created = await CapitalReconciliation.create({
+      companyId,
+      accountingTransactionId,
+      status: capitalRecordType ? 'RECONCILED' : 'UNMATCHED',
+      ...(capitalRecordType ? { capitalRecordType, capitalRecordId } : {}),
+      // Human-sourced and attributed: a hand-created row must not be
+      // indistinguishable from an engine match, or the next reviewer cannot
+      // tell what a person actually verified. No confidenceScore is set — the
+      // engine did not score this, and inventing one would misreport it.
+      matchedBy: actorId(req),
+      matchedAt: capitalRecordType ? new Date().toISOString() : undefined,
+      notes: sanitizeNote(req.body?.notes)
+        ?? (capitalRecordType
+          ? 'Manually created and linked by user'
+          : 'Manually created by user for a transaction the matcher had not processed'),
+    });
+
+    return res.status(201).json({ success: true, data: created });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }

@@ -61,6 +61,26 @@ router.get('/', hasRole(RECONCILE_READ_ROLES), controller.listReconciliations);
 router.get('/summary', hasRole(RECONCILE_READ_ROLES), controller.getSummary);
 
 /**
+ * @route POST /api/v1/capital-reconciliation
+ * @desc  Create a reconciliation row for a transaction the matcher never
+ *        produced one for, optionally linking a capital record in the same
+ *        call. Closes epic #759's MVP criterion 6 for the transactions
+ *        `GET /integrations/quickbooks/transactions` reports as `UNRECONCILED`
+ *        with `reconciliation: null`, which the four `/:id` actions all 404 on
+ *        because `loadOwnedRow` requires an existing row.
+ * @access Private (write roles)
+ *
+ * A WRITE role, not a read one, and audited like its four siblings: this
+ * records a human decision about what a bank transaction funded, which is the
+ * same authority `/link` exercises. An accountant can work the queue but still
+ * cannot commit a decision into it.
+ *
+ * LINKS ONLY — like its siblings it never creates a capital record (#764's
+ * guarantee). It creates the reconciliation ROW that was missing.
+ */
+router.post('/', hasRole(RECONCILE_WRITE_ROLES), auditAction('create_capital_reconciliation', 'capital_reconciliation'), controller.createReconciliation);
+
+/**
  * @route POST /api/v1/capital-reconciliation/:id/confirm
  * @desc  Accept the engine's suggested match. LINKS only — never creates a
  *        capital record (#764's guarantee; see the controller header).
