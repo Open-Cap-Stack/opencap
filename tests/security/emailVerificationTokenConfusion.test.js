@@ -348,7 +348,14 @@ describe('#1249/4 the minted token now carries the type claim', () => {
 
     expect(emailService.sendEmailVerification).toHaveBeenCalled();
     const { verificationUrl } = emailService.sendEmailVerification.mock.calls[0][0];
-    const token = verificationUrl.split('/').pop();
+    // #2182: this read the token as the last PATH SEGMENT
+    // (`verificationUrl.split('/').pop()`), which was only correct while the
+    // link was the broken `/verify-email/<jwt>` form that 404'd in
+    // production. The token is now a query parameter, matching the page that
+    // consumes it. Parsed rather than split so this assertion is about the
+    // type claim — which is what this test is for — and not about the URL's
+    // shape, which tests/security/verifyEmailLinkUrlForm.test.js owns.
+    const token = new URL(verificationUrl).searchParams.get('token');
 
     // Decoded rather than asserted on the source, so the claim is proven to
     // survive signing — the mistake #851 made was trusting the mint side.

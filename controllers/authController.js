@@ -1650,7 +1650,25 @@ const sendVerificationEmailToUser = async (user) => {
     { expiresIn: '24h' }
   );
 
-  const verificationUrl = `${process.env.FRONTEND_URL || 'https://opencapstack.com'}/verify-email/${verificationToken}`;
+  // Issue #2182: this put the token in a PATH SEGMENT
+  // (`/verify-email/${token}`), but the page that consumes it is a static
+  // Next.js App Router route — app/verify-email/page.jsx — reading the token
+  // from the query string. A static route file matches `/verify-email` and
+  // nothing below it, so every link we sent 404'd before any React, and before
+  // any API call, ran. Verified live 2026-12-04: the path form 404s and the
+  // query form returns "Email verified" for the SAME token, so the token and
+  // the verify endpoint were always fine; only this line was wrong.
+  //
+  // Query-param form is also the convention this file already established —
+  // requestPasswordReset builds `/reset-password?token=${resetToken}` against
+  // its own matching page. Verification was the one path never moved to it.
+  //
+  // `encodeURIComponent` because this is now a query VALUE, not a path
+  // segment. A JWT is base64url (`A-Za-z0-9-_` plus `.`), none of which it
+  // alters, so in-flight links are byte-identical — it is here so that a
+  // future change to the token's encoding cannot silently produce a link that
+  // breaks on a `+`, `&` or `=`.
+  const verificationUrl = `${process.env.FRONTEND_URL || 'https://opencapstack.com'}/verify-email?token=${encodeURIComponent(verificationToken)}`;
   await emailService.sendEmailVerification({
     to: user.email,
     firstName: user.firstName,
