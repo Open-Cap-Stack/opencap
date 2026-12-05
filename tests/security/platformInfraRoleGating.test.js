@@ -113,24 +113,12 @@ const DESTRUCTIVE_ROUTES = [
   ['monitoringRoutes.js', 'post', '/performance/export'],
   ['monitoringRoutes.js', 'post', '/zerodb/export'],
   ['monitoringRoutes.js', 'post', '/zerodb/reset'],
-  // #1191 — shared ETL / batch / stream engine
-  ['dataProcessingRoutes.js', 'post', '/etl/run'],
-  ['dataProcessingRoutes.js', 'post', '/etl/:pipelineId/cancel'],
-  ['dataProcessingRoutes.js', 'post', '/batch/schedule'],
-  ['dataProcessingRoutes.js', 'post', '/batch/:jobId/cancel'],
-  ['dataProcessingRoutes.js', 'post', '/batch/queue/:action'],
-  ['dataProcessingRoutes.js', 'get', '/etl/running'],
-  ['dataProcessingRoutes.js', 'get', '/etl/:pipelineId/status'],
-  ['dataProcessingRoutes.js', 'get', '/batch/jobs'],
-  ['dataProcessingRoutes.js', 'get', '/batch/stats'],
-  ['dataProcessingRoutes.js', 'get', '/batch/:jobId/status'],
-  ['dataProcessingRoutes.js', 'get', '/stream/metrics'],
-  ['dataProcessingRoutes.js', 'get', '/stream/dlq'],
-  ['dataProcessingRoutes.js', 'post', '/quality/validate'],
-  ['dataProcessingRoutes.js', 'post', '/quality/completeness'],
-  ['dataProcessingRoutes.js', 'post', '/quality/anomalies'],
-  ['dataProcessingRoutes.js', 'post', '/quality/report'],
-  ['dataProcessingRoutes.js', 'post', '/quality/profile'],
+  // #1191 — shared ETL / batch / stream engine — routes/v1/dataProcessingRoutes.js
+  // and its whole controller/service chain were DELETED under #1494 as dead code
+  // (the file was never mounted; #1191 had hardened a surface nothing could
+  // reach). The 17 dataProcessingRoutes tuples that stood here read the deleted
+  // file off disk via gateFor(), so they were removed with it. The cache /
+  // apiMetrics / monitoring gates below remain live and still enforced.
 ];
 
 describe('#1118/#1181/#1191 platform-wide routes refuse a company-scoped admin', () => {

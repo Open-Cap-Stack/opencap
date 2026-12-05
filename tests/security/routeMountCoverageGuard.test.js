@@ -159,13 +159,8 @@ const DELIBERATELY_UNMOUNTED = {
     issue: '#843',
   },
   // ---- routes/v1 ----
-  'routes/v1/dataProcessingRoutes': {
-    reason:
-      'Destructive ETL/batch/queue endpoints. #1191 tightened their gates to super_admin-only '
-      + 'while unreachable; mounting is what would make that surface live for the first time, '
-      + 'which is a product decision rather than a wiring fix.',
-    issue: '#1494',
-  },
+  // aiDocumentRoutes (#1316) and dataProcessingRoutes (#1494) were both deleted
+  // as never-mounted dead code; their ledger entries went with them.
   'routes/v1/apiMetricsRoutes': {
     reason:
       'Platform metrics with a destructive resetMetrics. #1181 tightened it to super_admin-only '

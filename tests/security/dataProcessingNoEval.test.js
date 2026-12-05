@@ -331,17 +331,20 @@ describe('the transformation paths use the evaluator too (#1228)', () => {
 });
 
 describe('reachability is recorded as executable fact (#1228)', () => {
-  it('the controller does NOT require the eval module', () => {
-    // The second link in the two-link gap. Asserted so that if someone later
-    // wires this service into the controller, this test fails and the
-    // reachability analysis has to be redone rather than silently becoming
-    // wrong — the same reason #1132 asserts that its service touches no DB.
-    const src = fs.readFileSync(
-      path.join(__dirname, '..', '..', 'controllers', 'dataProcessingController.js'),
-      'utf8'
-    );
-
-    expect(src).not.toMatch(/require\(['"]\.\.\/services\/dataProcessing['"]\)/);
+  it('the only controller that could reach this module no longer exists (#1494)', () => {
+    // This originally asserted the SECOND link of a two-link reachability gap:
+    // controllers/dataProcessingController.js did not require this eval module,
+    // so even mounting its (then-unmounted) route would not have reached these
+    // evals. Under #1494 that controller — and its never-mounted route and
+    // service chain — were DELETED as dead code, which removes the link
+    // outright rather than merely keeping it absent. Asserting the file is gone
+    // keeps the #1228 reachability analysis executable: if someone recreates
+    // the controller, this fails and the analysis must be redone (the same
+    // reason #1132 asserts its service touches no DB). services/dataProcessing.js
+    // itself is a SEPARATE file and is intentionally untouched.
+    expect(
+      fs.existsSync(path.join(__dirname, '..', '..', 'controllers', 'dataProcessingController.js'))
+    ).toBe(false);
   });
 
   it('stays greppable — no NUL bytes', () => {

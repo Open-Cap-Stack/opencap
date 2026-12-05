@@ -174,7 +174,8 @@ describe('#1563 the regression that caused the outage', () => {
  */
 const ROUTER_LEDGER = {
   'webhookRoutes.js': 'Not mounted in app.js — ledgered in routeMountCoverageGuard (#1531).',
-  'dataProcessingRoutes.js': 'Not mounted in app.js (#1531).',
+  // #1494: dataProcessingRoutes.js was deleted as dead code (never mounted); its
+  // ledger entry was removed with it (this block asserts every key still exists).
 };
 
 /** Mount prefix for each router file that declares a public route. */
