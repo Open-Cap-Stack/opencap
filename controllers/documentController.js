@@ -514,7 +514,43 @@ exports.getDocuments = async (req, res) => {
 };
 
 /**
+ * Rows read per page by findDocumentById's row_id scan.
+ *
+ * Issue #2183: this scan used to be a single `{ limit: 1000 }` read with no
+ * paging, which silently stopped resolving ids once the table outgrew that
+ * one read. The constant is named so the page SIZE stays a tuning decision
+ * and cannot be mistaken for a bound on how many rows are searched.
+ */
+const DOCUMENT_SCAN_PAGE_SIZE = 1000;
+
+/**
+ * Upper bound on pages walked, purely so a remote that keeps answering with
+ * full pages cannot spin forever. At 1000 rows per page this covers 500k
+ * documents, far past any real table here, so it is a backstop and not a
+ * limit anyone should reach.
+ */
+const DOCUMENT_SCAN_MAX_PAGES = 500;
+
+/**
  * Helper to find document by ID (handles both stored id and row_id)
+ *
+ * Issue #2183: the row_id fallback read only the FIRST 1000 ROWS and never
+ * paged, so every document past that window was unresolvable — download
+ * answered 404 'Document not found' for it, permanently and 100% of the time,
+ * which is the failure QA reported. (That report read the apex host in the
+ * network panel as a frontend URL-base bug; the apex is correct — the
+ * frontend's next.config.js proxies /api/:path* to the real API, and both
+ * origins were verified reaching this handler and answering 401 identically
+ * when unauthenticated.)
+ *
+ * The fallback is not an edge case, which is what made the cap so damaging:
+ * `unwrapZeroDBResponse` resolves `id` to `row_id` first, so every list and
+ * get response hands the client a row_id, and createDocument deliberately
+ * returns `insertedRow.row_id` (#806) for that same reason. The filtered fast
+ * path below cannot match such an id, because `row_data.id` holds a different
+ * value — so for most documents resolution depends entirely on the scan.
+ *
+ * `queryTable` already accepted `skip` and forwarded it; this just uses it.
  */
 async function findDocumentById(documentId) {
     // First try to find by stored id field
@@ -528,18 +564,37 @@ async function findDocumentById(documentId) {
         return documents[0];
     }
 
-    // If not found, search all documents and match by row_id
-    const allResult = await zerodbService.queryTable(TABLE_NAME, { limit: 1000 });
-    const rawData = allResult.data || allResult.rows || allResult || [];
+    // Not found by stored id — page through the table matching on row_id.
+    // Paged rather than read with a bigger limit: raising the cap only moves
+    // the cliff, and the whole defect was a cliff nobody could see from the
+    // outside.
+    for (let page = 0; page < DOCUMENT_SCAN_MAX_PAGES; page += 1) {
+        const skip = page * DOCUMENT_SCAN_PAGE_SIZE;
+        const allResult = await zerodbService.queryTable(TABLE_NAME, {
+            skip,
+            limit: DOCUMENT_SCAN_PAGE_SIZE
+        });
+        const rawData = allResult.data || allResult.rows || allResult || [];
 
-    const matchingRow = rawData.find(item => item.row_id === documentId);
-    if (matchingRow) {
-        return {
-            ...matchingRow.row_data,
-            id: matchingRow.row_id,
-            _id: matchingRow.row_id,
-            row_id: matchingRow.row_id
-        };
+        if (!Array.isArray(rawData) || rawData.length === 0) {
+            break;
+        }
+
+        const matchingRow = rawData.find(item => item.row_id === documentId);
+        if (matchingRow) {
+            return {
+                ...matchingRow.row_data,
+                id: matchingRow.row_id,
+                _id: matchingRow.row_id,
+                row_id: matchingRow.row_id
+            };
+        }
+
+        // A short page is the last page — stop rather than issuing a read
+        // that is guaranteed to come back empty.
+        if (rawData.length < DOCUMENT_SCAN_PAGE_SIZE) {
+            break;
+        }
     }
 
     return null;
