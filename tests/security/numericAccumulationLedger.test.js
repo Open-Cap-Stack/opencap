@@ -861,7 +861,7 @@ const NUMERIC_FIELDS = declaredNumericFields();
 // FinancialReport reads, not locally-computed values. The array reads were
 // coerced too, but the detector cannot see them (row -> array -> reduce
 // dataflow); behavioural coverage is tests/security/analyticsRevenueCoercion.test.js.
-const EXPECTED = 69;
+const EXPECTED = 68;
 
 /**
  * Issue #1968: the PER-FILE ledger, and why a global count cannot be the
@@ -976,7 +976,10 @@ const PER_FILE_CAP = new Map([
   ['models/ValuationMethods.js', 1],
   ['models/Warrant.js', 1],
   ['models/WebhookDelivery.js', 1],
-  ['services/documentClassificationService.js', 1],
+  // #1316: entry REMOVED (was 1). services/documentClassificationService.js was
+  // deleted along with the unmounted aiDocumentRoutes dead chain, so the file is
+  // no longer scanned and its single finding no longer exists. EXPECTED dropped
+  // 69 -> 68 to match.
   ['services/financialAnalyticsService.js', 1],
   ['services/investmentSimilarityService.js', 1],
   ['services/tenderOfferService.js', 1],
@@ -1062,7 +1065,8 @@ const SEVERITY = new Map([
   ["models/Warrant.js reduce(sum) += w.remainingShares", { count: 1, severity: "UNASSESSED" }],
   ["models/WebhookDelivery.js totalDuration += delivery.duration", { count: 1, severity: "UNASSESSED" }],
   ["services/advancedAnalyticsService.js reduce(sum) += f.confidence", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1911", note: "`forecasts` is built a few lines above from Math.max(...) numbers; never read from the store" }],
-  ["services/documentClassificationService.js reduce(sum) += e.confidence", { count: 1, severity: "UNASSESSED" }],
+  // #1316: entry REMOVED (was count 1, UNASSESSED). The service was deleted with
+  // the unmounted aiDocumentRoutes dead chain; the finding no longer exists.
   ["services/financialAnalyticsService.js reduce(sum) += dp.value", { count: 1, severity: "UNASSESSED" }],
   ["services/investmentSimilarityService.js totalAmount += metadata.amount", { count: 1, severity: "UNASSESSED" }],
   ["services/performanceOptimizer.js byTable[tableName].totalDuration += query.duration", { count: 1, severity: "FALSE_POSITIVE", assessedIn: "#1811", note: "in-process timing the service computed itself; `duration` only collides by NAME with a declared field (see this file's header)" }],

@@ -159,10 +159,6 @@ const DELIBERATELY_UNMOUNTED = {
     issue: '#843',
   },
   // ---- routes/v1 ----
-  'routes/v1/aiDocumentRoutes': {
-    reason: 'Left unmounted pending a product decision; already guarded by its own mount-guard test.',
-    issue: '#1316',
-  },
   'routes/v1/dataProcessingRoutes': {
     reason:
       'Destructive ETL/batch/queue endpoints. #1191 tightened their gates to super_admin-only '
