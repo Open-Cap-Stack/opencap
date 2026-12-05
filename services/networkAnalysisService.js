@@ -134,6 +134,68 @@ const scopedIdPattern = (companyId) =>
 /** The same, for a comparison-set binding that carries no id. */
 const scopedPattern = (companyId) => (companyId ? ' {companyId: $companyId}' : '');
 
+/**
+ * Issue #1795: the hard ceiling on a traversal quantifier bound.
+ *
+ * Every other control in this file is a FORMAT rule on a string-shaped
+ * identifier (assertValidLabel, assertValidRelationshipType). A quantifier
+ * bound is a different shape and needs a different control, which is the whole
+ * point of that issue: #1719 swept every `${...}` in this file and still passed
+ * over `maxDepth`, because it reads as a number rather than as an identifier,
+ * and a format rule is not what constrains it.
+ *
+ * Two distinct problems live at that site and only the first is injection:
+ *
+ *   maxDepth = "3]-(x) MATCH (y) RETURN y //"   -> injection, no label involved
+ *   maxDepth = 999999                           -> a WELL-FORMED integer that
+ *                                                  turns a bounded shortestPath
+ *                                                  into an unbounded graph walk
+ *
+ * So this is a type check AND a range bound. The second is the part a format
+ * rule cannot provide: 999999 is a denial of service with no malformed input
+ * anywhere, and nothing about its *format* is wrong.
+ *
+ * WHY A CEILING RATHER THAN A PARAMETER
+ *
+ * A quantifier bound is one of the few things in Cypher that genuinely cannot
+ * be parameterised — `*1..$maxDepth` is a syntax error, the same constraint
+ * that forces labels and relationship types to be interpolated here. So the
+ * value must be interpolated, and the only available control is to guarantee
+ * before interpolating that it is an integer inside a fixed range. After this
+ * runs, the interpolated text is provably one of 1..MAX_TRAVERSAL_DEPTH.
+ *
+ * MAX_TRAVERSAL_DEPTH is 10 to match graphDatabaseService.findShortestPath,
+ * which caps at the same figure; every reachable traversal in THIS file uses a
+ * fixed literal bound instead (`*1..3`, `*2`, `*0..`), so 10 is the most
+ * permissive precedent in the codebase rather than a number invented here.
+ *
+ * Absence stays absence: `undefined`/`null` take the documented default of 5,
+ * the same way assertValidOptionalLabel preserves "no filter". A value that is
+ * PRESENT but not a usable integer is a 400 rather than a silent fallback —
+ * silently coercing `"abc"` to 5 would answer a different question than the
+ * caller asked, and a non-integer here is a caller bug, not a request shape.
+ */
+const MAX_TRAVERSAL_DEPTH = 10;
+const DEFAULT_TRAVERSAL_DEPTH = 5;
+
+const assertValidTraversalDepth = (maxDepth) => {
+  if (maxDepth === undefined || maxDepth === null) return DEFAULT_TRAVERSAL_DEPTH;
+
+  // `Number.isInteger` is the type half, and it is deliberately strict: it
+  // rejects '5' (a string), 5.5, NaN, Infinity and every object, so no string
+  // can reach the template no matter what it contains.
+  if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > MAX_TRAVERSAL_DEPTH) {
+    const err = new Error(
+      `Invalid traversal depth: ${maxDepth}. maxDepth must be an integer ` +
+      `between 1 and ${MAX_TRAVERSAL_DEPTH}.`
+    );
+    err.statusCode = 400;
+    err.isValidationError = true;
+    throw err;
+  }
+  return maxDepth;
+};
+
 class NetworkAnalysisService {
   constructor() {
     this.validCentralityTypes = ['degree', 'betweenness', 'closeness', 'eigenvector', 'pagerank'];
@@ -968,7 +1030,28 @@ class NetworkAnalysisService {
    * @returns {Promise<Object>} Path analysis results
    */
   async analyzePaths(options) {
-    const { fromLabel, toLabel, relationshipType, maxDepth = 5 } = options;
+    const { fromLabel, toLabel, relationshipType, maxDepth } = options;
+
+    // Issue #1795: all three interpolations below are constrained BEFORE the
+    // try block, deliberately. The catch rewraps anything thrown into a
+    // generic `Failed to analyze paths` Error, which would strip the 400 and
+    // the `isValidationError` flag off a validation failure and surface a
+    // caller's bad input as a 500 — the shape the controller's matcher relies
+    // on these flags to avoid.
+    //
+    // fromLabel/toLabel are the ordinary label-injection shape #1399/#1719
+    // already built assertValidLabel for; both are required here (the pattern
+    // `MATCH (a:), (b:)` is not a meaningful query), so there is no optional
+    // variant to preserve. relationshipType IS optional — absent means "any
+    // relationship type", which `relationshipType ? ... : ''` below serves.
+    //
+    // depth is the one this issue exists for: a NUMBER interpolated into a
+    // traversal quantifier, which needs a type check plus a range bound rather
+    // than a format rule. See assertValidTraversalDepth.
+    assertValidLabel(fromLabel);
+    assertValidLabel(toLabel);
+    assertValidOptionalRelationshipType(relationshipType);
+    const depth = assertValidTraversalDepth(maxDepth);
 
     try {
       const relFilter = relationshipType ? `:${relationshipType}` : '';
@@ -976,7 +1059,7 @@ class NetworkAnalysisService {
       const query = `
         MATCH (a:${fromLabel}), (b:${toLabel})
         WHERE a <> b
-        MATCH p = shortestPath((a)-[${relFilter}*1..${maxDepth}]-(b))
+        MATCH p = shortestPath((a)-[${relFilter}*1..${depth}]-(b))
         RETURN length(p) as length, count(*) as count
         ORDER BY length
       `;

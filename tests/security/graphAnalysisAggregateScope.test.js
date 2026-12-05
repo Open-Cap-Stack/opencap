@@ -701,6 +701,136 @@ describe('#1719 the existing contract is unchanged', () => {
   });
 });
 
+/**
+ * Issue #1795 — behavioural coverage for the traversal quantifier in analyzePaths.
+ *
+ * It lives here rather than in cypherInterpolationLedger.test.js because that
+ * file deliberately asserts on query TEXT only — neo4j-driver is not installed,
+ * so per its own header "a runtime claim would be fiction" — while this suite
+ * already carries the module stub needed to load the service. The ledger pins
+ * the query text; this pins the behaviour.
+ *
+ * What is being tested is #1795's generalisation. #1399/#1719 established
+ * "constrain the identifier before interpolating it", and that rule is
+ * necessary and NOT sufficient: a quantifier bound takes a NUMBER, so it needs
+ * a type check plus a RANGE bound. A well-formed 999999 passes every format
+ * rule in the file and is still an unbounded graph walk over a cross-product
+ * of two label sets.
+ */
+describe('#1795 analyzePaths constrains its traversal quantifier', () => {
+  const ok = { fromLabel: 'Document', toLabel: 'Company' };
+
+  beforeEach(() => {
+    graphDatabaseService.runCypherQuery.mockReset();
+    graphDatabaseService.runCypherQuery.mockResolvedValue({
+      records: [rec({ length: 2, count: 3 })],
+    });
+  });
+
+  const rejects = async (maxDepth) => {
+    const err = await networkAnalysisService
+      .analyzePaths({ ...ok, maxDepth })
+      .then(() => null, (e) => e);
+
+    expect(err).toBeTruthy();
+    // Must be the VALIDATION error, not the catch block's generic rewrap. If
+    // the validator ran INSIDE the try, this is exactly where that shows up:
+    // the message becomes "Failed to analyze paths" and the 400 plus the
+    // isValidationError flag the controller matches on are both lost.
+    expect(err.isValidationError).toBe(true);
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toMatch(/Invalid traversal depth/);
+    // and nothing was sent to the database
+    expect(graphDatabaseService.runCypherQuery).not.toHaveBeenCalled();
+  };
+
+  it('rejects a well-formed but out-of-range integer — the DoS case', async () => {
+    // Nothing about 999999's FORMAT is wrong. This is the case a format rule
+    // cannot catch, and the reason the control has to be a range.
+    await rejects(999999);
+  });
+
+  it('rejects a string that injects Cypher through the quantifier', async () => {
+    // No label involved at all, which is why #1795 was filed separately from
+    // the label-injection family.
+    await rejects('3]-(x) MATCH (y) RETURN y //');
+  });
+
+  it('rejects a numeric STRING, which looks harmless', async () => {
+    // Number.isInteger is strict on purpose: if '5' were coerced the door is
+    // open to every other string and the type check stops meaning anything.
+    await rejects('5');
+  });
+
+  it('rejects zero, negatives, fractions, NaN and Infinity', async () => {
+    await rejects(0);
+    await rejects(-1);
+    await rejects(5.5);
+    await rejects(Number.NaN);
+    await rejects(Number.POSITIVE_INFINITY);
+  });
+
+  it('accepts an in-range integer and interpolates it into the quantifier', async () => {
+    await networkAnalysisService.analyzePaths({ ...ok, maxDepth: 3 });
+
+    expect(sentQueries()[0]).toContain('*1..3');
+  });
+
+  it('accepts the boundary value, so the ceiling is inclusive', async () => {
+    await networkAnalysisService.analyzePaths({ ...ok, maxDepth: 10 });
+
+    expect(sentQueries()[0]).toContain('*1..10');
+  });
+
+  it('treats an ABSENT maxDepth as the documented default of 5, not a 400', async () => {
+    // Absence is a legitimate request shape — the property
+    // assertValidOptionalLabel preserves for "no filter". A range bound that
+    // rejected absence would refuse requests the original code served.
+    await networkAnalysisService.analyzePaths({ ...ok });
+
+    expect(sentQueries()[0]).toContain('*1..5');
+  });
+
+  it('still validates the LABELS, which were unguarded here too', async () => {
+    // #1795 lists fromLabel/toLabel alongside maxDepth. They are the ordinary
+    // shape assertValidLabel already existed for; it simply was never called
+    // from this method.
+    await expect(
+      networkAnalysisService.analyzePaths({ ...ok, fromLabel: 'Document) RETURN 1 //' })
+    ).rejects.toThrow(/Invalid node label/);
+
+    await expect(
+      networkAnalysisService.analyzePaths({ ...ok, toLabel: 'Company;DROP' })
+    ).rejects.toThrow(/Invalid node label/);
+
+    expect(graphDatabaseService.runCypherQuery).not.toHaveBeenCalled();
+  });
+
+  it('validates an optional relationshipType, and still allows its absence', async () => {
+    await expect(
+      networkAnalysisService.analyzePaths({ ...ok, relationshipType: 'OWNS]-() RETURN 1 //' })
+    ).rejects.toThrow(/Invalid relationship type/);
+
+    // absent means "any relationship type", which is a real request shape
+    await networkAnalysisService.analyzePaths({ ...ok });
+    expect(graphDatabaseService.runCypherQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('is STILL unreachable — this hardening did not wire anything up', async () => {
+    // #1795 classifies this as a landmine rather than a live defect BECAUSE
+    // nothing calls it, and that remains true: the fix hardens the code
+    // without changing reachability. The ledger pins the same property across
+    // controllers/ and routes/; this records the intent alongside the fix.
+    const fs = require('fs');
+    const path = require('path');
+    const controllerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../controllers/graphAnalyticsController.js'), 'utf8'
+    );
+
+    expect(controllerSrc).not.toContain('analyzePaths');
+  });
+});
+
 describe('#1719 still unmounted — no route added by this fix', () => {
   it('app.js does not mount graphAnalyticsRoutes', () => {
     const fs = require('fs');

@@ -16,6 +16,9 @@
  *   analyzePaths          getSubgraphStats
  *   compareInfluence      getCommunityMembers
  *
+ * (`analyzePaths` is still unreachable, but is no longer unguarded — #1795
+ * hardened it; see the UPDATE below. The other three remain both.)
+ *
  * `grep -rn` across `controllers/`, `routes/` and `app.js` finds no caller for
  * any of them, and `routes/v1/graphAnalyticsRoutes.js` is itself unmounted.
  * So the existing suites cannot reach them **even in principle** — not as an
@@ -56,16 +59,37 @@
  *
  * WHAT THIS FILE DOES — AND DELIBERATELY DOES NOT DO
  *
- * It does **not** fix the four methods and does not delete them. #1795 states
- * that disposition is "a product/ownership call rather than a security one once
- * reachability is established", and hardening code that may be about to be
- * deleted is churn. This is the half that is correct under either answer:
+ * As first written it did **not** fix the four methods and did not delete
+ * them. #1795 stated that disposition is "a product/ownership call rather than
+ * a security one once reachability is established", and hardening code that
+ * may be about to be deleted is churn. So it was built to be correct under
+ * either answer:
  *
  *   methods stay    -> the ledger names each unguarded site, and goes RED the
  *                      moment one is hardened, so the ledger must be updated
  *                      rather than left describing coverage it no longer has
  *   methods deleted -> the ledger's entries go stale, the staleness assertion
  *                      fires, and the entries are removed with them
+ *
+ * UPDATE — `analyzePaths` IS NOW GUARDED. The disposition came back "keep and
+ * parameterise" for this method, because `networkAnalysisService.js` is NOT
+ * free-standing dead code: `controllers/graphAnalyticsController.js:10`
+ * requires it, so deleting the file would cascade into the ~7,800-line Neo4j
+ * stack, which is a much larger call still tracked on #2086. Hardening the one
+ * method named in #1795 is the smallest honest scope.
+ *
+ * The first branch above then played out exactly as designed: four assertions
+ * went RED and named what to change. `fromLabel`, `toLabel` and the quantifier
+ * bound now read VALIDATED, and the assertion that pinned the UNGUARDED state
+ * is inverted to pin the guards instead — including the ORDERING, since the
+ * validators must run before the try block or the catch rewraps a 400 as a
+ * 500. Behavioural coverage is in graphAnalysisAggregateScope.test.js, which
+ * has the neo4j-driver stub this file deliberately does not.
+ *
+ * `compareInfluence`, `getSubgraphStats` and `getCommunityMembers` remain
+ * UNGUARDED and unreachable, and remain on the ledger. #1795's own suggested
+ * resolution notes `getCommunityMembers` "is already known to be unfixable in
+ * its current signature", which is why they were not swept along with this.
  *
  * Either way it keeps protecting the next interpolation anyone writes here.
  *
@@ -127,8 +151,9 @@ const LEDGER = {
   relFilter: {
     status: 'LOCAL',
     why: 'a `:${x}` prefix built from relationshipType. Validated by '
-      + 'assertValidOptionalRelationshipType in the reachable methods; '
-      + 'UNGUARDED in getSubgraphStats and analyzePaths, both unreachable.',
+      + 'assertValidOptionalRelationshipType in the reachable methods, and in '
+      + 'analyzePaths since #1795; still UNGUARDED in getSubgraphStats, which '
+      + 'is unreachable — see getSubgraphStats below.',
   },
   scope: {
     status: 'LOCAL',
@@ -136,23 +161,34 @@ const LEDGER = {
       + 'caller input.',
   },
 
-  // ---- the four unreachable methods: #1795's findings, named ----
+  // ---- analyzePaths: GUARDED by #1795. Was the three UNGUARDED entries here ----
   fromLabel: {
-    status: 'UNGUARDED',
-    why: 'analyzePaths — label injection, no assertValidLabel. Unreachable: no '
-      + 'controller or route calls analyzePaths. #1795.',
+    status: 'VALIDATED',
+    why: 'assertValidLabel(fromLabel) at the top of analyzePaths, BEFORE the '
+      + 'try block so the 400 is not rewrapped as a 500 (#1795).',
   },
   toLabel: {
-    status: 'UNGUARDED',
-    why: 'analyzePaths — label injection, no assertValidLabel. Unreachable. #1795.',
+    status: 'VALIDATED',
+    why: 'assertValidLabel(toLabel) at the top of analyzePaths, before the try '
+      + 'block (#1795).',
   },
-  maxDepth: {
-    status: 'UNGUARDED',
-    why: 'analyzePaths — interpolated as a NUMBER into a traversal quantifier '
-      + '`*1..${maxDepth}`. Needs a type check AND a range bound; every '
-      + 'existing control here is a format rule on a string, which is why '
-      + "#1719's sweep passed over it. A well-formed 999999 is a DoS with no "
-      + 'malformed input anywhere. #1795 — the finding this ledger exists for.',
+  depth: {
+    status: 'VALIDATED',
+    why: 'analyzePaths — the quantifier bound `*1..${depth}`, and the entry '
+      + 'this ledger was written for. Was `maxDepth`, interpolated raw: a '
+      + 'NUMBER into a traversal quantifier, which needed a type check AND a '
+      + 'range bound rather than a format rule — which is exactly why #1719\'s '
+      + 'sweep passed over it, and why a well-formed 999999 was a DoS with no '
+      + 'malformed input anywhere. Now the return value of '
+      + 'assertValidTraversalDepth(maxDepth): Number.isInteger (strict, so '
+      + "even '5' is refused and no string can reach the template) plus "
+      + '1..MAX_TRAVERSAL_DEPTH=10, matching '
+      + 'graphDatabaseService.findShortestPath\'s cap. Absent takes the '
+      + 'documented default of 5; present-but-unusable is a 400, not a silent '
+      + 'fallback. Renamed from maxDepth to depth on purpose: the interpolated '
+      + 'expression is now the VALIDATED local, not the raw option, so this '
+      + "ledger's enumeration reads the constrained value and a future "
+      + 'reviewer cannot mistake the raw one for what reaches the query.',
   },
   'node1.label': {
     status: 'UNGUARDED',
@@ -243,8 +279,12 @@ describe('#1795 every Cypher interpolation in networkAnalysisService is on the l
 
     expect(hits.length).toBeGreaterThan(50);
     // The specific site this issue is about must still be found, or the ledger
-    // has quietly stopped covering the defect it was written for.
-    expect(hits.map((h) => h.expr)).toContain('maxDepth');
+    // has quietly stopped covering the defect it was written for. Was
+    // 'maxDepth'; #1795 fixed that site and the quantifier now interpolates
+    // the VALIDATED local, so the sweep must still see a bound there — the
+    // property being pinned is "this enumerator finds the quantifier
+    // interpolation", not the raw option's name.
+    expect(hits.map((h) => h.expr)).toContain('depth');
   });
 
   it('every raw interpolation is named on the ledger', () => {
@@ -274,18 +314,57 @@ describe('#1795 every Cypher interpolation in networkAnalysisService is on the l
     expect(stale).toEqual([]);
   });
 
-  it('the UNGUARDED entries still describe the real state of the file', () => {
+  it('analyzePaths is GUARDED, and the ledger says so (#1795 fixed)', () => {
     // #1702's lesson: a guard that misdescribes its own coverage is worse than
-    // none. If someone hardens analyzePaths, this goes RED and tells them to
-    // update the ledger — rather than leaving an entry that claims a defect is
-    // still open when it is fixed.
+    // none. This assertion was the inverse — it pinned the UNGUARDED state and
+    // promised to go RED the moment analyzePaths was hardened, so that the
+    // ledger had to be updated rather than left claiming an open defect. It
+    // did exactly that, and this is the other side of it: now that the three
+    // entries read VALIDATED, the code must actually carry the guards, or the
+    // ledger would overclaim in the opposite direction.
     const fn = src.slice(src.indexOf('async analyzePaths('));
     const body = fn.slice(0, fn.indexOf('\n  async ', 1));
 
-    expect(body).toContain('${fromLabel}');
-    expect(body).toContain('${maxDepth}');
-    expect(body).not.toContain('assertValidLabel');
-    expect(body).not.toContain('Number.isInteger');
+    // the labels are validated
+    expect(body).toContain('assertValidLabel(fromLabel)');
+    expect(body).toContain('assertValidLabel(toLabel)');
+    expect(body).toContain('assertValidOptionalRelationshipType(relationshipType)');
+
+    // the quantifier bound is type-checked and range-bounded, and the query
+    // interpolates the VALIDATED local rather than the raw option
+    expect(body).toContain('assertValidTraversalDepth(maxDepth)');
+    expect(body).toContain('${depth}');
+    expect(body).not.toContain('${maxDepth}');
+
+    // and the validators run BEFORE the try, or the catch rewraps a 400 as a
+    // 500 and strips isValidationError — the ordering is the load-bearing part
+    expect(body.indexOf('assertValidTraversalDepth')).toBeLessThan(body.indexOf('try {'));
+    expect(body.indexOf('assertValidLabel(fromLabel)')).toBeLessThan(body.indexOf('try {'));
+  });
+
+  it('the depth ceiling is a RANGE bound, not just a format rule (#1795)', () => {
+    // The generalisation #1795 exists to record: "constrain the identifier
+    // before interpolating it" is necessary and NOT sufficient. A well-formed
+    // 999999 passes every format rule in this file and is still a DoS, so the
+    // control has to be a range. Asserted on the validator itself, since this
+    // is the property that distinguishes it from assertValidLabel.
+    expect(src).toContain('const assertValidTraversalDepth =');
+    expect(src).toMatch(/const MAX_TRAVERSAL_DEPTH = \d+;/);
+    expect(src).toContain('Number.isInteger(maxDepth)');
+    expect(src).toMatch(/maxDepth < 1 \|\| maxDepth > MAX_TRAVERSAL_DEPTH/);
+
+    // The DEFAULT must survive too: absence is a documented request shape (5),
+    // so the range bound must not turn "no maxDepth given" into a 400.
+    expect(src).toMatch(/const DEFAULT_TRAVERSAL_DEPTH = \d+;/);
+    expect(src).toContain('if (maxDepth === undefined || maxDepth === null) return DEFAULT_TRAVERSAL_DEPTH;');
+
+    // Behavioural coverage of this validator lives in
+    // graphAnalysisAggregateScope.test.js, which already carries the
+    // neo4j-driver module mock this file deliberately does not: see this
+    // file's header — it "asserts on query TEXT only", because neo4j-driver is
+    // not installed and "a runtime claim would be fiction". Keeping that split
+    // rather than importing the service here, which would make this suite
+    // require a mock it was explicitly designed to avoid.
   });
 
   it('the four ledgered methods are still unreachable, which sets their severity', () => {
