@@ -124,7 +124,11 @@ const KNOWN_DRIFT = {
   PendingExtraction: 'pending_extraction',
   ReconstructionJob: 'reconstruction_job',
   ReportFilter: 'report_filter',
-  Rule701Disclosure: 'rule701disclosure',
+  // 'Rule701Disclosure' REMOVED by #2124: models/Rule701Disclosure.js is
+  // deleted, so it declares no table and the stale-entry assertion below
+  // demanded this line go. Removed because the model left, NOT because the
+  // mapping was fixed — if the model ever returns via revert, its drift
+  // (adapter 'rule701disclosure' vs declared 'rule701_disclosures') returns too.
   SPVDocument: 'spv_document',
   SPVInvestment: 'spv_investment',
   SPVInvestor: 'spv_investor',
@@ -314,7 +318,10 @@ describe('#1023 — model table names must agree with databaseAdapter', () => {
     // was in review. Each decrement should correspond to a landed migration.
     // 75 after #2166 mapped Payment -> payments (no adapter writer existed, so
     // nothing needed migrating).
-    expect(drifted).toHaveLength(75);
+    // 74 after #2124 DELETED models/Rule701Disclosure.js. This decrement is
+    // NOT a landed migration — the drift left with the model rather than with
+    // a fix. Recorded distinctly so the count is not misread as #1023 progress.
+    expect(drifted).toHaveLength(74);
   });
 
   it('#1590: the scanner reads declarations, not comments', () => {

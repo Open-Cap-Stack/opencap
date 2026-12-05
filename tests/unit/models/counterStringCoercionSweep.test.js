@@ -62,7 +62,6 @@ process.env.SKIP_DB_SETUP = 'true';
 
 const zerodbService = require('../../../services/zerodbService');
 
-const Rule701Disclosure = require('../../../models/Rule701Disclosure');
 const IntegrationMarketplaceItem = require('../../../models/IntegrationMarketplaceItem');
 const DocumentFolder = require('../../../models/DocumentFolder');
 const MessageTrigger = require('../../../models/MessageTrigger');
@@ -136,182 +135,19 @@ function expectWrote() {
 }
 
 // ---------------------------------------------------------------------------
-// Rule 701 — the highest-severity site in the sweep: a REGULATORY decision.
+// Rule 701 — WAS the highest-severity site in this sweep. Removed by #2124.
+//
+// `models/Rule701Disclosure.js` is deleted: it had zero callers anywhere, so
+// `addGrant` — the only code that accumulated compensatory equity issuances
+// toward the SEC Rule 701 threshold — never ran. The #1892 coercion fix these
+// ~175 lines covered was real and correct, and it was fixing a path that could
+// not execute; the model reported perpetual compliance regardless of actual
+// issuance volume, because nothing ever appended to it.
+//
+// The sibling cases below are the LIVE half of #1892 and are untouched. If
+// Rule 701 accumulation becomes a real requirement, reverting #2124 restores
+// the model and this block together.
 // ---------------------------------------------------------------------------
-
-describe('#1892 Rule701Disclosure — SEC Rule 701 threshold decision', () => {
-  /**
-   * `calculateCompliance` and `determineDisclosureRequirements` are
-   * module-private, so these drive them through `addGrant` — the real public
-   * path, and the one that actually reads the corrupted stored row.
-   *
-   * The reproduced defect, measured before the fix. `totalSales` comes off the
-   * stored row as the string "500000"; a new $200k grant made it
-   * "500000200000" instead of 700000, and all four derived values were wrong:
-   *
-   *   isCompliant           false              truth: true
-   *   thresholdUtilization  50,000,020 %       truth: 70 %
-   *   remainingCapacity     -499,999,200,000   truth: 300,000
-   *   disclosureLevel       'enhanced'         truth: 'none'
-   *
-   * A company $700k into its $1M allowance was reported as already in
-   * violation and owing enhanced disclosure it does not owe.
-   */
-
-  /** A stored row whose money totals are strings, as ZeroDB returns them. */
-  const storedRow = (totalSales, extra = {}) => ({
-    disclosureId: 'r701_x',
-    companyId: 'COMP-TEST',
-    grantsInPeriod: [],
-    aggregateSales: { totalSales },
-    grantsSummary: {},
-    companyFinancials: { totalAssets: '1000000' },
-    ...extra,
-  });
-
-  const addGrant = async (row, grantData) => {
-    serveRow(row);
-    await Rule701Disclosure.addGrant('r701_x', grantData);
-    return expectWrote();
-  };
-
-  it('treats a stored string totalSales as a number, not a concatenation', async () => {
-    // $500k stored + a $200k grant = $700k, against the $1M basic threshold.
-    const w = await addGrant(storedRow('500000'), {
-      grantType: 'iso', aggregateValue: 200000,
-    });
-    expect(w.aggregateSales.totalSales).toBe(700000);
-    expect(w.compliance.isCompliant).toBe(true);
-    expect(w.compliance.thresholdUtilization).toBeCloseTo(70, 6);
-    expect(w.compliance.remainingCapacity).toBe(300000);
-    expect(w.compliance.disclosureRequired).toBe(false);
-    expect(w.compliance.disclosureLevel).toBe('none');
-  });
-
-  it('computes the same answer whether the stored total is a string or a number', async () => {
-    const asString = await addGrant(storedRow('500000'), {
-      grantType: 'iso', aggregateValue: 200000,
-    });
-    const asNumber = await addGrant(storedRow(500000), {
-      grantType: 'iso', aggregateValue: 200000,
-    });
-    expect(asString.aggregateSales.totalSales).toBe(asNumber.aggregateSales.totalSales);
-    expect(asString.compliance.isCompliant).toBe(asNumber.compliance.isCompliant);
-    expect(asString.compliance.remainingCapacity)
-      .toBe(asNumber.compliance.remainingCapacity);
-    expect(asString.compliance.disclosureLevel).toBe(asNumber.compliance.disclosureLevel);
-  });
-
-  it('still reports a genuine violation as a violation', async () => {
-    // The fix must not make everything compliant. $1.4M against $1M is over.
-    const w = await addGrant(storedRow('1200000'), {
-      grantType: 'iso', aggregateValue: 200000,
-    });
-    expect(w.aggregateSales.totalSales).toBe(1400000);
-    expect(w.compliance.isCompliant).toBe(false);
-    expect(w.compliance.remainingCapacity).toBe(-400000);
-    expect(w.compliance.thresholdUtilization).toBeCloseTo(140, 6);
-  });
-
-  it('bands disclosure level numerically across both documented boundaries', async () => {
-    const none = await addGrant(storedRow('3000000'), {
-      grantType: 'iso', aggregateValue: 1000000,
-    });
-    expect(none.aggregateSales.totalSales).toBe(4000000);
-    expect(none.compliance.disclosureLevel).toBe('none');
-
-    const basic = await addGrant(storedRow('5000000'), {
-      grantType: 'iso', aggregateValue: 1000000,
-    });
-    expect(basic.aggregateSales.totalSales).toBe(6000000);
-    expect(basic.compliance.disclosureLevel).toBe('basic');
-
-    const enhanced = await addGrant(storedRow('10000000'), {
-      grantType: 'iso', aggregateValue: 1000000,
-    });
-    expect(enhanced.aggregateSales.totalSales).toBe(11000000);
-    expect(enhanced.compliance.disclosureLevel).toBe('enhanced');
-  });
-
-  it('reports a finite utilization rather than Infinity or NaN', async () => {
-    // The divide is guarded separately from the comparison. Without that
-    // guard a zero threshold yields Infinity, which bands as 'exceeded' in
-    // getUtilizationStatus — a maxed-out allowance for a company that has no
-    // threshold recorded at all.
-    for (const badAssets of [null, '', 'nonsense', undefined]) {
-      const w = await addGrant(
-        storedRow('500000', { companyFinancials: { totalAssets: badAssets } }),
-        { grantType: 'iso', aggregateValue: 0 }
-      );
-      expect(Number.isFinite(w.compliance.thresholdUtilization)).toBe(true);
-      expect(Number.isNaN(w.compliance.thresholdUtilization)).toBe(false);
-    }
-  });
-
-  it('coerces a non-numeric stored total to 0 rather than NaN-ing the decision', async () => {
-    for (const bad of [null, '', undefined, 'nonsense']) {
-      const w = await addGrant(storedRow(bad), { grantType: 'iso', aggregateValue: 0 });
-      expect(w.aggregateSales.totalSales).toBe(0);
-      expect(w.compliance.isCompliant).toBe(true);
-      expect(w.compliance.remainingCapacity).toBe(1000000);
-      expect(w.compliance.disclosureLevel).toBe('none');
-    }
-  });
-
-  it('accumulates every per-category and per-recipient counter numerically', async () => {
-    // A stored row whose running totals are ALL strings must produce numeric
-    // totals in every bucket, not just the headline one.
-    const w = await addGrant({
-      disclosureId: 'r701_x',
-      companyId: 'COMP-TEST',
-      grantsInPeriod: [],
-      aggregateSales: { totalSales: '500000', stockOptions: '500000' },
-      grantsSummary: { totalGrants: '2', byRecipientType: { employees: '2' } },
-      companyFinancials: { totalAssets: '1000000' },
-    }, { grantType: 'iso', aggregateValue: 200000, recipientType: 'employee' });
-
-    expect(w.aggregateSales.totalSales).toBe(700000);
-    expect(w.aggregateSales.stockOptions).toBe(700000);
-    expect(w.grantsSummary.totalGrants).toBe(3);
-    expect(w.grantsSummary.byRecipientType.employees).toBe(3);
-  });
-
-  it('coerces a non-numeric grant value rather than NaN-ing the running total', async () => {
-    // NaN here would poison the stored total permanently and make every
-    // subsequent comparison false in BOTH directions.
-    const w = await addGrant(storedRow('500000'), {
-      grantType: 'iso', aggregateValue: undefined,
-    });
-    expect(w.aggregateSales.totalSales).toBe(500000);
-    expect(Number.isNaN(w.aggregateSales.totalSales)).toBe(false);
-  });
-
-  it('isOverThreshold compares numerically when BOTH operands are stored strings', () => {
-    // The lexicographic bias is systematic, not random: the longer digit
-    // string wins regardless of magnitude. Both of these were wrong before.
-    expect(Rule701Disclosure.isOverThreshold({
-      aggregateSales: { totalSales: '900000' },
-      thresholds: { applicable: '1000000' },
-    })).toBe(false);
-    expect(Rule701Disclosure.isOverThreshold({
-      aggregateSales: { totalSales: '1500000' },
-      thresholds: { applicable: '900000' },
-    })).toBe(true);
-  });
-
-  it('getUtilizationStatus bands a stored string utilization numerically', () => {
-    const band = (u) => Rule701Disclosure.getUtilizationStatus({
-      compliance: { thresholdUtilization: u },
-    });
-    expect(band('100')).toBe('exceeded');
-    expect(band('95')).toBe('critical');
-    expect(band('80')).toBe('warning');
-    expect(band('10')).toBe('normal');
-    // `''` must band as normal, not fall through every branch via NaN.
-    expect(band('')).toBe('normal');
-    expect(band(null)).toBe('normal');
-  });
-});
 
 // ---------------------------------------------------------------------------
 // SignatureRequest — a threshold gate that failed INVERTED.

@@ -74,7 +74,12 @@ const KNOWN_MISMATCHES = new Set([
   // 'Payment' REMOVED by #2166: now mapped to 'payments', the table
   // paymentService and models/Payment.js write.
   'PaymentMethod', 'PendingExtraction', 'ReconstructionJob', 'ReportFilter',
-  'RiskFactors', 'Rule701Disclosure', 'SAFE', 'SAFEConversion', 'SPVDocument',
+  // 'Rule701Disclosure' REMOVED by #2124: models/Rule701Disclosure.js is
+  // deleted (zero callers — see that issue). The stale-entry assertion below
+  // skips deleted models rather than failing, so this line would have sat here
+  // indefinitely describing a file that does not exist; removed so the ledger
+  // keeps meaning "these models are genuinely mismatched today".
+  'RiskFactors', 'SAFE', 'SAFEConversion', 'SPVDocument',
   'SPVInvestment', 'SPVInvestor', 'SPVasset', 'ScheduledReport', 'SecondaryMarketListing',
   'SecondaryTransaction', 'SecurityAudit', 'Settings', 'StakeholderReport',
   'StripeCustomer', 'Subscription', 'SubscriptionTier', 'TaxCalculator',

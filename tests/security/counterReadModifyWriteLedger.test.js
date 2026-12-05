@@ -49,6 +49,15 @@
  *   Rule701Disclosure.js  a company $700k into a $1M SEC Rule 701 allowance
  *                         reported as IN VIOLATION, owing enhanced disclosure,
  *                         with -$499,999,200,000 of remaining capacity
+ *                         -- DELETED by #2124. Kept in this list because the
+ *                         SHAPE is the clearest illustration of the family, but
+ *                         read it as a worked example rather than as a defect
+ *                         that was ever reachable: the model had zero callers,
+ *                         so `addGrant` never ran and no company was ever
+ *                         actually misreported. That inversion is the finding
+ *                         #2124 is about -- the fix was real, the code was
+ *                         dead, and the #1892 comment on it made the dead path
+ *                         look maintained.
  *
  * The inverted cases are the operationally dangerous ones: an unbounded retry
  * loop against a third party, not an early stop.
@@ -108,10 +117,16 @@
  * `[^}]*`, which cannot cross a nested brace — so a field declared inside a
  * nested object is missed. That is not hypothetical: it missed BOTH Rule 701
  * compliance fields, `aggregateSales.totalSales` and
- * `grantsSummary.totalGrants`, which are the highest-severity sites in this
- * whole sweep. The reader here walks braces instead, which recovers them
- * (498 fields vs 512 — fewer in total because it also stops attributing a
- * nested child's `type: 'number'` to its parent).
+ * `grantsSummary.totalGrants`, which read at the time as the highest-severity
+ * sites in this whole sweep. The reader here walks braces instead, which
+ * recovered them.
+ *
+ * #2124 since deleted `models/Rule701Disclosure.js` — those two fields had no
+ * callers, so the brace walk's best catch turned out to be dead code. The
+ * detection argument stands unchanged and is why this is still a brace walk:
+ * nested numerics are missed by the `[^}]*` form, and the repo has plenty that
+ * are live (see the `accumulatedDepreciation` pin below). What does NOT stand
+ * is reading the Rule 701 example as a severity claim about today.
  *
  * Left as a separate reader rather than refactoring #1811's in the same change:
  * raising its field set would change ITS exact-match count, mid-flight, in a
@@ -340,9 +355,11 @@ function findUncoercedCounterIncrements(source) {
  * Field names any models/ schema declares as `type: 'number'`.
  *
  * Brace-walking rather than #1811's `[^}]*`, which cannot cross a nested brace
- * and therefore missed `aggregateSales.totalSales` and
- * `grantsSummary.totalGrants` — the two Rule 701 compliance fields that are the
- * highest-severity sites in this sweep. Derived by reading the schemas, not
+ * and therefore misses any field declared inside a nested object — originally
+ * demonstrated on Rule 701's `aggregateSales.totalSales` and
+ * `grantsSummary.totalGrants` (that model was deleted as dead code by #2124;
+ * `models/BalanceSheet.js`'s `propertyPlantEquipment.accumulatedDepreciation`
+ * is the live witness the test below pins). Derived by reading the schemas, not
  * hand-listed, so a numeric field added tomorrow is covered the day it is
  * declared (the property #1748 records the `_id` guard as lacking).
  */
@@ -507,10 +524,20 @@ describe('read-modify-write counter ledger (#1892)', () => {
 
   it('derives a plausible numeric field set from models/, not a hand-written list', () => {
     expect(NUMERIC_FIELDS.size).toBeGreaterThan(300);
-    // The fields whose absence let the worst sites through #1811's reader.
-    // Pinned so a regression in the brace walk is loud.
-    expect(NUMERIC_FIELDS.has('totalSales')).toBe(true);
-    expect(NUMERIC_FIELDS.has('totalGrants')).toBe(true);
+    // A NESTED numeric field, which is what #1811's `[^}]*` reader could not
+    // reach and this file's brace walk exists to recover. Pinned so a
+    // regression in the walk is loud.
+    //
+    // #2124: this pin was `totalSales` / `totalGrants` — Rule701Disclosure's
+    // two nested compliance fields, named in this file's header as "the
+    // highest-severity sites in this whole sweep". models/Rule701Disclosure.js
+    // was deleted as dead code (zero callers; the accumulation it guarded
+    // never ran), so it no longer declares them and those pins would assert
+    // against a file that is gone. Re-pinned on a nested numeric that is still
+    // declared — models/BalanceSheet.js:47, inside propertyPlantEquipment —
+    // which exercises the identical brace-crossing property. The #1892
+    // coercion lesson is unchanged; only its witness moved.
+    expect(NUMERIC_FIELDS.has('accumulatedDepreciation')).toBe(true);
     expect(NUMERIC_FIELDS.has('failureCount')).toBe(true);
     expect(NUMERIC_FIELDS.has('attempts')).toBe(true);
     expect(NUMERIC_FIELDS.has('versionNumber')).toBe(true);
