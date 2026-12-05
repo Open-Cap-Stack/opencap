@@ -4,11 +4,17 @@
  * Mercury Webhook Controller
  * Issue #678: Handle incoming Mercury webhook events
  *
- * Events handled:
- * - transaction.created  — new transaction; check for SAFE funding matches on credits
- * - transaction.updated  — transaction status change
- * - payment.completed    — outgoing payment succeeded
- * - payment.failed       — outgoing payment failed
+ * Mercury DELIVERY bodies carry a resource-change envelope (id, resourceType,
+ * resourceId, operationType, occurredAt, changedPaths, mergePatch,
+ * previousValues) — NOT a `type` string or a `data` object. The event is routed
+ * on the COMBINATION `${resourceType}.${operationType}` (#1336).
+ *
+ * Combinations acted on:
+ * - transaction.created  — new transaction; a positive credit may fund a SAFE
+ * - transaction.updated  — transaction change (e.g. status); logged
+ * Every other combination, and the typeless verification probe, is accepted
+ * (200) and logged as unhandled — unhandled is normal, not an error. The only
+ * 4xx this endpoint returns is a 401 for a bad signature.
  */
 
 const crypto = require('crypto');
@@ -106,8 +112,11 @@ async function ensureMercuryEventsTable() {
       fields: {
         eventId: { type: 'string' },
         eventType: { type: 'string' },
+        resourceType: { type: 'string' },
+        resourceId: { type: 'string' },
+        operationType: { type: 'string' },
+        occurredAt: { type: 'string' },
         payload: { type: 'string' },
-        direction: { type: 'string' },
         amount: { type: 'number' },
         transactionId: { type: 'string' },
         companyId: { type: 'string' },
@@ -220,18 +229,59 @@ async function handleWebhook(req, res) {
       }
     }
 
-    const event = req.body;
+    // Issue #1336 (payload-shape half): parse Mercury's ACTUAL delivery envelope.
+    //
+    // A Mercury webhook DELIVERY body (docs.mercury.com + hookdeck.com/webhooks/
+    // mercury, verified 2026-12) carries TOP-LEVEL envelope fields —
+    //
+    //   id, resourceType, resourceId, operationType, resourceVersion,
+    //   occurredAt, changedPaths, mergePatch, previousValues
+    //
+    // and does NOT carry a single `type` string or a `data` object. The old
+    // handler required `event.type`, read `event.data`, and switched on
+    // `transaction.created` / `payment.completed` — none of which Mercury
+    // sends. So every real delivery 400'd (missing `type`) or fell through to
+    // "unhandled", and the worst case: Mercury's setup/verification probe (a
+    // bare, possibly empty body) got a 400, and Mercury ABANDONS webhook
+    // creation on any non-2xx. That non-2xx is why the live webhook could never
+    // be created.
+    //
+    // So: accept any well-formed JSON body. Never 400 a malformed or typeless
+    // body — log it and 200 it. The ONLY 4xx this endpoint returns is the 401
+    // for a bad SIGNATURE, handled in the block above; that is deliberate and
+    // preserved.
+    const event = (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body))
+      ? req.body
+      : {};
 
-    if (!event || !event.type) {
-      return res.status(400).json({ success: false, error: 'Invalid webhook payload: missing type' });
-    }
+    // The event type to route on is the COMBINATION resourceType.operationType
+    // (Mercury: "route on those"), derived into one canonical string for the
+    // switch, logs and storage. When the body is a verification probe with
+    // neither field, there is nothing to route — that is normal, not an error.
+    const resourceType = typeof event.resourceType === 'string' ? event.resourceType : null;
+    const operationType = typeof event.operationType === 'string' ? event.operationType : null;
+    const eventType = (resourceType && operationType)
+      ? `${resourceType}.${operationType}`
+      : null;
 
-    const eventType = event.type;
-    const data = event.data || {};
+    // The changed fields live in `mergePatch` (a JSON merge-patch) for updates,
+    // and may contain only the CHANGED subset — so a field (e.g. amount) can be
+    // absent on a status-only update and MUST be guarded, never assumed.
+    const mergePatch = (event.mergePatch && typeof event.mergePatch === 'object')
+      ? event.mergePatch
+      : {};
 
-    console.log(`[Mercury Webhook] Received event: ${eventType}`, {
+    // Mercury transaction amounts arrive on `mergePatch.amount`; fall back to a
+    // top-level `amount` if a future shape puts it there. Absent → null.
+    const rawAmount = (typeof mergePatch.amount === 'number')
+      ? mergePatch.amount
+      : (typeof event.amount === 'number' ? event.amount : null);
+
+    console.log(`[Mercury Webhook] Received event: ${eventType || '(no resourceType/operationType)'}`, {
       id: event.id || 'unknown',
-      transactionId: data.id || data.transactionId || null,
+      resourceType,
+      resourceId: event.resourceId || null,
+      operationType,
     });
 
     // Resolve the tenant that owns the Mercury account this event came from, so
@@ -248,25 +298,37 @@ async function handleWebhook(req, res) {
       );
     }
 
-    // Store event in ZeroDB for audit trail
+    // Store event in ZeroDB for audit trail, keyed on the REAL envelope fields.
+    // `eventId` is Mercury's own event id and is what dedup/idempotency keys on
+    // (every delivery of the same event carries the same id). `amount` is the
+    // absolute value of the changed amount when one was present, else null —
+    // never NaN, because Math.abs(null) would be 0 and a status-only update has
+    // no amount to report.
     const eventRecord = {
       eventId: event.id || `evt_${Date.now()}`,
-      eventType,
+      eventType, // `${resourceType}.${operationType}` or null for a probe
+      resourceType,
+      resourceId: event.resourceId || null,
+      operationType,
+      occurredAt: event.occurredAt || null,
       payload: JSON.stringify(event),
-      direction: data.direction || null,
-      amount: data.amount ? Math.abs(data.amount) : null,
-      transactionId: data.id || data.transactionId || null,
+      amount: (typeof rawAmount === 'number') ? Math.abs(rawAmount) : null,
+      transactionId: (resourceType === 'transaction') ? (event.resourceId || null) : null,
       companyId: receivingCompanyId,
       matchedSafeId: null,
       processedAt: new Date().toISOString(),
     };
 
-    // Handle specific event types
+    // Route on the COMBINED resourceType.operationType. An unhandled combination
+    // (or a typeless probe) is NORMAL, not an error — it is logged and 200'd.
     switch (eventType) {
       case 'transaction.created': {
-        // Check if incoming credit might match a pending SAFE funding
-        if (data.direction === 'credit' || (data.amount && data.amount > 0)) {
-          const amount = Math.abs(data.amount);
+        // An incoming credit might fund a pending SAFE. Mercury does not send a
+        // `direction` field on the envelope; a credit is a positive amount, so
+        // a positive changed `amount` is the signal. `amount` may be absent on
+        // a non-amount change — guard it rather than assume it.
+        if (typeof rawAmount === 'number' && rawAmount > 0) {
+          const amount = Math.abs(rawAmount);
           console.log(`[Mercury Webhook] Incoming credit: $${amount} — checking SAFE matches`);
 
           if (!receivingCompanyId) {
@@ -297,22 +359,19 @@ async function handleWebhook(req, res) {
       }
 
       case 'transaction.updated': {
-        console.log(`[Mercury Webhook] Transaction updated: ${data.id} status=${data.status}`);
-        break;
-      }
-
-      case 'payment.completed': {
-        console.log(`[Mercury Webhook] Payment completed: ${data.id} amount=$${data.amount}`);
-        break;
-      }
-
-      case 'payment.failed': {
-        console.error(`[Mercury Webhook] Payment FAILED: ${data.id} reason=${data.failureReason || 'unknown'}`);
+        console.log(
+          `[Mercury Webhook] Transaction updated: ${event.resourceId} ` +
+            `status=${mergePatch.status || '(unchanged)'}`
+        );
         break;
       }
 
       default: {
-        console.log(`[Mercury Webhook] Unhandled event type: ${eventType}`);
+        // Unhandled combination, or a verification probe with no event type at
+        // all. This is expected traffic — log and accept.
+        console.log(
+          `[Mercury Webhook] Unhandled event: ${eventType || '(verification probe / no event type)'}`
+        );
       }
     }
 
@@ -323,7 +382,7 @@ async function handleWebhook(req, res) {
       console.error('[Mercury Webhook] Failed to store event:', dbErr.message);
     }
 
-    return res.status(200).json({ success: true, received: eventType });
+    return res.status(200).json({ success: true, received: eventType || null });
   } catch (err) {
     console.error('[Mercury Webhook] Error processing webhook:', err.message);
     return res.status(500).json({ success: false, error: 'Internal server error' });

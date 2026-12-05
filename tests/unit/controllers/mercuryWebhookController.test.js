@@ -42,17 +42,29 @@ describe('MercuryWebhookController', () => {
   });
 
   describe('handleWebhook', () => {
-    it('should return 400 for missing event type', async () => {
+    // #1336: Mercury delivery bodies carry a resource-change envelope
+    // (id, resourceType, resourceId, operationType, occurredAt, mergePatch, …),
+    // NOT a `type` string or a `data` object. The handler routes on the
+    // COMBINATION `${resourceType}.${operationType}`, reads changed fields from
+    // `mergePatch`, and NEVER 400s a payload — a typeless verification probe
+    // returns 200 so Mercury can create the webhook.
+
+    it('should return 200 (NOT 400) for a bare verification-probe body', async () => {
+      // This is the bug that blocked webhook creation: Mercury's setup probe
+      // sends a minimal/empty body and abandons creation on any non-2xx.
       req.body = {};
       await controller.handleWebhook(req, res);
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode).toBe(200);
     });
 
-    it('should process transaction.created event', async () => {
+    it('should process a real transaction.created envelope', async () => {
       req.body = {
         id: 'evt_1',
-        type: 'transaction.created',
-        data: { id: 'txn_1', amount: 50000, direction: 'credit' },
+        resourceType: 'transaction',
+        resourceId: 'txn_1',
+        operationType: 'created',
+        occurredAt: '2026-12-05T00:00:00Z',
+        mergePatch: { amount: 50000, status: 'sent' },
       };
       zerodbService.queryRows.mockResolvedValue({ data: [] });
 
@@ -65,16 +77,21 @@ describe('MercuryWebhookController', () => {
         'mercury_events',
         expect.objectContaining({
           eventType: 'transaction.created',
+          resourceType: 'transaction',
+          operationType: 'created',
           amount: 50000,
         })
       );
     });
 
-    it('should match incoming credit to a pending SAFE', async () => {
+    it('should match an incoming credit to a pending SAFE via mergePatch.amount', async () => {
       req.body = {
         id: 'evt_2',
-        type: 'transaction.created',
-        data: { id: 'txn_2', amount: 250000, direction: 'credit' },
+        resourceType: 'transaction',
+        resourceId: 'txn_2',
+        operationType: 'created',
+        occurredAt: '2026-12-05T00:00:00Z',
+        mergePatch: { amount: 250000, status: 'sent' },
       };
       zerodbService.queryRows.mockResolvedValue({
         data: [{
@@ -104,59 +121,64 @@ describe('MercuryWebhookController', () => {
       );
     });
 
-    it('should process transaction.updated event', async () => {
+    it('should process a status-only transaction.updated with no amount in mergePatch', async () => {
       req.body = {
         id: 'evt_3',
-        type: 'transaction.updated',
-        data: { id: 'txn_1', status: 'completed' },
+        resourceType: 'transaction',
+        resourceId: 'txn_1',
+        operationType: 'updated',
+        occurredAt: '2026-12-05T00:00:00Z',
+        mergePatch: { status: 'posted' }, // no amount — must not crash
       };
 
       await controller.handleWebhook(req, res);
       expect(res.statusCode).toBe(200);
       expect(res._getJSONData().received).toBe('transaction.updated');
+      expect(zerodbService.insertRow).toHaveBeenCalledWith(
+        'mercury_events',
+        expect.objectContaining({ eventType: 'transaction.updated', amount: null })
+      );
     });
 
-    it('should process payment.completed event', async () => {
+    it('should accept an account.updated envelope (unhandled combination) with 200', async () => {
       req.body = {
         id: 'evt_4',
-        type: 'payment.completed',
-        data: { id: 'pay_1', amount: 5000 },
+        resourceType: 'account',
+        resourceId: 'acct_1',
+        operationType: 'updated',
+        occurredAt: '2026-12-05T00:00:00Z',
+        mergePatch: { name: 'Operating' },
       };
 
       await controller.handleWebhook(req, res);
       expect(res.statusCode).toBe(200);
-      expect(res._getJSONData().received).toBe('payment.completed');
+      expect(res._getJSONData().received).toBe('account.updated');
     });
 
-    it('should process payment.failed event', async () => {
+    it('should accept an unknown resourceType (e.g. cardTransaction) with 200', async () => {
       req.body = {
         id: 'evt_5',
-        type: 'payment.failed',
-        data: { id: 'pay_2', amount: 3000, failureReason: 'Insufficient funds' },
+        resourceType: 'cardTransaction',
+        resourceId: 'card_1',
+        operationType: 'created',
+        occurredAt: '2026-12-05T00:00:00Z',
+        mergePatch: { amount: 1200 },
       };
 
       await controller.handleWebhook(req, res);
       expect(res.statusCode).toBe(200);
-      expect(res._getJSONData().received).toBe('payment.failed');
-    });
-
-    it('should handle unrecognized event types gracefully', async () => {
-      req.body = {
-        id: 'evt_6',
-        type: 'account.updated',
-        data: { id: 'acc_1' },
-      };
-
-      await controller.handleWebhook(req, res);
-      expect(res.statusCode).toBe(200);
+      expect(res._getJSONData().received).toBe('cardTransaction.created');
     });
 
     it('should still return 200 even if DB write fails', async () => {
       zerodbService.insertRow.mockRejectedValue(new Error('DB write failed'));
       req.body = {
         id: 'evt_7',
-        type: 'transaction.created',
-        data: { id: 'txn_3', amount: 1000, direction: 'debit' },
+        resourceType: 'transaction',
+        resourceId: 'txn_3',
+        operationType: 'created',
+        occurredAt: '2026-12-05T00:00:00Z',
+        mergePatch: { amount: 1000 },
       };
 
       await controller.handleWebhook(req, res);

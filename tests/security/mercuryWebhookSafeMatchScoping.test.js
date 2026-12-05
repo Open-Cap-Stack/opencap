@@ -53,10 +53,15 @@ const foreignSafe = {
   status: 'fully_signed',
 };
 
+// #1336: Mercury's real delivery envelope. A credit is a positive changed
+// `amount` in `mergePatch`; there is no `direction` field on the wire.
 const creditEvent = {
   id: 'evt_credit',
-  type: 'transaction.created',
-  data: { id: 'txn_1', amount: 250000, direction: 'credit' },
+  resourceType: 'transaction',
+  resourceId: 'txn_1',
+  operationType: 'created',
+  occurredAt: '2026-12-05T00:00:00Z',
+  mergePatch: { amount: 250000, status: 'sent' },
 };
 
 /** The row_data envelope ZeroDB returns. */
@@ -173,7 +178,16 @@ describe('Mercury webhook SAFE-matching is company-scoped (#947)', () => {
   });
 
   it('still records non-credit events without touching SAFEs', async () => {
-    req.body = { id: 'evt_dbt', type: 'transaction.created', data: { id: 'txn_d', amount: -500, direction: 'debit' } };
+    // A debit/outgoing is a NEGATIVE changed amount — not a positive credit —
+    // so it must not trigger a SAFE lookup.
+    req.body = {
+      id: 'evt_dbt',
+      resourceType: 'transaction',
+      resourceId: 'txn_d',
+      operationType: 'created',
+      occurredAt: '2026-12-05T00:00:00Z',
+      mergePatch: { amount: -500, status: 'sent' },
+    };
 
     await controller.handleWebhook(req, res);
 
