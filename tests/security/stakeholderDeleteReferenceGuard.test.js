@@ -355,3 +355,124 @@ describe('#1064 part 2: findReferences in isolation', () => {
     });
   });
 });
+
+/**
+ * Issue #2185 — a stakeholder with ONLY terminal (cancelled / terminated /
+ * forfeited) equity could never be deleted.
+ *
+ * The guard blocked on the mere EXISTENCE of any referencing row, ignoring its
+ * status. So a grant that was cancelled (its effect already reversed — the
+ * cancel cascades to flip the linked vesting schedule to Cancelled, confirmed
+ * in the #2185 QA pass) still wedged the delete forever with a 409, with no way
+ * for the operator to ever clear it.
+ *
+ * WHY THIS IS SAFE, AND WHERE THE FILTER BELONGS
+ *
+ * The #1064 rationale is "refuse while LIVE equity points here" — a terminal
+ * grant is not live equity. Deleting the contact of someone whose only grant
+ * was cancelled orphans nothing that still counts toward ownership, vests, or
+ * feeds a 409A/waterfall/OCF export.
+ *
+ * The status filter lives in the delete GUARD, not in the shared
+ * STAKEHOLDER_REFERENCES edge list that the data-integrity AUDIT
+ * (scripts/data-integrity-validator.js) also consumes. The audit's job is to
+ * find DANGLING references — a cancelled grant pointing at a missing
+ * stakeholder is still a real orphan worth reporting — so its semantics must
+ * not change. Only the "may I delete this person now?" question treats a
+ * terminal grant as not-in-the-way.
+ *
+ * A row with NO status, or an unrecognised status, still blocks: unknown is
+ * treated as live, the same fail-closed stance the rest of this guard takes.
+ */
+describe('#2185: terminal-status references do not permanently wedge deletion', () => {
+  it.each(['cancelled', 'terminated', 'forfeited', 'revoked', 'expired'])(
+    'does NOT block when the only grant is %s',
+    async (status) => {
+      referenceOn('equity_grants', 'employeeId', ROW_ID, {
+        row_id: 'grant-row-term',
+        grantId: 'GRANT-TERMINAL-1',
+        employeeId: ROW_ID,
+        numberOfShares: 50000,
+        status,
+      });
+
+      const out = await guard.findReferences(resolvedStakeholder());
+
+      expect(out.blocked).toBe(false);
+      expect(out.references).toEqual([]);
+      expect(out.unreadable).toEqual([]);
+    },
+  );
+
+  it('still blocks on an ACTIVE grant (regression: the real #1064 case)', async () => {
+    referenceOn('equity_grants', 'employeeId', ROW_ID, {
+      row_id: 'grant-row-1',
+      grantId: 'GRANT-MQ0ERXAR-4ABE6A70',
+      employeeId: ROW_ID,
+      numberOfShares: 25000,
+      status: 'active',
+    });
+
+    const out = await guard.findReferences(resolvedStakeholder());
+
+    expect(out.blocked).toBe(true);
+    expect(out.references[0]).toMatchObject({
+      table: 'equity_grants',
+      businessId: 'GRANT-MQ0ERXAR-4ABE6A70',
+    });
+  });
+
+  it('treats a MISSING status as live and blocks (fail closed on unknown)', async () => {
+    referenceOn('equity_grants', 'employeeId', ROW_ID, {
+      row_id: 'grant-row-nostatus',
+      grantId: 'GRANT-NOSTATUS',
+      employeeId: ROW_ID,
+      numberOfShares: 1000,
+      // no status field at all
+    });
+
+    const out = await guard.findReferences(resolvedStakeholder());
+
+    expect(out.blocked).toBe(true);
+    expect(out.references[0]).toMatchObject({ businessId: 'GRANT-NOSTATUS' });
+  });
+
+  it('blocks on a live grant even when a terminal grant also exists', async () => {
+    // Two grants on the same person: one cancelled, one active. The active one
+    // must still block — the terminal one must not mask it, nor accidentally
+    // suppress the whole check.
+    zerodbService.queryTable.mockImplementation(async (t, opts) => {
+      const filter = (opts && opts.filter) || {};
+      if (t === 'equity_grants' && filter.employeeId
+        && String(filter.employeeId) === ROW_ID) {
+        return {
+          data: [
+            { row_id: 'g-cancelled', row_data: { grantId: 'G-CANCELLED', employeeId: ROW_ID, status: 'cancelled' } },
+            { row_id: 'g-active', row_data: { grantId: 'G-ACTIVE', employeeId: ROW_ID, status: 'active' } },
+          ],
+          total: 2,
+        };
+      }
+      return { data: [], total: 0 };
+    });
+
+    const out = await guard.findReferences(resolvedStakeholder());
+
+    expect(out.blocked).toBe(true);
+    expect(out.references.map((r) => r.businessId)).toEqual(['G-ACTIVE']);
+  });
+
+  it('the controller returns 204/200 (not 409) when only terminal grants exist', async () => {
+    referenceOn('equity_grants', 'employeeId', ROW_ID, {
+      row_id: 'grant-row-term',
+      grantId: 'GRANT-CANCELLED-1',
+      employeeId: ROW_ID,
+      status: 'cancelled',
+    });
+
+    const res = await runDelete();
+
+    expect(res.statusCode).not.toBe(409);
+    expect(Stakeholder.findOneAndDelete).toHaveBeenCalled();
+  });
+});

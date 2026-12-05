@@ -123,6 +123,43 @@ const businessIdOf = (record) => record?.grantId
   || null;
 
 /**
+ * Issue #2185: statuses that mean "this equity's effect is already reversed" —
+ * the grant/schedule no longer counts toward ownership, no longer vests, and
+ * does not feed a 409A / waterfall / OCF export. A reference whose only rows
+ * are terminal is not LIVE equity, so it must not permanently wedge a delete.
+ *
+ * Deliberately a closed allow-list of KNOWN-terminal values. Anything else —
+ * including a missing or unrecognised status — is treated as live and still
+ * blocks, matching the fail-closed stance of the rest of this guard: an
+ * inconvenient refusal is recoverable, an orphaning delete is not.
+ *
+ * This filter is applied ONLY in the delete guard, never in the shared
+ * STAKEHOLDER_REFERENCES edge list that scripts/data-integrity-validator.js's
+ * dangling-reference audit also consumes — a cancelled grant pointing at a
+ * missing stakeholder is still a real orphan the audit should report.
+ */
+const TERMINAL_REFERENCE_STATUSES = new Set([
+  'cancelled',
+  'canceled',
+  'terminated',
+  'forfeited',
+  'revoked',
+  'expired',
+]);
+
+/**
+ * True when a referencing row's status proves it is no longer live equity, so
+ * it should not block the stakeholder delete. A row with no status, or an
+ * unrecognised status, is NOT terminal (returns false) and still blocks.
+ */
+const isTerminalReference = (record) => {
+  const status = record && typeof record.status === 'string'
+    ? record.status.trim().toLowerCase()
+    : '';
+  return TERMINAL_REFERENCE_STATUSES.has(status);
+};
+
+/**
  * Find everything that still references this stakeholder.
  *
  * @param {Object} stakeholder - the RESOLVED stakeholder row (not a request param)
@@ -179,6 +216,11 @@ const findReferences = async (stakeholder) => {
         // collide (the #964 `TERM-2026-1` / `TERM-2026-12` shape) and the guard
         // would refuse a delete over a reference that does not exist.
         if (String(record?.[field]) !== String(id)) continue;
+        // #2185: a terminal (cancelled/terminated/forfeited/...) grant or
+        // schedule is not live equity, so it must not wedge the delete forever.
+        // Tables without a status field (securities, exercise_requests,
+        // tender_submissions) have no terminal status and so always count.
+        if (isTerminalReference(record)) continue;
         references.push({
           table,
           field,
@@ -201,5 +243,7 @@ module.exports = {
   stakeholderIdSpellings,
   toRecords,
   businessIdOf,
+  isTerminalReference,
+  TERMINAL_REFERENCE_STATUSES,
   STAKEHOLDER_REFERENCES,
 };
