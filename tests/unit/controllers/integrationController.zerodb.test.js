@@ -22,6 +22,28 @@
  * belongs to tests/security/integrationModuleWritePath.test.js, which drives
  * the controller with plain input and stubs only the transport. Keep the two
  * suites distinct: this one is about error RENDERING, that one about behaviour.
+ *
+ * ISSUE #2040 UPDATE — the fixtures now carry a `user`, and they must.
+ *
+ * Every `req` here was built as `{ body, params }` with NO `user` at all. That
+ * is a shape which cannot occur behind `authenticateToken`, and it is exactly
+ * why the missing tenancy went unnoticed: a suite whose request object has no
+ * caller cannot notice that the caller's company is never read. #1013's own
+ * regression file records the identical observation about the SIBLING's
+ * fixtures — "constructed its req with no `user` at all — a shape that cannot
+ * occur behind authenticateToken, and precisely why this went unnoticed" — so
+ * this is the second time that lesson has applied, to the second of the two
+ * twin controllers.
+ *
+ * The expected `create` payload gains `companyId` for the same reason: as
+ * written, the assertion ENCODED the company-less write as the contract, so it
+ * had to fail for the fix to be correct. Updated rather than deleted, because
+ * the four original fields still being passed through is a real property — the
+ * fix adds a field, it does not replace the payload.
+ *
+ * The tenancy behaviour itself is asserted in
+ * tests/security/integrationModuleTenancy.test.js, not here. These fixtures
+ * only stop lying about the request shape; this suite's subject is unchanged.
  */
 
 const integrationModel = require('../../../models/integrationModel');
@@ -38,6 +60,9 @@ jest.mock('../../../models/integrationModel', () => ({
 // Import controller after mocking
 const { createIntegrationModule } = require('../../../controllers/integrationController');
 
+/** The company the fixture caller belongs to (#2040). */
+const CALLER_COMPANY = 'company-fixture';
+
 describe('Integration Controller - ZeroDB Migration', () => {
   let req;
   let res;
@@ -48,6 +73,10 @@ describe('Integration Controller - ZeroDB Migration', () => {
     req = {
       body: {},
       params: {},
+      // #2040: a request that reached this controller came through
+      // `authenticateToken`, so it HAS a user. Omitting it made every case
+      // below exercise a shape production cannot produce.
+      user: { userId: 'u-fixture', role: 'admin', companyId: CALLER_COMPANY },
     };
     res = {
       status: jest.fn().mockReturnThis(),
@@ -79,7 +108,14 @@ describe('Integration Controller - ZeroDB Migration', () => {
       // (`create('IntegrationModule', data)`) and that name is exactly what
       // resolved to the orphan table. The model is already bound to the right
       // table, so it takes the data alone.
-      expect(integrationModel.create).toHaveBeenCalledWith(integrationData);
+      //
+      // #2040: plus the server-pinned `companyId`. The previous form asserted
+      // exactly the four submitted fields, which encoded the untenanted write
+      // as the contract. The four are still asserted — the fix adds a field.
+      expect(integrationModel.create).toHaveBeenCalledWith({
+        ...integrationData,
+        companyId: CALLER_COMPANY,
+      });
       expect(res.status).toHaveBeenCalledWith(201);
       expect(res.json).toHaveBeenCalledWith(mockCreatedModule);
     });
