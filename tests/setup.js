@@ -53,12 +53,64 @@ let zerodbMocks;
 // its anti-vacuity cases exist to prevent.
 // ====================================================================
 jest.mock('../services/zerodbService', () => {
+  // Issue #1602: insertRow/queryRows/updateRows/deleteRows below model actual
+  // per-table storage in this Map, keyed by tableName -> array of row
+  // objects, so an insert->query round trip holds under the mock. Before this
+  // change insertRow stored nothing and queryRows was hardwired to resolve
+  // `[]`, so any test that inserted a row and then queried for it back (the
+  // 7 round-trip cases in tests/security/zerodb-security.test.js — SQL-
+  // injection-payload-as-data, special/unicode char round-tripping,
+  // sensitive-field retrieval, concurrent-update-no-corruption) failed not
+  // because of a credential or a real bug, but because the stub never
+  // modeled storage at all.
+  //
+  // Scoped deliberately narrow: this models only the filter shapes those
+  // tests exercise (exact-match on top-level fields, `{}` = match all) and
+  // the $set update operator. It does NOT reimplement ZeroDB's real query
+  // engine (no $regex/$or/operators beyond $set, no nested-path resolution)
+  // — tests that need that already `jest.unmock` the real service instead of
+  // relying on this global mock.
   const mockData = new Map();
   let idCounter = 0;
 
   const generateId = () => {
     idCounter++;
     return `mock-id-${Date.now()}-${idCounter}`;
+  };
+
+  const getTable = (tableName) => {
+    if (!mockData.has(tableName)) {
+      mockData.set(tableName, []);
+    }
+    return mockData.get(tableName);
+  };
+
+  // Exact-match filter on top-level fields only. An empty filter ({}) matches
+  // every row — mirrors the real service's "no constraints" semantics for
+  // reads (queryRows(table, {}) is a legitimate "give me everything").
+  // `undefined` filter values are ignored rather than compared, matching the
+  // "When using undefined values" test's expectation that they're tolerated.
+  const matchesFilter = (row, filter) => {
+    if (!filter || typeof filter !== 'object') return true;
+    return Object.entries(filter).every(([key, value]) => {
+      if (value === undefined) return true;
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        // Unsupported operator shape ($regex, $or, etc.) — treat as a
+        // non-constraining match rather than throwing, since several tests
+        // only assert the call resolves, not on operator semantics.
+        return true;
+      }
+      return row[key] === value;
+    });
+  };
+
+  const applyUpdate = (row, update) => {
+    if (update && typeof update === 'object' && update.$set) {
+      Object.assign(row, update.$set);
+    } else if (update && typeof update === 'object') {
+      Object.assign(row, update);
+    }
+    return row;
   };
 
   return {
@@ -83,12 +135,16 @@ jest.mock('../services/zerodbService', () => {
     insertRow: jest.fn().mockImplementation((tableName, data) => {
       const id = data._id || generateId();
       const row = { _id: id, row_id: id, ...data, createdAt: new Date().toISOString() };
+      getTable(tableName).push(row);
       return Promise.resolve({ data: [row] });
     }),
     insertRows: jest.fn().mockImplementation((tableName, rows) => {
+      const table = getTable(tableName);
       const results = rows.map(data => {
         const id = data._id || generateId();
-        return { _id: id, row_id: id, ...data, createdAt: new Date().toISOString() };
+        const row = { _id: id, row_id: id, ...data, createdAt: new Date().toISOString() };
+        table.push(row);
+        return row;
       });
       return Promise.resolve({ data: results });
     }),
@@ -157,10 +213,38 @@ jest.mock('../services/zerodbService', () => {
       }
       return marked;
     },
-    queryRows: jest.fn().mockResolvedValue([]),
-    updateRows: jest.fn().mockResolvedValue({ modified_count: 1, matched_count: 1 }),
+    queryRows: jest.fn().mockImplementation((tableName, filter = {}) => {
+      const rows = getTable(tableName).filter((row) => matchesFilter(row, filter));
+      return Promise.resolve(rows);
+    }),
+    // Accepts both call shapes seen across the mocked suite: the real
+    // service's `updateRows(table, { filter, update })` and the simpler
+    // `updateRows(table, filter, update)` three-arg form zerodb-security.test.js
+    // uses. Only the latter needs the stateful Map; tests that pass the
+    // options-object form already get `{filter: undefined}` either way, which
+    // falls through to filtering nothing — unchanged from before this fix.
+    updateRows: jest.fn().mockImplementation((tableName, filterOrOptions, maybeUpdate) => {
+      const { filter, update } = maybeUpdate !== undefined
+        ? { filter: filterOrOptions, update: maybeUpdate }
+        : (filterOrOptions || {});
+      const table = getTable(tableName);
+      let matched = 0;
+      table.forEach((row) => {
+        if (matchesFilter(row, filter)) {
+          matched++;
+          applyUpdate(row, update);
+        }
+      });
+      return Promise.resolve({ modified_count: matched, matched_count: matched });
+    }),
     updateRowsByQuery: jest.fn().mockResolvedValue({ modified_count: 1, matched_count: 1 }),
-    deleteRows: jest.fn().mockResolvedValue({ deleted_count: 1 }),
+    deleteRows: jest.fn().mockImplementation((tableName, filter = {}) => {
+      const table = getTable(tableName);
+      const remaining = table.filter((row) => !matchesFilter(row, filter));
+      const deleted = table.length - remaining.length;
+      mockData.set(tableName, remaining);
+      return Promise.resolve({ deleted_count: deleted });
+    }),
     deleteRowsByQuery: jest.fn().mockResolvedValue({ deleted_count: 1 }),
     deleteRowById: jest.fn().mockResolvedValue({ deleted_count: 1 }),
     countRows: jest.fn().mockResolvedValue(0),
