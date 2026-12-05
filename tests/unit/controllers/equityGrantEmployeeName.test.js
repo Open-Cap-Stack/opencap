@@ -203,6 +203,131 @@ describe('#903 name resolution must not cross a company boundary', () => {
   });
 });
 
+describe('#1064 a grant whose employeeId is a stakeholder ROW_ID must still resolve', () => {
+  // Production fact (GRANT-MQ0ERXAR-4ABE6A70): the grant's employeeId holds
+  // Ayori Selassie's ZeroDB `row_id` — 87c8e6e8-… — which is NOT equal to her
+  // `stakeholderId` (stakeholder_5003b910-…) nor her `_id` (189ac208-…). She
+  // is a real, present stakeholder, reachable by row_id. #903's index keyed
+  // ONLY on stakeholderId, so her grant rendered as "Unknown Grantee" — live
+  // 25,000-share equity with no visible owner.
+  //
+  // `databaseAdapter.find('Stakeholder', …)` returns each row as
+  // `{ ...row_data, row_id }`, so a stakeholder object carries all three id
+  // shapes. This is the recurring row_id-vs-_id family (#1784): the join must
+  // resolve a reference that matches ANY of stakeholderId / _id / row_id,
+  // which is exactly the three shapes the frontend already checks.
+  const AYORI_ROW_ID = '87c8e6e8-2a06-4435-82a2-6c0f3e1ee980';
+  const AYORI_UNDERSCORE_ID = '189ac208-50c7-4d78-92f0-4c8a90cb5e13';
+  const AYORI_STAKEHOLDER_ID = 'stakeholder_5003b910-c1d1-4027-a19b-e2289062ed67';
+
+  // A second stakeholder whose grant references them by `_id`.
+  const BOB_ROW_ID = 'rrrr-bob';
+  const BOB_UNDERSCORE_ID = '0000-bob-underscore';
+
+  const ROWID_GRANTS = [
+    { grantId: 'GRANT-MQ0ERXAR-4ABE6A70', companyId: COMPANY, employeeId: AYORI_ROW_ID, shares: 25000 },
+    { grantId: 'g-by-underscore', companyId: COMPANY, employeeId: BOB_UNDERSCORE_ID, shares: 1000 },
+    { grantId: 'g-by-stakeholderid', companyId: COMPANY, employeeId: AYORI_STAKEHOLDER_ID, shares: 500 },
+  ];
+
+  // Shape as returned by databaseAdapter.find: row_data spread flat with
+  // row_id attached, and `_id` present inside row_data.
+  const ROWID_STAKEHOLDERS = [
+    {
+      stakeholderId: AYORI_STAKEHOLDER_ID,
+      _id: AYORI_UNDERSCORE_ID,
+      row_id: AYORI_ROW_ID,
+      companyId: COMPANY,
+      name: 'Ayori Selassie',
+      email: 'iayori@gmail.com',
+    },
+    {
+      stakeholderId: 'stakeholder_bob',
+      _id: BOB_UNDERSCORE_ID,
+      row_id: BOB_ROW_ID,
+      companyId: COMPANY,
+      name: 'Bob Builder',
+      email: 'bob@example.com',
+    },
+  ];
+
+  beforeEach(() => {
+    databaseAdapter.find.mockImplementation(async (model, query) => {
+      if (model === 'EquityGrant') {
+        return ROWID_GRANTS.filter((g) => !query?.companyId || g.companyId === query.companyId);
+      }
+      if (model === 'Stakeholder') {
+        return ROWID_STAKEHOLDERS.filter((s) => !query?.companyId || s.companyId === query.companyId);
+      }
+      return [];
+    });
+  });
+
+  it('resolves the name when employeeId matches the stakeholder row_id (the #1064 grant)', async () => {
+    const { req, res } = mockReqRes();
+    await controller.getEquityGrants(req, res);
+
+    const grant = byId(res, 'GRANT-MQ0ERXAR-4ABE6A70');
+    expect(grant).toBeDefined();
+    expect(grant.employeeName).toBe('Ayori Selassie');
+  });
+
+  it('resolves the name when employeeId matches the stakeholder _id', async () => {
+    const { req, res } = mockReqRes();
+    await controller.getEquityGrants(req, res);
+
+    expect(byId(res, 'g-by-underscore').employeeName).toBe('Bob Builder');
+  });
+
+  it('still resolves the name when employeeId matches the stakeholderId (unbroken path)', async () => {
+    const { req, res } = mockReqRes();
+    await controller.getEquityGrants(req, res);
+
+    expect(byId(res, 'g-by-stakeholderid').employeeName).toBe('Ayori Selassie');
+  });
+
+  it('issues ONE stakeholder read regardless of which id shape each grant uses', async () => {
+    const { req, res } = mockReqRes();
+    await controller.getEquityGrants(req, res);
+
+    const stakeholderReads = databaseAdapter.find.mock.calls.filter((c) => c[0] === 'Stakeholder');
+    expect(stakeholderReads.length).toBe(1);
+  });
+});
+
+describe('#1064 row_id/_id resolution must not cross a company boundary', () => {
+  const SHARED_ROW_ID = 'shared-row-id';
+
+  it('does not resolve a name from another company via row_id', async () => {
+    // The added row_id/_id matching must carry the SAME exact-company guard as
+    // the stakeholderId path (#979): a grant at our company must never pick up
+    // a rival company's stakeholder name just because an opaque id collides.
+    databaseAdapter.find.mockImplementation(async (model, query) => {
+      if (model === 'EquityGrant') {
+        return [{ grantId: 'g-collide', companyId: COMPANY, employeeId: SHARED_ROW_ID, shares: 10 }]
+          .filter((g) => g.companyId === query?.companyId);
+      }
+      if (model === 'Stakeholder') {
+        // The remote (#979 substring match) could hand back a rival row; the
+        // in-memory guard must drop it.
+        return [
+          { stakeholderId: 'stakeholder_rival', _id: 'id_rival', row_id: SHARED_ROW_ID, companyId: OTHER, name: 'Rival Person', email: 'rival@other.example' },
+        ].filter((s) => !query?.companyId || true); // simulate the remote leaking cross-company
+      }
+      return [];
+    });
+
+    const { req, res } = mockReqRes();
+    await controller.getEquityGrants(req, res);
+
+    const serialised = JSON.stringify(rowsOf(res));
+    expect(serialised).not.toContain('Rival Person');
+    // The grant must still be returned, just without a (wrong) name.
+    expect(byId(res, 'g-collide')).toBeDefined();
+    expect(byId(res, 'g-collide').employeeName).toBeUndefined();
+  });
+});
+
 describe('#903 a failed stakeholder read must not break the list', () => {
   it('still returns the grants when name resolution fails', async () => {
     // The grants ARE the data; names are an enrichment. Failing the whole

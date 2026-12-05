@@ -254,11 +254,27 @@ async function withEmployeeNames(grants, companyId) {
   // string fields on reads (#979), so 'orphan-id' would otherwise be satisfied
   // by another company's 'orphan-id-extra' — which would print a rival's
   // employee names onto this company's cap table.
+  //
+  // Issue #1064: a grant's `employeeId` does not always hold the
+  // `stakeholderId`. GRANT-MQ0ERXAR-4ABE6A70 stores Ayori Selassie's ZeroDB
+  // `row_id` (87c8e6e8-…), which equals neither her `stakeholderId`
+  // (stakeholder_5003b910-…) nor her `_id` (189ac208-…). Keying the index on
+  // `stakeholderId` alone left her grant — live 25,000-share equity — rendering
+  // as "Unknown Grantee". This is the recurring row_id-vs-_id family (#1784):
+  // `databaseAdapter.find('Stakeholder', …)` returns each row as
+  // `{ ...row_data, row_id }`, so every stakeholder object carries all three
+  // shapes. Index the name under each present id shape — `stakeholderId`,
+  // `_id`, and `row_id` — which is exactly the three keys the frontend's own
+  // lookup already checks. The exact-company guard is applied BEFORE any key is
+  // added, so the broader matching never widens the #979 cross-company leak.
   const nameById = new Map();
   for (const s of (Array.isArray(stakeholders) ? stakeholders : [])) {
-    if (!s?.stakeholderId || !s?.name) continue;
+    if (!s?.name) continue;
     if (String(s.companyId ?? '') !== String(companyId)) continue;
-    nameById.set(String(s.stakeholderId), s.name);
+    for (const idShape of [s.stakeholderId, s._id, s.row_id]) {
+      if (idShape === undefined || idShape === null || idShape === '') continue;
+      nameById.set(String(idShape), s.name);
+    }
   }
 
   return rows.map((grant) => {
