@@ -1148,6 +1148,17 @@ class DatabaseAdapter {
       'EquityPlanReport': 'equity_plan_reports',
       'ShareClass': 'share_classes',
       'FinancialReport': 'financial_reports',
+      // Issue #1945: BalanceSheet and IncomeStatement are stored in the SHARED
+      // `financial_reports` table behind a `documentType` discriminator
+      // ('balance_sheet' / 'income_statement'), the same way Investor rides
+      // `stakeholders` (#1302) above. Without these entries the pluraliser
+      // would resolve them to `balance_sheet` / `income_statement` — tables
+      // nothing writes — and financialAnalyticsService's ratio-source reads
+      // would always come back empty. Callers MUST pass the documentType in the
+      // query (financialAnalyticsService._loadRatioInputs does), since this map
+      // only selects the table, not the discriminator.
+      'BalanceSheet': 'financial_reports',
+      'IncomeStatement': 'financial_reports',
       'IntegrationMarketplaceItem': 'integration_marketplace_items',
       'InstalledIntegration': 'installed_integrations',
       'ComplianceCheck': 'compliance_checks',

@@ -522,26 +522,38 @@ describe('Financial Analytics Service', () => {
         industry: 'technology'
       };
 
-      databaseAdapter.findOne = jest.fn()
-        .mockResolvedValueOnce({
-          companyId: 'COMP001',
-          totalRevenue: 1000000,
-          grossProfit: 500000,
-          operatingIncome: 200000,
-          netIncome: 150000,
-          totalAssets: 2000000,
-          shareholdersEquity: 1200000
-        })
-        .mockResolvedValueOnce({
-          industry: 'technology',
-          benchmarks: {
-            grossMargin: 45,
-            operatingMargin: 18,
-            netMargin: 12,
-            returnOnAssets: 6,
-            returnOnEquity: 10
-          }
-        });
+      // #1945: benchmarkPerformance now reads BalanceSheet and IncomeStatement
+      // alongside FinancialReport, so route the mock by model/documentType
+      // rather than by call sequence. This fixture keeps the flat operands on
+      // the FinancialReport row — the hypothetical-row contract #1988 retained —
+      // so the ratios still compute from there (the two source models return
+      // null, as they do in current production).
+      databaseAdapter.findOne = jest.fn(async (modelName) => {
+        if (modelName === 'FinancialReport') {
+          return {
+            companyId: 'COMP001',
+            totalRevenue: 1000000,
+            grossProfit: 500000,
+            operatingIncome: 200000,
+            netIncome: 150000,
+            totalAssets: 2000000,
+            shareholdersEquity: 1200000
+          };
+        }
+        if (modelName === 'IndustryBenchmark') {
+          return {
+            industry: 'technology',
+            benchmarks: {
+              grossMargin: 45,
+              operatingMargin: 18,
+              netMargin: 12,
+              returnOnAssets: 6,
+              returnOnEquity: 10
+            }
+          };
+        }
+        return null; // BalanceSheet / IncomeStatement — orphaned in production
+      });
 
       databaseAdapter.find = jest.fn().mockResolvedValue([]);
 
@@ -558,26 +570,34 @@ describe('Financial Analytics Service', () => {
         industry: 'technology'
       };
 
-      databaseAdapter.findOne = jest.fn()
-        .mockResolvedValueOnce({
-          companyId: 'COMP001',
-          totalRevenue: 1000000,
-          grossProfit: 300000,
-          operatingIncome: 100000,
-          netIncome: 80000,
-          totalAssets: 2000000,
-          shareholdersEquity: 1200000
-        })
-        .mockResolvedValueOnce({
-          industry: 'technology',
-          benchmarks: {
-            grossMargin: 60,
-            operatingMargin: 25,
-            netMargin: 18,
-            returnOnAssets: 10,
-            returnOnEquity: 15
-          }
-        });
+      // #1945: route by model/documentType (see 'should calculate performance
+      // score' above for why). Flat operands stay on the FinancialReport row.
+      databaseAdapter.findOne = jest.fn(async (modelName) => {
+        if (modelName === 'FinancialReport') {
+          return {
+            companyId: 'COMP001',
+            totalRevenue: 1000000,
+            grossProfit: 300000,
+            operatingIncome: 100000,
+            netIncome: 80000,
+            totalAssets: 2000000,
+            shareholdersEquity: 1200000
+          };
+        }
+        if (modelName === 'IndustryBenchmark') {
+          return {
+            industry: 'technology',
+            benchmarks: {
+              grossMargin: 60,
+              operatingMargin: 25,
+              netMargin: 18,
+              returnOnAssets: 10,
+              returnOnEquity: 15
+            }
+          };
+        }
+        return null;
+      });
 
       databaseAdapter.find = jest.fn().mockResolvedValue([]);
 

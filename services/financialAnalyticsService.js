@@ -126,6 +126,98 @@ const assemble = (entries) => {
   return out;
 };
 
+/**
+ * Issue #1945 (remaining part): the SOURCE of the eleven fields the ratio
+ * calculators read.
+ *
+ * #1988 made the calculators compute-when-present and name what they miss, but
+ * left the source a product decision. This is that source, wired without
+ * inventing one.
+ *
+ * WHERE EACH OPERAND REALLY LIVES, measured against the models rather than
+ * assumed:
+ *
+ *   FinancialReport  totalRevenue, netIncome            (the two it declares)
+ *   IncomeStatement  grossProfit, operatingIncome,      (declared & derived
+ *                    costOfGoodsSold  <- cogsTotal        on IncomeStatement.js)
+ *   BalanceSheet     currentAssets      <- totalCurrentAssets      (computed)
+ *                    currentLiabilities <- totalCurrentLiabilities (computed)
+ *                    totalAssets        <- totalAssets             (computed)
+ *                    shareholdersEquity <- totalEquity             (computed)
+ *                    inventory          <- currentAssets.inventory          (NESTED)
+ *                    cash               <- currentAssets.cash               (NESTED)
+ *                    accountsReceivable <- currentAssets.accountsReceivable (NESTED)
+ *                    accountsPayable    <- currentLiabilities.accountsPayable (NESTED)
+ *
+ * THE TRAP #1945 FLAGGED, handled here rather than flattened blindly:
+ * `BalanceSheet.currentAssets` is an OBJECT, not a number. The flat
+ * liquidity/asset operands the formulas want are the model's computed TOTALS
+ * (`totalCurrentAssets` etc.); the four per-line operands come from INSIDE the
+ * two nested objects. Reading `balance.currentAssets` as a number — the naive
+ * flatten — would hand the ratio an object and produce NaN, silently
+ * re-introducing the confident-wrong-answer this issue is about.
+ *
+ * NO FABRICATION. A field is set only when its source row exists and carries
+ * it; otherwise it stays absent and #1988's `ratio()` reports it unavailable.
+ * Both source models are orphaned today (nothing writes a `balance_sheet` or
+ * `income_statement` row — the sole writer of the shared `financial_reports`
+ * table stamps only `financial_report`), so in current production every
+ * balance-sheet- and income-statement-backed ratio is honestly unavailable.
+ * This change makes them compute the moment a writer lands, with no further
+ * edit — the opposite of #2190's hardcoded-multiplier fabrication.
+ *
+ * `operand` routes every value through the shared numeric helper (#1779),
+ * because ZeroDB returns numeric fields as strings for real rows (#1220) and a
+ * bare `balance.totalCurrentAssets / balance.totalCurrentLiabilities` on two
+ * strings is NaN. `undefined` in / `undefined` out: a field the source does
+ * not carry must stay absent, not become 0, so `ratio()` can still name it.
+ */
+const flattenRatioSources = (financial, balance, income) => {
+  const out = {};
+  const set = (name, value) => {
+    if (value === undefined || value === null) return;
+    const n = operand(value);
+    if (n !== undefined) out[name] = n;
+  };
+
+  // FinancialReport — the two declared fields, authoritative for themselves.
+  if (financial) {
+    set('totalRevenue', financial.totalRevenue);
+    set('netIncome', financial.netIncome);
+  }
+
+  // IncomeStatement — grossProfit / operatingIncome are declared and derived;
+  // costOfGoodsSold is the model's `cogsTotal`.
+  if (income) {
+    set('grossProfit', income.grossProfit);
+    set('operatingIncome', income.operatingIncome);
+    set('costOfGoodsSold', income.cogsTotal);
+  }
+
+  // BalanceSheet — computed totals map to the flat operands; the four per-line
+  // operands come from inside the nested objects, never from the objects
+  // themselves.
+  if (balance) {
+    set('currentAssets', balance.totalCurrentAssets);
+    set('currentLiabilities', balance.totalCurrentLiabilities);
+    set('totalAssets', balance.totalAssets);
+    set('shareholdersEquity', balance.totalEquity);
+
+    const ca = balance.currentAssets;
+    if (ca && typeof ca === 'object') {
+      set('inventory', ca.inventory);
+      set('cash', ca.cash);
+      set('accountsReceivable', ca.accountsReceivable);
+    }
+    const cl = balance.currentLiabilities;
+    if (cl && typeof cl === 'object') {
+      set('accountsPayable', cl.accountsPayable);
+    }
+  }
+
+  return out;
+};
+
 class FinancialAnalyticsService {
   constructor() {
     // Threshold for determining trend direction
@@ -282,32 +374,75 @@ class FinancialAnalyticsService {
 
     const { category } = options;
 
-    // Fetch latest financial data
-    const financialData = await databaseAdapter.findOne('FinancialReport',
-      { companyId },
-      { sort: { reportDate: -1 } }
-    );
+    // Issue #1945: assemble the ratio operands from every real source, not just
+    // the FinancialReport. The latest FinancialReport is still required (it is
+    // the primary record and carries the two declared operands); the latest
+    // BalanceSheet and IncomeStatement supply the rest when they exist.
+    const ratioData = await this._loadRatioInputs(companyId);
 
-    if (!financialData) {
+    if (!ratioData.financial) {
       throw new Error('Financial data not found');
     }
 
+    const data = ratioData.data;
     const result = { companyId, calculatedAt: new Date() };
 
     // Calculate requested category or all categories
     if (!category || category === 'liquidity') {
-      result.liquidity = this._calculateLiquidityRatios(financialData);
+      result.liquidity = this._calculateLiquidityRatios(data);
     }
 
     if (!category || category === 'profitability') {
-      result.profitability = this._calculateProfitabilityRatios(financialData);
+      result.profitability = this._calculateProfitabilityRatios(data);
     }
 
     if (!category || category === 'efficiency') {
-      result.efficiency = this._calculateEfficiencyRatios(financialData);
+      result.efficiency = this._calculateEfficiencyRatios(data);
     }
 
     return result;
+  }
+
+  /**
+   * Issue #1945: load the three source rows and flatten them into the single
+   * operand object the ratio calculators read.
+   *
+   * The FinancialReport is fetched by its own `documentType`; BalanceSheet and
+   * IncomeStatement share the `financial_reports` table behind their own
+   * discriminators and are sorted by their own period fields
+   * (`reportingDate` / `periodEnd`), matching each model's `getLatest`. All
+   * three go through `databaseAdapter` so the whole service keeps a single,
+   * mockable data-access path.
+   *
+   * The flattened sources are layered OVER the raw FinancialReport row rather
+   * than replacing it: a real production row carries none of the eleven extra
+   * names, so this adds nothing false, but it preserves the historical
+   * hypothetical-row contract (a caller or fixture that hands a flat
+   * `currentAssets` on the report still computes), which #1988 kept as an
+   * explicit ratchet.
+   *
+   * @param {string} companyId
+   * @returns {Promise<{financial: Object|null, balance: Object|null, income: Object|null, data: Object}>}
+   */
+  async _loadRatioInputs(companyId) {
+    const [financial, balance, income] = await Promise.all([
+      databaseAdapter.findOne('FinancialReport',
+        { companyId, documentType: 'financial_report' },
+        { sort: { reportDate: -1 } }
+      ),
+      databaseAdapter.findOne('BalanceSheet',
+        { companyId, documentType: 'balance_sheet' },
+        { sort: { reportingDate: -1 } }
+      ),
+      databaseAdapter.findOne('IncomeStatement',
+        { companyId, documentType: 'income_statement' },
+        { sort: { periodEnd: -1 } }
+      )
+    ]);
+
+    const data = { ...(financial || {}), ...flattenRatioSources(financial, balance, income) };
+
+    return { financial, balance, income, data };
   }
 
   /**
@@ -327,18 +462,19 @@ class FinancialAnalyticsService {
 
     const { industry, compareAgainst = 'industry', goals } = options;
 
-    // Fetch company financial data
-    const companyData = await databaseAdapter.findOne('FinancialReport',
-      { companyId },
-      { sort: { reportDate: -1 } }
-    );
+    // Issue #1945: same source assembly as calculateRatios — benchmark a
+    // company on operands drawn from every real source, not only the
+    // FinancialReport, so the metrics it is scored on are the ones
+    // calculateRatios would report rather than a thinner set.
+    const ratioData = await this._loadRatioInputs(companyId);
+    const companyData = ratioData.financial;
 
     if (!companyData) {
       throw new Error('Company financial data not found');
     }
 
-    // Calculate company metrics
-    const companyMetrics = this._calculateCompanyMetrics(companyData);
+    // Calculate company metrics from the flattened operand set.
+    const companyMetrics = this._calculateCompanyMetrics(ratioData.data);
 
     const result = {
       companyId,
