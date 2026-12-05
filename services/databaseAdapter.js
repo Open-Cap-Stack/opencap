@@ -28,6 +28,78 @@ const TENANCY_FILTER_KEYS = Array.from(new Set([
 ]));
 
 /**
+ * Issue #1023: the model names that are allowed to reach `_modelToTableName`'s
+ * snake-casing fallback.
+ *
+ * ## Why this list exists
+ *
+ * The fallback cannot pluralise, and most tables here are plural, so an UNMAPPED
+ * model resolves to a table its own code never uses (`VestingSchedule` ->
+ * `vesting_schedule`, model declares `vesting_schedules`). `create()` then
+ * auto-creates that wrong-named table on first write, so the break is silent —
+ * writes land, reads find them, as long as every path uses the same wrong name.
+ * That mechanism is how the 73-pair drift backlog in
+ * `tests/unit/services/tableNameDriftGuard.test.js` accumulated unseen.
+ *
+ * The static drift guard freezes the EXISTING backlog and fails on a 74th
+ * entry in the map vs. a model's declaration. It cannot stop the RUNTIME
+ * mechanism: a brand-new model nobody maps still falls through and still mints a
+ * phantom table. This set closes that — `_modelToTableName` throws for any name
+ * NOT in `tableNameMap` and NOT grandfathered here, so a future unmapped model
+ * fails fast at the first call instead of silently addressing the wrong table.
+ *
+ * ## What it is and is not
+ *
+ * It is the enumerated set of model names that reach the fallback TODAY —
+ * derived from both `models/*.js` declarations AND live
+ * `databaseAdapter.<method>('Name', …)` call sites (several caller names, e.g.
+ * `Employee`/`BatchJob`/`RiskAlert`, have no identically-named model file, so a
+ * model-file-only list would have thrown on them and taken down live paths).
+ * Grandfathering them changes NOTHING about where they resolve — the 73-pair
+ * drift and its migration (gated on a production row count, #1023) are
+ * untouched here.
+ *
+ * It is NOT a second opinion on where a model lives. It lists model NAMES that
+ * fall back, not TABLE names — a table-name list would be the very drift #1023
+ * is about. `tests/security/adapterUnmappedModelGuard.test.js` pins this set to
+ * exactly `(declared models ∪ adapter callers)` that fall back today, so it
+ * cannot rot: finishing a migration (adding a `tableNameMap` entry) removes a
+ * name from the fallback and therefore must remove it from this set, and a new
+ * unmapped model is absent from the derived set, so parking it here to silence
+ * the throw is a conscious edit a reviewer sees rather than a default.
+ *
+ * TO ADD A NEW MODEL: add it to `tableNameMap` with the table its own
+ * `createModel(...)` declares. Do NOT add it here — this list only shrinks.
+ */
+const FALLBACK_ALLOWED_MODELS = new Set([
+  'ASC718Expense', 'AccountantQueue', 'AccountingConnection',
+  'AccountingTransaction', 'Admin', 'ApiKey', 'BalanceSheet', 'BatchJob',
+  'BoardMeeting', 'BoardMember', 'BoardResolution', 'BulkMessage',
+  'BulkReportJob', 'CapitalReconciliation', 'CashFlowStatement',
+  'ClerkyConnection', 'ComparableCompany', 'ConvertibleNote',
+  'CustomReportField', 'DigitalSignature', 'DilutionCalculation',
+  'DilutionScenario', 'DocumentAccessModel', 'DocumentAuditTrail',
+  'DocumentEmbeddingModel', 'DocumentTemplate', 'EmailTracking', 'Employee',
+  'EquityPlanModel', 'ExchangeRate', 'FinancialForecast', 'FinancialMetrics',
+  'Form3921', 'FundraisingModel', 'FundraisingRoundModel', 'GeneratedReport',
+  'IncomeStatement', 'IndustryBenchmark', 'InvestorCommunication',
+  'InvestorRights', 'Invoice', 'KYCAuditLog', 'KYCVerification',
+  'MaterialEvent', 'MessageTrigger', 'Migration', 'ModelScenario',
+  'PaymentMethod', 'PendingExtraction', 'PreferredTerms', 'ReconstructionJob',
+  'ReportCategory', 'ReportFilter', 'ReportShare', 'ReportTemplate',
+  'RiskAlert', 'RiskFactors', 'SAFE', 'SAFEConversion', 'SPVDocument',
+  'SPVInvestment', 'SPVInvestor', 'SPVTimeline', 'SPVasset',
+  'SecondaryMarketListing', 'SecondaryTransaction', 'SecurityAudit', 'Settings',
+  'StakeholderReport', 'StripeCustomer', 'Subscription', 'SubscriptionTier',
+  'TaxCalculator', 'TransferApproval', 'TransferLog', 'TriggerHistory',
+  'Valuation409A', 'ValuationAssumptions', 'ValuationMethods',
+  'ValuationPartner', 'VestingSchedule', 'Warrant', 'WaterfallAllocation',
+  'Webhook', 'admin', 'documentModel', 'employeeModel', 'financialReport',
+  'integrationModel', 'investmentTrackerModel', 'inviteManagementModel',
+  'invitemanagement',
+]);
+
+/**
  * Issue #1082: mark an empty result as a FAILED query rather than "no rows".
  *
  * This duplicates zerodbService.markQueryFailed deliberately rather than
@@ -1121,12 +1193,49 @@ class DatabaseAdapter {
       return tableNameMap[modelName];
     }
 
+    // Issue #1023: a model that is neither mapped nor already known to use the
+    // fallback is almost certainly a NEW model whose author forgot a
+    // `tableNameMap` entry. The snake-casing fallback below cannot pluralise,
+    // so it would mint a wrong-named singular table, `create()` would
+    // auto-create it on first write, and every read/write would quietly agree
+    // on the wrong name — the exact silent mechanism that produced the 73-pair
+    // drift backlog. Fail fast and loudly instead, naming the model and the
+    // fix, so the mistake is caught at the first call rather than discovered as
+    // a 74th drift entry (or an unrevocable second credential store, #1020).
+    //
+    // The grandfathered names in FALLBACK_ALLOWED_MODELS still take the
+    // fallback unchanged — correcting THEIR drift is a data migration gated on
+    // a production row count (#1023), not this change. See the set's docblock
+    // and tests/security/adapterUnmappedModelGuard.test.js.
+    if (!FALLBACK_ALLOWED_MODELS.has(modelName)) {
+      const error = new Error(
+        `databaseAdapter cannot resolve model '${modelName}' to a known table: `
+        + 'it is absent from tableNameMap, and the snake-case fallback cannot '
+        + 'reliably pluralise, so it would silently address a mis-named table. '
+        + `Add '${modelName}' to tableNameMap in services/databaseAdapter.js, `
+        + "mapped to the table its own createModel(...) declares. See #1023."
+      );
+      error.code = 'UNMAPPED_MODEL_TABLE';
+      error.modelName = modelName;
+      throw error;
+    }
+
     // Fall back to conversion algorithm that handles consecutive uppercase
     // "SPVAsset" -> handled above, "ShareClass" -> "share_class"
     return modelName
       .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')  // Handle consecutive uppercase followed by lowercase
       .replace(/([a-z])([A-Z])/g, '$1_$2')        // Handle lowercase followed by uppercase
       .toLowerCase();
+  }
+
+  /**
+   * Issue #1023: the grandfathered fallback allowlist, exposed read-only for
+   * the ratchet in tests/security/adapterUnmappedModelGuard.test.js. Returns a
+   * copy so a caller cannot mutate the live set.
+   * @returns {string[]}
+   */
+  _fallbackAllowedModels() {
+    return Array.from(FALLBACK_ALLOWED_MODELS);
   }
 
   // ZeroDB-specific operations

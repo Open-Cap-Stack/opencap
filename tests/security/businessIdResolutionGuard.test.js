@@ -303,10 +303,18 @@ describe('Business-id resolution guard (#964)', () => {
     });
 
     it('does not invent a business-id lookup for models that have none', async () => {
-      // An unmapped model must behave exactly as before: _id/row_id only.
-      seedRow('SomeUnmappedModel', 'weirdId', 'WEIRD-1');
+      // A model with no `_businessIdField` entry must do _id/row_id-only
+      // resolution. `User` is mapped (-> `users`) but carries no business id,
+      // so it exercises exactly that path.
+      //
+      // Issue #1023: this previously used a fictional 'SomeUnmappedModel'. That
+      // name is now refused by `_modelToTableName` — an unmapped, unknown model
+      // throws UNMAPPED_MODEL_TABLE rather than silently addressing a mis-named
+      // table — so the no-business-id property is asserted on a REAL model
+      // instead, which is what the test was always about.
+      seedRow('User', 'weirdId', 'WEIRD-1');
 
-      const found = await databaseAdapter.findById('SomeUnmappedModel', 'WEIRD-1');
+      const found = await databaseAdapter.findById('User', 'WEIRD-1');
 
       expect(found).toBeNull();
     });
