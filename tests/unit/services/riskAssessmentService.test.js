@@ -316,13 +316,21 @@ describe('Risk Assessment Service', () => {
         message: 'Current ratio below threshold'
       };
 
-      databaseAdapter.create = jest.fn().mockResolvedValue({
+      // #1736: createAlert now re-reads the active alerts of this company+type
+      // after writing (write/verify/withdraw). Uncontended here: the re-read
+      // sees only the row just created, so nothing is withdrawn.
+      databaseAdapter.findOne = jest.fn().mockResolvedValue(null);
+      const created = {
         alertId: 'ALERT001',
+        row_id: 'row-alert-001',
         ...alertData,
         companyId,
         status: 'active',
         createdAt: new Date()
-      });
+      };
+      databaseAdapter.create = jest.fn().mockResolvedValue(created);
+      databaseAdapter.find = jest.fn().mockResolvedValue([created]);
+      databaseAdapter.findByIdAndDelete = jest.fn();
 
       const result = await riskAssessmentService.createAlert(companyId, alertData);
 
@@ -330,6 +338,7 @@ describe('Risk Assessment Service', () => {
       expect(result.alertId).toBeDefined();
       expect(result.type).toBe('liquidity');
       expect(result.status).toBe('active');
+      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
     });
 
     it('should categorize alert severity based on deviation', async () => {
@@ -341,14 +350,19 @@ describe('Risk Assessment Service', () => {
         message: 'Debt to equity ratio critically high'
       };
 
-      databaseAdapter.create = jest.fn().mockResolvedValue({
+      databaseAdapter.findOne = jest.fn().mockResolvedValue(null);
+      const created = {
         alertId: 'ALERT002',
+        row_id: 'row-alert-002',
         ...alertData,
         companyId,
         severity: 'critical',
         status: 'active',
         createdAt: new Date()
-      });
+      };
+      databaseAdapter.create = jest.fn().mockResolvedValue(created);
+      databaseAdapter.find = jest.fn().mockResolvedValue([created]);
+      databaseAdapter.findByIdAndDelete = jest.fn();
 
       const result = await riskAssessmentService.createAlert(companyId, alertData);
 
@@ -386,13 +400,17 @@ describe('Risk Assessment Service', () => {
       };
 
       databaseAdapter.findOne = jest.fn().mockResolvedValue(null);
-      databaseAdapter.create = jest.fn().mockResolvedValue({
+      const created = {
         alertId: 'ALERT003',
+        row_id: 'row-alert-003',
         ...alertData,
         companyId,
         status: 'active',
         createdAt: new Date()
-      });
+      };
+      databaseAdapter.create = jest.fn().mockResolvedValue(created);
+      databaseAdapter.find = jest.fn().mockResolvedValue([created]);
+      databaseAdapter.findByIdAndDelete = jest.fn();
 
       const result = await riskAssessmentService.createAlert(companyId, alertData);
 

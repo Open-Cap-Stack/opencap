@@ -18,6 +18,11 @@ const { isServiceScopeSatisfied, PLATFORM_SCOPE } = require('../middleware/compa
 // duplicate-alert sweep must resolve each sibling's id through the shared
 // helper rather than a local chain (#1661).
 const { rowKey } = require('../utils/rowKey');
+// Issue #1736: the shared "ensure at most one row matching these fields" helper.
+// createAlert is check-then-act and ZeroDB has no unique constraint to make it
+// otherwise, so a concurrent create can add a duplicate ACTIVE alert. This
+// write/verify/withdraw mitigation converges the data; it is NOT a constraint.
+const { ensureAtMostOne } = require('../utils/ensureAtMostOne');
 // Issue #1841: ZeroDB returns numeric fields as STRINGS for real rows (#1220,
 // measured on live data) and the base model enforces neither declared types
 // nor `required` (#1189). Every statistic below is computed over stored fields,
@@ -345,9 +350,9 @@ class RiskAssessmentService {
     // Calculate severity if not provided
     const severity = alertData.severity || this._calculateAlertSeverity(alertData);
 
-    // Create alert
-    const alert = await databaseAdapter.create('RiskAlert', {
-      alertId: this._generateAlertId(),
+    const alertId = this._generateAlertId();
+    const newAlert = {
+      alertId,
       companyId,
       type: alertData.type,
       severity,
@@ -356,9 +361,58 @@ class RiskAssessmentService {
       message: alertData.message,
       status: 'active',
       createdAt: new Date()
+    };
+
+    /**
+     * Issue #1736: createAlert is check-then-act (the findOne above), and
+     * ZeroDB has no unique constraint or conditional insert to make it
+     * otherwise — so two concurrent calls both read "no active alert" and both
+     * create one, defeating the one-active-alert-per-company+type invariant the
+     * findOne is there to hold. #1705 made the RESOLVE path converge; this
+     * mitigates the CREATE side so a race does not add the duplicate in the
+     * first place.
+     *
+     * The shared `ensureAtMostOne` helper writes, re-reads the ACTIVE alerts of
+     * this exact company+type, and if a duplicate raced in, the deterministic
+     * winner (lowest row id) is kept and the losers are withdrawn — a losing
+     * caller also withdraws its own row. A duplicate active alert is pure noise
+     * an operator does not want kept and the adapter exposes a delete, so
+     * delete-the-loser is the right reconciliation here.
+     *
+     * THIS IS A MITIGATION, NOT A CONSTRAINT, and must not be read as one: it is
+     * not atomic, because the store offers nothing atomic to build on. A losing
+     * caller can briefly observe both rows before the winner's verify withdraws
+     * one (~3% in #1717's measurements). Full closure needs a DB-level unique
+     * index or compare-and-swap, which ZeroDB lacks; if that ever lands,
+     * `ensureAtMostOne` is the single place to swap for it. The find below MUST
+     * stay scoped to company+type+active, or convergence would reach across
+     * tenants — the scope is load-bearing and is pinned by test.
+     */
+    const siblingQuery = { companyId, type: alertData.type, status: 'active' };
+    const result = await ensureAtMostOne({
+      row: newAlert,
+      // Rank and address rows by the id the adapter actually uses: real ZeroDB
+      // rows carry row_id, not alertId (#1661), and findByIdAndDelete resolves
+      // by that. rowKey falls back to alertId so a row returned with only the
+      // business id still works. The same resolver ranks the winner and
+      // addresses the delete, so there is one consistent id space.
+      keyOf: (r) => rowKey(r, ['alertId']),
+      find: () => databaseAdapter.find('RiskAlert', siblingQuery, {}),
+      insert: () => databaseAdapter.create('RiskAlert', newAlert),
+      remove: (id) => databaseAdapter.findByIdAndDelete('RiskAlert', id),
     });
 
-    return alert;
+    // A caller that lost the verify gets the same shape the pre-existing
+    // sequential duplicate branch above returns, pointing at the surviving row.
+    if (!result.created) {
+      return {
+        duplicate: true,
+        existingAlertId: result.winnerId,
+        message: 'Active alert of this type already exists'
+      };
+    }
+
+    return result.row;
   }
 
   /**
