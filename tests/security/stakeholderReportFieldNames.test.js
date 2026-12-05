@@ -115,7 +115,25 @@ beforeEach(() => {
   jest.clearAllMocks();
   Stakeholder.findOne.mockResolvedValue({
     stakeholderId: STK, companyId: CO,
-    name: 'Jane Holder', email: 'jane@example.com', type: 'employee'
+    name: 'Jane Holder', email: 'jane@example.com', type: 'employee',
+    // Issue #1910 piece B: the transactions read now selects a stakeholder's
+    // activity by the identity the WRITERS store on the row — `userInvolved` /
+    // `userId` / `relatedObjects` — instead of by a `stakeholderId` term no
+    // write path has ever stored. The activity fixtures below carry
+    // `userInvolved: 'user-1'`, so the stakeholder needs the matching link,
+    // which `models/Stakeholder.js` declares as `userId` ("Link to user
+    // account if exists").
+    //
+    // Those fixtures also carry `stakeholderId: STK` — which is what used to
+    // make them match, and is precisely the defect: the field the old
+    // predicate filtered on and nothing writes. The rows keep it (harmless,
+    // and it documents the shape the bug assumed), but it is no longer what
+    // links them; this `userId` is.
+    //
+    // These cases are about #1873's PROJECTION — does the reader use the
+    // declared field names — not about the predicate. So the linkage is made
+    // realistic here rather than weakening the predicate to fit a fixture.
+    userId: 'user-1'
   });
   StakeholderReport.create.mockImplementation(async (r) => r);
   EquityGrant.find.mockResolvedValue([]);
@@ -632,7 +650,7 @@ describe('#1873 — reports read the field names their models actually declare',
       Activity.find.mockResolvedValue([{
         activityId: 'A-2', activityType: 'FinancialReportCreated',
         timestamp: '2023-05-01T00:00:00Z', changesMade: 'created report',
-        userInvolved: 'u', companyId: CO, stakeholderId: STK
+        userInvolved: 'user-1', companyId: CO, stakeholderId: STK
       }]);
       EquityGrant.find.mockResolvedValue([]);
 
@@ -668,11 +686,15 @@ describe('#1873 — reports read the field names their models actually declare',
 
     it('still counts the activities that fell in the tax year', async () => {
       // Removing fabricated money must not remove real information.
+      // Issue #1910 piece B: `userInvolved` is the stakeholder's linked
+      // `userId` ('user-1', set on the fixture above), because that is what
+      // now links a row to a stakeholder. It read 'u' while the predicate
+      // filtered on the `stakeholderId` nothing writes.
       Activity.find.mockResolvedValue([
         { activityId: 'A-3', activityType: 'UserLogin', timestamp: '2023-03-01T00:00:00Z',
-          changesMade: 'x', userInvolved: 'u', companyId: CO, stakeholderId: STK },
+          changesMade: 'x', userInvolved: 'user-1', companyId: CO, stakeholderId: STK },
         { activityId: 'A-4', activityType: 'UserLogin', timestamp: '2022-03-01T00:00:00Z',
-          changesMade: 'y', userInvolved: 'u', companyId: CO, stakeholderId: STK }
+          changesMade: 'y', userInvolved: 'user-1', companyId: CO, stakeholderId: STK }
       ]);
 
       const r = await service.generateTaxReport(STK, CO, { taxYear: 2023 });

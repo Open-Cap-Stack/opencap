@@ -34,14 +34,24 @@
  *      ZeroDB cannot filter inside `row_data`). Moving the high-traffic
  *      activity feed onto it would widen that discriminator's exposure.
  *
- * WHAT THIS DOES NOT FIX — piece B of #1910
+ * PIECE B OF #1910 — SINCE RESOLVED, ELSEWHERE
  *
- * `stakeholderId` is still a field no write path stores on an activity row, so
- * the query matches nothing for ONE reason now instead of two. That is a
- * modelling decision (start writing it on an audit-adjacent record, which
- * #1305 says deserves scrutiny, or resolve via `userInvolved`/`relatedObjects`),
- * not a rename — and it is asserted below so this file does not read as a
- * claim that the report now works.
+ * This file originally recorded piece B as open: `stakeholderId` was a field no
+ * write path stored on an activity row, so the query matched nothing for ONE
+ * reason instead of two. It named the two options and said the choice was a
+ * modelling decision rather than a rename.
+ *
+ * Option (b) was taken — resolve via `userInvolved` / `userId` /
+ * `relatedObjects`, the identities the writers already store — rather than
+ * option (a), writing `stakeholderId` onto an audit-adjacent record, which
+ * #1305 flags as the fabricated-audit-entry hazard. See
+ * tests/security/stakeholderTransactionsPredicate.test.js for that behaviour
+ * and the full reasoning.
+ *
+ * The assertion below that NO writer stores a `stakeholderId` on an activity
+ * row therefore still holds, and is still worth holding: it is what pins option
+ * (a) as un-taken, so a later change that starts writing the field fails here
+ * first and gets the #1305 scrutiny it is owed.
  *
  * WHY THESE ASSERTIONS AND NOT "THE QUERY RETURNS ROWS"
  *
@@ -177,8 +187,23 @@ describe('#1910 piece B is still open, and this file does not pretend otherwise'
     }
   });
 
-  it('the reader still names the field, so the gap is visible in the code', () => {
+  // Issue #1910 piece B — RESOLVED. This case used to assert the OPEN state:
+  //
+  //     expect(src).toMatch(/const query = \{ stakeholderId, companyId \}/);
+  //
+  // which was the right assertion while the predicate was deliberately
+  // deferred (it stopped this suite being misread as "the transactions report
+  // works now"). It is now inverted rather than deleted, because the property
+  // worth holding is still about that exact filter term — only the direction
+  // changed. The positive behaviour lives in
+  // tests/security/stakeholderTransactionsPredicate.test.js.
+  it('the reader no longer filters on the field no writer stores', () => {
     const src = read('services/stakeholderReportService.js');
-    expect(src).toMatch(/const query = \{ stakeholderId, companyId \}/);
+    expect(src).not.toMatch(/const query = \{ stakeholderId, companyId \}/);
+    // And specifically: the activity read is tenant-bounded on the wire, with
+    // the identity match applied in-process (ZeroDB has no OR across fields
+    // and substring-matches strings, so it could not be sent as a filter).
+    expect(src).toMatch(/const query = \{ companyId \}/);
+    expect(src).toMatch(/activityNamesIdentity/);
   });
 });

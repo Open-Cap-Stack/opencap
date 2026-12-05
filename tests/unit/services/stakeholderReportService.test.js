@@ -238,27 +238,46 @@ describe('StakeholderReportService', () => {
       stakeholderId: 'STK-001',
       companyId: 'COMP-001',
       name: 'John Doe',
-      email: 'john@example.com'
+      email: 'john@example.com',
+      // Issue #1910 piece B: a stakeholder's activity is now found by the
+      // identity the WRITERS store on the row (`userInvolved` / `userId` /
+      // `relatedObjects`), not by a `stakeholderId` term nothing writes.
+      // `models/Stakeholder.js` declares `userId` as the link to a user
+      // account, and the fixtures below carry it as `userInvolved`.
+      userId: 'USER-STK-001'
     };
 
+    /**
+     * Issue #1910 piece B: rebuilt from what an activity row ACTUALLY carries.
+     *
+     * These were written from the reader's assumptions rather than the schema —
+     * `type`, `date`, `shares` and `pricePerShare` are names
+     * `models/Activity.js` declares NONE of (#1873 removed the money fields
+     * from the projection for exactly that reason), and `stakeholderId` is the
+     * field no write path has ever stored, which is piece B's whole defect. So
+     * these rows matched only because the predicate filtered on the one key
+     * that was equally fictional on both sides — fixture and code sharing a
+     * wrong assumption and agreeing with each other.
+     *
+     * They now use the declared names and are linked the way the two real
+     * writers link them.
+     */
     const mockActivities = [
       {
         activityId: 'ACT-001',
-        stakeholderId: 'STK-001',
         companyId: 'COMP-001',
-        type: 'purchase',
-        date: '2023-06-15',
-        shares: 1000,
-        pricePerShare: 10.00
+        activityType: 'StakeholderUpdate',
+        userInvolved: 'USER-STK-001',
+        changesMade: 'Shares purchased',
+        timestamp: '2023-06-15T00:00:00.000Z'
       },
       {
         activityId: 'ACT-002',
-        stakeholderId: 'STK-001',
         companyId: 'COMP-001',
-        type: 'grant',
-        date: '2023-03-01',
-        shares: 5000,
-        pricePerShare: 8.00
+        activityType: 'StakeholderUpdate',
+        userInvolved: 'USER-STK-001',
+        changesMade: 'Grant recorded',
+        timestamp: '2023-03-01T00:00:00.000Z'
       }
     ];
 

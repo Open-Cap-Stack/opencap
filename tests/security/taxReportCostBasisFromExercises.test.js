@@ -127,7 +127,16 @@ const GRANT_WITH_EXERCISES = {
 
 const STAKEHOLDER = {
   stakeholderId: STK, companyId: CO,
-  name: 'Jane Optionholder', email: 'jane@example.com', type: 'employee'
+  name: 'Jane Optionholder', email: 'jane@example.com', type: 'employee',
+  // Issue #1910 piece B: a stakeholder's activity rows are now selected by the
+  // identity the WRITERS store on them (`userInvolved` / `userId` /
+  // `relatedObjects`) rather than by a `stakeholderId` term no write path has
+  // ever stored. `models/Stakeholder.js` declares `userId` as the link to a
+  // user account, and the activity fixture in the `activityCount` case carries
+  // it as `userInvolved`. This file's subject is the COST BASIS (#1909), which
+  // comes from exercise history, so the activity linkage is made realistic
+  // rather than the predicate loosened to fit a fixture.
+  userId: 'user-jane'
 };
 
 beforeEach(() => {
@@ -518,8 +527,11 @@ describe('#1909 tax report cost basis is computed from exerciseHistory', () => {
       // #1902 added `activityCount` as the honest remnant. Computing a cost
       // basis must not remove it.
       Activity.find.mockResolvedValue([
+        // #1910 piece B: `userInvolved` is the stakeholder's linked `userId`,
+        // which is what now links a row to a stakeholder. It read 'u' while
+        // the predicate filtered on the `stakeholderId` nothing writes.
         { activityId: 'A-1', activityType: 'UserLogin', timestamp: '2023-03-01T00:00:00Z',
-          changesMade: 'x', userInvolved: 'u', companyId: CO, stakeholderId: STK }
+          changesMade: 'x', userInvolved: 'user-jane', companyId: CO, stakeholderId: STK }
       ]);
       EquityGrant.find.mockResolvedValue([GRANT_WITH_EXERCISES]);
 

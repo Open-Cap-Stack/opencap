@@ -312,13 +312,93 @@ const aggregateHoldingsData = async (stakeholderId, companyId) => {
 };
 
 /**
+ * Issue #1910, piece B — which activity rows belong to this stakeholder?
+ *
+ * The identities a stakeholder can be named by on an activity row, in the
+ * spellings the REAL WRITERS use. Collected in one place because the answer is
+ * the whole content of piece B's fix, and because two writers spell the same
+ * concept differently:
+ *
+ *   controllers/activityController.js  -> model-shaped row, `userInvolved`
+ *                                         (models/Activity.js declares it
+ *                                         `required: true`, and `log()` sets it)
+ *   services/bulkMessageService.js     -> `userId` (generateAuditLog, :576)
+ *
+ * `relatedObjects` is the schema's own array for "what this activity was
+ * about", so a row naming the stakeholder there counts too.
+ *
+ * The stakeholder's own `stakeholderId` is included alongside its linked
+ * `userId` because `models/Stakeholder.js` declares `userId` as "Link to user
+ * account IF EXISTS" — a stakeholder without one must still be matchable by
+ * the id that always exists.
+ *
+ * Returned as a Set of EXACT strings. Exactness is not a detail: ZeroDB
+ * substring-matches string fields (#875), so `user-7f3a` would otherwise be
+ * found by `user-7f3a9c`'s rows, attributing one person's activity to another
+ * inside a report a stakeholder may rely on.
+ *
+ * @param {Object} stakeholder - the resolved stakeholder row
+ * @returns {Set<string>} the identities that mean "this stakeholder"
+ */
+const stakeholderIdentities = (stakeholder = {}) => new Set(
+  [stakeholder.stakeholderId, stakeholder.userId]
+    .filter((v) => v !== undefined && v !== null && v !== '')
+    .map(String)
+);
+
+/**
+ * Issue #1910, piece B — does this activity row name any of these identities?
+ *
+ * Checked against the three fields a writer can put an identity in, and
+ * nowhere else. A row whose identity fields are all ABSENT matches nothing:
+ * treating "unattributed" as "mine" would hand one stakeholder the whole
+ * company's unattributed activity, which is the populated-and-wrong outcome
+ * #1924 warned against when it declined to pick a predicate.
+ *
+ * @param {Object} activity
+ * @param {Set<string>} identities
+ * @returns {boolean}
+ */
+const activityNamesIdentity = (activity, identities) => {
+  if (!activity || identities.size === 0) return false;
+
+  for (const field of ['userInvolved', 'userId']) {
+    const value = activity[field];
+    if (value !== undefined && value !== null && identities.has(String(value))) {
+      return true;
+    }
+  }
+
+  const related = activity.relatedObjects;
+  if (Array.isArray(related)) {
+    return related.some((entry) => {
+      if (entry === undefined || entry === null) return false;
+      // `relatedObjects` is declared as an untyped array, so an entry may be a
+      // bare id or an object naming one. Both are read; anything else is not
+      // guessed at.
+      if (typeof entry === 'object') {
+        return [entry.stakeholderId, entry.id, entry.userId]
+          .some((v) => v !== undefined && v !== null && identities.has(String(v)));
+      }
+      return identities.has(String(entry));
+    });
+  }
+
+  return false;
+};
+
+/**
  * Aggregate transaction data for a stakeholder
  * @param {string} stakeholderId - Stakeholder ID
  * @param {string} companyId - Company ID
  * @param {Object} dateRange - Optional date range filter
+ * @param {Object} [stakeholder] - the resolved stakeholder row, when the caller
+ *   already has it. Issue #1910 piece B: the identity match needs the row's
+ *   linked `userId`, not only its id. Both callers resolve the stakeholder
+ *   immediately before calling in, so this is passed rather than re-fetched.
  * @returns {Promise<Object>} Aggregated transaction data
  */
-const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}) => {
+const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}, stakeholder = null) => {
   /**
    * Issue #1910, piece A — read the table the writers actually write to.
    *
@@ -357,20 +437,61 @@ const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}
    * other read in this service, so it inherits the adapter's id-resolution and
    * filter handling instead of a second set of semantics.
    *
-   * NOTE ON WHAT THIS DOES *NOT* FIX — piece B of #1910.
+   * PIECE B — RESOLVED HERE. The predicate, which #1924 deliberately left.
    *
-   * `stakeholderId` is still a field no write path has ever stored on an
-   * activity row (`models/Activity.js` declares activityId, activityType,
-   * changesMade, relatedObjects, timestamp, userInvolved, createdAt,
-   * updatedAt — and neither writer sets a stakeholderId). So this query still
-   * matches nothing, now for ONE reason instead of two. That is deliberate:
-   * resolving the predicate means either starting to write the field on an
-   * audit-adjacent record (#1305 records that a planted activity row is a
-   * fabricated audit entry, so that deserves its own scrutiny) or resolving
-   * via `userInvolved`/`relatedObjects`. A modelling decision, not a rename,
-   * and bundling it here would mix a routing fix with a schema change.
+   * The query used to be `{ stakeholderId, companyId }`. `stakeholderId` is a
+   * field NO write path has ever stored on an activity row — `models/Activity.js`
+   * declares activityId, activityType, changesMade, relatedObjects, timestamp,
+   * userInvolved, createdAt, updatedAt, and neither writer sets one — so after
+   * #1924 fixed the table this report still returned `transactions: []` for
+   * every stakeholder, now for one reason instead of two.
+   *
+   * #1924 named two options and declined to pick, correctly, because picking
+   * wrong yields a report that is POPULATED AND WRONG, which is worse than the
+   * empty one it replaces:
+   *
+   *   (a) start writing `stakeholderId` onto activity rows, or
+   *   (b) resolve via `userInvolved` / `relatedObjects`, which the schema does
+   *       declare.
+   *
+   * (b) IS TAKEN. (a) is refused for two independent reasons:
+   *
+   *   1. #1305 records that a planted activity row is a FABRICATED AUDIT
+   *      ENTRY. Adding a new caller-influenced identity field to an
+   *      audit-adjacent record is precisely that hazard.
+   *   2. Neither writer HAS a stakeholder in scope — `activityController` has
+   *      a request user, `bulkMessageService.generateAuditLog` has a
+   *      `senderId`. Option (a) therefore means a new lookup at both sites
+   *      PLUS a backfill of every historical row, and until that backfill the
+   *      report stays empty for everything that has already happened.
+   *
+   * Option (b) reads the identity the writers ALREADY store, so it works on
+   * the rows that exist today, with no migration and no new write. Both real
+   * spellings are accepted (`userInvolved` from the model, `userId` from
+   * bulkMessageService) — see `activityNamesIdentity`.
+   *
+   * WHY THE IDENTITY MATCH IS APPLIED IN-PROCESS AND NOT SENT AS A FILTER
+   *
+   * Two reasons, both about what the store can actually do:
+   *
+   *   - It is a DISJUNCTION across three fields. ZeroDB has no OR across
+   *     fields, so there is no filter that expresses it; sending one field
+   *     would silently drop the other two writers' rows.
+   *   - ZeroDB SUBSTRING-matches strings (#875). A filter on `user-7f3a` would
+   *     also match `user-7f3a9c`'s rows, i.e. attribute one person's activity
+   *     to another in a report a stakeholder may rely on. Exactness has to be
+   *     asserted in-process regardless of what is sent.
+   *
+   * So the WIRE query keeps only `companyId` — which every writer does set, and
+   * which bounds the fetch to one tenant rather than widening it — and the
+   * identity test runs here, exactly. Tenancy is then RE-ASSERTED below rather
+   * than trusted from that filter, for the same #875 reason.
    */
-  const query = { stakeholderId, companyId };
+  const identities = stakeholderIdentities(
+    stakeholder || { stakeholderId }
+  );
+
+  const query = { companyId };
 
   let activities = [];
   try {
@@ -379,6 +500,22 @@ const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}
     console.warn(`Could not fetch activities for ${stakeholderId}: ${err.message}`);
     activities = [];
   }
+
+  // Tenancy first, and asserted rather than trusted: ZeroDB substring-matches,
+  // so `companyId: 'ainative-studio'` can return 'ainative-studio-team' rows
+  // (#875, the same check `findStakeholder` makes at :840). A row with no
+  // resolvable companyId is DENIED, not assumed to be ours (#970).
+  const ownTenantActivities = (Array.isArray(activities) ? activities : []).filter(
+    (activity) => activity
+      && activity.companyId
+      && String(activity.companyId) === String(companyId)
+  );
+
+  // Then identity. Applied after tenancy so a cross-tenant row sharing an
+  // identity can never be reached by it.
+  const ownActivities = ownTenantActivities.filter(
+    (activity) => activityNamesIdentity(activity, identities)
+  );
 
   /**
    * Issue #1873: an Activity's date is `timestamp`, not `date`.
@@ -392,9 +529,9 @@ const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}
    */
   const activityDateOf = (activity) => activity.timestamp || activity.createdAt;
 
-  let filteredActivities = activities;
+  let filteredActivities = ownActivities;
   if (dateRange.startDate || dateRange.endDate) {
-    filteredActivities = activities.filter(activity => {
+    filteredActivities = ownActivities.filter(activity => {
       const activityDate = new Date(activityDateOf(activity));
       if (dateRange.startDate && activityDate < new Date(dateRange.startDate)) return false;
       if (dateRange.endDate && activityDate > new Date(dateRange.endDate)) return false;
@@ -425,11 +562,28 @@ const aggregateTransactionData = async (stakeholderId, companyId, dateRange = {}
    * SecondaryTransaction carry real share counts and prices), which is a
    * feature, not a field rename.
    */
+  /**
+   * Issue #1910 piece B: `changesMade` OR `description`, and `userInvolved` OR
+   * `userId`, for the same reason the predicate accepts both — the two writers
+   * spell these differently, and until piece B landed neither writer's rows
+   * reached this projection at all, so the gap could not show up:
+   *
+   *   controllers/activityController.js  model-shaped: changesMade, userInvolved
+   *   services/bulkMessageService.js     generateAuditLog (:572-586):
+   *                                      description, userId
+   *
+   * #1873 established `description -> changesMade` as the model's declared
+   * name, which stays the preferred one; the raw `description` is read as the
+   * fallback rather than ignored, because dropping it would render every
+   * bulk-message audit row with an EMPTY description now that those rows
+   * finally arrive. An empty string in a report is indistinguishable from "no
+   * description was recorded", which is the misreading #1902 argues against.
+   */
   const transactions = filteredActivities.map(activity => ({
     date: activityDateOf(activity),
     type: activity.activityType || 'unknown',
-    description: activity.changesMade || '',
-    userInvolved: activity.userInvolved || null
+    description: activity.changesMade || activity.description || '',
+    userInvolved: activity.userInvolved || activity.userId || null
   }));
 
   return {
@@ -993,7 +1147,13 @@ class StakeholderReportService {
       startDate: options.startDate,
       endDate: options.endDate
     };
-    const transactionData = await aggregateTransactionData(stakeholderId, companyId, dateRange);
+    // Issue #1910 piece B: the resolved row is passed, not just its id — the
+    // identity match needs the stakeholder's linked `userId`, which is how the
+    // writers name them on an activity row. `findStakeholder` above has
+    // already fetched and tenancy-checked it, so there is nothing to re-read.
+    const transactionData = await aggregateTransactionData(
+      stakeholderId, companyId, dateRange, stakeholder
+    );
 
     // Render template
     const reportData = renderTransactionsTemplate(transactionData, stakeholder);
@@ -1273,10 +1433,14 @@ class StakeholderReportService {
     // Get transactions for the tax year
     const startDate = `${taxYear}-01-01`;
     const endDate = `${taxYear}-12-31`;
+    // Issue #1910 piece B: the stakeholder row is passed here too. There are
+    // exactly two callers of `aggregateTransactionData`, and fixing only the
+    // transactions report would have left the TAX report empty — the shape
+    // #1911's two-sided lesson warns about.
     const transactionData = await aggregateTransactionData(stakeholderId, companyId, {
       startDate,
       endDate
-    });
+    }, stakeholder);
 
     /**
      * Issue #1909: cost basis comes from the exercise ledger, not from the
