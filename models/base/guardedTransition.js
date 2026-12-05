@@ -116,20 +116,36 @@
  * TenderOffer counter already take by DERIVING totals from the underlying
  * rows instead of maintaining a delta.
  *
- * ## Why this is documented rather than fixed
+ * ## Why this is NARROWED, not fixed — and what "narrowed" means precisely
  *
  * Optimistic locking cannot be made correct on top of an unconditional
  * whole-row PUT. The only true fix is a conditional write at the transport (an
  * If-Match / compare-and-swap on `__v`), which needs ZeroDB-side support that
  * does not exist today — `grep -rn 'If-Match|ifMatch|etag|if_version|
  * expected_version|compare_and'` across `services/zerodbService.js` and
- * `docs/zerodb*.md` returns nothing.
+ * `docs/zerodb*.md` returns nothing. That capability gap is tracked as #1736.
  *
- * A re-read immediately before the PUT would NARROW the window to the gap
- * between that read and the PUT, at the cost of doubling the reads on every
- * guarded write. That is a real improvement but not a fix, and shipping a
- * partial guard believed total is exactly how the overclaim above happened —
- * so it is deliberately not done here as a drive-by. Tracked in #1659.
+ * `ZeroDBModel.updateOne` now RE-READS the row immediately before the PUT and
+ * aborts with VERSION_CONFLICT if its version moved since the read (#1659).
+ * This narrows the window from a full read-to-PUT round trip down to the gap
+ * between that re-read and the PUT landing: a concurrent writer that has
+ * ALREADY committed is now surfaced instead of silently clobbered, and for a
+ * `guardedMerge` the surfaced conflict triggers the retry, so the loser
+ * re-merges onto the winner and both contributions survive — which is what the
+ * measured ~10% of two-way losses previously destroyed.
+ *
+ * It is a NARROWING, and the distinction is load-bearing precisely because
+ * believing a partial guard total is how the overclaim above happened:
+ *
+ *   - A writer whose entire cycle commits INSIDE the remaining re-read-to-PUT
+ *     gap is still lost silently. The window is smaller, not gone.
+ *   - It costs one extra read on every guarded write.
+ *   - So the "What this means for a caller" rules above STILL HOLD unchanged:
+ *     a surfaced conflict is trustworthy; the absence of one is NOT proof you
+ *     were uncontended; do not build an "exactly one of N succeeds" invariant.
+ *     For anything where a lost write is unacceptable, the data must still be
+ *     reconstructible from an append-only source rather than resting on this
+ *     guard. The narrowing improves the odds; it does not change the contract.
  *
  * Per-row application-level serialisation is correct within one process and
  * useless across the multiple instances this runs on, so it is not sufficient

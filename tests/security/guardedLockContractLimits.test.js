@@ -326,12 +326,14 @@ describe('#1659 (5) a non-numeric __v neither concatenates nor bricks the row', 
     ['a numeric string "41"', '41', 42],
   ])('%s increments numerically rather than concatenating', async (_l, stored, expected) => {
     const model = modelOnRow({ _id: 'a', __v: stored });
-    // The verifying read must see the token we wrote, or updateOne raises a
-    // conflict; echo the last PUT back.
-    model.findOne = jest
-      .fn()
-      .mockImplementationOnce(async () => ({ _id: 'a', __v: stored, row_id: 'r1' }))
-      .mockImplementation(async () => ({ ...puts[puts.length - 1], row_id: 'r1' }));
+    // Reads resolve from the live row: the stored row before the PUT (so the
+    // #1659 pre-PUT re-read sees the UNCHANGED version and does not conflict
+    // with itself), the written row after (so the post-PUT `__wtok` verify
+    // sees the token we wrote). Echoing only the last PUT broke once the
+    // narrowing added a read before any PUT existed.
+    model.findOne = jest.fn(async () => (puts.length
+      ? { ...puts[puts.length - 1], row_id: 'r1' }
+      : { _id: 'a', __v: stored, row_id: 'r1' }));
 
     await model.updateOne({ _id: 'a' }, { $set: { f: 1 } }, { requireVersionGuard: true });
 
@@ -353,10 +355,9 @@ describe('#1659 (5) a non-numeric __v neither concatenates nor bricks the row', 
     // NaN. That expectation was wrong, not the fix; recording it so the
     // distinction is not "corrected" back.
     const model = modelOnRow({ _id: 'a', __v: [3] });
-    model.findOne = jest
-      .fn()
-      .mockImplementationOnce(async () => ({ _id: 'a', __v: [3], row_id: 'r1' }))
-      .mockImplementation(async () => ({ ...puts[puts.length - 1], row_id: 'r1' }));
+    model.findOne = jest.fn(async () => (puts.length
+      ? { ...puts[puts.length - 1], row_id: 'r1' }
+      : { _id: 'a', __v: [3], row_id: 'r1' }));
 
     await model.updateOne({ _id: 'a' }, { $set: { f: 1 } }, { requireVersionGuard: true });
 
@@ -373,10 +374,9 @@ describe('#1659 (5) a non-numeric __v neither concatenates nor bricks the row', 
     // guardedMerge then burned all 5 attempts and the row could never again be
     // written through a guarded path. Fails closed, but unrecoverably.
     const model = modelOnRow({ _id: 'a', __v: stored });
-    model.findOne = jest
-      .fn()
-      .mockImplementationOnce(async () => ({ _id: 'a', __v: stored, row_id: 'r1' }))
-      .mockImplementation(async () => ({ ...puts[puts.length - 1], row_id: 'r1' }));
+    model.findOne = jest.fn(async () => (puts.length
+      ? { ...puts[puts.length - 1], row_id: 'r1' }
+      : { _id: 'a', __v: stored, row_id: 'r1' }));
 
     await model.updateOne({ _id: 'a' }, { $set: { f: 1 } }, { requireVersionGuard: true });
 
@@ -391,10 +391,9 @@ describe('#1659 (5) a non-numeric __v neither concatenates nor bricks the row', 
     // itself ("7" !== 7) on every attempt — turning a corruption bug into an
     // outage on exactly the rows being repaired.
     const model = modelOnRow({ _id: 'a', __v: '7' });
-    model.findOne = jest
-      .fn()
-      .mockImplementationOnce(async () => ({ _id: 'a', __v: '7', row_id: 'r1' }))
-      .mockImplementation(async () => ({ ...puts[puts.length - 1], row_id: 'r1' }));
+    model.findOne = jest.fn(async () => (puts.length
+      ? { ...puts[puts.length - 1], row_id: 'r1' }
+      : { _id: 'a', __v: '7', row_id: 'r1' }));
 
     await expect(
       model.updateOne({ _id: 'a' }, { $set: { f: 1 } }, { expectedVersion: '7' })

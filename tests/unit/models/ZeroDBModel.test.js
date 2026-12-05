@@ -155,12 +155,14 @@ describe('ZeroDBModel', () => {
     });
 
     it('should increment __v on successful update', async () => {
-      // First call: findOne for the update
-      // Second call: read-after-write verification (returns the updated version)
+      // Call 1: findOne for the update (the snapshot) — version 0.
+      // Call 2: #1659 pre-PUT re-read — must still see the UNCHANGED version 0,
+      //         or the narrowing would (correctly) report a concurrent change.
+      // Call 3: post-PUT read-after-write verification — the updated version 1.
       let callCount = 0;
       zerodbService.queryTable.mockImplementation(() => {
         callCount++;
-        if (callCount <= 1) {
+        if (callCount <= 2) {
           return Promise.resolve({ data: [{ row_id: 'r1', row_data: { _id: '1', __v: 0, name: 'Test' } }] });
         }
         // Read-after-write returns updated version

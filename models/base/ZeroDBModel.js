@@ -1145,6 +1145,11 @@ class ZeroDBModel {
         const rowHasVersion = doc.__v !== undefined;
         const versionlessButGuarded = callerWantsGuard && !rowHasVersion;
 
+        // Issue #1659: the coerced version this call READ, captured for the
+        // pre-PUT re-read narrowing below. `null` when no version applies
+        // (unguarded write), in which case the narrowing is skipped entirely.
+        let preWriteExpectedVersion = null;
+
         // T0-6: Optimistic locking - check version and increment
         if (!options.skipVersionCheck && (rowHasVersion || versionlessButGuarded)) {
             // A versionless row is treated as version 0 and backfilled.
@@ -1174,6 +1179,11 @@ class ZeroDBModel {
                 ? Math.trunc(rawVersion)
                 : 0;
             updateData.__v = expectedVersion + 1;
+            // Only a row that actually carries a version can be re-asserted
+            // before the PUT — a versionless-but-guarded first write has no
+            // prior version to compare the live row against (#1550), so the
+            // narrowing does not apply to it.
+            preWriteExpectedVersion = rowHasVersion ? expectedVersion : null;
 
             // If caller provided an expected version, verify it matches.
             //
@@ -1276,12 +1286,67 @@ class ZeroDBModel {
             }
         };
 
+        // Issue #1659: NARROW the lost-update window with a re-read immediately
+        // before the PUT.
+        //
+        // THE DEFECT THIS MITIGATES, AND THE LIMIT IT DOES NOT CROSS. The
+        // version assertion above runs against the row this call READ, then the
+        // whole-row PUT below replaces the row unconditionally — ZeroDB has no
+        // compare-and-swap, so the two are not atomic (see the guardedTransition
+        // docblock, #1659/#1687, and services/zerodbService.js). A concurrent
+        // writer whose complete cycle lands in the gap between our read and our
+        // PUT is erased by our stale PUT, and the post-write `__wtok` check
+        // cannot see it: that token detects a writer landing AFTER our PUT, not
+        // one that finished BEFORE it, because the row we read back still
+        // carries our own token.
+        //
+        // Re-reading just before the PUT closes the EARLY half of that window: a
+        // writer that has ALREADY committed is now seen (its `__v` moved past
+        // the version we are about to overwrite) and surfaced as a
+        // VERSION_CONFLICT instead of silently clobbered. This is a NARROWING,
+        // not a fix — it shrinks the window from a full round trip to the gap
+        // between THIS re-read and the PUT landing, and a writer that commits
+        // inside that remaining gap is still lost. Only a conditional write at
+        // the transport (#1736) closes it; the contract and docblocks state
+        // this plainly and must keep doing so. Scoped to guarded writes that
+        // carry a prior version, so unguarded last-write-wins callers are
+        // untouched.
+        const assertVersionUnchangedBeforePut = async () => {
+            if (preWriteExpectedVersion === null) {
+                return;
+            }
+            const fresh = await this.findOne(query);
+            if (!fresh) {
+                // The row vanished between read and write: a delete raced us.
+                // That is a genuine concurrent change, surfaced rather than
+                // written over a resurrected row.
+                const error = new Error('Version conflict: the record was removed by a concurrent request');
+                error.code = 'VERSION_CONFLICT';
+                error.expectedVersion = preWriteExpectedVersion;
+                error.actualVersion = undefined;
+                throw error;
+            }
+            const rawFresh = Number(fresh.__v);
+            const freshVersion = Number.isFinite(rawFresh) ? Math.trunc(rawFresh) : 0;
+            if (freshVersion !== preWriteExpectedVersion) {
+                const error = new Error('Version conflict: document was modified by a concurrent request');
+                error.code = 'VERSION_CONFLICT';
+                error.expectedVersion = preWriteExpectedVersion;
+                error.actualVersion = fresh.__v;
+                throw error;
+            }
+        };
+
         // If we have row_id, use it for reliable update
         if (doc.row_id) {
             const newRowData = { ...doc, ...updateData };
             // Remove internal fields that shouldn't be in row_data
             delete newRowData.row_id;
             delete newRowData.id;
+
+            // Issue #1659: re-read and re-assert the version right before the
+            // PUT, narrowing the lost-update window. No-op for unguarded writes.
+            await assertVersionUnchangedBeforePut();
 
             if (zerodbService.useLocalFallback) {
                 // Update in-memory store directly by row_id
@@ -1314,6 +1379,12 @@ class ZeroDBModel {
                 matchedCount: 1
             };
         }
+
+        // Issue #1659: same pre-PUT re-read narrowing on the filter-based path.
+        // Its window is WIDER — `doc` here is the snapshot from a preceding
+        // queryTable, so read-to-write spans the whole query — which makes the
+        // narrowing more valuable here, not less.
+        await assertVersionUnchangedBeforePut();
 
         // Fallback to filter-based update
         const result = await zerodbService.updateRows(this.tableName, {
