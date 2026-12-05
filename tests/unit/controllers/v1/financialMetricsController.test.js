@@ -58,13 +58,21 @@ describe('Financial Metrics Controller', () => {
       await financialMetricsController.calculateProfitabilityMetrics(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
+      // #2190: grossProfitMargin depends on costOfGoodsSold, which no model
+      // records, so it is now null and named in `unavailable` rather than
+      // fabricated from a 60%-COGS guess. operatingProfitMargin uses only real
+      // recorded expenses and stays a number. netProfitMargin here is null
+      // because this fixture carries no stored netIncome (it has revenue/
+      // expenses line items only, not the totals), which is the honest answer.
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
           companyId: validCompanyId,
           period: '2024-Q1',
-          grossProfitMargin: expect.any(Number),
+          grossProfitMargin: null,
           operatingProfitMargin: expect.any(Number),
-          netProfitMargin: expect.any(Number)
+          unavailable: expect.objectContaining({
+            grossProfitMargin: expect.any(Array)
+          })
         })
       );
     });
@@ -172,13 +180,19 @@ describe('Financial Metrics Controller', () => {
       await financialMetricsController.calculateLiquidityMetrics(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
+      // #2190: liquidity ratios need a balance sheet FinancialReport does not
+      // record; they are null and named in `unavailable`, not fabricated from
+      // 0.8x sales / 0.5x salaries.
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
           companyId: validCompanyId,
           period: '2024-Q2',
-          currentRatio: expect.any(Number),
-          quickRatio: expect.any(Number),
-          cashRatio: expect.any(Number)
+          currentRatio: null,
+          quickRatio: null,
+          cashRatio: null,
+          unavailable: expect.objectContaining({
+            currentRatio: expect.any(Array)
+          })
         })
       );
     });
@@ -257,13 +271,19 @@ describe('Financial Metrics Controller', () => {
       await financialMetricsController.calculateSolvencyMetrics(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
+      // #2190: the solvency picture was a whole invented balance sheet (total
+      // assets = 1.5x revenue, equity = guess minus guess, etc.). Every debt
+      // ratio is null and named in `unavailable`.
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
           companyId: validCompanyId,
           period: '2024-Q3',
-          debtToEquityRatio: expect.any(Number),
-          debtToAssetsRatio: expect.any(Number),
-          interestCoverageRatio: expect.any(Number)
+          debtToEquityRatio: null,
+          debtToAssetsRatio: null,
+          interestCoverageRatio: null,
+          unavailable: expect.objectContaining({
+            debtToEquityRatio: expect.any(Array)
+          })
         })
       );
     });
@@ -342,13 +362,18 @@ describe('Financial Metrics Controller', () => {
       await financialMetricsController.calculateEfficiencyMetrics(req, res);
 
       expect(res.status).toHaveBeenCalledWith(200);
+      // #2190: efficiency ratios were built from guessed AR/inventory/AP/asset
+      // averages; they are null and named in `unavailable`.
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
           companyId: validCompanyId,
           period: '2024-Q4',
-          cashConversionCycle: expect.any(Number),
-          assetTurnover: expect.any(Number),
-          inventoryTurnover: expect.any(Number)
+          cashConversionCycle: null,
+          assetTurnover: null,
+          inventoryTurnover: null,
+          unavailable: expect.objectContaining({
+            inventoryTurnover: expect.any(Array)
+          })
         })
       );
     });

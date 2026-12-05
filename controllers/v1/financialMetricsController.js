@@ -137,8 +137,56 @@ const parsePeriod = (periodStr) => {
 };
 
 /**
+ * Issue #2190: stop presenting fabricated balance-sheet figures as measured.
+ *
+ * Every handler below used to invent the data `FinancialReport` does not carry
+ * — COGS as 60% of sales, total assets as 1.5x revenue, current assets as 0.8x
+ * sales, inventory as 0, EBITDA as 25% of revenue — and serve the derived
+ * ratios as if measured, with nothing in the payload saying so. #1945/#1988
+ * established, by measurement, that a fabricated figure is strictly worse than
+ * a null: downstream consumers gate on `!== null`, so the guesses get consumed
+ * as data while honest nulls are skipped (that turned one benchmark score from
+ * 100 to 33 and produced two unactionable "high" priorities).
+ *
+ * This controller now adopts that same shape. A figure that can only come from
+ * a hardcoded multiplier is returned as `null`, and its name is recorded in a
+ * top-level `unavailable` map against a human-readable reason naming the fields
+ * the model does not record. A figure that CAN be read or derived from a real
+ * stored field (revenue, operating expenses, the stored `netIncome`) stays a
+ * measured number. No new data is invented and nothing is backfilled from other
+ * models — that would be a product decision (#2190 option 1), not the strictly
+ * safer default taken here.
+ *
+ * `UNAVAILABLE` holds the reasons as the exact strings reported to callers, so
+ * a change to the wording is a single edit and the tests can pin them.
+ */
+const UNAVAILABLE = {
+  // No model in the repo writes costOfGoodsSold anywhere; the old code guessed
+  // it as 60% of sales. Anything derived from COGS is therefore unmeasurable.
+  cogs: 'costOfGoodsSold is not recorded by any financial model',
+  // FinancialReport carries revenue/expense line items and the three totals
+  // only — no balance-sheet rows. These were all fabricated from multipliers.
+  balanceSheet:
+    'requires balance-sheet figures (assets, liabilities, equity, inventory, receivables, payables) which FinancialReport does not record',
+  // interest and tax were a flat 0 / 20% placeholder, never stored.
+  interest: 'interestExpense is not recorded by any financial model',
+};
+
+/**
+ * Attach the collected `unavailable` reasons to a response payload. Mirrors the
+ * `assemble()` helper in services/financialAnalyticsService.js (#1988): the
+ * measured keys keep their existing names and shape, and callers that only read
+ * the numbers are unaffected — they simply now see `null` where a figure was
+ * previously fabricated, which they already skip.
+ */
+const withUnavailable = (payload, unavailable) => {
+  payload.unavailable = unavailable;
+  return payload;
+};
+
+/**
  * Calculate profitability metrics (gross, operating, net profit margins)
- * 
+ *
  * @param {Object} req - Express request object
  * @param {Object} res - Express response object
  */
@@ -196,33 +244,57 @@ const calculateProfitabilityMetrics = async (req, res) => {
                   (report.revenue?.services || 0) + 
                   (report.revenue?.other || 0);
                   
-    // Calculate cost of goods sold (simplified as a percentage of sales)
-    const costOfGoodsSold = (report.revenue?.sales || 0) * 0.6; // Assuming 60% COGS
-    
-    // Calculate operating expenses from our expense categories
+    // #2190: costOfGoodsSold is recorded by no model in this repo. It used to
+    // be guessed as 60% of sales; it and everything derived from it (gross
+    // profit and its margin) are therefore not measurable here.
+    const costOfGoodsSold = null;
+
+    // Operating expenses sum real recorded expense line items — measured.
     const operatingExpenses = (report.expenses?.salaries || 0) +
                             (report.expenses?.marketing || 0) +
                             (report.expenses?.operations || 0) +
                             (report.expenses?.other || 0);
-    
-    // Calculate key metrics
-    const grossProfit = revenue - costOfGoodsSold;
-    const grossProfitMargin = revenue > 0 ? grossProfit / revenue : 0;
-    
-    // Calculate operating profit (EBIT)
-    const operatingProfit = grossProfit - operatingExpenses;
-    const operatingProfitMargin = revenue > 0 ? operatingProfit / revenue : 0;
-    
-    // Calculate net profit (after taxes and interest)
-    const taxRate = 0.2; // 20% tax rate
-    const interestExpense = 0; // Not explicitly tracked in our model
-    const earningsBeforeTax = operatingProfit - interestExpense;
-    const taxExpense = earningsBeforeTax * taxRate;
-    const netIncome = earningsBeforeTax - taxExpense;
-    const netProfitMargin = revenue > 0 ? netIncome / revenue : 0;
-    
-    // Prepare the response data
-    const metricsData = {
+
+    // #2190: gross profit needs COGS, which is unmeasured, so it stays null
+    // rather than being computed off a guess.
+    const grossProfit = null;
+    const grossProfitMargin = null;
+
+    // Operating profit here is revenue minus the recorded operating expenses.
+    // (This is the endpoint's existing definition; it does not subtract COGS,
+    // so it does not inherit the fabrication.)
+    const operatingProfit = revenue - operatingExpenses;
+    const operatingProfitMargin = revenue > 0 ? operatingProfit / revenue : null;
+
+    // #2190: net income is a STORED field — models/financialReport.js derives
+    // it as totalRevenue - totalExpenses on write. Read it, do not recompute it
+    // from the 60% COGS + 20% tax guess, which could contradict the report's
+    // own row. If the row carries no netIncome it is genuinely unavailable.
+    const netIncome = (report.netIncome === undefined || report.netIncome === null)
+      ? null
+      : report.netIncome;
+    const netProfitMargin = (netIncome !== null && revenue > 0)
+      ? netIncome / revenue
+      : null;
+
+    // interest and tax were a 0 / 20% placeholder — not stored, not measurable.
+    const interestExpense = null;
+    const taxExpense = null;
+
+    const unavailable = {};
+    unavailable.costOfGoodsSold = [UNAVAILABLE.cogs];
+    unavailable.grossProfit = [UNAVAILABLE.cogs];
+    unavailable.grossProfitMargin = ['costOfGoodsSold'];
+    unavailable.interestExpense = [UNAVAILABLE.interest];
+    unavailable.taxExpense = ['interestExpense', 'applicable tax rate'];
+    if (netIncome === null) {
+      unavailable.netIncome = ['netIncome (not recorded on this report)'];
+      unavailable.netProfitMargin = ['netIncome'];
+    }
+
+    // Prepare the response data. Measured keys keep their shape; fabricated
+    // figures are now null and named in `unavailable` (#2190, mirrors #1988).
+    const metricsData = withUnavailable({
       companyId,
       period: req.query.period,
       grossProfitMargin,
@@ -253,16 +325,16 @@ const calculateProfitabilityMetrics = async (req, res) => {
         expenses: {
           costOfGoodsSold,
           operatingExpenses,
-          totalExpenses: operatingExpenses + costOfGoodsSold
+          totalExpenses: null // needs COGS to be a real total
         }
       }
-    };
-    
+    }, unavailable);
+
     // Store metrics in res object for comprehensive metrics if called from there
     if (res.metrics) {
       res.metrics.profitability = metricsData;
     }
-    
+
     // Return the calculated metrics
     return res.status(200).json(metricsData);
   } catch (error) {
@@ -329,20 +401,30 @@ const calculateLiquidityMetrics = async (req, res) => {
     // Use the most recent report if multiple are found
     const report = financialReports[0];
     
-    // For liquidity metrics, we'll make some assumptions since we don't have full balance sheet data
-    // In a real application, these would come from balance sheet reports
-    const currentAssets = (report.revenue?.sales || 0) * 0.8; // 80% of sales as accounts receivable
-    const currentLiabilities = (report.expenses?.salaries || 0) * 0.5; // 50% of salaries as accounts payable
-    const inventory = 0; // Not tracked in our current model
-    const cashAndEquivalents = currentAssets * 0.3; // 30% of current assets as cash
-    
-    // Calculate liquidity ratios
-    const currentRatio = currentLiabilities > 0 ? currentAssets / currentLiabilities : 0;
-    const quickRatio = currentLiabilities > 0 ? (currentAssets - inventory) / currentLiabilities : 0;
-    const cashRatio = currentLiabilities > 0 ? cashAndEquivalents / currentLiabilities : 0;
-    
+    // #2190: liquidity ratios need a balance sheet (current assets, current
+    // liabilities, inventory, cash). FinancialReport records none of these;
+    // the old code synthesised the entire picture from unrelated line items
+    // (current assets = 0.8x sales, current liabilities = 0.5x salaries,
+    // inventory = 0, cash = 0.3x of that). A ratio of 0.8x sales over 0.5x
+    // salaries carries no liquidity information at all, so every figure here
+    // is unavailable rather than fabricated.
+    const currentAssets = null;
+    const currentLiabilities = null;
+    const inventory = null;
+    const cashAndEquivalents = null;
+
+    const currentRatio = null;
+    const quickRatio = null;
+    const cashRatio = null;
+
+    const unavailable = {
+      currentRatio: [UNAVAILABLE.balanceSheet],
+      quickRatio: [UNAVAILABLE.balanceSheet],
+      cashRatio: [UNAVAILABLE.balanceSheet]
+    };
+
     // Prepare the response data
-    const metricsData = {
+    const metricsData = withUnavailable({
       companyId,
       period: req.query.period,
       currentRatio,
@@ -353,9 +435,9 @@ const calculateLiquidityMetrics = async (req, res) => {
         currentLiabilities,
         inventory,
         cashAndEquivalents,
-        workingCapital: currentAssets - currentLiabilities
+        workingCapital: null
       }
-    };
+    }, unavailable);
     
     // Store metrics in res object for comprehensive metrics if called from there
     if (res.metrics) {
@@ -428,26 +510,41 @@ const calculateSolvencyMetrics = async (req, res) => {
     // Use the most recent report if multiple are found
     const report = financialReports[0];
     
-    // For solvency metrics, we'll make some assumptions since we don't have full balance sheet data
+    // These two are summed from real recorded line items — measured.
     const totalRevenue = (report.revenue?.sales || 0) + (report.revenue?.services || 0) + (report.revenue?.other || 0);
-    const totalExpenses = (report.expenses?.salaries || 0) + (report.expenses?.marketing || 0) + 
+    const totalExpenses = (report.expenses?.salaries || 0) + (report.expenses?.marketing || 0) +
                          (report.expenses?.operations || 0) + (report.expenses?.other || 0);
-    
-    // Estimate key metrics based on revenue and expenses
-    const totalAssets = totalRevenue * 1.5; // Estimate total assets as 1.5x revenue
-    const totalLiabilities = totalExpenses * 0.8; // Estimate total liabilities as 80% of expenses
-    const totalEquity = totalAssets - totalLiabilities;
-    const ebitda = totalRevenue * 0.25; // Estimate EBITDA as 25% of revenue
-    const interestExpense = totalExpenses * 0.1; // Estimate interest as 10% of expenses
+
+    // Operating income is revenue minus recorded expenses — measured, and the
+    // one figure in this handler that does not depend on a fabricated balance
+    // sheet.
     const operatingIncome = totalRevenue - totalExpenses;
-    
-    // Calculate solvency ratios
-    const debtToEquityRatio = totalEquity > 0 ? totalLiabilities / totalEquity : 0;
-    const debtToAssetsRatio = totalAssets > 0 ? totalLiabilities / totalAssets : 0;
-    const interestCoverageRatio = interestExpense > 0 ? (ebitda || operatingIncome) / interestExpense : 0;
-    
+
+    // #2190: the solvency picture was a whole invented balance sheet — total
+    // assets = 1.5x revenue, liabilities = 0.8x expenses, equity = the
+    // difference of those two guesses, EBITDA = 0.25x revenue, interest =
+    // 0.1x expenses. None of these are recorded by FinancialReport, and
+    // totalEquity (a guess minus a guess) is the least defensible of all.
+    // Every solvency ratio therefore stays null and names its missing inputs.
+    const totalAssets = null;
+    const totalLiabilities = null;
+    const totalEquity = null;
+    const ebitda = null;
+    const interestExpense = null;
+
+    const debtToEquityRatio = null;
+    const debtToAssetsRatio = null;
+    const interestCoverageRatio = null;
+
+    const unavailable = {
+      debtToEquityRatio: ['totalLiabilities', 'totalEquity'],
+      debtToAssetsRatio: ['totalLiabilities', 'totalAssets'],
+      interestCoverageRatio: ['ebitda', 'interestExpense'],
+      _reason: UNAVAILABLE.balanceSheet
+    };
+
     // Prepare the response data
-    const metricsData = {
+    const metricsData = withUnavailable({
       companyId,
       period: req.query.period,
       debtToEquityRatio,
@@ -460,9 +557,9 @@ const calculateSolvencyMetrics = async (req, res) => {
         operatingIncome,
         ebitda,
         interestExpense,
-        financialLeverage: totalEquity > 0 ? totalAssets / totalEquity : 0
+        financialLeverage: null
       }
-    };
+    }, unavailable);
     
     // Store metrics in res object for comprehensive metrics if called from there
     if (res.metrics) {
@@ -540,51 +637,56 @@ const calculateEfficiencyMetrics = async (req, res) => {
                   (report.revenue?.services || 0) + 
                   (report.revenue?.other || 0);
     
-    // Calculate cost of goods sold (simplified as a percentage of sales)
-    const costOfGoodsSold = (report.revenue?.sales || 0) * 0.6; // Assuming 60% COGS
-    
-    // Calculate operating expenses
+    // #2190: costOfGoodsSold is unmeasured (no writer in the repo).
+    const costOfGoodsSold = null;
+
+    // Operating expenses sum real recorded line items — measured.
     const operatingExpenses = (report.expenses?.salaries || 0) +
                             (report.expenses?.marketing || 0) +
                             (report.expenses?.operations || 0) +
                             (report.expenses?.other || 0);
-    
-    // Make some assumptions for efficiency metrics since we don't have full data
-    const averageAccountsReceivable = revenue * 0.2; // 20% of revenue as AR
-    const averageInventory = costOfGoodsSold * 0.5; // 50% of COGS as inventory
-    const averageAccountsPayable = operatingExpenses * 0.3; // 30% of operating expenses as AP
-    
-    // Calculate days metrics
-    const daysSalesOutstanding = revenue > 0 ? (averageAccountsReceivable / revenue) * 365 : 0;
-    const daysInventoryOutstanding = costOfGoodsSold > 0 ? (averageInventory / costOfGoodsSold) * 365 : 0;
-    const daysPayableOutstanding = operatingExpenses > 0 ? (averageAccountsPayable / operatingExpenses) * 365 : 0;
-    
-    // Calculate cash conversion cycle
-    const cashConversionCycle = daysSalesOutstanding + daysInventoryOutstanding - daysPayableOutstanding;
-    
-    // Calculate asset turnover ratios
-    const totalAssets = revenue * 1.5; // Estimate total assets as 1.5x revenue
-    const fixedAssets = totalAssets * 0.6; // Estimate fixed assets as 60% of total assets
-    const assetTurnover = totalAssets > 0 ? revenue / totalAssets : 0;
-    const fixedAssetTurnover = fixedAssets > 0 ? revenue / fixedAssets : 0;
-    
-    // Calculate working capital turnover
-    const currentAssets = averageAccountsReceivable + averageInventory;
-    const currentLiabilities = averageAccountsPayable;
-    const workingCapital = currentAssets - currentLiabilities;
-    const workingCapitalTurnover = workingCapital > 0 ? revenue / workingCapital : 0;
-    
-    // Calculate inventory turnover
-    const inventoryTurnover = averageInventory > 0 ? costOfGoodsSold / averageInventory : 0;
-    
-    // Calculate receivables turnover
-    const receivablesTurnover = averageAccountsReceivable > 0 ? revenue / averageAccountsReceivable : 0;
-    
-    // Calculate payables turnover
-    const payablesTurnover = averageAccountsPayable > 0 ? operatingExpenses / averageAccountsPayable : 0;
-    
+
+    // #2190: every efficiency figure was built from guessed balance-sheet
+    // averages — AR = 0.2x revenue, inventory = 0.5x (the already-guessed) COGS,
+    // AP = 0.3x opex, total assets = 1.5x revenue, fixed assets = 0.6x that.
+    // Turnover and days-outstanding ratios computed from those carry no
+    // information about efficiency, so all of them are unavailable.
+    const averageAccountsReceivable = null;
+    const averageInventory = null;
+    const averageAccountsPayable = null;
+    const totalAssets = null;
+    const fixedAssets = null;
+    const currentAssets = null;
+    const currentLiabilities = null;
+    const workingCapital = null;
+
+    const daysSalesOutstanding = null;
+    const daysInventoryOutstanding = null;
+    const daysPayableOutstanding = null;
+    const cashConversionCycle = null;
+    const assetTurnover = null;
+    const fixedAssetTurnover = null;
+    const workingCapitalTurnover = null;
+    const inventoryTurnover = null;
+    const receivablesTurnover = null;
+    const payablesTurnover = null;
+
+    const unavailable = {
+      daysSalesOutstanding: ['averageAccountsReceivable'],
+      daysInventoryOutstanding: ['averageInventory', 'costOfGoodsSold'],
+      daysPayableOutstanding: ['averageAccountsPayable'],
+      cashConversionCycle: ['averageAccountsReceivable', 'averageInventory', 'averageAccountsPayable'],
+      assetTurnover: ['totalAssets'],
+      fixedAssetTurnover: ['fixedAssets'],
+      workingCapitalTurnover: ['workingCapital'],
+      inventoryTurnover: ['averageInventory', 'costOfGoodsSold'],
+      receivablesTurnover: ['averageAccountsReceivable'],
+      payablesTurnover: ['averageAccountsPayable'],
+      _reason: UNAVAILABLE.balanceSheet
+    };
+
     // Prepare the response data
-    const metricsData = {
+    const metricsData = withUnavailable({
       companyId,
       period: req.query.period,
       cashConversionCycle,
@@ -610,7 +712,7 @@ const calculateEfficiencyMetrics = async (req, res) => {
         totalAssets,
         fixedAssets
       }
-    };
+    }, unavailable);
     
     // Store metrics in res object for comprehensive metrics if called from there
     if (res.metrics) {
@@ -1061,37 +1163,49 @@ const getFinancialDashboard = async (req, res) => {
       });
     }
 
-    // Derive values from ZeroDB schema fields
+    // Derive values from ZeroDB schema fields. totalRevenue/totalExpenses/
+    // netIncome are real stored fields; operating margin is derivable from them.
     const totalRevenue = latestReport.totalRevenue || 0;
     const totalExpenses = latestReport.totalExpenses || 0;
     const netIncome = latestReport.netIncome || 0;
-    const costOfGoodsSold = (latestReport.revenue?.sales || 0) * 0.6;
-    const grossProfit = totalRevenue - costOfGoodsSold;
     const operatingIncome = totalRevenue - totalExpenses;
 
-    // Calculate metrics based on available ZeroDB fields
+    // #2190: gross margin needed costOfGoodsSold, which this handler guessed at
+    // 60% of sales — unmeasured, so null. The liquidity/solvency/efficiency
+    // families were hardcoded to 0, which reads as a measured zero; they need a
+    // balance sheet the model does not record, so they are null here too. Each
+    // null is named in the `unavailable` map (#2190, mirrors #1988).
     const metrics = {
       profitability: {
-        grossProfitMargin: totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0,
-        operatingMargin: totalRevenue > 0 ? (operatingIncome / totalRevenue) * 100 : 0,
-        netProfitMargin: totalRevenue > 0 ? (netIncome / totalRevenue) * 100 : 0
+        grossProfitMargin: null,
+        operatingMargin: totalRevenue > 0 ? (operatingIncome / totalRevenue) * 100 : null,
+        netProfitMargin: totalRevenue > 0 ? (netIncome / totalRevenue) * 100 : null
       },
       liquidity: {
-        currentRatio: 0,
-        quickRatio: 0
+        currentRatio: null,
+        quickRatio: null
       },
       solvency: {
-        debtToEquity: 0,
-        interestCoverage: 0
+        debtToEquity: null,
+        interestCoverage: null
       },
       efficiency: {
-        assetTurnover: 0,
-        inventoryTurnover: 0
+        assetTurnover: null,
+        inventoryTurnover: null
+      },
+      unavailable: {
+        'profitability.grossProfitMargin': [UNAVAILABLE.cogs],
+        'liquidity.currentRatio': [UNAVAILABLE.balanceSheet],
+        'liquidity.quickRatio': [UNAVAILABLE.balanceSheet],
+        'solvency.debtToEquity': [UNAVAILABLE.balanceSheet],
+        'solvency.interestCoverage': [UNAVAILABLE.balanceSheet, UNAVAILABLE.interest],
+        'efficiency.assetTurnover': [UNAVAILABLE.balanceSheet],
+        'efficiency.inventoryTurnover': [UNAVAILABLE.balanceSheet, UNAVAILABLE.cogs]
       },
       lastUpdated: latestReport.reportDate || latestReport.updatedAt,
       reportPeriod: latestReport.reportingPeriod
     };
-    
+
     res.status(200).json({
       success: true,
       data: metrics
