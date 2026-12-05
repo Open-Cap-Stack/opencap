@@ -1023,6 +1023,37 @@ class ZeroDBModel {
             if (match) return match;
         }
 
+        /**
+         * Issue #2219: resolve-by-id fast path — skip the client-side scan
+         * fallback entirely when the caller opts in.
+         *
+         * The scan below exists to work around ZeroDB not filtering inside
+         * `row_data`. But when the queried key IS a `row_data` field whose value
+         * is itself (an exact id such as `investorId`), the server-side filter
+         * above already finds a PRESENT row — the remote substring-matches that
+         * value and `_applyReadExactMatch` narrows it (#979). So for an
+         * id-equality lookup the scan only ever runs on ABSENCE, where its sole
+         * job is to CONFIRM the absence — and on a table past the 10,000-row
+         * bound (#1222) it cannot, so it either returns a quiet null or (with
+         * `throwOnInconclusiveScan`) raises.
+         *
+         * `stakeholders` is exactly such a table in production (13,278 rows),
+         * and KYC self-certify resolves an investor against it. A caller that
+         * only needs "is there a row for this exact id, and if so what is it"
+         * does not need the scan at all: the fast path answers present rows, and
+         * an unresolved result is treated as absent WITHOUT a 20-35s walk that
+         * can go inconclusive. See kycVerificationService.assertInvestorInCompany.
+         *
+         * This is opt-in so the ~505 existing `findOne` callers that genuinely
+         * depend on the scan (uniqueness pre-checks, ownership reads on small
+         * tables) are completely unchanged. It is also mutually exclusive with
+         * `throwOnInconclusiveScan` by construction: there is no scan to be
+         * inconclusive about.
+         */
+        if (options.skipClientScanFallback === true) {
+            return null;
+        }
+
         // T2-1: Fallback with warning - client-side filtering for ZeroDB inconsistencies
         // Use a smaller limit to avoid loading excessive records
         if (Object.keys(query).length > 0) {
@@ -1069,8 +1100,18 @@ class ZeroDBModel {
     async updateOne(query, update, options = {}) {
         await this._ensureInitialized();
 
-        // First find the document using client-side fallback if needed
-        const doc = await this.findOne(query);
+        // First find the document using client-side fallback if needed.
+        //
+        // Issue #2219: forward `skipClientScanFallback` to this resolving read.
+        // A caller resolving by an exact id (e.g. `updateByInvestorId`) can opt
+        // out of the 10,000-row scan: the server-side filter still finds a row
+        // that exists, and when it does not, there is nothing to update anyway —
+        // `updateOne` already returns a no-op on a non-match. So the scan was
+        // pure cost (20-35s on `stakeholders`) with no effect on the outcome.
+        const doc = await this.findOne(
+            query,
+            options.skipClientScanFallback === true ? { skipClientScanFallback: true } : {},
+        );
         // Issue #1675: a row this model's own reads would refuse must not be
         // writable here. `this.findOne` is the BASE read, not the guarded
         // wrapper the model exports, so the check has to happen on the result.

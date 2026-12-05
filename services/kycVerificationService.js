@@ -76,28 +76,48 @@ async function assertInvestorInCompany(investorId, companyId, options = {}) {
   }
 
   /**
-   * Issue #1752: an INCONCLUSIVE lookup must not be read as an absence here.
+   * Issue #1752 / #2219: an INCONCLUSIVE lookup must not be read as an absence
+   * on the COMPANY-SIDE path, but must not BREAK the self-certify path either.
    *
-   * This read falls through to the client-side scan (ZeroDB cannot filter
+   * This read can fall through to the client-side scan (ZeroDB cannot filter
    * inside `row_data`), and on `stakeholders` that scan reaches #1222's
-   * 10,000-row bound in production — measured, 20-35s per call. Before this
-   * change the bound returned a bare `null`, which landed on the
-   * `if (!investor) return;` below and allowed the caller through: a fail-open
-   * on the branch that defends a COMPANY-SIDE caller certifying somebody
-   * else's investor.
+   * 10,000-row bound in production — measured, 20-35s per call. Two callers
+   * reach it, with opposite correct behaviours:
    *
-   * That was harmless in practice only because #1619's `selfOnly` relaxation
-   * above returns before reaching here on the self-certify path. The guard was
-   * therefore correct by coincidence of a sibling fix rather than by
-   * construction — the #1550 shape: a guard that cannot distinguish "absent"
-   * from "I could not tell" is not a guard.
+   *  - A COMPANY-SIDE caller certifying SOMEBODY ELSE (`selfOnly` not set).
+   *    Here an unconfirmable absence must FAIL CLOSED — otherwise an attacker
+   *    could certify a stranger whose row the scan failed to reach. #1752 made
+   *    this raise via `throwOnInconclusiveScan`. Kept.
    *
-   * `throwOnInconclusiveScan` makes the unconfirmable case raise rather than
-   * resolve, so this fails closed. The self-certify path never reaches it.
+   *  - A SELF-certifier (`selfOnly === true`), the #1609 path. Company
+   *    membership is NOT the control here — identity is, proven in the
+   *    controller from the JWT. The company check's only job on this path is to
+   *    refuse when a stakeholder row EXISTS and names a DIFFERENT company. A
+   *    row that is absent (or unconfirmable) must let the self-certifier
+   *    through, exactly as the `if (!investor) return` below already intends.
+   *
+   *    #2219 (found live): a self-registered FOUNDER has a companyId, so the
+   *    `!companyId` early return above does not fire, and this lookup ran the
+   *    THROWING scan on `stakeholders` — 13,278 rows, past the 10,000 bound —
+   *    and raised SCAN_INCONCLUSIVE. That surfaced to the client as a 400 with
+   *    the raw internal filter `{"investorId":...,"_type":"investor"}` leaked
+   *    into the banner. The old docblock's claim that "the self-certify path
+   *    never reaches it" was false for every founder.
+   *
+   *    So the self path takes the RESOLVE-BY-ID FAST PATH
+   *    (`skipClientScanFallback`): the server-side filter still finds a row that
+   *    genuinely EXISTS (so the foreign-company refusal below is preserved), and
+   *    an unresolved result is treated as a plain absence with no multi-second,
+   *    truncation-prone walk. There is no scan, so there is nothing to be
+   *    inconclusive about — raising the bound would only move the cliff (#1222),
+   *    which this deliberately does NOT do.
    */
+  const selfCertifying = options.selfOnly === true;
   const investor = await Investor.findOne(
     { investorId },
-    { throwOnInconclusiveScan: true }
+    selfCertifying
+      ? { skipClientScanFallback: true }
+      : { throwOnInconclusiveScan: true }
   );
 
   // An investor record that does not exist yet is allowed through: KYC is

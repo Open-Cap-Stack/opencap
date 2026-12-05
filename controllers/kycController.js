@@ -213,6 +213,54 @@ function isSelfCertifying(req, investorId) {
   return String(own) === String(investorId);
 }
 
+/**
+ * Issue #2219: turn a thrown error into a SAFE client response.
+ *
+ * Two classes of failure reach these handlers' catch blocks:
+ *
+ *  - CALLER errors — bad input the caller can fix (missing legalName,
+ *    attestationAgreed false, a resolvable validation message). These are
+ *    actionable and non-sensitive, so they keep their real message and a 400.
+ *
+ *  - INTERNAL errors — a data-access failure the caller cannot fix by changing
+ *    their input. The live #2219 case was `SCAN_INCONCLUSIVE`, whose message
+ *    embeds the raw internal filter `{"investorId":...,"_type":"investor"}`,
+ *    the queried table name and a row count. That was returned VERBATIM into a
+ *    user-facing banner — leaking internal field names and the query shape, and
+ *    as a 400 it also invited the retry loop that minted #1609's duplicates.
+ *
+ * Internal errors are logged in full server-side (for diagnosis) and answered
+ * with a clean, generic message and a 5xx. The allowlist of safe codes is
+ * explicit, so a new internal error class defaults to SANITIZED rather than
+ * leaked — fail-safe, the #1550 direction.
+ *
+ * @param {Error} err
+ * @param {object} res
+ * @param {string} logLabel
+ */
+function respondToKycSubmissionError(err, res, logLabel) {
+  // A standing reviewer rejection is a well-formed 409 with a safe message.
+  if (err && err.code === 'KYC_REJECTED_STANDS') {
+    return res.status(409).json({ success: false, error: err.message, code: err.code });
+  }
+
+  // Internal failures the caller cannot act on: never expose the detail.
+  const INTERNAL_CODES = new Set(['SCAN_INCONCLUSIVE']);
+  if (err && INTERNAL_CODES.has(err.code)) {
+    // Full technical detail server-side only.
+    console.error(`${logLabel} [internal ${err.code}]:`, err.message, err.stack || '');
+    return res.status(503).json({
+      success: false,
+      error: 'We could not verify your account right now. Please try again in a few minutes, '
+        + 'and contact support if the problem continues.',
+    });
+  }
+
+  // Ordinary validation / caller errors: actionable and non-sensitive.
+  console.error(`${logLabel}:`, err.message);
+  return res.status(400).json({ success: false, error: err.message });
+}
+
 exports.submitSelfCertification = async (req, res) => {
   try {
     const { investorId: bodyInvestorId, investorType, attestations, legalName, attestationAgreed } = req.body;
@@ -259,17 +307,11 @@ exports.submitSelfCertification = async (req, res) => {
   } catch (err) {
     /**
      * Issue #1648: a standing rejection is a 409, not a 400.
-     *
-     * The request is well-formed — the state of the record is what refuses it,
-     * and the caller cannot fix it by correcting their input. A 400 would tell
-     * an investor to try again with different values, which is exactly the
-     * retry loop that produced #1609's duplicates.
+     * Issue #2219: an internal lookup failure (e.g. SCAN_INCONCLUSIVE) must be
+     * sanitized before it reaches the client — its message embeds the raw
+     * internal query shape. Both handled centrally.
      */
-    if (err && err.code === 'KYC_REJECTED_STANDS') {
-      return res.status(409).json({ success: false, error: err.message, code: err.code });
-    }
-    console.error('Self-certification error:', err.message);
-    return res.status(400).json({ success: false, error: err.message });
+    return respondToKycSubmissionError(err, res, 'Self-certification error');
   }
 };
 
@@ -306,8 +348,9 @@ exports.submitDocuments = async (req, res) => {
 
     return res.status(201).json({ success: true, data: verification });
   } catch (err) {
-    console.error('Document submission error:', err.message);
-    return res.status(400).json({ success: false, error: err.message });
+    // Issue #2219: same sanitization as self-certify — the document path also
+    // reaches assertInvestorInCompany and can raise an internal lookup error.
+    return respondToKycSubmissionError(err, res, 'Document submission error');
   }
 };
 

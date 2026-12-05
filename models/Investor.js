@@ -313,7 +313,17 @@ const Investor = {
      * @returns {Object|null} Investor or null
      */
     async findByInvestorId(investorId) {
-        const found = await baseModel.findOne({ investorId, _type: 'investor' });
+        // Issue #2219: investorId is an EXACT id, so the server-side filter
+        // resolves a present row in one request; the 10,000-row client-side
+        // scan (#1222) only ever ran on `stakeholders` to try to confirm an
+        // ABSENCE it could not reach (13,278 rows), costing 20-35s and, for
+        // `throwOnInconclusiveScan` callers, surfacing a leaked 400. Resolve by
+        // the fast path: a present investor is found, an absent one returns
+        // null without the scan.
+        const found = await baseModel.findOne(
+            { investorId, _type: 'investor' },
+            { skipClientScanFallback: true }
+        );
         return isInvestorRow(found) ? found : null;
     },
 
@@ -500,9 +510,17 @@ const Investor = {
             throw new Error(`Invalid accreditationMethod: ${updateData.accreditationMethod}`);
         }
 
+        // Issue #2219: resolve by the exact investorId via the server-side fast
+        // path, NOT the 10,000-row client-side scan. On `stakeholders` (13,278
+        // rows in production) that scan took 20-35s per call and, on the KYC
+        // denormalization write for a self-registered investor with no
+        // stakeholder row, ran to the bound for no effect — the update is a
+        // no-op when the row is absent regardless. `findByInvestorId` below is
+        // scoped the same way, so the read-back costs one request, not a scan.
         await baseModel.updateOne(
             { investorId, _type: 'investor' },
-            { $set: { ...updateData, updatedAt: new Date() } }
+            { $set: { ...updateData, updatedAt: new Date() } },
+            { skipClientScanFallback: true }
         );
         return this.findByInvestorId(investorId);
     },
