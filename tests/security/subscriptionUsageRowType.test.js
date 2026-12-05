@@ -302,6 +302,13 @@ describe('adapter-layer row type: the shared `stakeholders` table', () => {
         // real shape, with no row-type narrowing applied by the adapter.
         find: jest.fn(async (model, filter) => {
           findCalls.push({ model, filter });
+          // Issue #1991: the subscription itself is resolved through an
+          // ORDERED `find` now (companyId is not unique on `subscriptions`),
+          // so this faithful adapter model has to serve it too. Returned as a
+          // one-row list: these suites are about the stakeholder row-type
+          // predicate, not about subscription ordering, which is proven
+          // directly in tests/security/activeSubscriptionOrdering.test.js.
+          if (model === 'Subscription') return [{ ...SUBSCRIPTION }];
           const table =
             model === 'Stakeholder' || model === 'Investor'
               ? 'stakeholders'

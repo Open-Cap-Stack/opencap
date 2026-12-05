@@ -61,18 +61,18 @@ async function checkUserSeatLimit(companyId, planId) {
  * @param {string} companyId
  * @returns {string} planId
  */
+const { getCompanyPlanId: resolveCompanyPlanId } = require('../utils/activeSubscription');
+
+// Issue #1991: this function was BYTE-IDENTICAL in investorController,
+// inviteManagementController and userController, and all three had the same
+// bug: `findOne` defaults no sort and `companyId` is not unique on
+// `subscriptions`, so the plan enforced against a company came from an
+// ARBITRARY one of its rows. Consolidated into utils/activeSubscription.js —
+// the status rank that makes it correct is exactly the knowledge that does not
+// survive copy-paste (the #1949 argument).
 async function getCompanyPlanId(companyId) {
-  if (!companyId) return 'free';
-  try {
-    const databaseAdapter = require('../services/databaseAdapter');
-    const sub = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
-    return sub?.planId || 'free';
-  } catch {
-    return 'free';
-  }
+  const databaseAdapter = require('../services/databaseAdapter');
+  return resolveCompanyPlanId(databaseAdapter, companyId);
 }
 
 /**

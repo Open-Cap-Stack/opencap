@@ -23,6 +23,13 @@ const { numericField } = require('../utils/numericField');
 // stored plan (the sentinel round-trips out of ZeroDB as a string), so the
 // unlimited branch was unreachable and `percentUsed` divided by a negative.
 const { usageMetric } = require('../utils/planLimit');
+// Issue #1991: `findOne` defaults no sort order, and `companyId` is NOT unique
+// on `subscriptions` (only `subscriptionId` is) — so every "find the active
+// subscription" read below took an ARBITRARY one of a company's rows, including
+// the three that then upgrade, downgrade or CANCEL it in Stripe. See
+// utils/activeSubscription.js for why this needs a status RANK applied
+// in-process and not merely a `sort` option.
+const { findCurrentSubscription } = require('../utils/activeSubscription');
 
 // Status transition map for invoices
 const statusTransitions = {
@@ -96,11 +103,8 @@ class BillingService {
       throw new Error('companyId is required');
     }
 
-    // Find active subscription
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
+    // Issue #1991: ordered + status-ranked, not an arbitrary row.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId);
 
     if (!subscription) {
       return null;
@@ -137,11 +141,8 @@ class BillingService {
       throw new Error('companyId is required');
     }
 
-    // Find active subscription
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
+    // Issue #1991: ordered + status-ranked, not an arbitrary row.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId);
 
     if (!subscription) {
       throw new Error('No active subscription');
@@ -914,11 +915,8 @@ class BillingService {
    * @returns {Object} Upgrade result
    */
   static async upgradePlan(companyId, newPlanId) {
-    // Find active subscription
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
+    // Issue #1991: ordered + status-ranked, not an arbitrary row.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId);
 
     if (!subscription) {
       throw new Error('No active subscription');
@@ -1010,11 +1008,8 @@ class BillingService {
    * @returns {Object} Downgrade result
    */
   static async downgradePlan(companyId, newPlanId) {
-    // Find active subscription
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
+    // Issue #1991: ordered + status-ranked, not an arbitrary row.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId);
 
     if (!subscription) {
       throw new Error('No active subscription');
@@ -1239,10 +1234,8 @@ class BillingService {
    * @returns {Object} Result
    */
   static async cancelSubscription(companyId, atPeriodEnd = true) {
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
+    // Issue #1991: ordered + status-ranked, not an arbitrary row.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId);
 
     if (!subscription) {
       throw new Error('No active subscription');
@@ -1273,9 +1266,14 @@ class BillingService {
    * @returns {Object} Result
    */
   static async reactivateSubscription(companyId) {
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      cancelAtPeriodEnd: true
+    // Issue #1991: `cancelAtPeriodEnd` is a STICKY boolean — a long-dead
+    // cancelled row still carries it, so an unordered read could reactivate
+    // that one instead of the subscription the customer just cancelled. No
+    // status filter: the eligible row here is precisely one that is NOT
+    // currently serving, so the rank's recency tiebreak does the work.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId, {
+      statuses: null,
+      extraFilter: { cancelAtPeriodEnd: true },
     });
 
     if (!subscription) {
@@ -1703,11 +1701,21 @@ class BillingService {
 
     if (!customerMapping) return;
 
-    // Update subscription status to past_due
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId: customerMapping.companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
+    // Issue #1991: a FOURTEENTH site, and a wrong-row WRITE — a Stripe payment
+    // failure marked an ARBITRARY one of the company's active subscriptions
+    // `past_due`. Found by grepping the file after fixing the thirteen the
+    // audit named, which is why the sweep is by file rather than by list.
+    //
+    // Still resolved by companyId rather than by `stripeInvoice.subscription`:
+    // narrowing it to the invoice's own subscription id would be more precise
+    // but is a BEHAVIOUR change (that field is nullable on one-off invoices,
+    // where today's code still flips the company's live subscription). Ordering
+    // the existing read is the fix for #1991; retargeting it is a separate
+    // decision for whoever owns the webhook semantics.
+    const subscription = await findCurrentSubscription(
+      databaseAdapter,
+      customerMapping.companyId
+    );
 
     if (subscription) {
       await databaseAdapter.findByIdAndUpdate('Subscription', billingRowKey(subscription), {

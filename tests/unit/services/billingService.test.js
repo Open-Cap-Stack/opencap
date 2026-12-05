@@ -18,7 +18,15 @@ jest.mock('../../../services/databaseAdapter');
 
 describe('BillingService', () => {
   beforeEach(() => {
-    jest.clearAllMocks();
+    // Issue #1991: `clearAllMocks` clears CALLS but not IMPLEMENTATIONS, so a
+    // `find.mockImplementation` set by one test leaked into every later one.
+    // That is the hazard the #1941 note at `givenPlans` below already records
+    // for positional queues, in its other form: adding a model-keyed `find`
+    // for the subscription read broke the seven "Invoice status transitions"
+    // cases, which pass in isolation and failed only in file order.
+    // `resetAllMocks` makes the leak impossible rather than leaving the next
+    // person to rediscover it.
+    jest.resetAllMocks();
   });
 
   describe('getCurrentPlan', () => {
@@ -44,9 +52,11 @@ describe('BillingService', () => {
         }
       };
 
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // (companyId is not unique on subscriptions); the plan lookup stays a
+      // unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await BillingService.getCurrentPlan('company-123');
 
@@ -54,10 +64,21 @@ describe('BillingService', () => {
       expect(result.subscription.subscriptionId).toBe('SUB-12345678');
       expect(result.plan.name).toBe('Professional');
       expect(result.isActive).toBe(true);
-      expect(databaseAdapter.findOne).toHaveBeenCalledWith('Subscription', expect.any(Object));
+      // Issue #1991: asserted on `find` WITH THE SORT, not on `findOne`. The
+      // old assertion (`findOne('Subscription', expect.any(Object))`) could not
+      // have caught the bug — `expect.any(Object)` matches an unordered filter
+      // just as happily as an ordered one, which is why a read with no sort
+      // survived here for as long as it did.
+      expect(databaseAdapter.find).toHaveBeenCalledWith(
+        'Subscription',
+        expect.objectContaining({ companyId: 'company-123' }),
+        expect.objectContaining({ sort: expect.objectContaining({ currentPeriodStart: -1 }) })
+      );
     });
 
     it('should return null when no active subscription exists', async () => {
+      // Issue #1991: no rows from the ordered read means no subscription.
+      databaseAdapter.find.mockResolvedValue([]);
       databaseAdapter.findOne.mockResolvedValueOnce(null);
 
       const result = await BillingService.getCurrentPlan('company-123');
@@ -88,9 +109,11 @@ describe('BillingService', () => {
         }
       };
 
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now (companyId is not unique on subscriptions), so it is served by the
+      // model-keyed implementation below rather than positionally. The plan
+      // lookup stays a unique-by-key `findOne`.
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       // Issue #2005: the stakeholder count no longer comes from
       // databaseAdapter.count either, for the same class of reason #1377
@@ -107,6 +130,7 @@ describe('BillingService', () => {
       // file when the positional queue shifted.
       databaseAdapter.count.mockImplementation(async () => 0);
       databaseAdapter.find.mockImplementation(async (model) => {
+        if (model === 'Subscription') return [mockSubscription];   // #1991
         if (model !== 'Stakeholder') return [];
         // 45 genuine stakeholder rows carrying the key field
         // `Stakeholder.create` writes, so the number is reached through the
@@ -144,9 +168,11 @@ describe('BillingService', () => {
         }
       };
 
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now (companyId is not unique on subscriptions), so it is served by the
+      // model-keyed implementation below rather than positionally. The plan
+      // lookup stays a unique-by-key `findOne`.
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       // Issue #2005: keyed rather than positional. This case asserts only
       // `unlimited`, so the counts are immaterial to it — but a positional
@@ -155,6 +181,7 @@ describe('BillingService', () => {
       // getInvoices and getPaymentHistory.
       databaseAdapter.count.mockImplementation(async () => 1000);
       databaseAdapter.find.mockImplementation(async (model) => {
+        if (model === 'Subscription') return [mockSubscription];   // #1991
         if (model !== 'Stakeholder') return [];
         return Array.from({ length: 500 }, (_, i) => ({
           row_id: `stk-${i}`,
@@ -186,9 +213,11 @@ describe('BillingService', () => {
         }
       };
 
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now (companyId is not unique on subscriptions), so it is served by the
+      // model-keyed implementation below rather than positionally. The plan
+      // lookup stays a unique-by-key `findOne`.
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       // Issue #1377: the document count no longer comes from
       // databaseAdapter.count.
@@ -206,6 +235,7 @@ describe('BillingService', () => {
       // inside the method.
       databaseAdapter.count.mockImplementation(async () => 0);
       databaseAdapter.find.mockImplementation(async (model, filter = {}) => {
+        if (model === 'Subscription') return [mockSubscription];   // #1991
         // Issue #2005: the stakeholder count moved off `count` for the same
         // class of reason — `stakeholders` is a shared table and the bare
         // count included investors. 25 genuine stakeholder rows = 50% of 50.
@@ -513,8 +543,9 @@ describe('BillingService', () => {
         isActive: true
       };
 
+      // Issue #1991: the subscription comes from an ORDERED `find` now.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
       databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
         .mockResolvedValueOnce(mockCurrentPlan)
         .mockResolvedValueOnce(mockNewPlan);
 
@@ -544,7 +575,8 @@ describe('BillingService', () => {
         status: 'active'
       };
 
-      databaseAdapter.findOne.mockResolvedValueOnce(mockSubscription);
+      // Issue #1991: the subscription comes from an ORDERED `find` now.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
 
       await expect(BillingService.upgradePlan('company-123', 'PLAN-PRO'))
         .rejects.toThrow('Already on this plan');
@@ -573,8 +605,9 @@ describe('BillingService', () => {
         isActive: true
       };
 
+      // Issue #1991: the subscription comes from an ORDERED `find` now.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
       databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
         .mockResolvedValueOnce(mockCurrentPlan)
         .mockResolvedValueOnce(mockNewPlan);
 
@@ -608,8 +641,9 @@ describe('BillingService', () => {
         isActive: true
       };
 
+      // Issue #1991: the subscription comes from an ORDERED `find` now.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
       databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
         .mockResolvedValueOnce(mockCurrentPlan)
         .mockResolvedValueOnce(mockNewPlan);
 
@@ -652,8 +686,9 @@ describe('BillingService', () => {
        * cases below until I queued only what each test consumes.
        */
       function givenPlans(currentPrice, newPrice, expectWrite = false) {
+        // Issue #1991: the subscription comes from an ORDERED `find` now.
+        databaseAdapter.find.mockResolvedValue([subscription]);
         databaseAdapter.findOne
-          .mockResolvedValueOnce(subscription)
           .mockResolvedValueOnce({ planId: 'PLAN-A', price: currentPrice })
           .mockResolvedValueOnce({ planId: 'PLAN-B', price: newPrice, isActive: true });
         if (expectWrite) {

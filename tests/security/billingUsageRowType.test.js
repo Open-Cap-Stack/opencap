@@ -131,6 +131,13 @@ const wireAdapter = () => {
   });
 
   databaseAdapter.find.mockImplementation(async (model, filter) => {
+    // Issue #1991: the subscription is resolved through an ORDERED `find` now
+    // (companyId is not unique on `subscriptions`), so this faithful adapter
+    // model has to serve it too. Returned as a one-row list: this suite is
+    // about the stakeholder row-type predicate, not about subscription
+    // ordering, which is proven directly in
+    // tests/security/activeSubscriptionOrdering.test.js.
+    if (model === 'Subscription') return [{ ...SUBSCRIPTION }];
     if (tableOf(model) !== 'stakeholders') return [];
     return ALL_ROWS.filter((r) => r.companyId === filter.companyId).map((r) => ({ ...r }));
   });

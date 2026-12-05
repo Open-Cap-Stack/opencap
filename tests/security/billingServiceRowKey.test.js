@@ -191,8 +191,15 @@ describe('#1629 subscription writes must address a real row', () => {
     // current and the target plan resolve correctly in one mock.
     const CURRENT = method === 'upgradePlan' ? 99 : 299;
     const TARGET = method === 'upgradePlan' ? 299 : 0;
+    // Issue #1991: the subscription is resolved through an ORDERED `find` now
+    // — `companyId` is not unique on `subscriptions`, so the old unordered
+    // `findOne` could upgrade, downgrade or CANCEL an arbitrary one of the
+    // company's rows. The `beforeEach` above sets `find` to `[]`, so this
+    // override is required or the service bails before reaching the write
+    // #1629 is about.
+    databaseAdapter.find.mockImplementation(async (model) =>
+      (model === 'Subscription' ? [subscriptionRow()] : []));
     databaseAdapter.findOne.mockImplementation(async (model, filter) => {
-      if (model === 'Subscription') return subscriptionRow();
       if (model === 'SubscriptionPlan') {
         return filter?.planId === targetPlan
           ? planRow(targetPlan, { price: TARGET })

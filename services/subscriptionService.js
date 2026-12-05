@@ -15,6 +15,11 @@ const { v4: uuidv4 } = require('uuid');
 // — the `-1` sentinel round-trips out of ZeroDB as a string, so `=== -1` never
 // matched, and the `|| -1` below turned an ABSENT limit into unlimited.
 const { isUnlimited, capOf, UNLIMITED } = require('../utils/planLimit');
+// Issue #1991: `findOne` defaults no sort, and `companyId` is NOT unique on
+// `subscriptions` — so the three reads below resolved an ARBITRARY one of a
+// company's rows while deciding feature entitlement, usage limits and the
+// status reported to the UI. See utils/activeSubscription.js.
+const { findCurrentSubscription } = require('../utils/activeSubscription');
 
 /**
  * Issue #921: fetch a subscription and enforce tenancy, in ONE place.
@@ -365,10 +370,8 @@ class SubscriptionService {
    */
   static async checkFeatureAccess(companyId, featureName) {
     // Find active subscription for the company
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
+    // Issue #1991: ordered + status-ranked, not an arbitrary row.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId);
 
     if (!subscription) {
       return false;
@@ -392,10 +395,8 @@ class SubscriptionService {
    */
   static async checkUsageLimit(companyId, limitType) {
     // Find active subscription
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing'] }
-    });
+    // Issue #1991: ordered + status-ranked, not an arbitrary row.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId);
 
     if (!subscription) {
       return {
@@ -636,9 +637,13 @@ class SubscriptionService {
    */
   static async getSubscriptionStatus(companyId) {
     // Find active or trialing subscription
-    const subscription = await databaseAdapter.findOne('Subscription', {
-      companyId,
-      status: { $in: ['active', 'trialing', 'past_due', 'paused'] }
+    // Issue #1991: the WORST of the thirteen. This `$in` spans four statuses,
+    // so ordering by date alone would let a `paused` or `past_due` row created
+    // later outrank a genuinely `active` one — the customer's live subscription
+    // losing to a dead one, stably. The status rank is what makes this correct;
+    // a `sort` option could not express it.
+    const subscription = await findCurrentSubscription(databaseAdapter, companyId, {
+      statuses: ['active', 'trialing', 'past_due', 'paused'],
     });
 
     if (!subscription) {

@@ -94,8 +94,9 @@ describe('BillingService - Stripe Integration', () => {
         };
 
         it('should call Stripe API when subscription has stripeSubscriptionId', async () => {
+            // Issue #1991: the subscription read is an ORDERED `find` now.
+            databaseAdapter.find.mockResolvedValue([mockSubscription]);
             databaseAdapter.findOne
-                .mockResolvedValueOnce(mockSubscription) // find subscription
                 .mockResolvedValueOnce(mockCurrentPlan)   // find current plan
                 .mockResolvedValueOnce(mockNewPlan);       // find new plan
 
@@ -113,7 +114,7 @@ describe('BillingService - Stripe Integration', () => {
             // Mock _syncSubscriptionFromStripe dependencies
             databaseAdapter.findOne
                 .mockResolvedValueOnce(mockNewPlan)        // find plan by stripePriceId
-                .mockResolvedValueOnce(mockSubscription);  // find existing subscription
+                .mockResolvedValueOnce(mockSubscription);  // existing sub, by stripeSubscriptionId (unique)
 
             databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
@@ -127,8 +128,9 @@ describe('BillingService - Stripe Integration', () => {
 
         it('should fallback to local-only update when no stripeSubscriptionId', async () => {
             const localSub = { ...mockSubscription, stripeSubscriptionId: null };
+            // Issue #1991: the subscription read is an ORDERED `find` now.
+            databaseAdapter.find.mockResolvedValue([localSub]);
             databaseAdapter.findOne
-                .mockResolvedValueOnce(localSub)
                 .mockResolvedValueOnce(mockCurrentPlan)
                 .mockResolvedValueOnce(mockNewPlan);
 
@@ -142,9 +144,9 @@ describe('BillingService - Stripe Integration', () => {
         });
 
         it('should throw when already on the plan', async () => {
-            databaseAdapter.findOne
-                .mockResolvedValueOnce({ ...mockSubscription, planId: 'professional' })
-                .mockResolvedValueOnce(mockCurrentPlan);
+            // Issue #1991: the subscription read is an ORDERED `find` now.
+            databaseAdapter.find.mockResolvedValue([{ ...mockSubscription, planId: 'professional' }]);
+            databaseAdapter.findOne.mockResolvedValueOnce(mockCurrentPlan);
 
             await expect(
                 BillingService.upgradePlan('comp_1', 'professional')
@@ -152,15 +154,21 @@ describe('BillingService - Stripe Integration', () => {
         });
 
         it('should throw when no active subscription', async () => {
-            // First findOne (for Subscription) returns null
-            databaseAdapter.findOne.mockResolvedValueOnce(null);
+            // Issue #1991: the subscription read is an ORDERED `find`, so "no
+            // subscription" is an EMPTY RESULT rather than a null findOne.
+            databaseAdapter.find.mockResolvedValue([]);
 
             await expect(
                 BillingService.upgradePlan('comp_1', 'professional')
             ).rejects.toThrow('No active subscription');
 
-            // Verify only subscription lookup was called
-            expect(databaseAdapter.findOne).toHaveBeenCalledTimes(1);
+            // Issue #1991: the method must bail after the subscription read —
+            // asserted on `find` now, and that `findOne` (the plan lookups) was
+            // never reached, which is what the old call-count assertion meant.
+            expect(databaseAdapter.find).toHaveBeenCalledWith(
+                'Subscription', expect.any(Object), expect.any(Object)
+            );
+            expect(databaseAdapter.findOne).not.toHaveBeenCalled();
         });
     });
 
@@ -172,7 +180,8 @@ describe('BillingService - Stripe Integration', () => {
                 status: 'active',
                 stripeSubscriptionId: 'sub_stripe_1'
             };
-            databaseAdapter.findOne.mockResolvedValueOnce(sub);
+            // Issue #1991: the subscription read is an ORDERED `find` now.
+            databaseAdapter.find.mockResolvedValue([sub]);
             stripeService.cancelSubscription.mockResolvedValue({});
             databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
@@ -190,7 +199,8 @@ describe('BillingService - Stripe Integration', () => {
                 status: 'active',
                 stripeSubscriptionId: 'sub_stripe_1'
             };
-            databaseAdapter.findOne.mockResolvedValueOnce(sub);
+            // Issue #1991: the subscription read is an ORDERED `find` now.
+            databaseAdapter.find.mockResolvedValue([sub]);
             stripeService.cancelSubscription.mockResolvedValue({});
             databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
@@ -207,7 +217,8 @@ describe('BillingService - Stripe Integration', () => {
                 status: 'active',
                 stripeSubscriptionId: null
             };
-            databaseAdapter.findOne.mockResolvedValueOnce(sub);
+            // Issue #1991: the subscription read is an ORDERED `find` now.
+            databaseAdapter.find.mockResolvedValue([sub]);
             databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
             await BillingService.cancelSubscription('comp_1', true);
@@ -224,7 +235,8 @@ describe('BillingService - Stripe Integration', () => {
                 cancelAtPeriodEnd: true,
                 stripeSubscriptionId: 'sub_stripe_1'
             };
-            databaseAdapter.findOne.mockResolvedValue(sub);
+            // Issue #1991: the subscription read is an ORDERED `find` now.
+            databaseAdapter.find.mockResolvedValue([sub]);
             stripeService.reactivateSubscription.mockResolvedValue({});
             databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
@@ -235,7 +247,8 @@ describe('BillingService - Stripe Integration', () => {
         });
 
         it('should throw when no subscription to reactivate', async () => {
-            databaseAdapter.findOne.mockResolvedValue(null);
+            // Issue #1991: no rows from the ordered read means nothing to reactivate.
+            databaseAdapter.find.mockResolvedValue([]);
 
             await expect(
                 BillingService.reactivateSubscription('comp_1')
@@ -373,9 +386,16 @@ describe('BillingService - Stripe Integration', () => {
         });
 
         it('should process invoice.payment_failed', async () => {
+            // Issue #1991: the StripeCustomer mapping is still a unique-by-key
+            // `findOne`, but the subscription it then flips to `past_due` is an
+            // ORDERED `find` now — that write was the fourteenth site, and a
+            // wrong-row write: an arbitrary one of the company's active
+            // subscriptions was being marked past_due.
             databaseAdapter.findOne
-                .mockResolvedValueOnce({ companyId: 'comp_1', stripeCustomerId: 'cus_1' }) // customer mapping
-                .mockResolvedValueOnce({ _id: 'sub_id', companyId: 'comp_1', status: 'active' }); // subscription
+                .mockResolvedValueOnce({ companyId: 'comp_1', stripeCustomerId: 'cus_1' });
+            databaseAdapter.find.mockResolvedValue([
+                { _id: 'sub_id', companyId: 'comp_1', status: 'active' }
+            ]);
 
             databaseAdapter.findByIdAndUpdate.mockResolvedValue({});
 
@@ -395,7 +415,12 @@ describe('BillingService - Stripe Integration', () => {
         });
 
         it('should mark event as failed on error', async () => {
+            // Issue #1991: `customer.subscription.deleted` resolves its row by
+            // `stripeSubscriptionId` (unique), so it still reads through
+            // `findOne` — but `find` is rejected too so the assertion cannot
+            // pass for the wrong reason if that path ever changes.
             databaseAdapter.findOne.mockRejectedValue(new Error('DB error'));
+            databaseAdapter.find.mockRejectedValue(new Error('DB error'));
 
             await expect(
                 BillingService.handleWebhookEvent({

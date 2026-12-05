@@ -377,9 +377,11 @@ describe('SubscriptionService', () => {
     };
 
     it('should return true if feature is available', async () => {
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await SubscriptionService.checkFeatureAccess('COMPANY-001', 'cap_table');
 
@@ -387,9 +389,11 @@ describe('SubscriptionService', () => {
     });
 
     it('should return false if feature is not available', async () => {
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await SubscriptionService.checkFeatureAccess('COMPANY-001', 'advanced_analytics');
 
@@ -397,7 +401,9 @@ describe('SubscriptionService', () => {
     });
 
     it('should return false if subscription is not active', async () => {
-      // findOne queries for status in [active, trialing], so canceled sub returns null
+      // Issue #1991: the query selects status in [active, trialing], so a
+      // canceled subscription yields no rows. Asserted on `find` now.
+      databaseAdapter.find.mockResolvedValue([]);
       databaseAdapter.findOne.mockResolvedValue(null);
 
 
@@ -416,9 +422,11 @@ describe('SubscriptionService', () => {
     });
 
     it('should treat trialing as having access', async () => {
-      databaseAdapter.findOne
-        .mockResolvedValueOnce({ ...mockSubscription, status: 'trialing' })
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([{ ...mockSubscription, status: 'trialing' }]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await SubscriptionService.checkFeatureAccess('COMPANY-001', 'cap_table');
 
@@ -468,9 +476,11 @@ describe('SubscriptionService', () => {
       }));
 
     it('should return within limit when usage is below limit', async () => {
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
       databaseAdapter.find.mockResolvedValue(stakeholderRows(50));
 
       const result = await SubscriptionService.checkUsageLimit('COMPANY-001', 'stakeholders');
@@ -482,10 +492,15 @@ describe('SubscriptionService', () => {
     });
 
     it('should return not within limit when at capacity', async () => {
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
-      databaseAdapter.find.mockResolvedValue(stakeholderRows(100));
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      // Issue #1991: both the subscription and the usage census go through
+      // `find` now, so route by MODEL — a bare mockResolvedValue would have the
+      // second call clobber the first and the limit silently revert.
+      databaseAdapter.find.mockImplementation(async (model) =>
+        (model === 'Subscription' ? [mockSubscription] : stakeholderRows(100)));
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await SubscriptionService.checkUsageLimit('COMPANY-001', 'stakeholders');
 
@@ -494,10 +509,13 @@ describe('SubscriptionService', () => {
     });
 
     it('should multiply limit by quantity for seat-based limits', async () => {
-      databaseAdapter.findOne
-        .mockResolvedValueOnce({ ...mockSubscription, quantity: 2 })
-        .mockResolvedValueOnce(mockPlan);
-      databaseAdapter.find.mockResolvedValue(stakeholderRows(150));
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      // Issue #1991: routed by MODEL — see the note above.
+      databaseAdapter.find.mockImplementation(async (model) =>
+        (model === 'Subscription' ? [{ ...mockSubscription, quantity: 2 }] : stakeholderRows(150)));
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await SubscriptionService.checkUsageLimit('COMPANY-001', 'stakeholders');
 
@@ -514,9 +532,11 @@ describe('SubscriptionService', () => {
       // `stakeholders` table actually holds: stakeholders, investors
       // (`investorId` + `_type`, as `Investor.create` writes them) and a
       // legacy row predating the discriminator carrying neither key field.
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
       databaseAdapter.find.mockResolvedValue([
         ...stakeholderRows(2),
         { row_id: 'zrow_inv_1', investorId: 'INV-1', _type: 'investor', companyId: 'COMPANY-001' },
@@ -534,9 +554,11 @@ describe('SubscriptionService', () => {
     });
 
     it('should return error if limit type not found', async () => {
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       await expect(SubscriptionService.checkUsageLimit('COMPANY-001', 'invalidLimit'))
         .rejects.toThrow('Unknown limit type');
@@ -651,9 +673,11 @@ describe('SubscriptionService', () => {
     };
 
     it('should return complete subscription status', async () => {
-      databaseAdapter.findOne
-        .mockResolvedValueOnce(mockSubscription)
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([mockSubscription]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await SubscriptionService.getSubscriptionStatus('COMPANY-001');
 
@@ -666,9 +690,11 @@ describe('SubscriptionService', () => {
       const futureEnd = new Date();
       futureEnd.setDate(futureEnd.getDate() + 15);
 
-      databaseAdapter.findOne
-        .mockResolvedValueOnce({ ...mockSubscription, currentPeriodEnd: futureEnd })
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ORDERED `find`
+      // now, not `findOne` — see utils/activeSubscription.js. The plan
+      // lookup is still a unique-by-key `findOne`.
+      databaseAdapter.find.mockResolvedValue([{ ...mockSubscription, currentPeriodEnd: futureEnd }]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await SubscriptionService.getSubscriptionStatus('COMPANY-001');
 
@@ -677,6 +703,8 @@ describe('SubscriptionService', () => {
     });
 
     it('should return null if no subscription found', async () => {
+      // Issue #1991: the subscription read is an ordered `find` now.
+      databaseAdapter.find.mockResolvedValue([]);
       databaseAdapter.findOne.mockResolvedValue(null);
 
       const result = await SubscriptionService.getSubscriptionStatus('COMPANY-001');
@@ -688,14 +716,14 @@ describe('SubscriptionService', () => {
       const trialEnd = new Date();
       trialEnd.setDate(trialEnd.getDate() + 7);
 
-      databaseAdapter.findOne
-        .mockResolvedValueOnce({
-          ...mockSubscription,
-          status: 'trialing',
-          trialStart: new Date(),
-          trialEnd
-        })
-        .mockResolvedValueOnce(mockPlan);
+      // Issue #1991: the subscription is resolved through an ordered `find`.
+      databaseAdapter.find.mockResolvedValue([{
+        ...mockSubscription,
+        status: 'trialing',
+        trialStart: new Date(),
+        trialEnd
+      }]);
+      databaseAdapter.findOne.mockResolvedValue(mockPlan);
 
       const result = await SubscriptionService.getSubscriptionStatus('COMPANY-001');
 

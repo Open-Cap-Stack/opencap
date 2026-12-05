@@ -402,13 +402,26 @@ describe('Issue #1071 — investorController tenancy, with a shared platform tie
 
     it('still enforces the paid-plan gate before reading anything', async () => {
       require('../../config/stripe').getPlanById.mockReturnValue({ limits: { investorDatabaseAccess: false } });
-      databaseAdapter.findOne.mockResolvedValue({ planId: 'free' });
+      // Issue #1991: the plan gate itself now resolves the company's CURRENT
+      // subscription through an ordered `find` — `companyId` is not unique on
+      // `subscriptions`, so the previous unordered `findOne` could enforce a
+      // tier read off an arbitrary row. So `find` IS called once, for
+      // Subscription.
+      databaseAdapter.find.mockResolvedValue([{ planId: 'free', status: 'active' }]);
 
       const res = await call('searchInvestors', FOUNDER, { query: { q: '' } });
 
       expect(res.statusCode).toBe(403);
       expect(res.body.code).toBe('PLAN_FEATURE_RESTRICTED');
-      expect(databaseAdapter.find).not.toHaveBeenCalled();
+      // Issue #1991: narrowed from "find was never called" to "no INVESTOR read
+      // happened", which is what this test actually protects — the gate must
+      // refuse before any investor row is touched. The blanket assertion would
+      // now fail on the gate's own subscription lookup and so would have to be
+      // deleted outright; narrowing it keeps the protection instead.
+      const modelsRead = databaseAdapter.find.mock.calls.map(([model]) => model);
+      expect(modelsRead).toEqual(['Subscription']);
+      expect(modelsRead).not.toContain('Investor');
+      expect(modelsRead).not.toContain('Stakeholder');
     });
 
     it('lets super_admin see across tenants', async () => {
