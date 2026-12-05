@@ -428,19 +428,38 @@ router.use(['/checkout_sessions', '/agentic_commerce/delegate_payment'], acpCors
  * here keeps the router self-contained and mountable at any point in the
  * chain.
  *
+ * SCOPED TO THE ACP PATHS ONLY — exactly like the acpCors mount above, and
+ * for exactly the same reason (issue #1336). This router is mounted at app.js's
+ * root ('/') ahead of the mercury webhook route and the global express.json().
+ * An UNSCOPED `router.use(express.json())` here parsed — and so DRAINED the
+ * request stream of — EVERY request reaching this router, which at '/' is every
+ * request to the app. That included POST /api/v1/webhooks/mercury: by the time
+ * Express reached the webhook's own `express.raw()`, the body was already
+ * consumed, `req.body` was not a Buffer, the rawBody shim never ran, and the
+ * controller 401'd every signed Mercury delivery with "No raw body available"
+ * once MERCURY_WEBHOOK_SECRET was set — a 100% webhook outage. Restricting the
+ * parser to the ACP paths is the fix: the webhook route (and everything else
+ * mounted at '/') now keeps its raw stream.
+ *
  * The 64kb cap is deliberate and much tighter than the app default: the
  * largest legitimate ACP body here is a card plus an allowance plus a few
  * risk signals. This is unauthenticated surface, so there is no reason to
  * let an anonymous caller stream megabytes into the parser.
  */
-router.use(express.json({ limit: '64kb' }));
+const ACP_BODY_PATHS = [
+  '/checkout_sessions',
+  '/checkout_sessions/:checkoutSessionId',
+  '/agentic_commerce/delegate_payment',
+];
+router.use(ACP_BODY_PATHS, express.json({ limit: '64kb' }));
 
 /**
  * Malformed JSON must be reported in ACP's error dialect, not Express's
  * default HTML error page — an ACP client parses the spec's Error shape.
+ * Scoped to the same paths as the parser that can raise it (#1336).
  */
 // eslint-disable-next-line no-unused-vars
-router.use((err, req, res, next) => {
+router.use(ACP_BODY_PATHS, (err, req, res, next) => {
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json(acpError(
       'invalid_request',
