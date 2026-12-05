@@ -122,6 +122,12 @@ describe('#1764 a document room resolves by the ids a client can actually hold',
     jest.spyOn(websocketService, 'broadcastToRoom').mockImplementation(() => {});
     jest.spyOn(websocketService, 'sendToUser').mockImplementation(() => {});
     jest.spyOn(websocketService, 'broadcastToAll').mockImplementation(() => {});
+    // #1764 part 2: the presence notice is now company-scoped, so the spy that
+    // observes it moved to the scoped primitive. The property these cases pin
+    // is unchanged — that the offline notice FIRES AT ALL, which the ordering
+    // bug suppressed — not which audience it reaches. Who receives it is
+    // tests/security/websocketBroadcastTenancy.test.js's subject.
+    jest.spyOn(websocketService, 'broadcastToCompany').mockImplementation(() => {});
   });
 
   afterEach(() => jest.restoreAllMocks());
@@ -282,7 +288,8 @@ describe('#1764 a document room resolves by the ids a client can actually hold',
       const ws = connectUser();
       websocketService.handleDisconnection(ws);
 
-      expect(websocketService.broadcastToAll).toHaveBeenCalledWith(
+      expect(websocketService.broadcastToCompany).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: OWNER, companyId: OWNER_CO }),
         expect.objectContaining({
           type: 'user_status',
           data: expect.objectContaining({ userId: OWNER, status: 'offline' }),
@@ -295,7 +302,7 @@ describe('#1764 a document room resolves by the ids a client can actually hold',
       const ws = connectUser();
       websocketService.handleDisconnection(ws);
 
-      const [message] = websocketService.broadcastToAll.mock.calls[0];
+      const [, message] = websocketService.broadcastToCompany.mock.calls[0];
       expect(message.data.user).toEqual(
         expect.objectContaining({ userId: OWNER, companyId: OWNER_CO })
       );
@@ -315,6 +322,7 @@ describe('#1764 a document room resolves by the ids a client can actually hold',
 
       websocketService.handleDisconnection(ws1);
 
+      expect(websocketService.broadcastToCompany).not.toHaveBeenCalled();
       expect(websocketService.broadcastToAll).not.toHaveBeenCalled();
       expect(websocketService.userSessions.has(OWNER)).toBe(true);
     });

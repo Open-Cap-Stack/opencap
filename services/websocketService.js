@@ -3,7 +3,11 @@ const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const User = require('../models/User');
 const Document = require('../models/Document');
-const { isCompanyScopeSatisfied, isPlatformRole } = require('../middleware/companyScope');
+const {
+  isCompanyScopeSatisfied,
+  isPlatformRole,
+  resourceCompanyId,
+} = require('../middleware/companyScope');
 
 /**
  * Issue #1190: rooms whose NAME encodes a tenant-scoped resource.
@@ -78,6 +82,145 @@ const findDocumentForRoom = async (resourceId) => {
 
 const SCOPED_ROOM_PREFIXES = {
   'document:': (resourceId) => findDocumentForRoom(resourceId),
+};
+
+/**
+ * Issue #1764: fields that carry the FILE ITSELF rather than a fact about it.
+ *
+ * `controllers/documentController.js:217` embeds an upload directly into the
+ * row — `fileMetadata.fileContentBase64 = fileBuffer.toString('base64')` — and
+ * that same object is spread into `documentData` at :233 and handed to
+ * `broadcastDocumentEvent('created', savedDocument)` at :299. The update
+ * (:629) and delete (:675) sites pass a row read back out of ZeroDB, which
+ * carries the stored base64 for the same reason. The file header comment above
+ * enumerates what a document row carries; the bytes are not metadata.
+ *
+ * The REST layer already treats this as not-for-transport: :2093 does
+ * `delete responseDoc.fileContentBase64` before responding. The socket path did
+ * not, so a broadcast shipped the whole document body — which is what makes
+ * this a document DISCLOSURE rather than a metadata leak.
+ *
+ * Stripping is applied REGARDLESS of scoping. Pushing a multi-megabyte base64
+ * blob through every colleague's socket on every save is wrong on its own
+ * terms, so the two fixes are independent: neither is a substitute for the
+ * other, and this one survives any future change to the recipient set.
+ *
+ * ONLY UNAMBIGUOUS BYTE-CARRYING NAMES ARE LISTED, and that is a correction.
+ *
+ * My first version also listed `content`, `data`, `buffer`, `base64` and
+ * `rawContent`, which was a functional break of exactly the kind this
+ * docblock warns about two paragraphs down. `content` is a DECLARED field —
+ * `models/Document.js:50` has `content: { type: 'string', default: '' }` — and
+ * `documentController.js:283`/`:614` populate it as
+ * `savedDocument.content || savedDocument.description`, so blanket-stripping
+ * it silently deleted real body and description text from every event. `data`
+ * was worse than it looks: `sanitizeForTransport` RECURSES, and
+ * `models/Document.js:115-119` sets `data.metadata = {}` and
+ * `data.relationships = []` on every row, so a nested `metadata.data` would
+ * have been dropped too.
+ *
+ * `content` genuinely DOES carry file bytes on some production rows — but the
+ * repo already knows how to tell the two apart, and the answer is not the
+ * field name. `documentController.js:140-165` (`resolveBase64Content`) treats
+ * `content` as bytes only when it is "a plausible base64 string of real
+ * size", precisely because "`content` is also used for plain-text and
+ * description payloads, so [otherwise] a short text note would be served as a
+ * corrupt file". The size/shape heuristic below is the same discrimination,
+ * and it generalises to names no blocklist can enumerate.
+ */
+const FILE_CONTENT_FIELDS = [
+  'fileContentBase64',
+  'fileContent',
+  'fileContentBase',
+  'fileData',
+  'fileBuffer',
+  'fileBytes',
+  'contentBase64',
+];
+
+/**
+ * Issue #1764: does this string look like an embedded file payload, under ANY
+ * field name?
+ *
+ * The part of the stripping that actually generalises. A name blocklist only
+ * catches the names it already knows, and the next field to carry bytes will
+ * be called something else — `attachmentBase64`, say — so the shape of the
+ * VALUE is the durable signal.
+ *
+ * Two thresholds, because the two cases are genuinely different:
+ *
+ *   BASE64-SHAPED -> 100 chars. Lifted verbatim from
+ *   `documentController.js:158-164` (`resolveBase64Content`), which is the
+ *   repo's existing answer to this exact question and uses the same alphabet
+ *   check, the same 100-char floor and the same `% 4` decode test. Matching it
+ *   means a value that path would SERVE as a file is a value this path
+ *   STRIPS — the two agree about what "is a file" means instead of drifting.
+ *
+ *   ANYTHING ELSE -> 4096 chars. Prose, not bytes. `content` is the only
+ *   unbounded declared string on a document row (`models/Document.js:50`;
+ *   every other declared string is an id, name, path, enum or role), so this
+ *   budget is what separates a description that must survive from a body dump
+ *   that should not ride a socket. Far above any identifier, title or path,
+ *   far below a real file.
+ *
+ * A short `content` therefore survives and a long or base64-shaped one does
+ * not, which is the behaviour pinned in both directions by
+ * tests/security/websocketBroadcastTenancy.test.js.
+ */
+const MAX_TRANSPORTABLE_STRING = 4096;
+const MIN_BASE64_PAYLOAD = 100;
+
+const looksLikeEmbeddedPayload = (value) => {
+  if (typeof value !== 'string') return false;
+  if (value.length > MAX_TRANSPORTABLE_STRING) return true;
+  if (value.length < MIN_BASE64_PAYLOAD) return false;
+  const stripped = value.replace(/\s/g, '');
+  if (stripped.length % 4 !== 0) return false;
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(stripped);
+};
+
+/**
+ * Issue #1764: copy a row for transport with the file bytes removed.
+ *
+ * COPIES rather than deletes in place. `documentController` hands in the SAME
+ * object it then returns in the HTTP response (:299 then :309), so mutating it
+ * would strip the bytes out of the API response as a side effect — a
+ * functional break wearing a security fix's clothes.
+ */
+/**
+ * Values that are `typeof 'object'` but are NOT containers to walk into.
+ *
+ * Recursing into a `Date` rebuilds it as `{}` — every `Object.entries` of a
+ * Date is empty, because its value lives in an internal slot rather than in
+ * own properties. Caught by driving a real row through this: `createdAt`
+ * arrived on the wire as `{}`, which would have destroyed every timestamp on
+ * every document event. A document row carries four of them (`uploadedAt`,
+ * `createdAt`, `updatedAt`, `lockedUntil`), so this was not a corner case.
+ */
+const isOpaqueValue = (value) => (
+  value instanceof Date
+  || value instanceof RegExp
+  || Buffer.isBuffer(value)
+);
+
+const sanitizeForTransport = (row) => {
+  if (!row || typeof row !== 'object') return row;
+  if (Buffer.isBuffer(row)) return undefined;
+  if (isOpaqueValue(row)) return row;
+  if (Array.isArray(row)) return row.map(sanitizeForTransport);
+
+  const safe = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (FILE_CONTENT_FIELDS.includes(key)) continue;
+    if (Buffer.isBuffer(value)) continue;
+    if (looksLikeEmbeddedPayload(value)) continue;
+    if (value && typeof value === 'object' && !isOpaqueValue(value)) {
+      safe[key] = sanitizeForTransport(value);
+    } else {
+      safe[key] = value;
+    }
+  }
+  return safe;
 };
 
 class WebSocketService {
@@ -483,6 +626,16 @@ class WebSocketService {
     }
   }
 
+  /**
+   * Issue #1764: platform-wide delivery. KEPT, but no longer the default.
+   *
+   * It walks `this.clients` — every connected socket on the instance — and
+   * never touches `this.rooms`, so it never reaches `canAccessRoom`. That is
+   * why #1190/#1426's room authorization, which is correct, did nothing for
+   * the broadcasts: they are not room traffic. Use `broadcastToCompany` unless
+   * the message genuinely concerns every tenant (maintenance notices and the
+   * like).
+   */
   broadcastToAll(message, excludeUserId = null) {
     this.clients.forEach((connections, userId) => {
       if (userId !== excludeUserId) {
@@ -491,10 +644,72 @@ class WebSocketService {
     });
   }
 
+  /**
+   * Issue #1764: THE scoped delivery primitive — deliver `message` only to
+   * sessions whose tenancy satisfies `resource`'s.
+   *
+   * ONE primitive, not a companyId comparison inlined into each of the five
+   * broadcast methods (#984). Eight local copies of that comparison is exactly
+   * what #984 documents, and six of them had missed #970's alias fix — so the
+   * decision is delegated to `isCompanyScopeSatisfied`, the same predicate
+   * `canAccessRoom` uses. Three consequences come for free rather than being
+   * re-derived here:
+   *
+   *   - the #970 tenancy ALIASES (`ownerCompany` on data_rooms rows,
+   *     `ParentCompanyID` on spvs rows) resolve, so this does not fail closed
+   *     on real production rows and silently break the feature;
+   *   - platform roles (#1007: super_admin only, NOT plain admin/founder)
+   *     still observe across companies, consistently with room joins;
+   *   - a resource with no determinable tenancy is denied.
+   *
+   * FAIL CLOSED. An unattributable resource reaches NOBODY, not everybody.
+   * Falling back to `broadcastToAll` for the one case where ownership is
+   * unknown would reinstate the entire bug for precisely the rows most likely
+   * to be malformed, and is the #970 trap of reading "no owner" as "no
+   * restriction".
+   *
+   * Recipients are selected from `userSessions` (which carries the tenancy set
+   * by `handleConnection`) and then delivered through `sendToUser`, which is
+   * the only thing that knows about sockets. A session with no live connection
+   * is simply a no-op there.
+   */
+  broadcastToCompany(resource, message, excludeUserId = null) {
+    // An UNATTRIBUTABLE resource has no audience at all — not even a platform
+    // role. `isCompanyScopeSatisfied` short-circuits to true for super_admin
+    // BEFORE it reads the resource's tenancy, which is right for "may this
+    // caller act across companies" and wrong as a broadcast fan-out: it would
+    // still ship an orphan row to every platform session. Observing ACROSS
+    // companies is not the same as observing a row that belongs to NO company,
+    // so the resource must be attributable before anyone is a recipient.
+    if (!resourceCompanyId(resource)) return;
+
+    this.userSessions.forEach((session, userId) => {
+      if (userId === excludeUserId) return;
+      if (!isCompanyScopeSatisfied(resource, {
+        companyId: session.companyId,
+        role: session.role,
+      })) return;
+      this.sendToUser(userId, message);
+    });
+  }
+
+  /**
+   * Issue #1764: a user's presence is disclosed to their own company only.
+   *
+   * The payload embeds the whole session object — first and last name, role,
+   * companyId — so broadcasting it platform-wide published a cross-tenant
+   * directory of who works where, on every connect and disconnect. The
+   * disconnect half only began firing when the session delete moved below the
+   * broadcast (see handleDisconnection), which doubled the exposure of a bug
+   * that had been half-silent.
+   *
+   * The session itself is the resource whose tenancy governs: a user with no
+   * company has no audience, which is the fail-closed case again.
+   */
   broadcastUserStatus(userId, status) {
     const userSession = this.userSessions.get(userId);
     if (userSession) {
-      this.broadcastToAll({
+      this.broadcastToCompany(userSession, {
         type: 'user_status',
         data: {
           userId,
@@ -514,6 +729,13 @@ class WebSocketService {
     });
   }
 
+  /**
+   * Issue #1764: the `targetUsers` branch is unchanged and still authoritative
+   * — an explicit recipient list means the CALLER has already decided who may
+   * see this, which is the contract #1426 relies on for notifyUsers. Only the
+   * `else` branch changes: it used to mean "everyone", and now means "the
+   * notification's own company".
+   */
   broadcastNotification(notification, targetUsers = null) {
     const message = {
       type: 'notification',
@@ -525,25 +747,43 @@ class WebSocketService {
         this.sendToUser(userId, message);
       });
     } else {
-      this.broadcastToAll(message);
+      this.broadcastToCompany(notification, message);
     }
   }
 
   // Activity updates
   broadcastActivity(activity) {
-    this.broadcastToAll({
+    this.broadcastToCompany(activity, {
       type: 'activity_update',
       data: activity
     });
   }
 
   // Document events
+  /**
+   * Issue #1764: a document event carries a cap-table document.
+   *
+   * Two independent defects, fixed independently:
+   *   1. it went to every connected client, so one tenant's document reached
+   *      every other tenant's open session;
+   *   2. the row can carry the FILE, so what leaked was the document body and
+   *      not merely its name.
+   *
+   * `sanitizeForTransport` runs on BOTH branches, including the explicit
+   * `targetUsers` one — a caller naming the right recipients has authorised an
+   * event, not a file transfer, and the bytes have no business on this channel
+   * either way.
+   *
+   * Tenancy comes from the row itself rather than from a new parameter, so the
+   * three call sites in `documentController.js` (:299, :629, :675) keep their
+   * current two-argument form and are fixed without being touched.
+   */
   broadcastDocumentEvent(eventType, documentData, targetUsers = null) {
     const message = {
       type: 'document_event',
       data: {
         eventType,
-        document: documentData,
+        document: sanitizeForTransport(documentData),
         timestamp: new Date().toISOString()
       }
     };
@@ -553,7 +793,7 @@ class WebSocketService {
         this.sendToUser(userId, message);
       });
     } else {
-      this.broadcastToAll(message);
+      this.broadcastToCompany(documentData, message);
     }
   }
 
@@ -563,7 +803,7 @@ class WebSocketService {
       type: 'spv_event',
       data: {
         eventType,
-        spv: spvData,
+        spv: sanitizeForTransport(spvData),
         timestamp: new Date().toISOString()
       }
     };
@@ -573,7 +813,10 @@ class WebSocketService {
         this.sendToUser(userId, message);
       });
     } else {
-      this.broadcastToAll(message);
+      // #970: an SPV row's tenancy is usually `ParentCompanyID`, which
+      // isCompanyScopeSatisfied reads and a local `spvData.companyId`
+      // comparison would not — it would deny every real SPV.
+      this.broadcastToCompany(spvData, message);
     }
   }
 
