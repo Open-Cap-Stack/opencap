@@ -67,8 +67,16 @@ const mkRes = () => {
   return res;
 };
 
-const sign = (raw, secret = SECRET) =>
-  crypto.createHmac('sha256', secret).update(raw).digest('hex');
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+// Mercury signs `${t}.${rawBody}` and sends `Mercury-Signature: t=..,v1=..`.
+// `header()` builds that whole value so these tests stay a real round-trip;
+// the raw-bytes-vs-re-serialised premise below is unchanged — only the signing
+// envelope was corrected to match Mercury's spec (#1336 point 2, format fix).
+const v1 = (raw, t, secret = SECRET) =>
+  crypto.createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex');
+const header = (raw, { t = nowSeconds(), secret = SECRET } = {}) =>
+  `t=${t},v1=${v1(raw, t, secret)}`;
 
 /**
  * The payload that makes this testable. `JSON.stringify` of the parsed object
@@ -97,7 +105,7 @@ describe('#1336 Mercury webhook verifies the raw request bytes', () => {
     // signed webhook failed. This is the latent-outage half.
     const res = mkRes();
     await controller.handleWebhook({
-      headers: { 'x-mercury-signature': sign(WIRE_BYTES) },
+      headers: { 'mercury-signature': header(WIRE_BYTES) },
       rawBody: WIRE_BYTES,
       body: PARSED,
     }, res);
@@ -114,7 +122,7 @@ describe('#1336 Mercury webhook verifies the raw request bytes', () => {
 
     const res = mkRes();
     await controller.handleWebhook({
-      headers: { 'x-mercury-signature': sign(reSerialised) },
+      headers: { 'mercury-signature': header(reSerialised) },
       rawBody: WIRE_BYTES,
       body: PARSED,
     }, res);
@@ -126,7 +134,7 @@ describe('#1336 Mercury webhook verifies the raw request bytes', () => {
   test('a signature from the wrong secret is rejected', async () => {
     const res = mkRes();
     await controller.handleWebhook({
-      headers: { 'x-mercury-signature': sign(WIRE_BYTES, 'attacker-secret') },
+      headers: { 'mercury-signature': header(WIRE_BYTES, { secret: 'attacker-secret' }) },
       rawBody: WIRE_BYTES,
       body: PARSED,
     }, res);
@@ -138,7 +146,7 @@ describe('#1336 Mercury webhook verifies the raw request bytes', () => {
     const tampered = WIRE_BYTES.replace('50000', '99999999');
     const res = mkRes();
     await controller.handleWebhook({
-      headers: { 'x-mercury-signature': sign(WIRE_BYTES) },
+      headers: { 'mercury-signature': header(WIRE_BYTES) }, // signed the original
       rawBody: tampered,
       body: JSON.parse(tampered),
     }, res);
@@ -150,16 +158,18 @@ describe('#1336 Mercury webhook verifies the raw request bytes', () => {
     const res = mkRes();
     await controller.handleWebhook({ headers: {}, rawBody: WIRE_BYTES, body: PARSED }, res);
     expect(res.statusCode).toBe(401);
-    expect(res.body.error).toMatch(/Missing X-Mercury-Signature/);
+    expect(res.body.error).toMatch(/Missing Mercury-Signature/);
   });
 
   test('an absent rawBody refuses rather than falling back to JSON.stringify', async () => {
     // If the route is ever re-mounted after express.json(), rawBody goes away.
     // Silently hashing the re-serialised object again would reinstate the bug
-    // invisibly, so the handler refuses instead.
+    // invisibly, so the handler refuses instead. A current, well-formed header
+    // is supplied so the request reaches the rawBody guard rather than being
+    // rejected earlier for a bad signature envelope.
     const res = mkRes();
     await controller.handleWebhook({
-      headers: { 'x-mercury-signature': sign(JSON.stringify(PARSED)) },
+      headers: { 'mercury-signature': header(JSON.stringify(PARSED)) },
       body: PARSED,
     }, res);
 
@@ -170,7 +180,7 @@ describe('#1336 Mercury webhook verifies the raw request bytes', () => {
     // The pre-existing `typeof req.body === 'string'` path stays valid.
     const res = mkRes();
     await controller.handleWebhook({
-      headers: { 'x-mercury-signature': sign(WIRE_BYTES) },
+      headers: { 'mercury-signature': header(WIRE_BYTES) },
       body: WIRE_BYTES,
     }, res);
 
@@ -198,13 +208,15 @@ describe('#1336 a malformed signature yields 401, not a 500', () => {
     ['empty-ish', ' '],
     ['way too long', 'a'.repeat(200)],
     ['non-hex', '!!!!'],
-  ])('%s signature is refused cleanly', async (_label, signature) => {
+  ])('%s v1 signature is refused cleanly', async (_label, signature) => {
     // crypto.timingSafeEqual throws RangeError on a length mismatch, so these
     // previously fell through to the catch block as 500s. An unauthenticated
-    // caller could trigger that error path at will.
+    // caller could trigger that error path at will. The malformed value is
+    // carried as the `v1=` field of a well-formed, current-timestamp header so
+    // it reaches the length guard rather than the parse/timestamp guards.
     const res = mkRes();
     await controller.handleWebhook({
-      headers: { 'x-mercury-signature': signature },
+      headers: { 'mercury-signature': `t=${nowSeconds()},v1=${signature}` },
       rawBody: WIRE_BYTES,
       body: PARSED,
     }, res);

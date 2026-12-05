@@ -138,25 +138,60 @@ async function handleWebhook(req, res) {
   try {
     const webhookSecret = process.env.MERCURY_WEBHOOK_SECRET;
     if (webhookSecret) {
-      const signature = req.headers['x-mercury-signature'];
-      if (!signature) {
-        return res.status(401).json({ success: false, error: 'Missing X-Mercury-Signature header' });
+      // Issue #1336 (point 2): verify the delivery against Mercury's ACTUAL
+      // signing spec (docs.mercury.com, hookdeck.com/webhooks/mercury/verify).
+      //
+      // Header name:    `Mercury-Signature` (Express lowercases it).
+      // Header format:  `t=<unix_seconds>,v1=<hex_signature>` — a comma-
+      //                 separated list of fields, NOT a bare signature.
+      // Signed message: `${t}.${rawBody}` — the timestamp, a literal dot, then
+      //                 the exact raw request bytes.
+      // Algorithm:      HMAC-SHA256, hex digest, keyed directly on the secret.
+      //
+      // The earlier implementation read `x-mercury-signature`, treated the
+      // whole header value as the signature, and HMAC'd `rawBody` alone — none
+      // of which is what Mercury sends, so a real delivery could never have
+      // verified. Replay protection (reject a `t` older than five minutes) was
+      // also absent and is added here.
+      const signatureHeader = req.headers['mercury-signature'];
+      if (!signatureHeader) {
+        return res.status(401).json({ success: false, error: 'Missing Mercury-Signature header' });
       }
-      // Issue #1336 (point 2): verify over the RAW REQUEST BYTES.
-      //
-      // This previously fell back to `JSON.stringify(req.body)` — an HMAC over
-      // a re-serialised copy of an already-parsed object, which is not the
-      // string Mercury signed. Key order, whitespace, unicode escaping and
-      // number formatting are all free to differ from the wire format, so a
-      // genuinely valid signature can fail to verify, and the bytes being
-      // authenticated are not the bytes that arrived. `req.rawBody` is now
-      // populated by the express.raw() mount in app.js, matching the pattern
-      // the Clerk and Clerky webhooks already use.
-      //
-      // Deliberately NO JSON.stringify fallback: silently authenticating the
-      // wrong bytes is worse than refusing, and an absent rawBody means the
-      // route was re-mounted after express.json() — a regression worth
-      // surfacing rather than papering over.
+
+      // Parse `t=...,v1=...`. Order-independent; unknown fields are ignored so
+      // Mercury can introduce e.g. a `v2=` scheme later without breaking this.
+      let timestampStr = null;
+      let providedSig = null;
+      for (const part of String(signatureHeader).split(',')) {
+        const eq = part.indexOf('=');
+        if (eq === -1) continue;
+        const key = part.slice(0, eq).trim();
+        const value = part.slice(eq + 1).trim();
+        if (key === 't') timestampStr = value;
+        else if (key === 'v1') providedSig = value;
+      }
+
+      if (!timestampStr || !providedSig) {
+        return res.status(401).json({ success: false, error: 'Malformed Mercury-Signature header' });
+      }
+
+      // Replay protection: reject deliveries whose timestamp is outside a
+      // 5-minute window (Mercury-recommended). A small forward skew is allowed
+      // for clock drift; anything further in the future is equally rejected.
+      const TOLERANCE_SECONDS = 300;
+      const timestamp = Number(timestampStr);
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(timestamp) || Math.abs(nowSeconds - timestamp) > TOLERANCE_SECONDS) {
+        return res.status(401).json({ success: false, error: 'Mercury-Signature timestamp outside tolerance' });
+      }
+
+      // The signed bytes must be the ones that arrived. `req.rawBody` is
+      // populated by the express.raw() mount in app.js (the Clerk/Clerky
+      // pattern). Deliberately NO JSON.stringify fallback: re-serialising a
+      // parsed object does not reproduce the wire bytes (key order, whitespace,
+      // number formatting), and an absent rawBody means the route was
+      // re-mounted after express.json() — a regression to surface, not paper
+      // over.
       const rawBody = typeof req.rawBody === 'string'
         ? req.rawBody
         : (typeof req.body === 'string' ? req.body : null);
@@ -167,14 +202,19 @@ async function handleWebhook(req, res) {
         return res.status(401).json({ success: false, error: 'Invalid webhook signature' });
       }
 
-      const expected = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
-      const sigBuf = Buffer.from(String(signature), 'utf8');
+      // Mercury signs `${t}.${rawBody}` — the timestamp field verbatim, a dot,
+      // then the raw bytes.
+      const expected = crypto
+        .createHmac('sha256', webhookSecret)
+        .update(`${timestampStr}.${rawBody}`)
+        .digest('hex');
+      const sigBuf = Buffer.from(String(providedSig), 'utf8');
       const expBuf = Buffer.from(expected, 'utf8');
 
       // crypto.timingSafeEqual THROWS on unequal buffer lengths, so a short or
-      // malformed signature produced a 500 rather than a clean 401. Compare
-      // lengths first; that comparison leaks only the length, which is already
-      // public in the request itself.
+      // malformed signature would produce a 500 rather than a clean 401.
+      // Compare lengths first; that comparison leaks only the length, which is
+      // already public in the request itself.
       if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
         return res.status(401).json({ success: false, error: 'Invalid webhook signature' });
       }
