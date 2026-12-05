@@ -1,7 +1,7 @@
 {
   "name": "@opencapstack/mcp-server",
-  "version": "1.10.0",
-  "description": "MCP server for OpenCap Stack — manage your cap table via Claude, Cursor, and any MCP-compatible client",
+  "version": "1.11.0",
+  "description": "MCP server for OpenCap Stack \u2014 manage your cap table via Claude, Cursor, and any MCP-compatible client",
   "type": "module",
   "bin": {
     "opencap-mcp": "dist/index.js"
