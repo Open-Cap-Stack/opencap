@@ -71,15 +71,13 @@
  * every absent-ish shape a ZeroDB field can arrive in (#1189: absent, null,
  * '', garbage).
  *
- * NOT IN SCOPE, and flagged rather than drive-by fixed:
- * `models/ScheduledReport.recordFailure` has ZERO callers — grep across
- * services/, controllers/, models/, jobs/ and routes/ returns only its own
- * definition. So the `MAX_CONSECUTIVE_FAILURES` circuit breaker #1892's model
- * fix hardened is not wired to `processSchedules`, the only path that records
- * failures, and NO schedule is ever disabled. That is the #1284/#1316
- * unwired-module shape and deserves its own decision, so the fix below must
- * not be read as restoring a threshold: there is no threshold in that path to
- * restore. Filed separately.
+ * HISTORICAL NOTE (#1964 → #2189): this header once flagged that
+ * `models/ScheduledReport.recordFailure` had ZERO callers and that the whole
+ * report-scheduling path was unwired (the #1284/#1316 unwired-module shape).
+ * #2189 acted on that: the entire report-scheduling subsystem (ScheduledReport,
+ * reportSchedulingService/processSchedules, its controller and ReportExecution)
+ * was dead and has been deleted, and the schedule case that used to live in the
+ * #1892 sweep below went with it. The remaining sweep sites are unrelated.
  */
 
 process.env.SKIP_DB_SETUP = 'true';
@@ -368,44 +366,11 @@ describe('#1892 the remaining sweep sites in this theme', () => {
     expect(body.version).toBe(2);
   });
 
-  it('a report schedule failure count advances by one, not by a digit', async () => {
-    jest.resetModules();
-    jest.doMock('../../services/databaseAdapter', () => ({
-      find: jest.fn(async () => []),
-      findOne: jest.fn(async () => null),
-      findByIdAndUpdate: jest.fn(async () => ({})),
-      create: jest.fn(async (_t, r) => r),
-      updateOne: jest.fn(async () => ({})),
-    }));
-    const databaseAdapter = require('../../services/databaseAdapter');
-    const svc = require('../../services/reportSchedulingService');
-
-    // A due schedule whose run throws, with failureCount already corrupted to
-    // the string ZeroDB returns.
-    databaseAdapter.find.mockResolvedValue([{
-      row_id: 's1', scheduleId: 'SCH-1', isActive: true,
-      nextRunAt: new Date(Date.now() - 1000).toISOString(),
-      failureCount: '2', reportType: 'nonexistent-type', companyId: 'c1',
-      recipients: ['a@b.com'],
-    }]);
-
-    await svc.processSchedules().catch(() => {});
-
-    const failureWrite = databaseAdapter.findByIdAndUpdate.mock.calls
-      .find(([, , u]) => u && Object.prototype.hasOwnProperty.call(u, 'failureCount'));
-
-    if (failureWrite) {
-      expect(failureWrite[2].failureCount).toBe(3);
-      expect(failureWrite[2].failureCount).not.toBe('21');
-    } else {
-      // If no failure path ran, say so rather than passing silently — a test
-      // that asserts nothing is the #1635 vacuity shape.
-      throw new Error(
-        'processSchedules did not reach the failure-count write; the fixture no '
-        + 'longer triggers it, so this assertion is vacuous and must be repaired'
-      );
-    }
-  });
+  // #2189: a 'report schedule failure count advances by one' case lived here,
+  // exercising services/reportSchedulingService's processSchedules. That whole
+  // report-scheduling subsystem was dead code (no route, no job, no caller) and
+  // has been deleted, so its sweep case is removed with it. The other sites in
+  // this #1892 sweep (file version, folder level, remindersSent) are unaffected.
 
   it('a folder level advances by one from a stored string', () => {
     jest.resetModules();

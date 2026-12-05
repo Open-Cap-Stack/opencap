@@ -462,6 +462,8 @@ const NUMERIC_FIELDS = declaredNumericFields();
  *   services/fileStorageService.js:456          version  [#1963]
  *   services/partnerApiService.js:608           usageCount     (billing)
  *   services/reportSchedulingService.js:588     failureCount   GATED  [#1963]
+ *       (#2189: this file was later DELETED with the dead report-scheduling
+ *        subsystem; the historical 16-site measurement above is left intact.)
  *   services/webhookService.js:479              attempts       GATED, inverted
  *
  * ZERO IS A REAL STATE HERE, NOT A BROKEN DETECTOR, and the way to tell them

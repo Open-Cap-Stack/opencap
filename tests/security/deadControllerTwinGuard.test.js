@@ -151,14 +151,13 @@ const productionRequireText = () =>
  *
  * ONE-WAY: remove an entry when the file is deleted or wired up. Never add.
  *
- * The seven below are NOT twins of a live file — that is why they are ledgered
+ * The ones below are NOT twins of a live file — that is why they are ledgered
  * rather than deleted with the rest. Each is a whole feature's controller that
  * no route ever mounted, reachable only from its own unit test:
  *
  *   controllers/Communication.js, controllers/ComplianceCheck.js,
  *   controllers/analyticsController.js, controllers/monitoringController.js,
  *   controllers/partnerApiController.js,
- *   controllers/reportSchedulingController.js,
  *   controllers/transferApprovalController.js
  *
  * Deleting those is a product decision (is the feature abandoned, or
@@ -168,6 +167,13 @@ const productionRequireText = () =>
  * by #1020/#1095. So they are recorded here as visible, one-way debt instead,
  * which is the same reasoning bareAdminRoleComparisonGuard.test.js applies to
  * its 44 sites.
+ *
+ * #2189: controllers/reportSchedulingController.js WAS on this ledger. That
+ * product decision has now been taken — the whole report-scheduling subsystem
+ * (controller, service, ScheduledReport/ReportExecution models, tests) was dead
+ * and has been deleted — so its entry is removed from the ledger. It is not
+ * added to DELETED_TWINS below: those are duplicates that shadowed a live
+ * replacement, which this controller never had.
  *
  * Verified unreferenced the same way the twins were: `grep -rn
  * "controllers/<name>" app.js routes/ controllers/ middleware/ services/
@@ -179,7 +185,6 @@ const KNOWN_UNREFERENCED_CONTROLLERS = [
   'controllers/analyticsController.js',
   'controllers/monitoringController.js',
   'controllers/partnerApiController.js',
-  'controllers/reportSchedulingController.js',
   'controllers/transferApprovalController.js',
 ];
 

@@ -165,7 +165,8 @@ describe('#1440 every hand-rolled copy must use the shared validator', () => {
   const SITES = [
     'controllers/authController.js',
     'services/investorCommunicationService.js',
-    'services/reportSchedulingService.js',
+    // #2189: services/reportSchedulingService.js was a site in this sweep but
+    // is deleted (dead report-scheduling subsystem), so it is removed here.
     'services/reportLibraryService.js',
     'services/stakeholderReportService.js',
     // Issue #1583: these were named in #1440's own header as part of the same

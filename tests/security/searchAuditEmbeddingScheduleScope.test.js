@@ -1,8 +1,12 @@
 /**
- * Regression tests for #1138, #1137, #1136, #1134 and #1143.
+ * Regression tests for #1138, #1136, #1134 and #1143.
  *
- * Five issues, three patterns, one suite — grouped so the shared properties are
- * asserted once rather than in five near-identical files.
+ * (#2189: #1137 — reportScheduling by-ID service guards — was also asserted
+ * here, but its subject, the report-scheduling subsystem, was dead code and has
+ * been deleted, so that describe and its header section are gone with it.)
+ *
+ * Four issues, three patterns, one suite — grouped so the shared properties are
+ * asserted once rather than in near-identical files.
  *
  * #1134 AND #1136 ARE THE SAME MISS IN FILES THAT HAD ALREADY BEEN FIXED. Both
  * `documentAuditController` and `semanticSearchController` already carried the
@@ -17,16 +21,6 @@
  * reads a LITERAL top-level `companyId` key. Same key-source blind spot as
  * #1019's plural `companyIds` and #1001's field-name aliases — a shared
  * resolver only knows the shapes it was told about.
- *
- * #1137's GUARD IS IN THE SERVICE, not the controller. All three by-ID
- * functions looked up by `scheduleId` alone, so any other caller — a job, a
- * script, a future route — would walk past a controller-only guard. That is
- * #973's lesson, where I closed an issue having guarded only the controller and
- * it was correctly reopened. `updateSchedule` also let `companyId` through in
- * `updateData`: the writable-companyId shape for the FIFTH time today (#1021,
- * #1102, #894, #1145), every occurrence beside a correct ownership check,
- * which is exactly why they survive review — the visible guard stops the
- * reader.
  *
  * #1138 had three gaps, two of them unreported: the by-ID handler, a
  * `req.user?.companyId || req.body.companyId` fallback in create, and an
@@ -74,8 +68,10 @@ jest.mock('../../services/semanticSearchService', () => ({
 
 const documentAudit = require('../../controllers/documentAuditController');
 const semanticSearch = require('../../controllers/semanticSearchController');
-const reportScheduling = require('../../controllers/reportSchedulingController');
-const ReportSchedulingService = require('../../services/reportSchedulingService');
+// #2189: reportSchedulingController / reportSchedulingService were required
+// here for the #1137 by-ID-scope describe below. That whole report-scheduling
+// subsystem is dead (no route, no job, no caller) and was deleted, so the
+// #1137 describe and these two requires are removed with it.
 
 const DocumentAuditService = require('../../services/documentAuditService');
 const SemanticSearchService = require('../../services/semanticSearchService');
@@ -236,156 +232,6 @@ describe('searchDocuments does not trust filters.companyId (#1136)', () => {
   });
 });
 
-describe('reportScheduling by-ID guards live in the SERVICE (#1137)', () => {
-  const victimSchedule = (o = {}) => ({
-    scheduleId: 'SCH-VICTIM',
-    companyId: VICTIM,
-    reportType: 'cap_table',
-    recipients: ['victim@victim-co.example'],
-    ...o
-  });
-
-  beforeEach(() => {
-    jest.clearAllMocks();
-    databaseAdapter.findOne.mockResolvedValue(victimSchedule());
-    databaseAdapter.findByIdAndUpdate.mockResolvedValue({ matchedCount: 1 });
-    databaseAdapter.findByIdAndDelete.mockResolvedValue({ deletedCount: 1 });
-  });
-
-  describe('the service refuses directly, so any caller is covered', () => {
-    it("getScheduleById returns null for another company's schedule", async () => {
-      const result = await ReportSchedulingService.getScheduleById('SCH-VICTIM', OWN);
-
-      // null rather than throwing, matching this function's existing contract —
-      // the controller already turns null into a 404.
-      expect(result).toBeNull();
-    });
-
-    it('updateSchedule refuses and does not write', async () => {
-      await expect(
-        ReportSchedulingService.updateSchedule('SCH-VICTIM', { reportType: 'x' }, OWN)
-      ).rejects.toThrow('Schedule not found');
-
-      expect(databaseAdapter.findByIdAndUpdate).not.toHaveBeenCalled();
-    });
-
-    it('deleteSchedule refuses and does not delete', async () => {
-      await expect(
-        ReportSchedulingService.deleteSchedule('SCH-VICTIM', OWN)
-      ).rejects.toThrow('Schedule not found');
-
-      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
-    });
-
-    it("serves the caller's own schedule", async () => {
-      databaseAdapter.findOne.mockResolvedValue(victimSchedule({ companyId: OWN }));
-
-      const result = await ReportSchedulingService.getScheduleById('SCH-OWN', OWN);
-
-      expect(result).not.toBeNull();
-    });
-
-    it('still allows a platform caller (null company) across companies', async () => {
-      const result = await ReportSchedulingService.getScheduleById('SCH-VICTIM', null);
-
-      expect(result).not.toBeNull();
-    });
-
-    it('defaults to platform behaviour when no company is passed at all', async () => {
-      // Back-compat for callers not yet updated: they must not start silently
-      // failing. The controller never relies on this — it passes an explicit
-      // value or refuses.
-      const result = await ReportSchedulingService.getScheduleById('SCH-VICTIM');
-
-      expect(result).not.toBeNull();
-    });
-
-    it('denies a schedule carrying no companyId (#970)', async () => {
-      databaseAdapter.findOne.mockResolvedValue(victimSchedule({ companyId: undefined }));
-
-      expect(await ReportSchedulingService.getScheduleById('SCH-X', OWN)).toBeNull();
-    });
-
-    it('enforces exact equality, not a ZeroDB prefix match (#875)', async () => {
-      databaseAdapter.findOne.mockResolvedValue(
-        victimSchedule({ companyId: 'ainative-studio-team' })
-      );
-
-      expect(
-        await ReportSchedulingService.getScheduleById('SCH-X', 'ainative-studio')
-      ).toBeNull();
-    });
-
-    it('updateSchedule strips companyId so a schedule cannot be reassigned', async () => {
-      databaseAdapter.findOne.mockResolvedValue(victimSchedule({ companyId: OWN }));
-
-      await ReportSchedulingService.updateSchedule(
-        'SCH-OWN',
-        { reportType: 'x', companyId: 'COMP-ELSEWHERE' },
-        OWN
-      );
-
-      expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalled();
-      const updateArg = databaseAdapter.findByIdAndUpdate.mock.calls[0][2];
-      const fields = (updateArg && updateArg.$set) || updateArg;
-      expect(fields).not.toHaveProperty('companyId');
-    });
-  });
-
-  describe('the controller passes scope and refuses a scopeless caller', () => {
-    it.each(SCOPED_ROLES)('%s gets a 404 on a foreign schedule', async (role) => {
-      const res = makeRes();
-      await reportScheduling.getScheduleById(
-        req(role, { params: { scheduleId: 'SCH-VICTIM' } }),
-        res
-      );
-
-      expect(res.status).toHaveBeenCalledWith(404);
-      expect(sent(res)).not.toContain('victim@victim-co.example');
-    });
-
-    it('refuses a non-platform caller with no company rather than passing undefined', async () => {
-      // #1030: undefined reaching the service is read there as "platform
-      // caller", so the guard would silently not happen.
-      const res = makeRes();
-      await reportScheduling.getScheduleById(
-        req('manager', { params: { scheduleId: 'SCH-VICTIM' }, companyId: null }),
-        res
-      );
-
-      expect(res.status).toHaveBeenCalledWith(404);
-      expect(databaseAdapter.findOne).not.toHaveBeenCalled();
-    });
-
-    it('passes null for a platform caller, preserving cross-company access', async () => {
-      const res = makeRes();
-      await reportScheduling.getScheduleById(
-        req('super_admin', { params: { scheduleId: 'SCH-VICTIM' }, companyId: null }),
-        res
-      );
-
-      expect(res.status).toHaveBeenCalledWith(200);
-    });
-
-    it('refuses the update and delete paths too', async () => {
-      const upRes = makeRes();
-      await reportScheduling.updateSchedule(
-        req('manager', { params: { scheduleId: 'SCH-VICTIM' }, body: { reportType: 'x' } }),
-        upRes
-      );
-      expect(upRes.status).toHaveBeenCalledWith(404);
-
-      const delRes = makeRes();
-      await reportScheduling.deleteSchedule(
-        req('manager', { params: { scheduleId: 'SCH-VICTIM' } }),
-        delRes
-      );
-      expect(delRes.status).toHaveBeenCalledWith(404);
-      expect(databaseAdapter.findByIdAndDelete).not.toHaveBeenCalled();
-    });
-  });
-});
-
 describe('#1143 is a ROLE gate, and that is stated rather than implied', () => {
   it('all webhook routes now carry a hasRole gate', () => {
     const fs = require('fs');
@@ -482,12 +328,13 @@ describe('every touched file stays greppable', () => {
     const fs = require('fs');
     const path = require('path');
 
+    // #2189: controllers/reportSchedulingController.js and
+    // services/reportSchedulingService.js were in this sweep but are deleted
+    // (dead report-scheduling subsystem), so they are removed from the list.
     for (const rel of [
       'controllers/documentAuditController.js',
       'controllers/semanticSearchController.js',
       'controllers/documentEmbeddingController.js',
-      'controllers/reportSchedulingController.js',
-      'services/reportSchedulingService.js',
       'routes/v1/webhookRoutes.js'
     ]) {
       expect(fs.readFileSync(path.join(__dirname, '..', '..', rel)).includes(0)).toBe(false);

@@ -132,7 +132,10 @@ const KNOWN_DRIFT = {
   SPVDocument: 'spv_document',
   SPVInvestment: 'spv_investment',
   SPVInvestor: 'spv_investor',
-  ScheduledReport: 'scheduled_report',
+  // 'ScheduledReport' REMOVED by #2189: models/ScheduledReport.js is deleted
+  // (dead report-scheduling subsystem), so it declares no table. Removed
+  // because the model left, NOT because the mapping was fixed — if it ever
+  // returns via revert, its drift returns too. Same shape as #2124 above.
   SecondaryMarketListing: 'secondary_market_listing',
   SecondaryTransaction: 'secondary_transaction',
   StakeholderReport: 'stakeholder_report',
@@ -321,7 +324,10 @@ describe('#1023 — model table names must agree with databaseAdapter', () => {
     // 74 after #2124 DELETED models/Rule701Disclosure.js. This decrement is
     // NOT a landed migration — the drift left with the model rather than with
     // a fix. Recorded distinctly so the count is not misread as #1023 progress.
-    expect(drifted).toHaveLength(74);
+    // 73 after #2189 DELETED models/ScheduledReport.js (dead report-scheduling
+    // subsystem). Same shape as the #2124 decrement — the drift left with the
+    // model, not with a migration.
+    expect(drifted).toHaveLength(73);
   });
 
   it('#1590: the scanner reads declarations, not comments', () => {

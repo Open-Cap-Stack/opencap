@@ -1,9 +1,10 @@
 /**
- * Issue #2051, both parts.
+ * Issue #2051 — "top N by shares" returned the WRONG N ROWS.
  *
- * ============================================================================
- * PART 1 — "top N by shares" returned the WRONG N ROWS
- * ============================================================================
+ * (#2189: this file originally also carried a "part 2" for the 'sent' delivery
+ * status on models/ReportExecution, read from services/reportSchedulingService
+ * source. That report-scheduling subsystem was dead code and has been deleted,
+ * so part 2 went with it. Only the aggregation-sorting half remains.)
  *
  * `performGroupedAggregation` reconstructed each group's values with
  * `groupKey.split('|')`, which yields strings unconditionally. When
@@ -29,18 +30,6 @@
  * `parseFloat`, so aggregate aliases (`sum_x`) always sorted correctly. That
  * is a visible control which stops a reader looking further — the #1094/#1147
  * shape — and is why the groupBy path survived review.
- *
- * ============================================================================
- * PART 2 — 'sent' was not a valid delivery status
- * ============================================================================
- *
- * `reportSchedulingService:553` writes `'sent'`; `DELIVERY_STATUSES` did not
- * contain it and `getDeliverySuccessRate` tested only for `'delivered'`, so a
- * fully successful execution reported 0%.
- *
- * `'sent'` is ADDED rather than relabelled, and the tests below pin why: the
- * service has no transporter at all, so claiming `'delivered'` would be #1900's
- * `verificationEmailSent: true` in a different report.
  */
 
 const path = require('path');
@@ -50,7 +39,11 @@ const repoRoot = path.resolve(__dirname, '..', '..');
 const svcModule = require(path.join(repoRoot, 'services/reportAggregationService'));
 const aggregationService = svcModule.default || svcModule;
 
-const ReportExecution = require(path.join(repoRoot, 'models/ReportExecution'));
+// #2189: the #2051 part-2 delivery-status half of this file exercised
+// models/ReportExecution and read services/reportSchedulingService.js source.
+// That whole report-scheduling subsystem is dead (no route, no job, no caller)
+// and was deleted, so part 2 and the ReportExecution require are removed with
+// it. Part 1 below tests reportAggregationService, which is live and unchanged.
 
 /** Count aggregation, so every config below is a valid report. */
 const COUNT_H = [{ function: 'COUNT', field: 'holder', alias: 'n' }];
@@ -173,95 +166,5 @@ describe('#2051 part 1 — grouped report sorting', () => {
       { holder: 'B', shares: 2, cls: 'Preferred' },
     ], { groupBy: ['cls', 'shares'], sortBy: { field: 'shares', order: 'DESC' } });
     expect(out.map((r) => [r.cls, r.shares])).toEqual([['Common', 10], ['Preferred', 2]]);
-  });
-});
-
-describe("#2051 part 2 — 'sent' is a real delivery status", () => {
-  it("'sent' is in DELIVERY_STATUSES", () => {
-    expect(ReportExecution.DELIVERY_STATUSES).toContain('sent');
-  });
-
-  it('the status the service actually writes is a valid one', () => {
-    // Derived from the source rather than hardcoded, so the two cannot drift
-    // apart again — which is exactly how this bug existed.
-    const source = require('fs').readFileSync(
-      path.join(repoRoot, 'services/reportSchedulingService.js'), 'utf8'
-    );
-    const written = [...source.matchAll(/markRecipients\([^)]*?,\s*'([a-z]+)'/g)].map((m) => m[1]);
-    expect(written.length).toBeGreaterThan(0);
-    for (const status of written) {
-      expect(ReportExecution.DELIVERY_STATUSES).toContain(status);
-    }
-  });
-
-  it('a fully-sent execution reports 100%, not 0%', () => {
-    // THE DEFECT. Pre-fix this returned 0 for an execution where every
-    // recipient succeeded.
-    const execution = {
-      deliveryStatus: [
-        { recipient: 'a@x.com', status: 'sent' },
-        { recipient: 'b@x.com', status: 'sent' },
-      ],
-    };
-    expect(ReportExecution.getDeliverySuccessRate(execution)).toBe(100);
-  });
-
-  it("counts 'delivered' too, and mixes with 'sent'", () => {
-    const execution = {
-      deliveryStatus: [
-        { recipient: 'a@x.com', status: 'sent' },
-        { recipient: 'b@x.com', status: 'delivered' },
-        { recipient: 'c@x.com', status: 'failed' },
-        { recipient: 'd@x.com', status: 'pending' },
-      ],
-    };
-    expect(ReportExecution.getDeliverySuccessRate(execution)).toBe(50);
-  });
-
-  it('a wholly-failed execution still reports 0%', () => {
-    // The fix must not make the rate unconditionally optimistic.
-    const execution = {
-      deliveryStatus: [
-        { recipient: 'a@x.com', status: 'failed' },
-        { recipient: 'b@x.com', status: 'failed' },
-      ],
-    };
-    expect(ReportExecution.getDeliverySuccessRate(execution)).toBe(0);
-  });
-
-  it("'pending' does NOT count as success", () => {
-    expect(ReportExecution.DELIVERY_SUCCESS_STATUSES).not.toContain('pending');
-    expect(ReportExecution.DELIVERY_SUCCESS_STATUSES).not.toContain('failed');
-  });
-
-  describe('sent and delivered stay distinguishable', () => {
-    it("deliveredAt is NOT stamped for a merely-'sent' row", () => {
-      // The overclaim guard. `reportSchedulingService` has no transporter at
-      // all, so asserting delivery would be #1900's verificationEmailSent.
-      const entry = ReportExecution.buildDeliveryEntry
-        ? ReportExecution.buildDeliveryEntry('a@x.com', 'sent', null)
-        : null;
-      if (!entry) {
-        // No exported builder; assert the source gate instead so the property
-        // is still pinned rather than silently unverified.
-        const source = require('fs').readFileSync(
-          path.join(repoRoot, 'models/ReportExecution.js'), 'utf8'
-        );
-        expect(source).toContain("deliveredAt: status === 'delivered'");
-        return;
-      }
-      expect(entry.deliveredAt).toBeNull();
-      expect(entry.sentAt).not.toBeNull();
-    });
-
-    it('the service has no transporter, which is why the two states differ', () => {
-      // The measurement behind the design decision, pinned. If someone wires
-      // a real sender here, this test fails and the enum comment should be
-      // revisited rather than silently outgrown.
-      const source = require('fs').readFileSync(
-        path.join(repoRoot, 'services/reportSchedulingService.js'), 'utf8'
-      );
-      expect(source).not.toMatch(/sendEmail|emailService|nodemailer|transporter/);
-    });
   });
 });

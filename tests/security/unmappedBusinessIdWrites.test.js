@@ -111,29 +111,14 @@ const withAdapter = async (fn) => {
  * Each model: the business-id field, a realistic prefixed value, and the field
  * a write actually mutates in production.
  */
+// #2189: ScheduledReport and ReportExecution were the first two CASES here,
+// exercising their entries in databaseAdapter's _businessIdField map. The whole
+// report-scheduling subsystem is dead (no route, no job, no caller) and was
+// deleted, including those two adapter map entries, so the cases and the two
+// dedicated describes below (ReportExecution own-id, ScheduledReport delete)
+// are removed with it. The remaining SecondaryTransaction / SecondaryMarketListing
+// cases are unaffected.
 const CASES = [
-  {
-    model: 'ScheduledReport',
-    field: 'scheduleId',
-    businessId: 'RS-DEADBEEF',
-    seed: { companyId: 'COMP-A', status: 'active', reportName: 'Monthly Cap Table' },
-    write: { status: 'paused' },
-    assertField: 'status',
-    was: 'active',
-    becomes: 'paused',
-    why: 'a user pauses a scheduled report; a silent no-op means it keeps emailing'
-  },
-  {
-    model: 'ReportExecution',
-    field: 'executionId',
-    businessId: 'EX-11112222',
-    seed: { companyId: 'COMP-A', scheduleId: 'RS-DEADBEEF', status: 'running' },
-    write: { status: 'failed' },
-    assertField: 'status',
-    was: 'running',
-    becomes: 'failed',
-    why: 'the only record of whether a scheduled report run succeeded'
-  },
   {
     model: 'SecondaryTransaction',
     field: 'transactionId',
@@ -218,53 +203,13 @@ describe('Issue #1748 — a raw business id must reach the write, not silently m
 
     it('does not resolve a row belonging to another model on the same id space', async () => {
       // Each of these tables is its own; this asserts the entry keys on the
-      // model's OWN field rather than anything it merely carries. The
-      // ReportExecution case is the load-bearing one — it carries a
-      // `scheduleId` as well as its `executionId`, the WebhookDelivery hazard.
+      // model's OWN field rather than anything it merely carries.
       await withAdapter(async ({ adapter, store }) => {
         store.add('row-1', { [c.field]: c.businessId, ...c.seed });
         const result = await adapter.findByIdAndUpdate(
           c.model, 'RS-DEADBEEF-WRONG', c.write, { new: true }
         );
         expect(result).toBeNull();
-      });
-    });
-  });
-
-  describe('ReportExecution resolves by its OWN id, not its parent schedule', () => {
-    it('an executionId lookup does not match on the scheduleId it also carries', async () => {
-      // Mapping a child model to its parent's id resolves the wrong record —
-      // the hazard #1748's own Webhook/WebhookDelivery entries call out. A
-      // ReportExecution row carries both ids, so this is checkable directly.
-      await withAdapter(async ({ adapter, store }) => {
-        store.add('row-exec', {
-          executionId: 'EX-11112222',
-          scheduleId: 'RS-DEADBEEF',
-          companyId: 'COMP-A',
-          status: 'running'
-        });
-
-        const byParent = await adapter.findByIdAndUpdate(
-          'ReportExecution', 'RS-DEADBEEF', { status: 'failed' }, { new: true }
-        );
-
-        expect(byParent).toBeNull();
-        expect(store.field('row-exec', 'status')).toBe('running');
-      });
-    });
-  });
-
-  describe('ScheduledReport delete, the other silent write', () => {
-    it('findByIdAndDelete by scheduleId actually removes the row', async () => {
-      await withAdapter(async ({ adapter, store }) => {
-        store.add('row-1', { scheduleId: 'RS-DEADBEEF', companyId: 'COMP-A', status: 'active' });
-
-        const deleted = await adapter.findByIdAndDelete('ScheduledReport', 'RS-DEADBEEF');
-
-        // Pre-fix: returned null and left the row in place, so the handler
-        // reported a delete that had not happened.
-        expect(deleted).not.toBeNull();
-        expect(store.rows.has('row-1')).toBe(false);
       });
     });
   });
@@ -283,33 +228,24 @@ describe('Issue #1748 — a raw business id must reach the write, not silently m
   });
 
   describe('the table-name drift is NOT touched here (#1023)', () => {
-    it('three of the four still resolve to a SINGULAR fallback table name', async () => {
+    it('both still resolve to a SINGULAR fallback table name', async () => {
       // Recorded, not fixed. `_modelToTableName`'s pluralisation fallback gives
-      // singular names for these three while the models declare the plurals —
-      // that split is #1023's subject and is blocked on an escalated
-      // credential. Adding a map entry does not fix it, and fixing it would not
-      // make `RS-` resolvable: the two bugs are independent. Pinned so nobody
+      // singular names for these while the models declare the plurals — that
+      // split is #1023's subject and is blocked on an escalated credential.
+      // Adding a map entry does not fix it, and fixing it would not make a
+      // business id resolvable: the two bugs are independent. Pinned so nobody
       // "tidies" it as a side effect of touching the business-id map and
       // silently changes which table is read.
       //
-      // MEASURED, not assumed — my first version of this case asserted
-      // `report_execution` for all four and failed. `ReportExecution` has an
-      // explicit `_modelToTableName` entry and is already correct; the other
-      // three fall through to the fallback. Had I not written the assertion, I
-      // would have carried a wrong four-way claim into the PR.
+      // #2189: ScheduledReport and ReportExecution were also pinned here (the
+      // latter as the one case with an explicit plural map entry). Both models
+      // are deleted with the dead report-scheduling subsystem — including
+      // ReportExecution's `_modelToTableName` entry — so their assertions are
+      // removed. The two below are unaffected by that deletion.
       await withAdapter(async ({ adapter }) => {
-        expect(adapter._modelToTableName('ScheduledReport')).toBe('scheduled_report');
         expect(adapter._modelToTableName('SecondaryTransaction')).toBe('secondary_transaction');
         expect(adapter._modelToTableName('SecondaryMarketListing'))
           .toBe('secondary_market_listing');
-      });
-    });
-
-    it('ReportExecution is already correctly mapped to the plural table', async () => {
-      // The one that is NOT affected by #1023, so a future #1023 fix touching
-      // the other three must leave this alone.
-      await withAdapter(async ({ adapter }) => {
-        expect(adapter._modelToTableName('ReportExecution')).toBe('report_executions');
       });
     });
   });

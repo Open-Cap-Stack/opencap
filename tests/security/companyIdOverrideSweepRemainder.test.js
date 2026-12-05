@@ -54,21 +54,22 @@ const req = (role, { query = {}, body = {}, params = {}, companyId = OWN } = {})
     : { _id: 'u', userId: 'u', role }
 });
 
-describe('#988 — report scheduling, email tracking, document templates, message triggers', () => {
-  let reportScheduling;
+// #2189: this describe originally also covered reportSchedulingController's
+// getUpcomingReports (the first two `it`s), proving it pins the query companyId
+// to the caller. That controller is part of the dead report-scheduling
+// subsystem (no route, no job, no caller) and was deleted, so its two cases and
+// the service doMock/require go with it. The email-tracking, document-template
+// and message-trigger controllers covered here are live and unaffected.
+describe('#988 — email tracking, document templates, message triggers', () => {
   let emailTracking;
   let documentTemplate;
   let messageTrigger;
-  let ReportSchedulingService;
   let emailTrackingService;
   let documentTemplateService;
   let databaseAdapter;
 
   beforeAll(() => {
     jest.resetModules();
-    jest.doMock('../../services/reportSchedulingService', () => ({
-      getUpcomingReports: jest.fn().mockResolvedValue([])
-    }));
     jest.doMock('../../services/emailTrackingService', () => ({
       listEmailRecords: jest.fn().mockResolvedValue({ records: [], total: 0 })
     }));
@@ -84,39 +85,15 @@ describe('#988 — report scheduling, email tracking, document templates, messag
       findByIdAndDelete: jest.fn()
     }));
 
-    reportScheduling = require('../../controllers/reportSchedulingController');
     emailTracking = require('../../controllers/emailTrackingController');
     documentTemplate = require('../../controllers/documentTemplateController');
     messageTrigger = require('../../controllers/messageTriggerController');
-    ReportSchedulingService = require('../../services/reportSchedulingService');
     emailTrackingService = require('../../services/emailTrackingService');
     documentTemplateService = require('../../services/documentTemplateService');
     databaseAdapter = require('../../services/databaseAdapter');
   });
 
   beforeEach(() => jest.clearAllMocks());
-
-  it('getUpcomingReports pins to the caller, not the query param', async () => {
-    // Was `req.query.companyId || null`, and the service treats null as EVERY
-    // company — so omitting the param returned platform-wide reports.
-    await reportScheduling.getUpcomingReports(
-      req('founder', { query: { companyId: VICTIM } }),
-      makeRes()
-    );
-
-    expect(ReportSchedulingService.getUpcomingReports).toHaveBeenCalledWith(60, OWN);
-  });
-
-  it('getUpcomingReports returns nothing, not everything, for a scopeless caller', async () => {
-    const res = makeRes();
-    await reportScheduling.getUpcomingReports(
-      req('founder', { query: { companyId: VICTIM }, companyId: null }),
-      res
-    );
-
-    expect(ReportSchedulingService.getUpcomingReports).not.toHaveBeenCalled();
-    expect(sent(res)).not.toContain(VICTIM);
-  });
 
   it('listEmailTracking pins to the caller', async () => {
     await emailTracking.listEmailTracking(

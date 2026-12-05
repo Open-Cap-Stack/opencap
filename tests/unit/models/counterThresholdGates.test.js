@@ -149,44 +149,6 @@ describe('#1892 counters that gate a decision', () => {
   });
 
   /* ---------------------------------------------------------------- *
-   * models/ScheduledReport.js — fail after 3 consecutive failures
-   * ---------------------------------------------------------------- */
-  describe('ScheduledReport.recordFailure honours the documented limit of 3', () => {
-    let ScheduledReport;
-    let state;
-
-    beforeEach(() => {
-      jest.resetModules();
-      const built = makeBaseMock();
-      state = built.state;
-      jest.doMock('../../../models/base/ZeroDBModel', () => built.mock);
-      // eslint-disable-next-line global-require
-      ScheduledReport = require('../../../models/ScheduledReport');
-      state.row = { scheduleId: 'sch_1', status: 'active', failureCount: 0 };
-    });
-
-    it('does not mark the schedule failed on its SECOND failure', async () => {
-      await ScheduledReport.recordFailure('sch_1', 'boom');
-      await ScheduledReport.recordFailure('sch_1', 'boom');
-      expect(state.writes[1].failureCount).toBe(2);
-      expect(state.writes[1].status).toBeUndefined();
-    });
-
-    it('marks it failed exactly on the THIRD', async () => {
-      await ScheduledReport.recordFailure('sch_1', 'boom');
-      await ScheduledReport.recordFailure('sch_1', 'boom');
-      await ScheduledReport.recordFailure('sch_1', 'boom');
-      expect(state.writes[2].failureCount).toBe(3);
-      expect(state.writes[2].status).toBe('failed');
-    });
-
-    it('records the error alongside an honest count', async () => {
-      await ScheduledReport.recordFailure('sch_1', 'disk full');
-      expect(state.writes[0]).toMatchObject({ failureCount: 1, lastError: 'disk full' });
-    });
-  });
-
-  /* ---------------------------------------------------------------- *
    * models/ScheduledTrigger.js — the INVERTED case
    * ---------------------------------------------------------------- */
   describe('ScheduledTrigger.markFailed stops retrying once attempts are exhausted', () => {

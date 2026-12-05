@@ -110,7 +110,10 @@ const PARENT_SCOPED = {
   TransferLog: 'via the transfer it records',
   WebhookDelivery: 'via its webhook subscription',
   WebhookEvent: 'via its webhook subscription',
-  ReportExecution: 'via the scheduled report executed',
+  // 'ReportExecution' REMOVED by #2189: models/ReportExecution.js is deleted
+  // (dead report-scheduling subsystem). An entry for a model that no longer
+  // exists is exactly the stale-ledger shape #1235 warns about, so it is
+  // removed rather than left describing a deleted file.
   ComplianceCheck: 'via the entity checked',
   AccountantQueue: 'via the queued item',
   Communication: 'via the recipient stakeholder',

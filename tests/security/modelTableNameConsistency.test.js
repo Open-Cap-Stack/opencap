@@ -80,7 +80,12 @@ const KNOWN_MISMATCHES = new Set([
   // indefinitely describing a file that does not exist; removed so the ledger
   // keeps meaning "these models are genuinely mismatched today".
   'RiskFactors', 'SAFE', 'SAFEConversion', 'SPVDocument',
-  'SPVInvestment', 'SPVInvestor', 'SPVasset', 'ScheduledReport', 'SecondaryMarketListing',
+  // 'ScheduledReport' REMOVED by #2189: models/ScheduledReport.js is deleted
+  // (dead report-scheduling subsystem, zero callers), so it declares no table
+  // and the stale-entry assertion below would have flagged this line. Removed
+  // because the model left, NOT because the mapping was fixed — same shape as
+  // #2124's Rule701Disclosure removal above.
+  'SPVInvestment', 'SPVInvestor', 'SPVasset', 'SecondaryMarketListing',
   'SecondaryTransaction', 'SecurityAudit', 'Settings', 'StakeholderReport',
   'StripeCustomer', 'Subscription', 'SubscriptionTier', 'TaxCalculator',
   'TransferApproval', 'TransferLog', 'Valuation409A', 'ValuationPartner',

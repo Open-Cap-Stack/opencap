@@ -347,34 +347,17 @@ class DatabaseAdapter {
       // only a map entry can resolve them.
       Webhook: 'webhookId',
       WebhookDelivery: 'deliveryId',
-      // #1748 Finding 2 — the same fixed-list gap in four more models, all with
-      // raw-param write sites. 14 `findByIdAndUpdate`/`findByIdAndDelete` calls
-      // between them resolved to `null`, which since #1452 means "matched
-      // nothing": the SILENT variant, not the loud #818 throw.
+      // #1748 Finding 2 — the same fixed-list gap in more models, all with
+      // raw-param write sites, resolving to `null` (the SILENT "matched
+      // nothing" variant since #1452, not the loud #818 throw).
       //
-      // `ScheduledReport` (5 updates + 1 delete) is the user-visible one.
-      // Reproduced against the real adapter:
+      // #2189: `ScheduledReport: 'scheduleId'` and `ReportExecution:
+      // 'executionId'` lived here, for that family's report-scheduling models.
+      // That whole subsystem (controller, service, both models, tests) was dead
+      // code — no route, no job, no caller — and has been deleted, so its two
+      // business-id map entries are removed with it. If report scheduling ever
+      // returns via revert, these entries return with the models they map.
       //
-      //   findOne({ scheduleId: 'RS-DEADBEEF' })  -> RS-DEADBEEF   (FILTER position works)
-      //   _resolveById('RS-DEADBEEF')             -> null
-      //   findByIdAndUpdate(scheduleId, paused)   -> null
-      //   stored status NOW                       -> 'active'      <- no error to the user
-      //
-      // So a user pauses a scheduled report, gets a 200, and it keeps emailing.
-      // `reportSchedulingService` reads `existing` via `findOne({ scheduleId })`
-      // first — which works — so the ownership check passes and the handler
-      // proceeds confidently to a write that does nothing. That read/write
-      // asymmetry is exactly what makes it silent.
-      ScheduledReport: 'scheduleId',
-      // `ReportExecution` records whether a scheduled run SUCCEEDED or FAILED
-      // (:612, :630). Silently not landing means the execution history — the
-      // only record of whether a report a customer relies on actually went out
-      // — is wrong.
-      //
-      // Mapped to its OWN `executionId`, not the `scheduleId` it also carries
-      // (models/ReportExecution.js:25-26). Same hazard as `WebhookDelivery`
-      // above: mapping a child to its parent's id resolves the wrong record.
-      ReportExecution: 'executionId',
       // The two secondary-market models: 3 updates each, all raw params.
       // `SecondaryTransaction` writes settlement and completion state; a
       // silent no-op there leaves a share transfer recorded as still pending
@@ -1120,7 +1103,8 @@ class DatabaseAdapter {
       'InvestorPreference': 'investor_preferences',
       'InvestorCommunicationTemplate': 'investor_communication_templates',
       'SecurityIssuance': 'security_issuances',
-      'ReportExecution': 'report_executions',
+      // #2189: 'ReportExecution': 'report_executions' removed — models/
+      // ReportExecution.js is deleted with the dead report-scheduling subsystem.
       'ScheduledTrigger': 'scheduled_triggers',
       'PreferredTerms': 'preferred_terms',
       'SubscriptionPlan': 'subscription_plans',
