@@ -129,14 +129,31 @@ async function readCapitalStructure(companyId) {
 const AINATIVE_BASE = 'https://api.ainative.studio';
 const AINATIVE_API_KEY = process.env.AINATIVE_API_KEY || process.env.ZERODB_API_KEY;
 
-// Per-step model selection:
-// - deepseek-r1: reasoning model for quantitative financial steps (DCF, OPM, comparables)
-// - mistral-large: fast, high-quality narrative prose for report writing and reconciliation
-// - minimax-image-01: image generation for PDF cover page
+// Per-step model selection (issue #2246):
+// - claude-sonnet-4.5: reasoning model for the quantitative financial steps (DCF,
+//   OPM, comparables) AND the narrative steps (reconciliation, report draft).
+//   Verified live on POST /v1/messages (200 with real content) on 2026-12-05.
+// - minimax-image-01: image generation for the PDF cover page. The cover image is
+//   OPTIONAL — generateCoverImage() below swallows every failure and returns null,
+//   and the caller treats null as "no image", so a dead image model can never fail
+//   the valuation.
+//
+// Why not the old deepseek-r1 / mistral-large? Both are dead on the AINative API:
+//   deepseek-r1          → 500 "model_deprecated" (mapped to a now-404 upstream model)
+//   mistral-large        → not available
+//   qwen3-235b-cerebras  → not available
+//   deepseek-v3          → chronic 429 (rate-limited, unreliable)
+// So the entire previous primary + fallback chain was dead, and every 409A job
+// failed at Step 1 "Researching comparables".
+//
+// How to re-check which models are actually callable (the AINative /v1/models
+// catalog is stale — several listed models 404 on a real call): POST /v1/messages
+// with a bogus model id; the error body returns the authoritative available-model
+// list. Trust a live 200 from /v1/messages, never the catalog.
 const MODELS = {
-  quantitative: 'deepseek-r1',    // comparables research, DCF, OPM/PWERM
-  narrative:    'mistral-large',  // reconciliation conclusion, full report draft
-  image:        'minimax-image-01' // cover page image
+  quantitative: 'claude-sonnet-4.5',  // comparables research, DCF, OPM/PWERM
+  narrative:    'claude-sonnet-4.5',  // reconciliation conclusion, full report draft
+  image:        'minimax-image-01'    // cover page image (optional — see note above)
 };
 
 const SYSTEM_PROMPT = `You are a qualified 409A valuation analyst. You produce IRC Section 409A compliant fair market value analyses for private company common stock. Your analysis must be:
@@ -146,10 +163,13 @@ const SYSTEM_PROMPT = `You are a qualified 409A valuation analyst. You produce I
 - Written in professional financial report language
 Always return valid JSON when asked for structured output.`;
 
-// Fallback chain: if primary model is overloaded (529/503/402), try the next one
+// Fallback chain: if the primary model is unavailable (overloaded 529/503/402/429,
+// deprecated 500 model_deprecated, or not found 404), try the next one. All entries
+// verified live on POST /v1/messages (200) on 2026-12-05. Since quantitative and
+// narrative now share the same primary (claude-sonnet-4.5), they share one chain.
 const FALLBACK_CHAIN = {
-  [MODELS.quantitative]: ['deepseek-v3', 'qwen3-235b-cerebras', 'mistral-large', 'deepseek-v3.2'],
-  [MODELS.narrative]:    ['deepseek-v3', 'qwen3-235b-cerebras', 'mistral-large', 'deepseek-v3.2'],
+  [MODELS.quantitative]: ['claude-opus-4', 'kimi-k2', 'mistral-3-14b'],
+  [MODELS.narrative]:    ['claude-opus-4', 'kimi-k2', 'mistral-3-14b'],
 };
 
 async function ainativeChat(messages, options = {}) {
@@ -160,7 +180,7 @@ async function ainativeChat(messages, options = {}) {
   for (const model of modelsToTry) {
     try {
       if (model !== primaryModel) {
-        console.log(`  [409A Agent] Falling back to ${model} (${primaryModel} overloaded)`);
+        console.log(`  [409A Agent] Falling back to ${model} (${primaryModel} unavailable)`);
       }
       const response = await axios.post(
         `${AINATIVE_BASE}/v1/messages`,
@@ -185,9 +205,29 @@ async function ainativeChat(messages, options = {}) {
       return content[0].text;
     } catch (err) {
       const status = err.response?.status;
-      if (status === 529 || status === 503 || status === 429 || status === 402) {
+      // A model can be unavailable in two distinct ways, and BOTH must advance to
+      // the next model in the chain (issue #2246):
+      //   1. Transiently overloaded / rate-limited / payment-gated: 529, 503, 429, 402.
+      //   2. Permanently gone for THIS model: 404 (model not found) or a
+      //      500 "model_deprecated". Before #2246 these threw immediately, so a
+      //      dead primary (deepseek-r1 → 500 model_deprecated) killed the whole job
+      //      instead of falling through to a live model. Now a dead primary
+      //      auto-recovers by trying the fallback chain, which keeps the feature
+      //      alive the next time a hardcoded model rots off the API.
+      const body = err.response?.data;
+      const errMsg = String(
+        body?.error?.message || body?.message || body?.error?.type ||
+        body?.error || body?.detail || err.message || ''
+      ).toLowerCase();
+      const modelGone =
+        status === 404 ||
+        (status === 500 && (errMsg.includes('model_deprecated') ||
+                            errMsg.includes('deprecated') ||
+                            errMsg.includes('model not found') ||
+                            errMsg.includes('not available')));
+      if (status === 529 || status === 503 || status === 429 || status === 402 || modelGone) {
         lastErr = err;
-        continue; // try next model
+        continue; // try next model in the fallback chain
       }
       throw err; // non-recoverable error
     }
@@ -698,6 +738,11 @@ module.exports = {
   runValuationAgent,
   generateCoverImage,
   MODELS,
+  // Issue #2246: exported so the model config and the fallback loop can be
+  // asserted directly — the live model constants, and that the loop advances to
+  // the next model on a simulated 500 model_deprecated / 404 (axios mocked).
+  FALLBACK_CHAIN,
+  ainativeChat,
   // Issue #2119: exported so the derivation can be asserted directly. It is the
   // denominator of an employee option strike price, so it is worth testing on
   // its own rather than only through a path that needs the whole agent mocked.
