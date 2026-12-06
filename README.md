@@ -47,10 +47,30 @@ Follow these steps to set up the project on your local machine:
 
 ### Prerequisites ✅
 
-- Node.js (v14 or higher)
-- Docker and Docker Compose (for containerized development)
+- **Node.js v18 or higher** and **npm v9+** (enforced by `package.json` `engines`)
+- Docker and Docker Compose (optional — for containerized development)
 - Git
-- ZeroDB Account (sign up at https://api.ainative.studio/)
+- A ZeroDB account (sign up at https://api.ainative.studio/) — the primary database, required to run the app
+
+### Quick start (TL;DR) ⚡
+
+For an experienced contributor who just wants the app running locally:
+
+```bash
+git clone https://github.com/Open-Cap-Stack/opencap.git
+cd opencap
+npm install
+cp .env.example .env          # then fill in the required values (see below)
+npm run dev                   # starts the API with nodemon on http://localhost:5000
+```
+
+Run the backend **and** the React frontend together:
+
+```bash
+npm run dev:full              # backend (nodemon) + frontend dev server concurrently
+```
+
+The rest of this section explains each required piece of configuration.
 
 ### Clone the Repository 📂
 
@@ -132,7 +152,7 @@ If you encounter any issues, check the [Troubleshooting Guide](docs/troubleshoot
 
 #### MongoDB Configuration (OPTIONAL - For Continuous Sync Only)
 
-**MongoDB is completely optional** and only needed if you want to use the continuous sync feature (GitHub Issue #14).
+**MongoDB is completely optional and NOT required to run the app.** OpenCap Stack fully migrated to ZeroDB (Phase 6); MongoDB is retained only for the legacy one-way continuous-sync feature (GitHub Issue #14). New contributors should ignore this section and run on ZeroDB alone.
 
 **To run OpenCap Stack without MongoDB:**
 1. Set `SYNC_ENABLED=false` in your `.env` file (or omit it entirely)
@@ -179,18 +199,68 @@ For detailed documentation, see [MongoDB to ZeroDB Sync Guide](./docs/mongodb-ze
 #### Server Configuration
 
 ```bash
-PORT=3001
+PORT=5000
 NODE_ENV=development
 ```
 
-#### Authentication
+The dev server listens on `http://localhost:5000`.
+
+#### Authentication & Secrets
+
+OpenCap Stack uses several independent signing secrets so a leak in one path can't compromise another. Generate strong random values for each (e.g. `openssl rand -hex 32`) and **never reuse the same value across them**:
 
 ```bash
+# Core login signing key (required)
 JWT_SECRET=your_jwt_secret_change_this_in_production
 JWT_EXPIRATION=24h
+
+# Password-reset tokens — MUST be distinct from JWT_SECRET
+# (so a reset token can never be used as a login token)
+JWT_RESET_SECRET=another_distinct_random_value
+
+# Email-verification token signing
+JWT_VERIFICATION_SECRET=another_distinct_random_value
 ```
 
-**Important**: Change the default JWT_SECRET to a strong, random value in production.
+**Important**: Change every default secret to a strong, random, unique value in production. `JWT_RESET_SECRET` in particular must differ from `JWT_SECRET`.
+
+#### OAuth / SSO (optional, for AINative SSO login)
+
+```bash
+# Enforce CSRF-protecting `state` on the OAuth flow in production.
+# Only set this to true once the frontend sends `state` on its OAuth start call.
+AINATIVE_OAUTH_REQUIRE_STATE=true
+```
+
+#### Mercury banking webhook (optional, only if you use Mercury)
+
+If you integrate Mercury for banking/payments, the webhook endpoint
+(`POST /api/v1/webhooks/mercury`) verifies Mercury's `Mercury-Signature` header.
+You must create the webhook **via Mercury's API** (not the dashboard) with a
+**write-enabled** token, then store the signing secret Mercury returns:
+
+```bash
+MERCURY_API_KEY=your_mercury_api_token          # read token is enough for reads; a write token is needed to create the webhook
+MERCURY_WEBHOOK_SECRET=the_secret_mercury_returns_on_webhook_create
+```
+
+When `MERCURY_WEBHOOK_SECRET` is unset, the webhook endpoint stays reachable
+(so Mercury's setup probe passes) but does not enforce signatures. Once set, it
+verifies every delivery against `${timestamp}.${rawBody}` and rejects anything
+unsigned or stale.
+
+#### MCP server (optional — manage your cap table from any AI chat)
+
+OpenCap Stack ships an MCP (Model Context Protocol) server so you can query and
+manage your cap table from Claude, Cursor, or any MCP client:
+
+```bash
+npx @opencapstack/mcp-server
+```
+
+Point it at your OpenCap API with the appropriate env vars (see
+`packages/opencap-mcp/README.md`). Irreversible tools (e.g. moving money)
+require explicit confirmation.
 
 ## Running the Project ▶️
 
