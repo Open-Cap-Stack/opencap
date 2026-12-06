@@ -123,9 +123,18 @@ exports.createDocumentAccess = async (req, res) => {
             updatedAt: new Date().toISOString()
         };
 
-        // Insert into ZeroDB
-        const result = await zerodbService.insertRow(TABLE_NAME, accessData);
-        const savedAccess = result.rows ? result.rows[0] : result;
+        // Insert into ZeroDB.
+        //
+        // Issue #2226: this controller writes through zerodbService.insertRow
+        // directly instead of a ZeroDBModel, so it never inherited the model's
+        // ensure-table-and-retry recovery (models/base/ZeroDBModel.js create()).
+        // On a project where the `document_access` table has not been created,
+        // the raw row POST returns a 404, which is exactly what production hit:
+        // POST /api/v1/document-access -> "Request failed with status code 404".
+        // Create the table and retry once, mirroring the model's behaviour, so
+        // the first write to a fresh project self-heals instead of failing.
+        const result = await insertWithTableEnsure(accessData);
+        const savedAccess = unwrapInserted(result);
 
         res.status(201).json({
             success: true,
@@ -133,9 +142,17 @@ exports.createDocumentAccess = async (req, res) => {
             message: 'Document access created successfully'
         });
     } catch (error) {
-        console.error('Error creating document access:', error);
+        // Log the full error, including any upstream HTTP status/body, so the
+        // real cause is visible to operators rather than hidden behind a
+        // generic client-facing message (issue #2226).
+        console.error('Error creating document access:', {
+            message: error.message,
+            status: error.response?.status,
+            data: error.response?.data
+        });
 
-        // Handle specific database errors
+        // A unique-constraint violation IS a client problem — the grant already
+        // exists — so keep the specific 409 mapping.
         if (error.message && error.message.includes('unique')) {
             return res.status(409).json({
                 success: false,
@@ -143,12 +160,66 @@ exports.createDocumentAccess = async (req, res) => {
             });
         }
 
-        res.status(400).json({
+        // Issue #2226: anything else reaching here is an unexpected store-side
+        // failure (a ZeroDB 404/500, a timeout, a dropped connection). It is NOT
+        // a 400 Bad Request — the request already passed validation middleware.
+        // Returning the raw axios "Request failed with status code 404" as a 400
+        // both mislabels the failure and leaks an opaque message. Surface a 500
+        // so clients can retry and monitoring is alerted; the underlying error
+        // is in the server log above, not echoed to the client.
+        res.status(500).json({
             success: false,
-            error: error.message || 'Failed to create document access'
+            error: 'Failed to create document access'
         });
     }
 };
+
+/**
+ * Insert an access grant, creating the backing table and retrying once if the
+ * store reports the table does not exist (issue #2226).
+ *
+ * This is the same recovery models/base/ZeroDBModel.js performs in its create()
+ * method; it is reproduced here because this controller intentionally writes
+ * through zerodbService directly rather than through a model. A 404 (table
+ * missing) or 500 from the first insert triggers createTable + one retry; any
+ * error from the retry (or a non-table error) propagates to the caller's catch.
+ *
+ * @param {Object} accessData - The row to insert
+ * @returns {Promise<Object>} The raw zerodbService.insertRow result
+ */
+async function insertWithTableEnsure(accessData) {
+    try {
+        return await zerodbService.insertRow(TABLE_NAME, accessData);
+    } catch (error) {
+        const status = error.response?.status;
+        const tableMissing = status === 404 || status === 500
+            || (error.message && (error.message.includes('404')
+                || error.message.includes('not found')));
+        if (!tableMissing) {
+            throw error;
+        }
+        // Table does not exist yet — create it and retry the insert once.
+        await zerodbService.createTable(TABLE_NAME, { fields: {} });
+        return zerodbService.insertRow(TABLE_NAME, accessData);
+    }
+}
+
+/**
+ * Normalise the varied shapes zerodbService.insertRow can return
+ * ({ rows: [...] }, { data: [...] }, or a bare row) into the saved access row.
+ * @param {Object} result - zerodbService.insertRow result
+ * @returns {Object} The inserted access grant
+ */
+function unwrapInserted(result) {
+    if (!result) return result;
+    if (Array.isArray(result.rows)) return result.rows[0];
+    if (Array.isArray(result.data)) {
+        const row = result.data[0];
+        // ZeroDB rows are { row_id, row_data }; expose the stored fields.
+        return row && row.row_data ? { ...row.row_data, row_id: row.row_id } : row;
+    }
+    return result;
+}
 
 /**
  * Get all document access entries

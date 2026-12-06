@@ -89,28 +89,79 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       });
     });
 
-    it('should handle creation errors', async () => {
-      mockReq.body = { AccessLevel: 'Read' };
+    // Issue #2226: an unexpected store failure is a server-side problem, not a
+    // bad request. It must surface as 500 so operators are alerted and clients
+    // can retry — the previous code returned 400, which both told the client
+    // "your request was malformed" (it was not) and hid the real failure.
+    it('should return 500 (not 400) when the store rejects the insert', async () => {
+      mockReq.body = { AccessLevel: 'Read', RelatedDocument: 'doc-1', User: 'u-1' };
 
       zerodbService.insertRow = jest.fn().mockRejectedValue(new Error('Insertion failed'));
 
       await documentAccessController.createDocumentAccess(mockReq, mockRes);
 
-      expect(mockStatus).toHaveBeenCalledWith(400);
-      expect(mockJson).toHaveBeenCalledWith({
-        success: false,
-        error: 'Insertion failed'
-      });
+      expect(mockStatus).toHaveBeenCalledWith(500);
+      expect(mockJson).toHaveBeenCalledWith(expect.objectContaining({
+        success: false
+      }));
     });
 
-    it('should validate required fields', async () => {
-      mockReq.body = {};
+    // Issue #2226: this is the exact production symptom. A ZeroDB-side 404 (the
+    // `document_access` table missing on the project) arrived as an axios error
+    // whose message is "Request failed with status code 404". The controller
+    // must NOT echo that back as a 400 — the table-not-found path is handled by
+    // an ensure+retry below; any 404 that survives that is a 500.
+    it('should NOT return a 400 wrapping an upstream 404 when retry also fails', async () => {
+      mockReq.body = { AccessLevel: 'Read', RelatedDocument: 'doc-1', User: 'u-1' };
 
-      zerodbService.insertRow = jest.fn().mockRejectedValue(new Error('Required fields missing'));
+      const notFound = new Error('Request failed with status code 404');
+      notFound.response = { status: 404 };
+      zerodbService.insertRow = jest.fn().mockRejectedValue(notFound);
+      // ensure/create also fails, so there is no clean recovery
+      zerodbService.createTable = jest.fn().mockRejectedValue(new Error('cannot create table'));
 
       await documentAccessController.createDocumentAccess(mockReq, mockRes);
 
-      expect(mockStatus).toHaveBeenCalledWith(400);
+      expect(mockStatus).not.toHaveBeenCalledWith(400);
+      expect(mockStatus).toHaveBeenCalledWith(500);
+    });
+
+    // Issue #2226: when the insert 404s because the table does not yet exist,
+    // the controller must create the table and retry — the same recovery the
+    // ZeroDBModel base performs for every model-backed controller. This one
+    // bypassed the model and so skipped that step, which is why the live
+    // create failed outright.
+    it('should create the table and retry when the first insert 404s', async () => {
+      mockReq.body = { AccessLevel: 'Read', RelatedDocument: 'doc-1', User: 'u-1' };
+
+      const notFound = new Error('Request failed with status code 404');
+      notFound.response = { status: 404 };
+      const insertedAccess = { accessId: 'access-xyz', AccessLevel: 'Read' };
+
+      zerodbService.insertRow = jest.fn()
+        .mockRejectedValueOnce(notFound)
+        .mockResolvedValueOnce({ rows: [insertedAccess] });
+      zerodbService.createTable = jest.fn().mockResolvedValue({ table_name: 'document_access' });
+
+      await documentAccessController.createDocumentAccess(mockReq, mockRes);
+
+      expect(zerodbService.createTable).toHaveBeenCalledWith('document_access', expect.any(Object));
+      expect(zerodbService.insertRow).toHaveBeenCalledTimes(2);
+      expect(mockStatus).toHaveBeenCalledWith(201);
+      expect(mockJson).toHaveBeenCalledWith(expect.objectContaining({
+        success: true,
+        data: insertedAccess
+      }));
+    });
+
+    it('should still return 409 when the store reports a unique-constraint violation', async () => {
+      mockReq.body = { AccessLevel: 'Read', RelatedDocument: 'doc-1', User: 'u-1' };
+
+      zerodbService.insertRow = jest.fn().mockRejectedValue(new Error('unique constraint violated'));
+
+      await documentAccessController.createDocumentAccess(mockReq, mockRes);
+
+      expect(mockStatus).toHaveBeenCalledWith(409);
     });
   });
 
@@ -367,21 +418,29 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       }
     });
 
-    it('should reject invalid AccessLevel values', async () => {
+    // Issue #2226: AccessLevel validation is performed by the
+    // validateDocumentAccessCreation MIDDLEWARE before this controller runs, so
+    // an invalid value never reaches the insert. If the store itself rejects a
+    // write for any reason, that is a server-side failure, not a 400 — the
+    // request already passed validation. (Previously this test mocked the store
+    // to reject and expected 400, which is precisely the mis-mapping this issue
+    // fixes.)
+    it('should surface an unexpected store rejection as 500, not 400', async () => {
       mockReq.body = {
         accessId: 'access-invalid',
-        AccessLevel: 'SuperAdmin',
+        AccessLevel: 'Read',
         RelatedDocument: 'doc-123',
         User: 'user-456'
       };
 
       zerodbService.insertRow = jest.fn().mockRejectedValue(
-        new Error('AccessLevel must be one of: Read, Write, Admin')
+        new Error('backing store write failed')
       );
 
       await documentAccessController.createDocumentAccess(mockReq, mockRes);
 
-      expect(mockStatus).toHaveBeenCalledWith(400);
+      expect(mockStatus).toHaveBeenCalledWith(500);
+      expect(mockStatus).not.toHaveBeenCalledWith(400);
     });
   });
 
