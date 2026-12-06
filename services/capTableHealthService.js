@@ -501,10 +501,52 @@ async function gatherCompanyData(companyId) {
     safeFind('Valuation409A', scope)
   ]);
 
-  // A share class is a row with a shareClassId; a SAFE is a row with a safeId.
-  // Counting a SAFE as a share class would both inflate shareClassCount and
-  // read as an over-issuance, since a SAFE carries no authorizedShares.
-  const shareClasses = securities.filter((row) => row && row.shareClassId && !row.safeId);
+  // Issue #2233: split the shared `securities` table by the fields each row
+  // type ACTUALLY carries, not by `shareClassId`.
+  //
+  // The old predicate was `row.shareClassId && !row.safeId`, but real
+  // share-class rows carry no `shareClassId`. They are written by
+  // `shareClassController.createShareClass`, which calls
+  // `databaseAdapter.create('ShareClass', ...)` — a raw POST that injects no
+  // `shareClassId` (only the unused `ShareClass.create` model method would mint
+  // one). So the live rows served by the canonical `GET /share-classes`
+  // endpoint look like
+  //   { name, type, classType, companyId, authorizedShares, issuedShares,
+  //     pricePerShare, votesPerShare, parValue, row_id }
+  // with NO `shareClassId` and NO `safeId`, and the old predicate dropped every
+  // one of them — reporting `shareClassCount: 0` and "No share classes defined"
+  // for companies that plainly have share classes.
+  //
+  // The canonical endpoint gets the right answer precisely because it reads
+  // `databaseAdapter.find('ShareClass', { companyId })` with NO
+  // `shareClassId` post-filter; this split is realigned to that reality.
+  //
+  // FOUR models share this physical table (#1398), so a positive share-class
+  // test must exclude all three siblings before trusting the positive signal:
+  //   SAFE              -> safeId / safeType       (no authorizedShares)
+  //   SAFEConversion    -> conversionId (+ safeId)
+  //   EquityPlan        -> _type === 'equity_plan' (+ planId)
+  // A genuine share class is none of those AND positively looks like one — it
+  // carries a classType or an authorizedShares count. Keeping a positive
+  // signal (rather than only "not a sibling") means a stray/blank row does not
+  // get counted as a share class.
+  const isSafeRow = (row) => Boolean(row.safeId || row.safeType);
+  const isConversionRow = (row) => Boolean(row.conversionId);
+  const isEquityPlanRow = (row) => row._type === 'equity_plan' || Boolean(row.planId);
+  const looksLikeShareClass = (row) =>
+    row.classType != null || row.authorizedShares != null;
+
+  const shareClasses = securities.filter(
+    (row) =>
+      row &&
+      !isSafeRow(row) &&
+      !isConversionRow(row) &&
+      !isEquityPlanRow(row) &&
+      looksLikeShareClass(row)
+  );
+  // A SAFE is still identified by its own key. (SAFE-conversion rows also carry
+  // safeId; counting them here is a pre-existing, separate concern — see #2233
+  // PR notes — and is unchanged by this fix.)
   const safes = securities.filter((row) => row && row.safeId);
 
   /**
