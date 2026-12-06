@@ -468,17 +468,34 @@ class AdvancedAnalyticsService {
    * sibling endpoints already use.
    *
    * Metric sources (chosen to reuse existing, tested service logic):
-   *  - totalStakeholders: count of the company's stakeholder rows, via
-   *    getStakeholderInsights() (which already returns `totalStakeholders`).
-   *  - documentsCount: count of the company's document rows, via
-   *    getDocumentAnalytics() (`totalDocuments`).
+   *  - totalStakeholders: count of the company's stakeholder rows
+   *    (Stakeholder.find).
+   *  - documentsCount: count of the company's document rows
+   *    (zerodbService.queryTable on `documents`).
    *  - totalEquityIssued: a DOLLAR figure. Summed as
    *    `issuedShares * pricePerShare` across the company's share classes.
    *    `issuedShares` is the ShareClass field for shares actually issued and
    *    `pricePerShare` is documented in the model as the issue price, so the
    *    product is the defensible "value of equity issued". Share-class numerics
    *    come back from ZeroDB as strings (#1220/#2035), so both operands are
-   *    coerced with numericField before multiplying to avoid concatenation.
+   *    coerced with numericField before multiplying to avoid concatenation. A
+   *    row missing either field contributes 0 (numericField's absent fallback),
+   *    never NaN — a real company whose share classes carry only
+   *    `authorizedShares` therefore reports $0 issued equity, not a 500.
+   *
+   * RESILIENCE (Issue #2228 follow-up to #2231): the first cut delegated the
+   * document count to getDocumentAnalytics(), which does `documents.forEach`
+   * directly on the queryTable result. For this company's `documents` query the
+   * result came back as ZeroDB's `{ data, total }` WRAPPER rather than a bare
+   * array (zerodbService._applyReadExactMatch returns the raw payload unchanged
+   * when the filter has no exact-matchable key), so `.forEach` threw
+   * `TypeError: documents.forEach is not a function` and 500'd the whole
+   * endpoint on real data. Fixed two ways: (1) count documents here by
+   * NORMALISING the query result to an array (`_asRows`) instead of trusting its
+   * shape, and (2) run each of the three aggregations in its OWN try/catch that
+   * defaults to 0, so one missing field or one unexpected store shape can never
+   * take down the entire summary. getDocumentAnalytics() is left untouched —
+   * it is a separately-tested sibling serving `/documents/:companyId`.
    *
    * @param {string} companyId - Company identifier (already tenant-resolved)
    * @returns {Object} { companyId, totalStakeholders, totalEquityIssued, documentsCount, generatedAt }
@@ -488,25 +505,83 @@ class AdvancedAnalyticsService {
       throw new Error('Company ID is required');
     }
 
-    const [stakeholderInsights, documentAnalytics, shareClasses] = await Promise.all([
-      this.getStakeholderInsights(companyId),
-      this.getDocumentAnalytics(companyId),
-      ShareClass.find({ companyId })
+    const [totalStakeholders, documentsCount, totalEquityIssued] = await Promise.all([
+      this._countStakeholders(companyId),
+      this._countDocuments(companyId),
+      this._sumEquityIssued(companyId)
     ]);
-
-    const totalEquityIssued = shareClasses.reduce((sum, sc) => {
-      const issuedShares = numericField(sc.issuedShares);
-      const pricePerShare = numericField(sc.pricePerShare);
-      return sum + issuedShares * pricePerShare;
-    }, 0);
 
     return {
       companyId,
-      totalStakeholders: stakeholderInsights.totalStakeholders,
+      totalStakeholders,
       totalEquityIssued,
-      documentsCount: documentAnalytics.totalDocuments,
+      documentsCount,
       generatedAt: new Date()
     };
+  }
+
+  /**
+   * Normalise whatever zerodbService.queryTable returned into a plain array.
+   * The store hands back a bare array in some cases and a `{ data, total }`
+   * wrapper in others (see getAnalyticsSummary's note), so no caller should
+   * assume one shape. Anything unrecognised yields an empty array.
+   * @private
+   */
+  _asRows(result) {
+    if (Array.isArray(result)) return result;
+    if (result && Array.isArray(result.data)) return result.data;
+    if (result && Array.isArray(result.rows)) return result.rows;
+    return [];
+  }
+
+  /**
+   * Count the company's stakeholders. Isolated + guarded so a failure here
+   * contributes 0 rather than 500-ing the summary. @private
+   */
+  async _countStakeholders(companyId) {
+    try {
+      const stakeholders = await Stakeholder.find({ companyId });
+      return Array.isArray(stakeholders) ? stakeholders.length : this._asRows(stakeholders).length;
+    } catch (error) {
+      console.error('[analytics summary] stakeholder count failed:', error.message);
+      return 0;
+    }
+  }
+
+  /**
+   * Count the company's documents. Reads the store directly and normalises the
+   * shape — the #2231 500 was a `.forEach` on a non-array result here. @private
+   */
+  async _countDocuments(companyId) {
+    try {
+      const result = await zerodbService.queryTable('documents', {
+        filter: { company_id: companyId }
+      });
+      return this._asRows(result).length;
+    } catch (error) {
+      console.error('[analytics summary] document count failed:', error.message);
+      return 0;
+    }
+  }
+
+  /**
+   * Sum issued equity value (dollars) across the company's share classes.
+   * numericField coerces ZeroDB's string numerics and maps an absent field to
+   * 0, so a share class carrying only `authorizedShares` adds 0, never NaN.
+   * Guarded so a store failure contributes 0 rather than 500-ing. @private
+   */
+  async _sumEquityIssued(companyId) {
+    try {
+      const shareClasses = this._asRows(await ShareClass.find({ companyId }));
+      return shareClasses.reduce((sum, sc) => {
+        const issuedShares = numericField(sc.issuedShares);
+        const pricePerShare = numericField(sc.pricePerShare);
+        return sum + issuedShares * pricePerShare;
+      }, 0);
+    } catch (error) {
+      console.error('[analytics summary] equity sum failed:', error.message);
+      return 0;
+    }
   }
 
   /**

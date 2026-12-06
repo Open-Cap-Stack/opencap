@@ -364,6 +364,69 @@ describe('Advanced Analytics Service', () => {
         expect(result.documentsCount).toBe(0);
         expect(result.totalEquityIssued).toBe(0);
       });
+
+      // Follow-up to #2231: the live 500 was `documents.forEach is not a
+      // function` — queryTable handed back ZeroDB's `{ data, total }` WRAPPER,
+      // not a bare array, for the real company COMP-1796519087961. This pins
+      // the wrapper shape so the handler must NOT throw on it.
+      it('should NOT 500 when queryTable returns a { data, total } wrapper instead of an array', async () => {
+        Stakeholder.find = jest.fn().mockResolvedValue([
+          { stakeholderId: 'SH001', name: 'Founder 1', role: 'Founder', totalGrantedShares: 8000000 },
+          { stakeholderId: 'SH002', name: 'Founder 2', role: 'Founder', totalGrantedShares: 2000000 },
+          { stakeholderId: 'SH003', name: 'Investor 1', role: 'Investor', totalGrantedShares: 0 }
+        ]);
+
+        // The exact prod shape: a wrapper object, not an array.
+        zerodbService.queryTable.mockResolvedValue({
+          data: [{ document_id: 'DOC001', type: 'safe', created_at: new Date('2026-11-01') }],
+          total: 1
+        });
+
+        ShareClass.find = jest.fn().mockResolvedValue([
+          { name: 'Class A Common', authorizedShares: '8000000' },
+          { name: 'Class B Preferred', authorizedShares: '2000000' }
+        ]);
+
+        let result;
+        await expect(
+          (async () => { result = await advancedAnalyticsService.getAnalyticsSummary('COMP-1796519087961'); })()
+        ).resolves.not.toThrow();
+
+        expect(result.totalStakeholders).toBe(3);
+        expect(result.documentsCount).toBe(1); // unwrapped from `.data`, not a throw
+      });
+
+      // Follow-up to #2231: share classes with NO issuedShares / pricePerShare
+      // (our real Class A Common / Class B Preferred carry only authorizedShares)
+      // must yield totalEquityIssued:0, never NaN and never a 500.
+      it('should report totalEquityIssued:0 for share classes lacking issuedShares/pricePerShare', async () => {
+        Stakeholder.find = jest.fn().mockResolvedValue([]);
+        zerodbService.queryTable.mockResolvedValue({ data: [], total: 0 });
+        ShareClass.find = jest.fn().mockResolvedValue([
+          { name: 'Class A Common', authorizedShares: '8000000' },
+          { name: 'Class B Preferred', authorizedShares: '2000000' }
+        ]);
+
+        const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
+
+        expect(result.totalEquityIssued).toBe(0);
+        expect(Number.isNaN(result.totalEquityIssued)).toBe(false);
+      });
+
+      // One failing sub-aggregation must not take down the whole summary.
+      it('should default a failed sub-aggregation to 0 rather than throwing', async () => {
+        Stakeholder.find = jest.fn().mockRejectedValue(new Error('stakeholder store down'));
+        zerodbService.queryTable.mockResolvedValue({ data: [{ document_id: 'D1' }], total: 1 });
+        ShareClass.find = jest.fn().mockResolvedValue([
+          { name: 'Common', issuedShares: '1000000', pricePerShare: '1' }
+        ]);
+
+        const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
+
+        expect(result.totalStakeholders).toBe(0);     // failed → 0, not a throw
+        expect(result.documentsCount).toBe(1);
+        expect(result.totalEquityIssued).toBe(1000000);
+      });
     });
   });
 
