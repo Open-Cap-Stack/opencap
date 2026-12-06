@@ -6,13 +6,45 @@
 const { createModel } = require('./base/ZeroDBModel');
 const { v4: uuidv4 } = require('uuid');
 
-// Valid activity types
+// Valid activity types.
+//
+// Issue #2229: the original 5 only covered document upload, a generic
+// stakeholder update, financial-report creation, login and a system catch-all,
+// so no create/delete of a stakeholder and no mutation of any other entity had
+// a type it could be logged under — and Activity.create THROWS on an unknown
+// type. The set is broadened here (the FOUNDATION) so the entity-mutation
+// controllers can be wired to logActivity in a separate PR without the model
+// rejecting their records.
+//
+// Naming convention, kept deliberately generic so create/update/delete of an
+// entity map onto a sensible type without one type per verb per entity:
+//   - <Entity>Created / <Entity>Deleted   where create and delete are distinct
+//     and worth distinguishing from an edit (stakeholders, documents).
+//   - <Entity>Update                       covers create-or-edit-or-delete of
+//     an entity where a single "something changed" record is sufficient.
+//   - a few domain verbs where the action, not the entity, is the point
+//     (SecurityIssued, ValuationRequested).
 const activityTypes = [
+    // Original 5 (unchanged — existing production rows stay valid).
     'DocumentUpload',
     'StakeholderUpdate',
     'FinancialReportCreated',
     'UserLogin',
-    'SystemUpdate'
+    'SystemUpdate',
+    // Issue #2229: broadened set for entity mutations.
+    'StakeholderCreated',
+    'StakeholderDeleted',
+    'ShareClassUpdate',
+    'SecurityIssued',
+    'FundraisingRoundUpdate',
+    'BoardMeetingUpdate',
+    'BoardMemberUpdate',
+    'ResolutionUpdate',
+    'ValuationRequested',
+    'SAFEUpdate',
+    'DataRoomUpdate',
+    'AssetUpdate',
+    'DocumentDeleted'
 ];
 
 // Schema definition for documentation and validation
