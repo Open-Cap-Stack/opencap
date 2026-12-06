@@ -86,6 +86,63 @@ describe('Advanced Analytics Controller', () => {
     });
   });
 
+  describe('GET /api/v1/advanced-analytics/summary (Issue #2228)', () => {
+    it('should return real company aggregates, not an empty stub', async () => {
+      // Non-platform caller: company comes from the JWT (companyId: COMP001).
+      mockReq.user = { id: 'USER001', _id: 'USER001', userId: 'USER001', role: 'founder', companyId: 'COMP001' };
+
+      advancedAnalyticsService.getAnalyticsSummary.mockResolvedValue({
+        companyId: 'COMP001',
+        totalStakeholders: 7,
+        totalEquityIssued: 2500000,
+        documentsCount: 12,
+        generatedAt: new Date()
+      });
+
+      await advancedAnalyticsController.getAnalyticsSummary(mockReq, mockRes);
+
+      // Service must be scoped to the caller's own company.
+      expect(advancedAnalyticsService.getAnalyticsSummary).toHaveBeenCalledWith('COMP001');
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      expect(mockRes.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          companyId: 'COMP001',
+          totalStakeholders: 7,
+          totalEquityIssued: 2500000,
+          documentsCount: 12
+        })
+      );
+
+      // The regression guard: the old stub returned {} — every metric 0/absent.
+      const payload = mockRes.json.mock.calls[0][0];
+      expect(payload.totalStakeholders).not.toBe(0);
+      expect(payload.totalEquityIssued).not.toBe(0);
+      expect(payload.documentsCount).not.toBe(0);
+    });
+
+    it('should return 403 when the caller has no company scope', async () => {
+      mockReq.user = { id: 'USER001', role: 'founder' }; // no companyId
+
+      await advancedAnalyticsController.getAnalyticsSummary(mockReq, mockRes);
+
+      expect(advancedAnalyticsService.getAnalyticsSummary).not.toHaveBeenCalled();
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+    });
+
+    it('should return 500 on service error', async () => {
+      mockReq.user = { id: 'USER001', role: 'founder', companyId: 'COMP001' };
+      advancedAnalyticsService.getAnalyticsSummary.mockRejectedValue(new Error('Service error'));
+
+      await advancedAnalyticsController.getAnalyticsSummary(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(500);
+      expect(mockRes.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: 'Failed to get analytics summary' })
+      );
+    });
+  });
+
   describe('POST /api/v1/analytics/dilution', () => {
     it('should calculate dilution analysis', async () => {
       mockReq.body = {

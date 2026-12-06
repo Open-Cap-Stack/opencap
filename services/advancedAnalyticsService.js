@@ -458,6 +458,58 @@ class AdvancedAnalyticsService {
   }
 
   /**
+   * Get a company-scoped analytics summary.
+   *
+   * Issue #2228: GET /api/v1/advanced-analytics/summary was an explicit
+   * `res.json({})` stub in app.js, so the frontend /analytics "Analytics
+   * Summary" tile always rendered 0 stakeholders / $0 equity / 0 documents
+   * even for companies with real cap tables. This method returns the three
+   * headline aggregates the tile reads, computed from the same sources the
+   * sibling endpoints already use.
+   *
+   * Metric sources (chosen to reuse existing, tested service logic):
+   *  - totalStakeholders: count of the company's stakeholder rows, via
+   *    getStakeholderInsights() (which already returns `totalStakeholders`).
+   *  - documentsCount: count of the company's document rows, via
+   *    getDocumentAnalytics() (`totalDocuments`).
+   *  - totalEquityIssued: a DOLLAR figure. Summed as
+   *    `issuedShares * pricePerShare` across the company's share classes.
+   *    `issuedShares` is the ShareClass field for shares actually issued and
+   *    `pricePerShare` is documented in the model as the issue price, so the
+   *    product is the defensible "value of equity issued". Share-class numerics
+   *    come back from ZeroDB as strings (#1220/#2035), so both operands are
+   *    coerced with numericField before multiplying to avoid concatenation.
+   *
+   * @param {string} companyId - Company identifier (already tenant-resolved)
+   * @returns {Object} { companyId, totalStakeholders, totalEquityIssued, documentsCount, generatedAt }
+   */
+  async getAnalyticsSummary(companyId) {
+    if (!companyId) {
+      throw new Error('Company ID is required');
+    }
+
+    const [stakeholderInsights, documentAnalytics, shareClasses] = await Promise.all([
+      this.getStakeholderInsights(companyId),
+      this.getDocumentAnalytics(companyId),
+      ShareClass.find({ companyId })
+    ]);
+
+    const totalEquityIssued = shareClasses.reduce((sum, sc) => {
+      const issuedShares = numericField(sc.issuedShares);
+      const pricePerShare = numericField(sc.pricePerShare);
+      return sum + issuedShares * pricePerShare;
+    }, 0);
+
+    return {
+      companyId,
+      totalStakeholders: stakeholderInsights.totalStakeholders,
+      totalEquityIssued,
+      documentsCount: documentAnalytics.totalDocuments,
+      generatedAt: new Date()
+    };
+  }
+
+  /**
    * Get predictive insights using vector embeddings
    * @param {string} companyId - Company identifier
    * @returns {Object} Predictive insights

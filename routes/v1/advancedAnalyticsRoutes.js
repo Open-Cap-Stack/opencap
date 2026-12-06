@@ -15,6 +15,19 @@ const advancedAnalyticsController = require('../../controllers/advancedAnalytics
 router.use(authenticateToken);
 
 /**
+ * @route GET /api/v1/advanced-analytics/summary
+ * @desc Analytics summary (stakeholder/equity/document aggregates) for the
+ *       caller's company. Company is resolved from the JWT, not the URL.
+ * @access Private
+ *
+ * Issue #2228: static route declared ABOVE the `/:companyId`-style param routes
+ * so "summary" can never be captured as a companyId. (The sibling routes are
+ * all prefixed — `/cap-table/:companyId` etc. — so none would actually swallow
+ * it, but keeping the static route first makes the ordering guarantee explicit.)
+ */
+router.get('/summary', hasRole(['super_admin', 'admin', 'founder', 'accountant', 'manager', 'service_provider', 'investor', 'employee', 'client']), advancedAnalyticsController.getAnalyticsSummary);
+
+/**
  * @route GET /api/v1/analytics/cap-table/:companyId
  * @desc Get cap table summary for a company
  * @access Private

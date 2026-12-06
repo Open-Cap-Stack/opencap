@@ -1434,8 +1434,24 @@ app.get('/api/v1/billing/current', authenticateToken, requireUserNotAgent, billi
 // fundraising-analytics — alias → /api/v1/fundraising
 const fundraisingAnalyticsRouteModule = safeRequire(path.join(__dirname, 'routes/v1/fundraisingAnalyticsRoutes'));
 if (fundraisingAnalyticsRouteModule) app.use('/api/v1/fundraising-analytics', fundraisingAnalyticsRouteModule);
-// advanced analytics summary stub
-app.get('/api/v1/advanced-analytics/summary', _stubObj);
+// advanced-analytics summary (Issue #2228): replaces the former `_stubObj`
+// (`res.json({})`) that made the frontend /analytics "Analytics Summary" tile
+// always read 0 stakeholders / $0 equity / 0 documents. The frontend calls
+// this exact `/advanced-analytics/summary` path, whereas advancedAnalyticsRoutes
+// is mounted at `/api/v1/analytics`, so the real handler is wired here directly
+// with the same auth the router's own `/summary` route uses (authenticateToken
+// + hasRole). The handler resolves the caller's company from the JWT
+// (resolveTargetCompanyId) and returns real company aggregates.
+{
+  const advancedAnalyticsController = require('./controllers/advancedAnalyticsController');
+  const { hasRole } = require('./middleware/rbacMiddleware');
+  app.get(
+    '/api/v1/advanced-analytics/summary',
+    authenticateToken,
+    hasRole(['super_admin', 'admin', 'founder', 'accountant', 'manager', 'service_provider', 'investor', 'employee', 'client']),
+    advancedAnalyticsController.getAnalyticsSummary
+  );
+}
 // fundraising-scenarios stub (used by fundraise model page)
 app.get('/api/v1/fundraising-scenarios', _stub);
 app.post('/api/v1/fundraising-scenarios', (req, res) => res.status(201).json({ ...req.body, id: Date.now().toString() }));

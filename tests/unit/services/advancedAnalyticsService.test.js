@@ -307,6 +307,66 @@ describe('Advanced Analytics Service', () => {
     });
   });
 
+  describe('Analytics Summary (Issue #2228)', () => {
+    describe('getAnalyticsSummary', () => {
+      it('should return real stakeholder/equity/document aggregates for the company', async () => {
+        const companyId = 'COMP001';
+
+        // 3 stakeholders for the company.
+        Stakeholder.find = jest.fn().mockResolvedValue([
+          { stakeholderId: 'SH001', name: 'Founder 1', role: 'Founder', totalGrantedShares: 40000000 },
+          { stakeholderId: 'SH002', name: 'Investor 1', role: 'Investor', totalGrantedShares: 15000000 },
+          { stakeholderId: 'SH003', name: 'Employee 1', role: 'Employee', totalGrantedShares: 5000000 }
+        ]);
+
+        // 2 documents for the company (getDocumentAnalytics reads ZeroDB).
+        zerodbService.queryTable.mockResolvedValue([
+          { document_id: 'DOC001', type: 'financial_report', created_at: new Date('2023-01-15') },
+          { document_id: 'DOC002', type: 'cap_table', created_at: new Date('2023-02-20') }
+        ]);
+
+        // Share classes carry ZeroDB's string numerics (#1220/#2035):
+        //   Common:    1,000,000 issued @ $1.50 = $1,500,000
+        //   Preferred:   500,000 issued @ $2.00 = $1,000,000
+        //   Total issued equity value = $2,500,000
+        ShareClass.find = jest.fn().mockResolvedValue([
+          { name: 'Common', issuedShares: '1000000', pricePerShare: '1.5' },
+          { name: 'Preferred', issuedShares: '500000', pricePerShare: '2' }
+        ]);
+
+        const result = await advancedAnalyticsService.getAnalyticsSummary(companyId);
+
+        expect(result.companyId).toBe(companyId);
+        expect(result.totalStakeholders).toBe(3);
+        expect(result.documentsCount).toBe(2);
+        // Coerced then summed — proves string numerics were added, not concatenated.
+        expect(result.totalEquityIssued).toBe(2500000);
+
+        // Regression guard against the old `{}` stub: none of these are 0.
+        expect(result.totalStakeholders).not.toBe(0);
+        expect(result.documentsCount).not.toBe(0);
+        expect(result.totalEquityIssued).not.toBe(0);
+      });
+
+      it('should throw when companyId is missing', async () => {
+        await expect(advancedAnalyticsService.getAnalyticsSummary())
+          .rejects.toThrow('Company ID is required');
+      });
+
+      it('should return zeroed equity when there are no share classes', async () => {
+        Stakeholder.find = jest.fn().mockResolvedValue([]);
+        zerodbService.queryTable.mockResolvedValue([]);
+        ShareClass.find = jest.fn().mockResolvedValue([]);
+
+        const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
+
+        expect(result.totalStakeholders).toBe(0);
+        expect(result.documentsCount).toBe(0);
+        expect(result.totalEquityIssued).toBe(0);
+      });
+    });
+  });
+
   describe('Document Analytics', () => {
     describe('getDocumentAnalytics', () => {
       it('should analyze document patterns using ZeroDB', async () => {

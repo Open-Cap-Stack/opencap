@@ -11,6 +11,7 @@ const advancedAnalyticsService = require('../services/advancedAnalyticsService')
 const { assertCompanyOwnership,
   assertCompanyParam,
   isPlatformRole,
+  resolveTargetCompanyId,
 } = require('../middleware/companyScope');
 
 // Issue #1148 (follow-up to #1519): this file used to carry its own
@@ -35,6 +36,37 @@ const isPlatformCaller = (req) => isPlatformRole(req.user?.role);
 // across 53 call sites, so a correction to the role set or the
 // case-normalisation had to be made nine times by hand — the drift shape
 // #1007/#1008 eliminated for ADMIN_ROLES, recurring one layer up.
+/**
+ * Get analytics summary for the caller's company
+ * GET /api/v1/advanced-analytics/summary
+ *
+ * Issue #2228: replaces the `res.json({})` stub in app.js. The company is
+ * never named in the URL — it is resolved from the caller's JWT via
+ * resolveTargetCompanyId, the same resolver the rest of the tenancy layer
+ * uses: a non-platform role always gets its own JWT companyId (no spoofing),
+ * and a platform role may target a company named in the query/body. That makes
+ * the endpoint safe without a `:companyId` path segment.
+ */
+const getAnalyticsSummary = async (req, res) => {
+  try {
+    const companyId = resolveTargetCompanyId(req);
+
+    if (!companyId) {
+      return res.status(403).json({ error: 'Access denied: no company scope' });
+    }
+
+    const result = await advancedAnalyticsService.getAnalyticsSummary(companyId);
+
+    res.status(200).json(result);
+  } catch (error) {
+    console.error('Analytics summary error:', error);
+    res.status(500).json({
+      error: 'Failed to get analytics summary',
+      details: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+};
+
 /**
  * Get cap table summary
  * GET /api/v1/analytics/cap-table/:companyId
@@ -495,6 +527,7 @@ const batchGetMetrics = async (req, res) => {
 };
 
 module.exports = {
+  getAnalyticsSummary,
   getCapTableSummary,
   getDilutionAnalysis,
   getInvestmentTrends,
