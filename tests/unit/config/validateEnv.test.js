@@ -297,4 +297,148 @@ describe('validateEnvironment', () => {
       }
     });
   });
+
+  // Issue #2251: QuickBooks integration env report at boot.
+  //
+  // The report distinguishes three states: fully configured (quiet), partially
+  // configured (a loud warning — the dangerous case that looks healthy at boot
+  // and fails on "Connect QuickBooks"), and not configured at all (a quiet
+  // info note, because the integration is optional). It also surfaces the
+  // OAUTH_STATE_SECRET → JWT_SECRET fallback and the resolved Intuit host.
+  describe('QuickBooks integration (#2251)', () => {
+    // The five vars treated as REQUIRED for the integration.
+    const QB_IDENTITY = ['QUICKBOOKS_CLIENT_ID', 'QUICKBOOKS_CLIENT_SECRET', 'QUICKBOOKS_REDIRECT_URI'];
+    const ALL_QB = [
+      ...QB_IDENTITY,
+      'QUICKBOOKS_ENVIRONMENT',
+      'QUICKBOOKS_API_BASE_URL',
+      'QUICKBOOKS_OAUTH_STATE_SECRET',
+      'QUICKBOOKS_WEBHOOK_VERIFIER_TOKEN',
+    ];
+
+    const partialWarning = (w) => w.includes('QuickBooks integration is only PARTIALLY configured');
+    const notConfiguredNote = (n) => n.includes('QuickBooks integration is not configured');
+    const fallbackNote = (n) => n.includes('QUICKBOOKS_OAUTH_STATE_SECRET is not set')
+      && n.includes('JWT_SECRET');
+    const hostNote = (n) => n.includes('QuickBooks Intuit host');
+
+    beforeEach(() => {
+      process.env.NODE_ENV = 'development';
+      process.env.JWT_SECRET = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6';
+      process.env.ZERODB_API_KEY = 'some-key';
+      process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+      ALL_QB.forEach((v) => delete process.env[v]);
+    });
+
+    it('notes "not configured" (no warning) when none of the QB vars are set', () => {
+      const result = validateEnvironment();
+      expect((result.info || []).some(notConfiguredNote)).toBe(true);
+      expect((result.warnings || []).some(partialWarning)).toBe(false);
+    });
+
+    it('warns when the integration is PARTIALLY configured (some but not all required vars)', () => {
+      // client id + secret present, but no redirect URI → half-wired.
+      process.env.QUICKBOOKS_CLIENT_ID = 'ABc123';
+      process.env.QUICKBOOKS_CLIENT_SECRET = 'shh';
+      const result = validateEnvironment();
+      expect((result.warnings || []).some(partialWarning)).toBe(true);
+      // The warning names the specific var(s) that are missing.
+      const w = (result.warnings || []).find(partialWarning);
+      expect(w).toMatch(/QUICKBOOKS_REDIRECT_URI/);
+      // Partial config must never be a "not configured" note at the same time.
+      expect((result.info || []).some(notConfiguredNote)).toBe(false);
+    });
+
+    it('treats a missing ENCRYPTION_KEY as a partial-config gap for QuickBooks', () => {
+      process.env.QUICKBOOKS_CLIENT_ID = 'ABc123';
+      process.env.QUICKBOOKS_CLIENT_SECRET = 'shh';
+      process.env.QUICKBOOKS_REDIRECT_URI = 'https://opencapstack.com/api/v1/integrations/quickbooks/callback';
+      delete process.env.ENCRYPTION_KEY;
+      const result = validateEnvironment();
+      const w = (result.warnings || []).find(partialWarning);
+      expect(w).toBeDefined();
+      expect(w).toMatch(/ENCRYPTION_KEY/);
+    });
+
+    it('is quiet (no partial warning, no not-configured note) when fully configured', () => {
+      process.env.QUICKBOOKS_CLIENT_ID = 'ABc123';
+      process.env.QUICKBOOKS_CLIENT_SECRET = 'shh';
+      process.env.QUICKBOOKS_REDIRECT_URI = 'https://opencapstack.com/api/v1/integrations/quickbooks/callback';
+      process.env.QUICKBOOKS_OAUTH_STATE_SECRET = 'state-secret';
+      // ENCRYPTION_KEY set in beforeEach.
+      const result = validateEnvironment();
+      expect((result.warnings || []).some(partialWarning)).toBe(false);
+      expect((result.info || []).some(notConfiguredNote)).toBe(false);
+    });
+
+    it('surfaces the OAUTH_STATE_SECRET → JWT_SECRET fallback when the dedicated secret is unset', () => {
+      process.env.QUICKBOOKS_CLIENT_ID = 'ABc123';
+      process.env.QUICKBOOKS_CLIENT_SECRET = 'shh';
+      process.env.QUICKBOOKS_REDIRECT_URI = 'https://opencapstack.com/api/v1/integrations/quickbooks/callback';
+      delete process.env.QUICKBOOKS_OAUTH_STATE_SECRET; // JWT_SECRET is set (beforeEach)
+      const result = validateEnvironment();
+      expect((result.info || []).some(fallbackNote)).toBe(true);
+    });
+
+    it('does not claim the JWT_SECRET fallback when a dedicated OAUTH_STATE_SECRET is set', () => {
+      process.env.QUICKBOOKS_CLIENT_ID = 'ABc123';
+      process.env.QUICKBOOKS_CLIENT_SECRET = 'shh';
+      process.env.QUICKBOOKS_REDIRECT_URI = 'https://opencapstack.com/api/v1/integrations/quickbooks/callback';
+      process.env.QUICKBOOKS_OAUTH_STATE_SECRET = 'dedicated';
+      const result = validateEnvironment();
+      expect((result.info || []).some(fallbackNote)).toBe(false);
+    });
+
+    it('reports the resolved Intuit host — sandbox by default', () => {
+      process.env.QUICKBOOKS_CLIENT_ID = 'ABc123';
+      process.env.QUICKBOOKS_CLIENT_SECRET = 'shh';
+      process.env.QUICKBOOKS_REDIRECT_URI = 'https://opencapstack.com/api/v1/integrations/quickbooks/callback';
+      delete process.env.QUICKBOOKS_ENVIRONMENT;
+      const result = validateEnvironment();
+      const note = (result.info || []).find(hostNote);
+      expect(note).toBeDefined();
+      expect(note).toMatch(/sandbox-quickbooks\.api\.intuit\.com/);
+    });
+
+    it('reports the production Intuit host when QUICKBOOKS_ENVIRONMENT=production', () => {
+      process.env.QUICKBOOKS_CLIENT_ID = 'ABc123';
+      process.env.QUICKBOOKS_CLIENT_SECRET = 'shh';
+      process.env.QUICKBOOKS_REDIRECT_URI = 'https://opencapstack.com/api/v1/integrations/quickbooks/callback';
+      process.env.QUICKBOOKS_ENVIRONMENT = 'production';
+      const result = validateEnvironment();
+      const note = (result.info || []).find(hostNote);
+      expect(note).toBeDefined();
+      expect(note).toMatch(/\bquickbooks\.api\.intuit\.com/);
+      expect(note).not.toMatch(/sandbox/);
+    });
+
+    it('honours an explicit QUICKBOOKS_API_BASE_URL override in the host report', () => {
+      process.env.QUICKBOOKS_CLIENT_ID = 'ABc123';
+      process.env.QUICKBOOKS_CLIENT_SECRET = 'shh';
+      process.env.QUICKBOOKS_REDIRECT_URI = 'https://opencapstack.com/api/v1/integrations/quickbooks/callback';
+      process.env.QUICKBOOKS_API_BASE_URL = 'https://proxy.internal.example.com';
+      const result = validateEnvironment();
+      const note = (result.info || []).find(hostNote);
+      expect(note).toMatch(/proxy\.internal\.example\.com/);
+    });
+
+    it('never throws on account of QuickBooks, even in production with QB fully unset', () => {
+      process.env.NODE_ENV = 'production';
+      process.env.JWT_SECRET = 'a]3kF9!mZ#qR7wL$2pX8nC&5vB0jT*6d';
+      process.env.JWT_REFRESH_SECRET = 'r1e2f3r4e5s6h7s8e9c0r1e2t3k4e5y6';
+      process.env.ZERODB_API_KEY = 'valid-key';
+      process.env.PLUGIN_CLIENT_ID = 'x';
+      process.env.PLUGIN_CLIENT_SECRET = 'y';
+      process.env.PLUGIN_REDIRECT_URI = 'https://example.com/cb';
+      process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+      ALL_QB.forEach((v) => delete process.env[v]);
+      // QB being unconfigured must never be the reason the boot fails.
+      try {
+        const result = validateEnvironment();
+        expect((result.errors || []).some((e) => /QUICKBOOKS/.test(e))).toBe(false);
+      } catch (err) {
+        expect(err.message).not.toMatch(/QUICKBOOKS/);
+      }
+    });
+  });
 });

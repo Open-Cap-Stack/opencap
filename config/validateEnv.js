@@ -12,6 +12,11 @@ function validateEnvironment() {
   const isProd = process.env.NODE_ENV === 'production';
   const warnings = [];
   const errors = [];
+  // Informational boot notes: things an operator should SEE in the deploy log
+  // but that are not problems — a resolved default, a deliberate fallback, an
+  // optional integration left unconfigured. Kept distinct from `warnings` so a
+  // quiet note cannot be mistaken for a scary warning (#2251).
+  const info = [];
 
   // JWT_SECRET is always required
   if (!process.env.JWT_SECRET) {
@@ -441,9 +446,130 @@ function validateEnvironment() {
     );
   }
 
+  // Issue #2251: QuickBooks integration boot report.
+  //
+  // The QuickBooks integration (epic #759) is complete and deployed, but none
+  // of its env vars were reported here — so a deploy missing credentials looked
+  // perfectly healthy at boot and failed only when a user clicked "Connect
+  // QuickBooks". This block makes the three states distinguishable in the deploy
+  // log: fully configured (quiet), PARTIALLY configured (a loud warning), and
+  // not configured at all (a quiet info note, because the integration is
+  // optional).
+  //
+  // A WARNING, NOT AN ERROR, for the partial case, and only a note for the rest:
+  // consistent with the Mercury/x402/SSO rules above, QuickBooks is an optional
+  // integration and the rest of the API is fully usable without it, so none of
+  // this may fail the boot. The partial case is the dangerous one precisely
+  // because it does not fail at boot — it fails later, on the user action — and
+  // that is what the warning exists to pull forward.
+  //
+  // THE REPORT IS DERIVED FROM THE SAME VALUES THE CODE USES, not re-spelled.
+  // The required set, the state-secret fallback, and the resolved host are each
+  // read exactly as services/quickbooksService.js and
+  // controllers/quickbooksOAuthController.js resolve them, so the report cannot
+  // drift from what it reports on — the x402 rule above: "a warning that
+  // disagrees with the thing it reports on is worse than none." A hand-rolled
+  // presence check here (e.g. `!process.env.QUICKBOOKS_OAUTH_STATE_SECRET`
+  // claiming "unset" while the code happily falls back to JWT_SECRET) is exactly
+  // the drift that rule forbids.
+  {
+    // The vars that signal an intent to configure QuickBooks at all. The OAuth
+    // consent/callback flow cannot function without these three, and each is
+    // read directly by the connect flow (QUICKBOOKS_CLIENT_ID /
+    // QUICKBOOKS_CLIENT_SECRET in clientAuthHeader, QUICKBOOKS_REDIRECT_URI in
+    // redirectUri()).
+    const qbIdentityVars = {
+      QUICKBOOKS_CLIENT_ID: process.env.QUICKBOOKS_CLIENT_ID,
+      QUICKBOOKS_CLIENT_SECRET: process.env.QUICKBOOKS_CLIENT_SECRET,
+      QUICKBOOKS_REDIRECT_URI: process.env.QUICKBOOKS_REDIRECT_URI,
+    };
+    const anyQbIntent = Object.values(qbIdentityVars).some(Boolean);
+
+    if (!anyQbIntent) {
+      // None of the identity vars set → the integration is simply not
+      // configured. A quiet note, not a warning: QuickBooks is optional and an
+      // operator who never meant to enable it should not see alarm.
+      info.push(
+        'QuickBooks integration is not configured (no QUICKBOOKS_CLIENT_ID / '
+        + 'QUICKBOOKS_CLIENT_SECRET / QUICKBOOKS_REDIRECT_URI). This is an '
+        + 'optional integration; see docs/integrations/QUICKBOOKS_SETUP.md to '
+        + 'enable it.'
+      );
+    } else {
+      // Some QB intent is present → every required var must be present, or the
+      // integration is half-wired: healthy at boot, failing on "Connect
+      // QuickBooks". The required set is the five named in #2251:
+      //   - the three identity vars above,
+      //   - ENCRYPTION_KEY (token encryption on the callback write — also
+      //     validated for its own sake above, so this only adds the QB context),
+      //   - and an OAuth-state signing secret, which stateSecret() resolves as
+      //     QUICKBOOKS_OAUTH_STATE_SECRET || JWT_SECRET. A dedicated secret is
+      //     preferred but JWT_SECRET is an accepted fallback, so the required
+      //     condition is "either is present", matching the code rather than
+      //     demanding the dedicated one.
+      const missing = [];
+      for (const [name, value] of Object.entries(qbIdentityVars)) {
+        if (!value) missing.push(name);
+      }
+      if (!process.env.ENCRYPTION_KEY) missing.push('ENCRYPTION_KEY');
+      const hasStateSecret = Boolean(
+        process.env.QUICKBOOKS_OAUTH_STATE_SECRET || process.env.JWT_SECRET
+      );
+      if (!hasStateSecret) missing.push('QUICKBOOKS_OAUTH_STATE_SECRET (or JWT_SECRET)');
+
+      if (missing.length > 0) {
+        warnings.push(
+          'QuickBooks integration is only PARTIALLY configured — some QuickBooks '
+          + 'env vars are set but these required ones are missing: '
+          + `${missing.join(', ')}. The integration will look healthy at boot and `
+          + 'fail only when a user clicks "Connect QuickBooks" (connect throws, or '
+          + 'the callback cannot encrypt tokens). Set the missing vars or unset the '
+          + 'rest; see docs/integrations/QUICKBOOKS_SETUP.md (#2251).'
+        );
+      }
+
+      // Surface the OAUTH_STATE_SECRET → JWT_SECRET fallback. It does not fail —
+      // it quietly signs OAuth state with the session-signing secret — so it
+      // must be VISIBLE rather than only discoverable by reading stateSecret().
+      if (!process.env.QUICKBOOKS_OAUTH_STATE_SECRET && process.env.JWT_SECRET) {
+        info.push(
+          'QUICKBOOKS_OAUTH_STATE_SECRET is not set — QuickBooks OAuth state is '
+          + 'being signed with JWT_SECRET (a deliberate, supported fallback). Set '
+          + 'QUICKBOOKS_OAUTH_STATE_SECRET to sign it with a dedicated secret '
+          + '(#2251).'
+        );
+      }
+
+      // Report the RESOLVED Intuit host, resolved exactly as
+      // services/quickbooksService.js does (QUICKBOOKS_API_BASE_URL wins;
+      // otherwise the QUICKBOOKS_ENVIRONMENT switch, defaulting to sandbox). A
+      // prod deploy that forgot QUICKBOOKS_ENVIRONMENT reads the sandbox host and
+      // finds no data — this line makes that immediate instead of mysterious.
+      const resolvedHost = process.env.QUICKBOOKS_API_BASE_URL
+        || (process.env.QUICKBOOKS_ENVIRONMENT === 'production'
+          ? 'https://quickbooks.api.intuit.com'
+          : 'https://sandbox-quickbooks.api.intuit.com');
+      const envLabel = process.env.QUICKBOOKS_API_BASE_URL
+        ? 'explicit QUICKBOOKS_API_BASE_URL'
+        : (process.env.QUICKBOOKS_ENVIRONMENT === 'production' ? 'production' : 'sandbox (default)');
+      info.push(
+        `QuickBooks Intuit host in use: ${resolvedHost} [${envLabel}]. `
+        + 'A production deploy that leaves QUICKBOOKS_ENVIRONMENT unset reads the '
+        + 'SANDBOX host and will find no real data (#2251).'
+      );
+    }
+  }
+
   // Emit warnings for non-production environments
   if (warnings.length > 0) {
     warnings.forEach(w => console.warn(`WARNING: ${w}`));
+  }
+
+  // Emit informational notes (resolved defaults, deliberate fallbacks, optional
+  // integrations left off). Not warnings — logged at info level so they read as
+  // "here is what is in effect", not "here is a problem".
+  if (info.length > 0) {
+    info.forEach(n => console.info(`INFO: ${n}`));
   }
 
   // In production, throw if there are any errors
@@ -453,7 +579,7 @@ function validateEnvironment() {
     );
   }
 
-  return { warnings, errors };
+  return { warnings, errors, info };
 }
 
 module.exports = { validateEnvironment };
