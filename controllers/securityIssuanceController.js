@@ -19,6 +19,9 @@ const {
 } = require('../models/SecurityIssuance');
 
 const { isCompanyScopeSatisfied, ADMIN_ROLES } = require('../middleware/companyScope');
+// Issue #2229: emit an activity-log record on a successful issuance create so
+// the GET /activities audit feed populates. The service never throws.
+const { logActivityFromReq } = require('../services/activityLogService');
 
 const TABLE_NAME = 'security_issuances';
 
@@ -350,6 +353,15 @@ const createSecurityIssuance = async (req, res) => {
       const item = rows[0];
       createdIssuance = item.row_data ? { ...item.row_data, row_id: item.row_id } : item;
     }
+
+    // Issue #2229: record the issuance on the success path only.
+    const issuanceId = createdIssuance?.issuanceId || data.issuanceId;
+    const relatedId = createdIssuance?.row_id || issuanceId;
+    await logActivityFromReq(req, {
+      activityType: 'SecurityIssued',
+      changesMade: `Issued ${data.securityType || 'security'} ${issuanceId || ''}`.trim(),
+      relatedObjects: relatedId ? [relatedId] : [],
+    });
 
     return res.status(201).json({
       success: true,

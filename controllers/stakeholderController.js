@@ -11,6 +11,11 @@ const { parsePagination } = require('../middleware/pagination');
 const { resolveTargetCompanyId, assertCompanyOwnership } = require('../middleware/companyScope');
 const logger = require('../utils/logger');
 const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
+// Issue #2229: emit an activity-log record on each successful cap-table
+// mutation so the GET /activities audit feed actually populates. The service
+// never throws (returns null on failure), so a logging failure cannot break
+// the mutation it records.
+const { logActivityFromReq } = require('../services/activityLogService');
 // Issue #1064 part 2: the delete guard. Imported as a module rather than
 // inlined so the audit that FINDS orphans (#1429) and the guard that PREVENTS
 // them share one definition of what references a stakeholder — if they
@@ -124,6 +129,16 @@ exports.createStakeholder = async (req, res) => {
     }
 
     const stakeholder = await Stakeholder.create(data);
+
+    // Issue #2229: record the create on the success path only.
+    const createdName = stakeholder?.name || data.name;
+    const createdId = stakeholder?.stakeholderId || stakeholder?.row_id || stakeholder?._id;
+    await logActivityFromReq(req, {
+      activityType: 'StakeholderCreated',
+      changesMade: `Created stakeholder ${createdName || createdId || ''}`.trim(),
+      relatedObjects: createdId ? [createdId] : [],
+    });
+
     res.status(201).json(normalizeForDisplay(stakeholder));
   } catch (error) {
     logger.error('Error creating stakeholder', { error: error.message });
@@ -360,6 +375,15 @@ exports.updateStakeholderById = async (req, res) => {
       return res.status(404).json({ error: 'Stakeholder not found' });
     }
 
+    // Issue #2229: record the update on the success path only.
+    const updatedName = stakeholder?.name || existing?.name;
+    const updatedId = stakeholder?.stakeholderId || stakeholder?.row_id || req.params.id;
+    await logActivityFromReq(req, {
+      activityType: 'StakeholderUpdate',
+      changesMade: `Updated stakeholder ${updatedName || updatedId || ''}`.trim(),
+      relatedObjects: updatedId ? [updatedId] : [],
+    });
+
     res.status(200).json({ stakeholder: normalizeForDisplay(stakeholder) });
   } catch (error) {
     logger.error('Error updating stakeholder', { error: error.message });
@@ -487,6 +511,16 @@ exports.deleteStakeholderById = async (req, res) => {
       });
       return res.status(500).json({ error: 'Error deleting stakeholder' });
     }
+
+    // Issue #2229: record the delete on the success path only, after the row
+    // was actually removed.
+    const deletedName = stakeholder?.name || existing?.name;
+    const deletedId = existing?.stakeholderId || existing?.row_id || req.params.id;
+    await logActivityFromReq(req, {
+      activityType: 'StakeholderDeleted',
+      changesMade: `Deleted stakeholder ${deletedName || deletedId || ''}`.trim(),
+      relatedObjects: deletedId ? [deletedId] : [],
+    });
 
     res.status(200).json({ message: 'Stakeholder deleted' });
   } catch (error) {

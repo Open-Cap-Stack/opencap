@@ -7,6 +7,11 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const { errorResponse } = require('../middleware/errorResponse');
 const { assertCompanyOwnership, resolveTargetCompanyId, stripTenancyFields } = require('../middleware/companyScope');
+// Issue #2229: emit an activity-log record on each successful cap-table
+// mutation. There is no separate ShareClassCreated/Deleted activity type, so
+// all three mutations use ShareClassUpdate with a changesMade string that names
+// the operation. The service never throws.
+const { logActivityFromReq } = require('../services/activityLogService');
 
 const MODEL_NAME = 'ShareClass';
 
@@ -110,6 +115,16 @@ const createShareClass = async (req, res) => {
       type: body.classType || body.type,
       ...(companyId ? { companyId } : {})
     });
+
+    // Issue #2229: record the create on the success path only.
+    const createdName = shareClass?.name || record.name;
+    const createdId = shareClass?.shareClassId || shareClass?.row_id || shareClass?._id;
+    await logActivityFromReq(req, {
+      activityType: 'ShareClassUpdate',
+      changesMade: `Created share class ${createdName || createdId || ''}`.trim(),
+      relatedObjects: createdId ? [createdId] : [],
+    });
+
     res.status(201).json({ shareClass });
   } catch (error) {
     errorResponse(res, 500, 'Error creating share class', error);
@@ -187,6 +202,16 @@ const updateShareClassById = async (req, res) => {
     if (!updatedShareClass) {
       return errorResponse(res, 404, 'Share class not found');
     }
+
+    // Issue #2229: record the update on the success path only.
+    const updatedName = updatedShareClass?.name || existing?.name;
+    const updatedId = updatedShareClass?.shareClassId || existing?.shareClassId || lookupId;
+    await logActivityFromReq(req, {
+      activityType: 'ShareClassUpdate',
+      changesMade: `Updated share class ${updatedName || updatedId || ''}`.trim(),
+      relatedObjects: updatedId ? [updatedId] : [],
+    });
+
     res.status(200).json({ shareClass: updatedShareClass });
   } catch (error) {
     errorResponse(res, 500, 'Error updating share class', error);
@@ -223,6 +248,16 @@ const deleteShareClassById = async (req, res) => {
     if (!deletedShareClass) {
       return errorResponse(res, 404, 'Share class not found');
     }
+
+    // Issue #2229: record the delete on the success path only.
+    const deletedName = existing?.name || deletedShareClass?.name;
+    const deletedId = existing?.shareClassId || lookupId;
+    await logActivityFromReq(req, {
+      activityType: 'ShareClassUpdate',
+      changesMade: `Deleted share class ${deletedName || deletedId || ''}`.trim(),
+      relatedObjects: deletedId ? [deletedId] : [],
+    });
+
     res.status(200).json({ message: 'Share class deleted' });
   } catch (error) {
     errorResponse(res, 500, 'Error deleting share class', error);

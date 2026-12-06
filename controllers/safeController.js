@@ -38,6 +38,11 @@ const { assertCompanyOwnership,
   isCompanyScopeSatisfied,
 } = require('../middleware/companyScope');
 const { numericField } = require('../utils/numericField');
+// Issue #2229: emit an activity-log record on each successful SAFE mutation so
+// the GET /activities audit feed populates. All SAFE mutations use the single
+// SAFEUpdate activity type with a changesMade string that names the operation.
+// The service never throws.
+const { logActivityFromReq } = require('../services/activityLogService');
 
 // Issue #1161/#1162: stripTenancyFields (the write-side counterpart to the
 // ownership checks — "may this caller change which company owns this record?")
@@ -511,6 +516,14 @@ exports.createSAFE = async (req, res) => {
       }]
     });
 
+    // Issue #2229: record the create on the success path only.
+    const createdId = safe?.safeId || safe?.row_id || safe?._id;
+    await logActivityFromReq(req, {
+      activityType: 'SAFEUpdate',
+      changesMade: `Created SAFE for ${investorName || investorId || createdId || ''}`.trim(),
+      relatedObjects: createdId ? [createdId] : [],
+    });
+
     res.status(201).json({
       success: true,
       data: safe
@@ -736,6 +749,14 @@ exports.updateSAFE = async (req, res) => {
 
     const updatedSafe = await resolveSafe(safeId);
 
+    // Issue #2229: record the update on the success path only.
+    const updatedId = safe?.safeId || safeId;
+    await logActivityFromReq(req, {
+      activityType: 'SAFEUpdate',
+      changesMade: `Updated SAFE ${safe?.investorName || updatedId || ''}`.trim(),
+      relatedObjects: updatedId ? [updatedId] : [],
+    });
+
     res.json({
       success: true,
       data: updatedSafe
@@ -800,6 +821,13 @@ exports.updateStatus = async (req, res) => {
       userId,
       reason || `Status changed to ${status}`
     );
+
+    // Issue #2229: record the status transition on the success path only.
+    await logActivityFromReq(req, {
+      activityType: 'SAFEUpdate',
+      changesMade: `Updated SAFE ${currentSafeId} status to ${status}`,
+      relatedObjects: currentSafeId ? [currentSafeId] : [],
+    });
 
     res.json({
       success: true,
@@ -1157,6 +1185,15 @@ exports.deleteSAFE = async (req, res) => {
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'SAFE not found' });
     }
+
+    // Issue #2229: record the delete on the success path only, after the row
+    // was actually removed.
+    const deletedId = safe?.safeId || safe?.row_id || safeId;
+    await logActivityFromReq(req, {
+      activityType: 'SAFEUpdate',
+      changesMade: `Deleted SAFE ${deletedId || ''}`.trim(),
+      relatedObjects: deletedId ? [deletedId] : [],
+    });
 
     res.json({ success: true, message: 'SAFE deleted' });
   } catch (error) {
