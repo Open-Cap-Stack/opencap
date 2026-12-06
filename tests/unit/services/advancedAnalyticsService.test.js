@@ -41,6 +41,7 @@
 const advancedAnalyticsService = require('../../../services/advancedAnalyticsService');
 const zerodbService = require('../../../services/zerodbService');
 const vectorService = require('../../../services/vectorService');
+const databaseAdapter = require('../../../services/databaseAdapter');
 const FinancialReport = require('../../../models/financialReport');
 const ShareClass = require('../../../models/ShareClass');
 const Stakeholder = require('../../../models/Stakeholder');
@@ -49,6 +50,7 @@ const Company = require('../../../models/Company');
 // Mock external services
 jest.mock('../../../services/zerodbService');
 jest.mock('../../../services/vectorService');
+jest.mock('../../../services/databaseAdapter');
 jest.mock('../../../models/financialReport');
 jest.mock('../../../models/ShareClass');
 jest.mock('../../../models/Stakeholder');
@@ -67,6 +69,10 @@ describe('Advanced Analytics Service', () => {
       search_time_ms: 10
     });
     zerodbService.upsertVector = jest.fn().mockResolvedValue({ success: true });
+    // #2228: the analytics summary reads share classes and documents through
+    // databaseAdapter.find (the no-guard path the canonical endpoints use), not
+    // through the model methods. Default to empty; summary tests override.
+    databaseAdapter.find = jest.fn().mockResolvedValue([]);
   });
 
   describe('Cap Table Analytics', () => {
@@ -309,6 +315,30 @@ describe('Advanced Analytics Service', () => {
 
   describe('Analytics Summary (Issue #2228)', () => {
     describe('getAnalyticsSummary', () => {
+      /**
+       * #2228 value-accuracy: the summary now reads BOTH share classes and
+       * documents through databaseAdapter.find (the no-guard path the canonical
+       * GET /share-classes and GET /documents endpoints use), NOT through the
+       * model methods. The model method ShareClass.find is bound to the base
+       * model's guarded find (isShareClassRow requires a shareClassId that real
+       * rows lack), which is exactly why the live sum was $0 — so these tests
+       * drive databaseAdapter.find per model name, mirroring live row shapes.
+       *
+       * Helper: route databaseAdapter.find('ShareClass', ...) to `securities`
+       * and databaseAdapter.find('Document', ...) to document reads
+       * (companyId vs ownerCompany spellings unioned).
+       */
+      const wireAdapter = ({ securities = [], documents = [], documentsByOwnerCompany = [] } = {}) => {
+        databaseAdapter.find = jest.fn().mockImplementation((modelName, query = {}) => {
+          if (modelName === 'ShareClass') return Promise.resolve(securities);
+          if (modelName === 'Document') {
+            if ('ownerCompany' in query) return Promise.resolve(documentsByOwnerCompany);
+            return Promise.resolve(documents);
+          }
+          return Promise.resolve([]);
+        });
+      };
+
       it('should return real stakeholder/equity/document aggregates for the company', async () => {
         const companyId = 'COMP001';
 
@@ -319,20 +349,22 @@ describe('Advanced Analytics Service', () => {
           { stakeholderId: 'SH003', name: 'Employee 1', role: 'Employee', totalGrantedShares: 5000000 }
         ]);
 
-        // 2 documents for the company (getDocumentAnalytics reads ZeroDB).
-        zerodbService.queryTable.mockResolvedValue([
-          { document_id: 'DOC001', type: 'financial_report', created_at: new Date('2023-01-15') },
-          { document_id: 'DOC002', type: 'cap_table', created_at: new Date('2023-02-20') }
-        ]);
-
-        // Share classes carry ZeroDB's string numerics (#1220/#2035):
-        //   Common:    1,000,000 issued @ $1.50 = $1,500,000
-        //   Preferred:   500,000 issued @ $2.00 = $1,000,000
-        //   Total issued equity value = $2,500,000
-        ShareClass.find = jest.fn().mockResolvedValue([
-          { name: 'Common', issuedShares: '1000000', pricePerShare: '1.5' },
-          { name: 'Preferred', issuedShares: '500000', pricePerShare: '2' }
-        ]);
+        wireAdapter({
+          // 2 documents, stored under `companyId` (documentController spelling).
+          documents: [
+            { row_id: 'DOC001', type: 'financial_report', companyId },
+            { row_id: 'DOC002', type: 'cap_table', companyId }
+          ],
+          // LIVE-SHAPED share classes: NO shareClassId (the guard that broke the
+          // model-method read), carrying ZeroDB's string numerics (#1220/#2035):
+          //   Common:    1,000,000 issued @ $1.50 = $1,500,000
+          //   Preferred:   500,000 issued @ $2.00 = $1,000,000
+          //   Total issued equity value = $2,500,000
+          securities: [
+            { name: 'Common', classType: 'common', issuedShares: '1000000', pricePerShare: '1.5' },
+            { name: 'Preferred', classType: 'preferred', issuedShares: '500000', pricePerShare: '2' }
+          ]
+        });
 
         const result = await advancedAnalyticsService.getAnalyticsSummary(companyId);
 
@@ -348,6 +380,54 @@ describe('Advanced Analytics Service', () => {
         expect(result.totalEquityIssued).not.toBe(0);
       });
 
+      // #2228 (a): the EXACT production shape — share-class rows with NO
+      // shareClassId (which the model-level isShareClassRow guard requires).
+      // The old ShareClass.find read returned [] for these and summed $0; this
+      // pins that the no-guard adapter read sums issuedShares*pricePerShare.
+      it('should sum equity for live-shaped share classes that carry NO shareClassId', async () => {
+        Stakeholder.find = jest.fn().mockResolvedValue([]);
+        wireAdapter({
+          // ainative-studio's real cap table (no shareClassId on any row):
+          //   Series A Preferred: 1,500,000 @ $1.5    = 2,250,000
+          //   Common:             6,000,000 @ $0.0001 =       600
+          //   Total                                   = 2,250,600
+          securities: [
+            { name: 'Series A Preferred', classType: 'preferred', companyId: 'COMP-1796519087961', issuedShares: '1500000', pricePerShare: '1.5' },
+            { name: 'Common Stock', classType: 'common', companyId: 'COMP-1796519087961', issuedShares: '6000000', pricePerShare: '0.0001' }
+          ]
+        });
+
+        const result = await advancedAnalyticsService.getAnalyticsSummary('COMP-1796519087961');
+
+        expect(result.totalEquityIssued).toBeCloseTo(2250600, 5);
+        expect(result.totalEquityIssued).not.toBe(0);
+      });
+
+      // #2228 (c): the securities table is shared by FOUR models (#1398). A SAFE
+      // / SAFE-conversion / equity-plan sibling row must NOT be miscounted as a
+      // share class, so its value must not leak into totalEquityIssued.
+      it('should not count SAFE / conversion / equity-plan siblings as share classes', async () => {
+        Stakeholder.find = jest.fn().mockResolvedValue([]);
+        wireAdapter({
+          securities: [
+            // genuine share class -> 100,000 @ $2 = 200,000
+            { name: 'Common', classType: 'common', issuedShares: '100000', pricePerShare: '2' },
+            // SAFE sibling: has a safeId and carries numerics that would inflate
+            // the sum if miscounted. Must be excluded.
+            { safeId: 'SAFE-1', safeType: 'post-money', issuedShares: '999999', pricePerShare: '999' },
+            // SAFE-conversion sibling (carries conversionId AND shareClassId).
+            { conversionId: 'CONV-1', shareClassId: 'SC-1', issuedShares: '888888', pricePerShare: '888' },
+            // Equity-plan sibling.
+            { planId: 'PLAN-1', _type: 'equity_plan', issuedShares: '777777', pricePerShare: '777' }
+          ]
+        });
+
+        const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
+
+        // Only the genuine share class contributes.
+        expect(result.totalEquityIssued).toBe(200000);
+      });
+
       it('should throw when companyId is missing', async () => {
         await expect(advancedAnalyticsService.getAnalyticsSummary())
           .rejects.toThrow('Company ID is required');
@@ -355,8 +435,7 @@ describe('Advanced Analytics Service', () => {
 
       it('should return zeroed equity when there are no share classes', async () => {
         Stakeholder.find = jest.fn().mockResolvedValue([]);
-        zerodbService.queryTable.mockResolvedValue([]);
-        ShareClass.find = jest.fn().mockResolvedValue([]);
+        wireAdapter({ securities: [], documents: [] });
 
         const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
 
@@ -365,27 +444,31 @@ describe('Advanced Analytics Service', () => {
         expect(result.totalEquityIssued).toBe(0);
       });
 
-      // Follow-up to #2231: the live 500 was `documents.forEach is not a
-      // function` — queryTable handed back ZeroDB's `{ data, total }` WRAPPER,
-      // not a bare array, for the real company COMP-1796519087961. This pins
-      // the wrapper shape so the handler must NOT throw on it.
-      it('should NOT 500 when queryTable returns a { data, total } wrapper instead of an array', async () => {
+      // #2228 (b) + follow-up to #2231: documents are stored under `companyId`
+      // (camelCase), NOT `company_id`. The old read filtered on `company_id`
+      // and counted 0. Also pins that a { data, total } wrapper is unwrapped
+      // and does not 500.
+      it('should count documents read by the companyId spelling, unwrapping a { data, total } wrapper', async () => {
         Stakeholder.find = jest.fn().mockResolvedValue([
           { stakeholderId: 'SH001', name: 'Founder 1', role: 'Founder', totalGrantedShares: 8000000 },
           { stakeholderId: 'SH002', name: 'Founder 2', role: 'Founder', totalGrantedShares: 2000000 },
           { stakeholderId: 'SH003', name: 'Investor 1', role: 'Investor', totalGrantedShares: 0 }
         ]);
 
-        // The exact prod shape: a wrapper object, not an array.
-        zerodbService.queryTable.mockResolvedValue({
-          data: [{ document_id: 'DOC001', type: 'safe', created_at: new Date('2026-11-01') }],
-          total: 1
+        // One real document, returned as ZeroDB's wrapper object (not an array).
+        databaseAdapter.find = jest.fn().mockImplementation((modelName, query = {}) => {
+          if (modelName === 'Document') {
+            if ('ownerCompany' in query) return Promise.resolve({ data: [], total: 0 });
+            return Promise.resolve({ data: [{ row_id: 'DOC001', type: 'safe', companyId: 'COMP-1796519087961' }], total: 1 });
+          }
+          if (modelName === 'ShareClass') {
+            return Promise.resolve([
+              { name: 'Class A Common', classType: 'common', authorizedShares: '8000000' },
+              { name: 'Class B Preferred', classType: 'preferred', authorizedShares: '2000000' }
+            ]);
+          }
+          return Promise.resolve([]);
         });
-
-        ShareClass.find = jest.fn().mockResolvedValue([
-          { name: 'Class A Common', authorizedShares: '8000000' },
-          { name: 'Class B Preferred', authorizedShares: '2000000' }
-        ]);
 
         let result;
         await expect(
@@ -396,16 +479,57 @@ describe('Advanced Analytics Service', () => {
         expect(result.documentsCount).toBe(1); // unwrapped from `.data`, not a throw
       });
 
-      // Follow-up to #2231: share classes with NO issuedShares / pricePerShare
-      // (our real Class A Common / Class B Preferred carry only authorizedShares)
+      // Documents carry tenancy under TWO spellings (#1411): `companyId` and
+      // `ownerCompany`. Both are unioned and de-duplicated by row id, so the
+      // same row returned under both spellings is counted once.
+      it('should union companyId and ownerCompany documents and de-duplicate by id', async () => {
+        Stakeholder.find = jest.fn().mockResolvedValue([]);
+        wireAdapter({
+          securities: [],
+          documents: [
+            { row_id: 'DOC001', companyId: 'COMP001' },
+            { row_id: 'DOC002', companyId: 'COMP001' }
+          ],
+          // DOC002 is the SAME row surfaced under the ownerCompany spelling;
+          // DOC003 is Clerky-only. Result must be 3 distinct, not 4.
+          documentsByOwnerCompany: [
+            { row_id: 'DOC002', ownerCompany: 'COMP001' },
+            { row_id: 'DOC003', ownerCompany: 'COMP001' }
+          ]
+        });
+
+        const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
+
+        expect(result.documentsCount).toBe(3);
+      });
+
+      // The canonical /documents read drops soft-deleted rows before counting.
+      it('should exclude soft-deleted documents from the count', async () => {
+        Stakeholder.find = jest.fn().mockResolvedValue([]);
+        wireAdapter({
+          securities: [],
+          documents: [
+            { row_id: 'DOC001', companyId: 'COMP001', status: 'active' },
+            { row_id: 'DOC002', companyId: 'COMP001', status: 'deleted' }
+          ]
+        });
+
+        const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
+
+        expect(result.documentsCount).toBe(1);
+      });
+
+      // #2228 (a edge): share classes with NO issuedShares / pricePerShare
+      // (real Class A Common / Class B Preferred carry only authorizedShares)
       // must yield totalEquityIssued:0, never NaN and never a 500.
       it('should report totalEquityIssued:0 for share classes lacking issuedShares/pricePerShare', async () => {
         Stakeholder.find = jest.fn().mockResolvedValue([]);
-        zerodbService.queryTable.mockResolvedValue({ data: [], total: 0 });
-        ShareClass.find = jest.fn().mockResolvedValue([
-          { name: 'Class A Common', authorizedShares: '8000000' },
-          { name: 'Class B Preferred', authorizedShares: '2000000' }
-        ]);
+        wireAdapter({
+          securities: [
+            { name: 'Class A Common', classType: 'common', authorizedShares: '8000000' },
+            { name: 'Class B Preferred', classType: 'preferred', authorizedShares: '2000000' }
+          ]
+        });
 
         const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
 
@@ -416,10 +540,16 @@ describe('Advanced Analytics Service', () => {
       // One failing sub-aggregation must not take down the whole summary.
       it('should default a failed sub-aggregation to 0 rather than throwing', async () => {
         Stakeholder.find = jest.fn().mockRejectedValue(new Error('stakeholder store down'));
-        zerodbService.queryTable.mockResolvedValue({ data: [{ document_id: 'D1' }], total: 1 });
-        ShareClass.find = jest.fn().mockResolvedValue([
-          { name: 'Common', issuedShares: '1000000', pricePerShare: '1' }
-        ]);
+        databaseAdapter.find = jest.fn().mockImplementation((modelName, query = {}) => {
+          if (modelName === 'Document') {
+            if ('ownerCompany' in query) return Promise.resolve([]);
+            return Promise.resolve([{ row_id: 'D1', companyId: 'COMP001' }]);
+          }
+          if (modelName === 'ShareClass') {
+            return Promise.resolve([{ name: 'Common', classType: 'common', issuedShares: '1000000', pricePerShare: '1' }]);
+          }
+          return Promise.resolve([]);
+        });
 
         const result = await advancedAnalyticsService.getAnalyticsSummary('COMP001');
 

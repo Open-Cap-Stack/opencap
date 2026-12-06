@@ -14,6 +14,7 @@
 
 const zerodbService = require('./zerodbService');
 const vectorService = require('./vectorService');
+const databaseAdapter = require('./databaseAdapter');
 const FinancialReport = require('../models/financialReport');
 const ShareClass = require('../models/ShareClass');
 const Stakeholder = require('../models/Stakeholder');
@@ -467,21 +468,28 @@ class AdvancedAnalyticsService {
    * headline aggregates the tile reads, computed from the same sources the
    * sibling endpoints already use.
    *
-   * Metric sources (chosen to reuse existing, tested service logic):
+   * Metric sources (chosen to reuse the SAME reads the canonical endpoints use,
+   * so the summary agrees with the pages it summarises):
    *  - totalStakeholders: count of the company's stakeholder rows
-   *    (Stakeholder.find).
-   *  - documentsCount: count of the company's document rows
-   *    (zerodbService.queryTable on `documents`).
+   *    (Stakeholder.find). See the stakeholder note below on why this can
+   *    differ from the /stakeholders page count by design.
+   *  - documentsCount: count of the company's live document rows, read the way
+   *    GET /documents reads them — filtered by `companyId` (not `company_id`),
+   *    unioned with the `ownerCompany` spelling (#1411), de-duplicated, and
+   *    excluding soft-deleted rows. See _countDocuments.
    *  - totalEquityIssued: a DOLLAR figure. Summed as
-   *    `issuedShares * pricePerShare` across the company's share classes.
-   *    `issuedShares` is the ShareClass field for shares actually issued and
-   *    `pricePerShare` is documented in the model as the issue price, so the
-   *    product is the defensible "value of equity issued". Share-class numerics
-   *    come back from ZeroDB as strings (#1220/#2035), so both operands are
-   *    coerced with numericField before multiplying to avoid concatenation. A
-   *    row missing either field contributes 0 (numericField's absent fallback),
-   *    never NaN — a real company whose share classes carry only
-   *    `authorizedShares` therefore reports $0 issued equity, not a 500.
+   *    `issuedShares * pricePerShare` across the company's share classes, read
+   *    the way GET /share-classes reads them (databaseAdapter.find, no
+   *    shareClassId guard) and split from the shared `securities` table by the
+   *    #2233 row-shape discriminator. `issuedShares` is the ShareClass field for
+   *    shares actually issued and `pricePerShare` is documented in the model as
+   *    the issue price, so the product is the defensible "value of equity
+   *    issued". Share-class numerics come back from ZeroDB as strings
+   *    (#1220/#2035), so both operands are coerced with numericField before
+   *    multiplying to avoid concatenation. A row missing either field
+   *    contributes 0 (numericField's absent fallback), never NaN — a real
+   *    company whose share classes carry only `authorizedShares` therefore
+   *    reports $0 issued equity, not a 500. See _sumEquityIssued.
    *
    * RESILIENCE (Issue #2228 follow-up to #2231): the first cut delegated the
    * document count to getDocumentAnalytics(), which does `documents.forEach`
@@ -490,12 +498,12 @@ class AdvancedAnalyticsService {
    * array (zerodbService._applyReadExactMatch returns the raw payload unchanged
    * when the filter has no exact-matchable key), so `.forEach` threw
    * `TypeError: documents.forEach is not a function` and 500'd the whole
-   * endpoint on real data. Fixed two ways: (1) count documents here by
-   * NORMALISING the query result to an array (`_asRows`) instead of trusting its
-   * shape, and (2) run each of the three aggregations in its OWN try/catch that
-   * defaults to 0, so one missing field or one unexpected store shape can never
-   * take down the entire summary. getDocumentAnalytics() is left untouched —
-   * it is a separately-tested sibling serving `/documents/:companyId`.
+   * endpoint on real data. Fixed two ways: (1) each read here NORMALISES its
+   * result to an array (`_asRows`) instead of trusting its shape, and (2) each
+   * of the three aggregations runs in its OWN try/catch that defaults to 0, so
+   * one missing field or one unexpected store shape can never take down the
+   * entire summary. getDocumentAnalytics() is left untouched — it is a
+   * separately-tested sibling serving `/documents/:companyId`.
    *
    * @param {string} companyId - Company identifier (already tenant-resolved)
    * @returns {Object} { companyId, totalStakeholders, totalEquityIssued, documentsCount, generatedAt }
@@ -549,15 +557,52 @@ class AdvancedAnalyticsService {
   }
 
   /**
-   * Count the company's documents. Reads the store directly and normalises the
-   * shape — the #2231 500 was a `.forEach` on a non-array result here. @private
+   * Count the company's documents.
+   *
+   * Issue #2228 (value-accuracy follow-up to #2231/#2234): this returned 0 for
+   * a company that plainly has documents. Two reasons, both about reading the
+   * store the way the live data is actually shaped:
+   *
+   *  1. WRONG TENANCY SPELLING. `documentController.createDocument` writes
+   *     tenancy as `companyId` (camelCase) and the canonical `GET /documents`
+   *     endpoint reads `filter.companyId`. This method filtered on
+   *     `company_id` (snake_case) — a field no document row carries — so the
+   *     equality filter matched nothing and the count was 0. Clerky-synced
+   *     documents additionally carry `ownerCompany` (#1411), so, like
+   *     capTableHealthService, both spellings are unioned and de-duplicated by
+   *     the id ZeroDB returns (`row_id`, falling back to `_id`/`id`).
+   *
+   *  2. DELETED ROWS. The canonical endpoint drops `status === 'deleted'`
+   *     rows before counting; a soft-deleted document is not a live document,
+   *     so it is excluded here too, to agree with what the page shows.
+   *
+   * Reads through databaseAdapter.find('Document', ...) — the same path the
+   * canonical endpoint's store read resolves to (`documents` table) and the
+   * one capTableHealthService uses — rather than a raw queryTable with a
+   * hand-spelled filter key. Guarded so a store failure contributes 0 rather
+   * than 500-ing. @private
    */
   async _countDocuments(companyId) {
     try {
-      const result = await zerodbService.queryTable('documents', {
-        filter: { company_id: companyId }
-      });
-      return this._asRows(result).length;
+      const [byCompanyId, byOwnerCompany] = await Promise.all([
+        databaseAdapter.find('Document', { companyId }),
+        databaseAdapter.find('Document', { ownerCompany: companyId })
+      ]);
+
+      // Union both tenancy spellings, de-duplicated by the row's own id.
+      const seen = new Set();
+      const unique = [];
+      for (const doc of [...this._asRows(byCompanyId), ...this._asRows(byOwnerCompany)]) {
+        if (!doc) continue;
+        const id = doc.row_id || doc._id || doc.id;
+        const key = id != null ? String(id) : JSON.stringify(doc);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(doc);
+      }
+
+      // Exclude soft-deleted documents, matching the canonical /documents read.
+      return unique.filter(doc => doc.status !== 'deleted').length;
     } catch (error) {
       console.error('[analytics summary] document count failed:', error.message);
       return 0;
@@ -566,13 +611,64 @@ class AdvancedAnalyticsService {
 
   /**
    * Sum issued equity value (dollars) across the company's share classes.
-   * numericField coerces ZeroDB's string numerics and maps an absent field to
-   * 0, so a share class carrying only `authorizedShares` adds 0, never NaN.
-   * Guarded so a store failure contributes 0 rather than 500-ing. @private
+   *
+   * Issue #2228 (value-accuracy follow-up to #2231/#2234): this reported $0 for
+   * a company whose share classes carry real `issuedShares` and `pricePerShare`
+   * (ainative-studio: Series A Preferred 1,500,000 @ $1.50 = $2.25M, Common
+   * 6,000,000 @ $0.0001). Root cause is the SAME shared-table guard #2233 fixed
+   * in capTableHealthService, on a DIFFERENT code path:
+   *
+   *   `ShareClass.find` is bound to the base model's `find` (models/ShareClass.js:410),
+   *   on which #1398/#1675 registered the `isShareClassRow` guard via
+   *   `setRowTypeGuard`. That guard requires a `shareClassId` field — a
+   *   write-side delete/update safety predicate for the four models sharing the
+   *   `securities` table. But real share-class rows carry NO `shareClassId`:
+   *   they are written by `shareClassController.createShareClass` →
+   *   `databaseAdapter.create('ShareClass', ...)`, a raw POST that injects none.
+   *   So `ShareClass.find({ companyId })` returned zero rows and the sum was 0.
+   *
+   * The model-level guard is deliberately NOT loosened here (it protects
+   * delete/update). Instead this reads share classes the way the working
+   * `GET /share-classes` endpoint does — `databaseAdapter.find('ShareClass',
+   * { companyId })`, which applies NO `shareClassId` post-filter — then splits
+   * the shared `securities` table by the fields each row type ACTUALLY carries,
+   * the identical discriminator #2233 landed. A SAFE, SAFE-conversion or
+   * equity-plan sibling is excluded, and a row is only counted as a share class
+   * if it positively looks like one (carries `classType` or `authorizedShares`),
+   * so a stray/blank row is not miscounted.
+   *
+   * numericField coerces ZeroDB's string numerics (#1220/#2035) and maps an
+   * absent field to 0, so a share class carrying only `authorizedShares` adds 0,
+   * never NaN. Guarded so a store failure contributes 0 rather than 500-ing.
+   * @private
    */
   async _sumEquityIssued(companyId) {
     try {
-      const shareClasses = this._asRows(await ShareClass.find({ companyId }));
+      const securities = this._asRows(
+        await databaseAdapter.find('ShareClass', { companyId })
+      );
+
+      // Issue #2233 discriminator (kept identical to capTableHealthService, the
+      // sibling fix that is the source of truth for this split). FOUR models
+      // share the physical `securities` table (#1398):
+      //   SAFE           -> safeId / safeType   SAFEConversion -> conversionId
+      //   EquityPlan     -> _type 'equity_plan' / planId
+      // A genuine share class is none of those AND positively looks like one.
+      const isSafeRow = (row) => Boolean(row.safeId || row.safeType);
+      const isConversionRow = (row) => Boolean(row.conversionId);
+      const isEquityPlanRow = (row) => row._type === 'equity_plan' || Boolean(row.planId);
+      const looksLikeShareClass = (row) =>
+        row.classType != null || row.authorizedShares != null;
+
+      const shareClasses = securities.filter(
+        (row) =>
+          row &&
+          !isSafeRow(row) &&
+          !isConversionRow(row) &&
+          !isEquityPlanRow(row) &&
+          looksLikeShareClass(row)
+      );
+
       return shareClasses.reduce((sum, sc) => {
         const issuedShares = numericField(sc.issuedShares);
         const pricePerShare = numericField(sc.pricePerShare);

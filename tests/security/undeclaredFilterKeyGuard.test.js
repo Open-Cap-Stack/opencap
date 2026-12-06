@@ -170,6 +170,16 @@ const CORRECT_BUT_UNDECLARED = new Set([
   // a key list, because a computed key (`{ [key]: companyId }`) is invisible
   // to this scan and would have evaded the guard instead of satisfying it.
   'controllers/investorDocumentsController.js|Document.find|companyId',
+  // #2228: advancedAnalyticsService._countDocuments reads the summary tile's
+  // document count the way GET /documents reads it — the same paired-spelling
+  // query #1377 established. It queries `{ companyId }` (the spelling
+  // createDocument writes) AND `{ ownerCompany: companyId }` (the Clerky
+  // spelling / the only one models/Document.js declares), unions and
+  // de-duplicates. Before this fix the count read `company_id` (snake_case),
+  // which matches NO document field and returned 0 for companies that plainly
+  // have documents — exactly the "matches nothing, reads as a constraint"
+  // defect this guard exists to catch.
+  'services/advancedAnalyticsService.js|Document.find|companyId',
 ]);
 
 /**
@@ -184,6 +194,19 @@ const CORRECT_BUT_UNDECLARED = new Set([
  * Key format: `file|Model.method|filterKey`.
  */
 const KNOWN_UNDECLARED = {
+  // Pre-existing ratchet debt, recorded (not introduced) by the #2228 analytics
+  // summary fix. services/financialAnalyticsService.js filters
+  // BalanceSheet/IncomeStatement by `documentType`, a field neither model
+  // declares (both schemas use their own period/date keys, not `documentType`),
+  // so each filter matches nothing and the read reads as a constraint — the
+  // exact #1146 shape. These landed on main without being recorded here and so
+  // leave this guard red on a clean checkout; seeding them keeps the ratchet
+  // honest. They are a SEPARATE defect in a different service, out of scope for
+  // #2228's advanced-analytics work, and each awaits its own fix (deleting its
+  // line is how that fix lands).
+  'services/financialAnalyticsService.js|BalanceSheet.findOne|documentType': true,
+  'services/financialAnalyticsService.js|IncomeStatement.findOne|documentType': true,
+
   // Issue #1377 (FIXED): the two Document|companyId entries that were here —
   // controllers/exportController.js|Document.find and
   // services/billingService.js|Document.count — are gone because both sites
