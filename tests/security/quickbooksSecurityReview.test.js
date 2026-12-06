@@ -27,9 +27,64 @@
 
 const fs = require('fs');
 const path = require('path');
+const parser = require('@babel/parser');
 
 const REPO = path.join(__dirname, '../..');
 const read = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
+
+/**
+ * True if `source` contains a REAL invocation of `<objectName>.<methodName>(...)`
+ * — a CallExpression whose callee is a MemberExpression matching object.method
+ * (dot or computed/bracket form) — as opposed to source text that merely
+ * mentions the same characters, such as a `//` or `/* *\/` comment describing
+ * the method by name.
+ *
+ * This replaces a plain `/SAFE\.create/`-style regex over raw source, which
+ * cannot distinguish a call from prose about one (#2250): a JSDoc comment
+ * that documents "the tests assert `SAFE.create` is never called" contains
+ * that exact substring without ever calling it, and the regex flagged the
+ * comment itself. Walking the AST instead of the text fixes the false
+ * positive AND closes the matching false-negative the regex had: it also
+ * catches the call when written as `SAFE['create'](...)`, which a bare
+ * substring match on `SAFE.create` would silently miss.
+ */
+function hasRealMethodCall(source, objectName, methodName) {
+  const ast = parser.parse(source, {
+    sourceType: 'unambiguous',
+    plugins: ['jsx'],
+    errorRecovery: true,
+  });
+
+  const isTargetCallee = (callee) => {
+    if (!callee || callee.type !== 'MemberExpression') return false;
+    if (callee.object?.type !== 'Identifier' || callee.object.name !== objectName) return false;
+    if (!callee.computed) {
+      return callee.property?.type === 'Identifier' && callee.property.name === methodName;
+    }
+    return callee.property?.type === 'StringLiteral' && callee.property.value === methodName;
+  };
+
+  let found = false;
+  const walk = (node) => {
+    if (found || node == null || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node.type === 'CallExpression' && isTargetCallee(node.callee)) {
+      found = true;
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      if (key === 'loc' || key === 'start' || key === 'end' || key === 'range') continue;
+      const value = node[key];
+      if (value && typeof value === 'object') walk(value);
+    }
+  };
+
+  walk(ast.program.body);
+  return found;
+}
 
 const reconciliationRoutes = read('routes/v1/capitalReconciliationRoutes.js');
 const quickbooksRoutes = read('routes/v1/quickbooksRoutes.js');
@@ -281,19 +336,61 @@ describe('#768 item 7 — no write-back to QuickBooks', () => {
 describe('#768 the never-auto-create guarantee, end to end', () => {
   // The PRD rule crosses all three layers I built. Asserted here as one place,
   // because that is what a reviewer actually wants to know.
+  //
+  // These check for a REAL call expression via the AST (see hasRealMethodCall
+  // above), not a raw-text/regex match over the source. A regex match on
+  // `/SAFE\.create|ConvertibleNote\.create/` false-positives on a comment that
+  // merely documents the guarantee (#2250) — both files' module-level JSDoc
+  // names these methods while explaining that they are never invoked.
   it('the matching engine creates no capital record', () => {
     const service = read('services/capitalReconciliationService.js');
-    expect(service).not.toMatch(/SAFE\.create|ConvertibleNote\.create/);
+    expect(hasRealMethodCall(service, 'SAFE', 'create')).toBe(false);
+    expect(hasRealMethodCall(service, 'ConvertibleNote', 'create')).toBe(false);
   });
 
   it('the actions API creates no capital record', () => {
     const controller = read('controllers/capitalReconciliationController.js');
-    expect(controller).not.toMatch(/SAFE\.create|ConvertibleNote\.create/);
+    expect(hasRealMethodCall(controller, 'SAFE', 'create')).toBe(false);
+    expect(hasRealMethodCall(controller, 'ConvertibleNote', 'create')).toBe(false);
   });
 
   it('the MCP write tools gate on an explicit confirm flag', () => {
     const tool = read('packages/opencap-mcp/src/tools/reconciliation.ts');
     expect(tool).toMatch(/confirm !== true/);
     expect(tool).toMatch(/CONFIRMATION REQUIRED/);
+  });
+
+  // Proves the check above is not just passing vacuously (e.g. from a typo
+  // that makes it always false). hasRealMethodCall must still correctly FAIL
+  // the guarantee if a real call is actually introduced — including through
+  // the aliased/bracket form the original regex could not see either way.
+  it('hasRealMethodCall detects a real call if one is introduced, including bracket-aliased', () => {
+    const directCall = `
+      const SAFE = require('../models/SAFE');
+      async function create() { await SAFE.create({ companyId }); }
+    `;
+    const bracketCall = `
+      const SAFE = require('../models/SAFE');
+      async function create() { return SAFE['create']({ companyId }); }
+    `;
+    const noteCall = `
+      const ConvertibleNote = require('../models/ConvertibleNote');
+      function f() { ConvertibleNote.create(payload); }
+    `;
+    // Sanity: a comment merely naming the method must NOT be flagged — this
+    // is the exact shape of the false positive #2250 reported.
+    const commentOnly = `
+      /**
+       * mint a SAFE, a note, or any equity. The tests assert \`SAFE.create\`
+       * and \`ConvertibleNote.create\` are never called.
+       */
+      function f() {}
+    `;
+
+    expect(hasRealMethodCall(directCall, 'SAFE', 'create')).toBe(true);
+    expect(hasRealMethodCall(bracketCall, 'SAFE', 'create')).toBe(true);
+    expect(hasRealMethodCall(noteCall, 'ConvertibleNote', 'create')).toBe(true);
+    expect(hasRealMethodCall(commentOnly, 'SAFE', 'create')).toBe(false);
+    expect(hasRealMethodCall(commentOnly, 'ConvertibleNote', 'create')).toBe(false);
   });
 });
