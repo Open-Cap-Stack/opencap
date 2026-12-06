@@ -6,6 +6,24 @@ const SAFE = require('../models/SAFE');
 const SignatureRequest = require('../models/SignatureRequest');
 const SAFEConversion = require('../models/SAFEConversion');
 const SAFEConversionService = require('../services/safeConversionService');
+// Issue #2224: SAFEs exist in TWO physically distinct ZeroDB tables because the
+// product has two write paths for the one concept:
+//
+//   - models/SAFE.js            table `securities`           <- POST /safes
+//     (SAFE Notes page + cap_table_summary read GET /safes)  the full SAFE
+//     lifecycle: draft→sent→signed→funded→converted, signatures, conversion.
+//   - models/SecurityIssuance.js table `security_issuances`  <- POST /securities
+//     (the Securities page) where `safe` is one value of the securityType enum.
+//
+// A SAFE created on the Securities page landed in `security_issuances` and was
+// INVISIBLE to GET /safes, the SAFE Notes page, and cap_table_summary — the
+// #2224 split. The SAFE lifecycle (signatures/funding/conversion) only ever
+// lives in the `securities`/SAFE store, so that store stays canonical for a
+// SAFE's own workflow. But the READ side must not pretend the other store's
+// SAFEs do not exist: the GET /safes read paths UNION in the security_issuances
+// SAFE rows, projected into the SAFE shape. No migration, no third source —
+// just a read that covers both stores, the fix the issue asked for.
+const SecurityIssuance = require('../models/SecurityIssuance');
 // Issue #1771: both read through their MODELS, not databaseAdapter — see
 // assertShareClassInCompany's note (1) on #1026's share_classes/securities
 // table split, which makes the adapter route read a different table than the
@@ -251,9 +269,27 @@ async function resolveSafe(id) {
   // (#1344) — a boundary that answers 500 where it should answer 404 is a
   // boundary whose tests have stopped checking it, which is how a resolution
   // change silently becomes an error-handling regression.
-  if (typeof SAFE.findById !== 'function') return null;
-  const byRowId = await Promise.resolve(SAFE.findById(id)).catch(() => null);
-  return byRowId || null;
+  if (typeof SAFE.findById === 'function') {
+    const byRowId = await Promise.resolve(SAFE.findById(id)).catch(() => null);
+    if (byRowId) return byRowId;
+  }
+
+  // Issue #2224: a SAFE created via POST /securities lives only in the
+  // security_issuances store and has no row in the native SAFE table, so the
+  // lookups above miss it and the detail endpoint 404'd a SAFE that the
+  // Securities page shows. Fall back to that store, addressed either by the
+  // synthetic id the list projects (`safe_iss_<issuanceId>`) or by the raw
+  // issuanceId. Returned already projected into the SAFE shape so getSAFE's
+  // ownership check and projectSafe see the same fields as a native SAFE.
+  const issuanceId = id && id.startsWith('safe_iss_') ? id.slice('safe_iss_'.length) : id;
+  try {
+    const issuance = await SecurityIssuance.findOne({ issuanceId, securityType: 'safe' });
+    if (issuance) return projectIssuanceAsSafe(issuance);
+  } catch (err) {
+    // Fall through to null — a second-store read failure must not turn a
+    // legitimate 404 into a 500 (the #1146 availability rule).
+  }
+  return null;
 }
 
 /**
@@ -338,6 +374,86 @@ function projectSafe(safe) {
     return { ...normalized, issueDate: normalized.createdAt };
   }
   return normalized;
+}
+
+/**
+ * Issue #2224: map a security_issuances issuance status onto a SAFE status.
+ *
+ * The two stores use different status vocabularies:
+ *   security_issuances: pending | issued | cancelled | transferred | exercised | converted
+ *   SAFE:               draft | sent | fully_signed | funded | converted | cancelled | expired
+ *
+ * The mapping keeps an unfunded/unconverted issuance OPEN so it is counted,
+ * not silently dropped. cap_table_summary (packages/opencap-mcp) counts
+ * `status === 'open' || status === 'draft'` as openSafes, and getCompanySummary
+ * buckets by status — a `pending`/`issued` SAFE must land on a status those
+ * readers treat as outstanding. `converted`/`cancelled` carry straight across
+ * because both vocabularies share those terminal words.
+ */
+const ISSUANCE_TO_SAFE_STATUS = {
+  pending: 'draft',
+  issued: 'sent',
+  cancelled: 'cancelled',
+  converted: 'converted',
+  // transferred/exercised have no SAFE analogue; treat as still-open rather
+  // than inventing a terminal state that would hide them from the count.
+  transferred: 'sent',
+  exercised: 'sent'
+};
+
+/**
+ * Issue #2224: project a security_issuances SAFE row into the SAFE shape the
+ * SAFE Notes UI and cap_table_summary consume. Field names differ between the
+ * two tables, so this is the single place the translation lives — any reader
+ * that unions the two stores goes through here, so the shape cannot drift the
+ * way #984/#1148 warn about.
+ *
+ * The synthetic `safeId` is derived from the issuanceId (never minted fresh),
+ * so the same issuance always projects to the same id and getSAFE('iss_...')
+ * and the list agree. `_source` records provenance so a caller can tell a
+ * unioned issuance from a native SAFE without guessing from id prefixes.
+ */
+function projectIssuanceAsSafe(issuance) {
+  if (!issuance || typeof issuance !== 'object') return null;
+  const amount = numericField(
+    issuance.investmentAmount != null ? issuance.investmentAmount : issuance.totalConsideration
+  );
+  return projectSafe({
+    safeId: issuance.safeId || `safe_iss_${issuance.issuanceId}`,
+    issuanceId: issuance.issuanceId,
+    companyId: issuance.companyId,
+    investorId: issuance.stakeholderId || null,
+    investorName: issuance.stakeholderName || issuance.investorName || null,
+    investmentAmount: amount,
+    status: ISSUANCE_TO_SAFE_STATUS[issuance.status] || 'draft',
+    issueDate: issuance.issuanceDate || issuance.createdAt,
+    createdAt: issuance.createdAt,
+    updatedAt: issuance.updatedAt,
+    notes: issuance.notes,
+    // Carry the original issuance status through for any reader that wants it,
+    // and flag the provenance of this row.
+    issuanceStatus: issuance.status,
+    _source: 'security_issuances'
+  });
+}
+
+/**
+ * Issue #2224: read SAFE-type rows out of the security_issuances store for a
+ * company, already projected into the SAFE shape. Returns [] on any read
+ * failure rather than throwing — a SAFE created the native way must still list
+ * even if the second store is unreachable (the #1146 availability rule: a
+ * read-union must degrade to the primary store, never 500 the whole page).
+ */
+async function fetchIssuanceSafes(companyId) {
+  if (!companyId) return [];
+  try {
+    const rows = await SecurityIssuance.find({ companyId, securityType: 'safe' });
+    return (Array.isArray(rows) ? rows : [])
+      .map(projectIssuanceAsSafe)
+      .filter(Boolean);
+  } catch (err) {
+    return [];
+  }
 }
 
 // Create a new SAFE
@@ -476,12 +592,24 @@ exports.getCompanySAFEs = async (req, res) => {
       skip: (pageNum - 1) * limitNum,
       limit: limitNum
     });
-    const total = safes.length;
 
     // Normalize each SAFE: ensure issueDate is present (fallback to createdAt)
     // #905: the issueDate backfill that used to live inline here now lives in
     // projectSafe, so the detail endpoint gets it too and the two cannot drift.
-    const normalizedSafes = safes.map(projectSafe);
+    const nativeSafes = safes.map(projectSafe);
+
+    // Issue #2224: union in the SAFEs that live in the security_issuances store
+    // (created via POST /securities). Projected into the SAFE shape and filtered
+    // by the same `status` the caller asked for, so a SAFE is visible on the
+    // SAFE Notes page regardless of which endpoint created it. The native-store
+    // pagination is left as-is; the unioned rows are appended, which is the
+    // conservative choice while the issuance store is the smaller of the two —
+    // see the issue for why a cross-store cursor is deliberately out of scope.
+    const issuanceSafes = (await fetchIssuanceSafes(companyId))
+      .filter(s => !status || s.status === status);
+
+    const normalizedSafes = [...nativeSafes, ...issuanceSafes];
+    const total = normalizedSafes.length;
 
     res.json({
       success: true,
@@ -1210,14 +1338,19 @@ exports.getCompanySummary = async (req, res) => {
     }
     const companyId = requestedCompanyId;
 
-    const [allResults, totalFunded, pendingConversion] = await Promise.all([
+    const [allResults, totalFunded, pendingConversion, issuanceSafes] = await Promise.all([
       SAFE.find({ companyId }),
       SAFE.getTotalFundedAmount(companyId),
-      SAFE.getPendingConversion(companyId)
+      SAFE.getPendingConversion(companyId),
+      // Issue #2224: the security_issuances SAFEs must count in the same summary
+      // the SAFE Notes page and cap_table_summary derive their figures from,
+      // otherwise the Securities-page SAFEs are missing from the totals.
+      fetchIssuanceSafes(companyId)
     ]);
 
-    // Only count records that are actual SAFEs (have a safeId field)
-    const safes = allResults.filter(s => s.safeId);
+    // Only count records that are actual SAFEs (have a safeId field), then union
+    // in the projected security_issuances SAFEs (every one carries a safeId).
+    const safes = [...allResults.filter(s => s.safeId), ...issuanceSafes];
 
     const summary = {
       total: safes.length,

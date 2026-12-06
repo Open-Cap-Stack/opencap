@@ -22,10 +22,18 @@ jest.mock('../../../models/SignatureRequest', () => ({
 }));
 jest.mock('../../../models/SAFEConversion');
 jest.mock('../../../services/safeConversionService');
+// Issue #2224: /safes now unions SAFE-type rows from the security_issuances
+// table. Mock it so existing suites — which do not set it up — see an empty
+// second store by default and are unaffected.
+jest.mock('../../../models/SecurityIssuance', () => ({
+  find: jest.fn(),
+  findOne: jest.fn()
+}));
 
 const SAFE = require('../../../models/SAFE');
 const SignatureRequest = require('../../../models/SignatureRequest');
 const SAFEConversionService = require('../../../services/safeConversionService');
+const SecurityIssuance = require('../../../models/SecurityIssuance');
 const ctrl = require('../../../controllers/safeController');
 
 describe('SAFE Controller', () => {
@@ -34,6 +42,10 @@ describe('SAFE Controller', () => {
     req = { body: {}, params: {}, query: {}, user: { _id: 'uid', companyId: 'c1', role: 'founder', displayName: 'Test User', firstName: 'Test', lastName: 'User', email: 'test@example.com' }, ip: '127.0.0.1', get: jest.fn().mockReturnValue('Mozilla/5.0') };
     res = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
     jest.clearAllMocks();
+    // Issue #2224: default the security_issuances store to empty so suites that
+    // only exercise the native SAFE table are unaffected by the union.
+    SecurityIssuance.find.mockResolvedValue([]);
+    SecurityIssuance.findOne.mockResolvedValue(null);
   });
 
   describe('createSAFE', () => {
@@ -365,6 +377,128 @@ describe('SAFE Controller', () => {
       await ctrl.getCompanySummary(req, res);
       expect(res.status).toHaveBeenCalledWith(403);
       expect(SAFE.find).not.toHaveBeenCalled();
+    });
+  });
+
+  /**
+   * Issue #2224: SAFEs created via POST /securities (securityType:safe) land in
+   * the security_issuances table, which the native SAFE store (the `securities`
+   * table read by SAFE model) never sees. Before this fix, /safes returned 0 for
+   * such a SAFE while /securities returned 1 — two disconnected stores for one
+   * product concept. These tests assert /safes now UNIONS the security_issuances
+   * SAFE rows, so a SAFE is visible regardless of which endpoint created it.
+   */
+  describe('Issue #2224: /safes unions security_issuances SAFE rows', () => {
+    it('getCompanySAFEs: includes a SAFE created via POST /securities', async () => {
+      req.params.companyId = 'c1';
+      req.query = { page: '1', limit: '20' };
+      // Native SAFE store empty; the SAFE lives only in security_issuances.
+      SAFE.find.mockResolvedValue([]);
+      SecurityIssuance.find.mockResolvedValue([
+        {
+          issuanceId: 'iss_abc',
+          companyId: 'c1',
+          securityType: 'safe',
+          stakeholderId: 'sh1',
+          stakeholderName: 'Acme Ventures',
+          numberOfShares: 0,
+          pricePerShare: 0,
+          totalConsideration: 250000,
+          issuanceDate: '2026-03-15',
+          status: 'issued'
+        }
+      ]);
+      await ctrl.getCompanySAFEs(req, res);
+      const call = res.json.mock.calls[0][0];
+      expect(call.success).toBe(true);
+      // THE BUG: this was 0 before the fix.
+      expect(call.data).toHaveLength(1);
+      const unioned = call.data[0];
+      // Projected into the SAFE shape so the SAFE Notes UI can render it.
+      expect(unioned.safeId).toBeDefined();
+      expect(unioned.investorName).toBe('Acme Ventures');
+      expect(Number(unioned.investmentAmount)).toBe(250000);
+      expect(unioned.companyId).toBe('c1');
+    });
+
+    it('getCompanySAFEs: only SAFE-type issuances are unioned, not other securities', async () => {
+      req.params.companyId = 'c1';
+      req.query = { page: '1', limit: '20' };
+      SAFE.find.mockResolvedValue([]);
+      // The controller must ask security_issuances for securityType:safe only.
+      SecurityIssuance.find.mockResolvedValue([]);
+      await ctrl.getCompanySAFEs(req, res);
+      expect(SecurityIssuance.find).toHaveBeenCalledWith(
+        expect.objectContaining({ companyId: 'c1', securityType: 'safe' })
+      );
+    });
+
+    it('getCompanySAFEs: unions both stores together without dropping native SAFEs', async () => {
+      req.params.companyId = 'c1';
+      req.query = { page: '1', limit: '20' };
+      SAFE.find.mockResolvedValue([{ safeId: 'safe_native', companyId: 'c1', investmentAmount: 100000, status: 'draft', createdAt: '2026-01-01' }]);
+      SecurityIssuance.find.mockResolvedValue([
+        { issuanceId: 'iss_1', companyId: 'c1', securityType: 'safe', stakeholderName: 'VC', totalConsideration: 50000, status: 'pending', issuanceDate: '2026-02-01' }
+      ]);
+      await ctrl.getCompanySAFEs(req, res);
+      const call = res.json.mock.calls[0][0];
+      expect(call.data).toHaveLength(2);
+      const ids = call.data.map(s => s.safeId);
+      expect(ids).toContain('safe_native');
+    });
+
+    it('getCompanySummary: counts security_issuances SAFEs in the total', async () => {
+      req.params.companyId = 'c1';
+      SAFE.find.mockResolvedValue([]);
+      SAFE.getTotalFundedAmount.mockResolvedValue(0);
+      SAFE.getPendingConversion.mockResolvedValue([]);
+      SecurityIssuance.find.mockResolvedValue([
+        { issuanceId: 'iss_1', companyId: 'c1', securityType: 'safe', totalConsideration: 250000, status: 'issued' }
+      ]);
+      await ctrl.getCompanySummary(req, res);
+      const call = res.json.mock.calls[0][0];
+      expect(call.success).toBe(true);
+      // THE BUG: this was 0 before the fix.
+      expect(call.data.total).toBe(1);
+      expect(call.data.totalInvestment).toBe(250000);
+    });
+
+    it('getCompanySummary: an issued security_issuances SAFE maps to an open/draft status for openSafes', async () => {
+      req.params.companyId = 'c1';
+      SAFE.find.mockResolvedValue([]);
+      SAFE.getTotalFundedAmount.mockResolvedValue(0);
+      SAFE.getPendingConversion.mockResolvedValue([]);
+      SecurityIssuance.find.mockResolvedValue([
+        { issuanceId: 'iss_1', companyId: 'c1', securityType: 'safe', totalConsideration: 250000, status: 'pending' }
+      ]);
+      await ctrl.getCompanySummary(req, res);
+      const call = res.json.mock.calls[0][0];
+      // cap_table_summary (MCP) counts status 'open' || 'draft' as openSafes.
+      // A pending issuance must land on one of those so it is not silently dropped.
+      const openCount = Object.entries(call.data.byStatus)
+        .filter(([status]) => status === 'open' || status === 'draft')
+        .reduce((sum, [, n]) => sum + n, 0);
+      expect(openCount).toBe(1);
+    });
+
+    it('getSAFE: resolves a SAFE that exists only in security_issuances', async () => {
+      req.params.safeId = 'iss_abc';
+      SAFE.findOne.mockResolvedValue(null);
+      SecurityIssuance.findOne.mockResolvedValue({
+        issuanceId: 'iss_abc',
+        companyId: 'c1',
+        securityType: 'safe',
+        stakeholderName: 'Acme Ventures',
+        totalConsideration: 250000,
+        status: 'issued',
+        issuanceDate: '2026-03-15'
+      });
+      await ctrl.getSAFE(req, res);
+      // THE BUG: this was 404 before the fix.
+      const call = res.json.mock.calls[0][0];
+      expect(call.success).toBe(true);
+      expect(call.data.safeId).toBeDefined();
+      expect(call.data.investorName).toBe('Acme Ventures');
     });
   });
 });
