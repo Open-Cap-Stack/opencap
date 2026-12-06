@@ -18,6 +18,10 @@ const {
   makeBoardDeleteHandler,
   requireBoardScope,
 } = require('../../middleware/boardRouteGuards');
+// Issue #2229: emit an activity-log record after each successful mutation so
+// the GET /activities audit trail populates. Never throws; returns null on
+// failure, so it cannot break the mutation it records.
+const { logActivityFromReq } = require('../../services/activityLogService');
 
 router.use(authenticateToken);
 
@@ -69,6 +73,12 @@ router.post('/', hasRole(BOARD_ROLES), async (req, res) => {
     };
 
     const saved = await databaseAdapter.create('BoardMember', memberData);
+    // Issue #2229: log AFTER the write, on the success path only.
+    await logActivityFromReq(req, {
+      activityType: 'BoardMemberUpdate',
+      changesMade: `Added board member ${saved?.name || memberData.name || ''}`.trim(),
+      relatedObjects: [saved && (saved._id || saved.id)].filter(Boolean),
+    });
     res.status(201).json(saved);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -102,14 +112,16 @@ router.get('/:id', hasRole(BOARD_ROLES), async (req, res) => {
 // Issue #1057: this updated ANY company's board member by id. Also strips
 // tenancy fields from the body, so a legitimate owner cannot move a director
 // into another company's board.
-router.put('/:id', hasRole(BOARD_ROLES), makeBoardUpdateHandler('BoardMember', 'Board member'));
+// Issue #2229: log the update as a BoardMemberUpdate activity.
+router.put('/:id', hasRole(BOARD_ROLES), makeBoardUpdateHandler('BoardMember', 'Board member', { type: 'BoardMemberUpdate', updatedVerb: 'Updated' }));
 
 // DELETE /api/v1/board-members/:id
 // Issue #1057: this removed ANY company's board member by id.
 router.delete(
   '/:id',
   hasRole(BOARD_ROLES),
-  makeBoardDeleteHandler('BoardMember', 'Board member', 'removed')
+  // Issue #2229: log the removal as a BoardMemberUpdate activity.
+  makeBoardDeleteHandler('BoardMember', 'Board member', 'removed', { type: 'BoardMemberUpdate', deletedVerb: 'Removed' })
 );
 
 module.exports = router;

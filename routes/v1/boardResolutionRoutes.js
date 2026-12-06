@@ -38,6 +38,10 @@ const {
 // version mechanism at all and never writes `__v`. See models/BoardResolution.js
 // for why the model's table name is deliberately SINGULAR.
 const BoardResolution = require('../../models/BoardResolution');
+// Issue #2229: emit an activity-log record after each successful mutation so
+// the GET /activities audit trail populates. Never throws; returns null on
+// failure, so it cannot break the mutation it records.
+const { logActivityFromReq } = require('../../services/activityLogService');
 
 router.use(authenticateToken);
 
@@ -104,6 +108,12 @@ router.post('/', hasRole(BOARD_ROLES), async (req, res) => {
     };
 
     const saved = await databaseAdapter.create('BoardResolution', resolutionData);
+    // Issue #2229: log AFTER the write, on the success path only.
+    await logActivityFromReq(req, {
+      activityType: 'ResolutionUpdate',
+      changesMade: `Recorded resolution ${saved?.title || req.body.title || ''}`.trim(),
+      relatedObjects: [saved && (saved._id || saved.id || saved.resolutionId)].filter(Boolean),
+    });
     res.status(201).json(saved);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -245,12 +255,14 @@ router.post('/:id/vote', hasRole(BOARD_ROLES), async (req, res) => {
 // clients should cast votes through POST /:id/vote above, which cannot lose a
 // concurrent vote. Guarding this handler would change behaviour for all three
 // board routers at once.
-router.put('/:id', hasRole(BOARD_ROLES), makeBoardUpdateHandler('BoardResolution', 'Resolution'));
+// Issue #2229: log the update as a ResolutionUpdate activity.
+router.put('/:id', hasRole(BOARD_ROLES), makeBoardUpdateHandler('BoardResolution', 'Resolution', { type: 'ResolutionUpdate', updatedVerb: 'Updated' }));
 
 // DELETE /api/v1/board-resolutions/:id
 // Issue #1057: this deleted ANY company's resolution by id. Destroying a board
 // resolution destroys the record of a governance decision that legally
 // happened, which makes this the most damaging of the six handlers.
-router.delete('/:id', hasRole(BOARD_ROLES), makeBoardDeleteHandler('BoardResolution', 'Resolution'));
+// Issue #2229: log the delete as a ResolutionUpdate activity.
+router.delete('/:id', hasRole(BOARD_ROLES), makeBoardDeleteHandler('BoardResolution', 'Resolution', 'deleted', { type: 'ResolutionUpdate', deletedVerb: 'Deleted' }));
 
 module.exports = router;

@@ -50,6 +50,21 @@ const {
   stripTenancyFields,
   resolveTargetCompanyId,
 } = require('./companyScope');
+// Issue #2229: emit an activity-log record after a successful board PUT/DELETE
+// so the GET /activities audit trail populates. logActivityFromReq never throws
+// and returns null on failure, so it cannot break the mutation it records. The
+// activity details are supplied by each route file (which knows its model's
+// activityType) via the factory's `activity` option; when none is supplied the
+// handlers behave exactly as before.
+const { logActivityFromReq } = require('../services/activityLogService');
+
+// A human-readable label for the record being mutated, under the spellings the
+// three board models use (meeting/resolution title, member name), falling back
+// to a business/row id.
+const boardRecordLabel = (record) =>
+  (record && (record.title || record.name || record.resolutionId))
+  || (record && (record._id || record.id))
+  || '';
 
 /**
  * Issue #1203: the LIST and CREATE handlers in these same three files read
@@ -181,7 +196,7 @@ const resolveOwnedBoardRecord = async (req, res, modelName, noun) => {
  * writing any one of them is enough to retenant a row. Platform roles keep the
  * ability to move a record deliberately.
  */
-const makeBoardUpdateHandler = (modelName, noun) => async (req, res) => {
+const makeBoardUpdateHandler = (modelName, noun, activity) => async (req, res) => {
   try {
     const existing = await resolveOwnedBoardRecord(req, res, modelName, noun);
     if (!existing) return;
@@ -195,6 +210,17 @@ const makeBoardUpdateHandler = (modelName, noun) => async (req, res) => {
 
     if (!updated) {
       return res.status(404).json({ message: `${noun} not found` });
+    }
+
+    // Issue #2229: log AFTER a successful update, on the success path only.
+    // `activity` is optional so callers that do not opt in are unaffected.
+    if (activity && activity.type) {
+      const label = boardRecordLabel(updated) || boardRecordLabel(existing);
+      await logActivityFromReq(req, {
+        activityType: activity.type,
+        changesMade: `${activity.updatedVerb || 'Updated'} ${noun.toLowerCase()} ${label}`.trim(),
+        relatedObjects: [updated._id || updated.id || existing._id || existing.id].filter(Boolean),
+      });
     }
 
     res.status(200).json(updated);
@@ -212,7 +238,7 @@ const makeBoardUpdateHandler = (modelName, noun) => async (req, res) => {
  * DELETE reads as the same severity as one on a GET in an issue list, and is
  * not.
  */
-const makeBoardDeleteHandler = (modelName, noun, pastTense = 'deleted') => async (req, res) => {
+const makeBoardDeleteHandler = (modelName, noun, pastTense = 'deleted', activity) => async (req, res) => {
   try {
     const existing = await resolveOwnedBoardRecord(req, res, modelName, noun);
     if (!existing) return;
@@ -221,6 +247,17 @@ const makeBoardDeleteHandler = (modelName, noun, pastTense = 'deleted') => async
 
     if (!deleted) {
       return res.status(404).json({ message: `${noun} not found` });
+    }
+
+    // Issue #2229: log AFTER a successful delete, on the success path only. The
+    // label comes from the record resolved above (known shape), since the
+    // delete result shape varies. `activity` is optional.
+    if (activity && activity.type) {
+      await logActivityFromReq(req, {
+        activityType: activity.type,
+        changesMade: `${activity.deletedVerb || 'Deleted'} ${noun.toLowerCase()} ${boardRecordLabel(existing)}`.trim(),
+        relatedObjects: [existing._id || existing.id].filter(Boolean),
+      });
     }
 
     // `pastTense` exists only to preserve each route's existing success string

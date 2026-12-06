@@ -16,6 +16,10 @@ const {
   makeBoardDeleteHandler,
   requireBoardScope,
 } = require('../../middleware/boardRouteGuards');
+// Issue #2229: emit an activity-log record after each successful mutation so
+// the GET /activities audit trail populates. Never throws; returns null on
+// failure, so it cannot break the mutation it records.
+const { logActivityFromReq } = require('../../services/activityLogService');
 
 router.use(authenticateToken);
 
@@ -65,6 +69,12 @@ router.post('/', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service
     };
 
     const saved = await databaseAdapter.create('BoardMeeting', meetingData);
+    // Issue #2229: log AFTER the write, on the success path only.
+    await logActivityFromReq(req, {
+      activityType: 'BoardMeetingUpdate',
+      changesMade: `Scheduled board meeting ${saved?.title || req.body.title || ''}`.trim(),
+      relatedObjects: [saved && (saved._id || saved.id)].filter(Boolean),
+    });
     res.status(201).json(saved);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -102,7 +112,8 @@ router.get('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'servi
 router.put(
   '/:id',
   hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']),
-  makeBoardUpdateHandler('BoardMeeting', 'Board meeting')
+  // Issue #2229: log the update as a BoardMeetingUpdate activity.
+  makeBoardUpdateHandler('BoardMeeting', 'Board meeting', { type: 'BoardMeetingUpdate', updatedVerb: 'Updated' })
 );
 
 // DELETE /api/v1/board-meetings/:id
@@ -111,7 +122,8 @@ router.put(
 router.delete(
   '/:id',
   hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']),
-  makeBoardDeleteHandler('BoardMeeting', 'Board meeting')
+  // Issue #2229: log the delete as a BoardMeetingUpdate activity.
+  makeBoardDeleteHandler('BoardMeeting', 'Board meeting', 'deleted', { type: 'BoardMeetingUpdate', deletedVerb: 'Deleted' })
 );
 
 module.exports = router;

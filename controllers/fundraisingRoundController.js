@@ -14,6 +14,17 @@ const {
   assertCompanyOwnership,
   stripTenancyFields,
 } = require('../middleware/companyScope');
+// Issue #2229: emit an activity-log record after each successful mutation so
+// the GET /activities audit trail populates. logActivityFromReq never throws
+// and returns null on failure, so it cannot break the mutation it records.
+const { logActivityFromReq } = require('../services/activityLogService');
+
+// Round name under any of the spellings the API has accepted over time, for a
+// human-readable changesMade string. Falls back to the record id.
+const roundLabel = (round) =>
+  (round && (round.RoundName || round.roundName || round.name))
+  || (round && (round._id || round.id))
+  || '';
 /**
  * Create a new fundraising round
  * @param {Object} req - Express request object
@@ -52,6 +63,12 @@ exports.createFundraisingRound = async (req, res) => {
     }
     req.body.companyId = companyId;
     const savedRound = await databaseAdapter.create('FundraisingRound', req.body);
+    // Issue #2229: log AFTER the write, on the success path only.
+    await logActivityFromReq(req, {
+      activityType: 'FundraisingRoundUpdate',
+      changesMade: `Created fundraising round ${roundLabel(savedRound)}`.trim(),
+      relatedObjects: [savedRound && (savedRound._id || savedRound.id)].filter(Boolean),
+    });
     res.status(201).json(savedRound);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -117,6 +134,12 @@ exports.updateFundraisingRound = async (req, res) => {
     if (!round) {
       return res.status(404).json({ message: 'Fundraising round not found' });
     }
+    // Issue #2229: log AFTER the write, on the success path only.
+    await logActivityFromReq(req, {
+      activityType: 'FundraisingRoundUpdate',
+      changesMade: `Updated fundraising round ${roundLabel(round)}`.trim(),
+      relatedObjects: [round && (round._id || round.id)].filter(Boolean),
+    });
     res.status(200).json(round);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -131,12 +154,21 @@ exports.updateFundraisingRound = async (req, res) => {
 exports.deleteFundraisingRound = async (req, res) => {
   try {
     // Issue #939: authorize before an irreversible delete.
-    if (!(await resolveOwnedRound(req, res))) return undefined;
+    const owned = await resolveOwnedRound(req, res);
+    if (!owned) return undefined;
 
     const round = await databaseAdapter.findByIdAndDelete('FundraisingRound', req.params.id);
     if (!round) {
       return res.status(404).json({ message: 'Fundraising round not found' });
     }
+    // Issue #2229: log AFTER the delete, on the success path only. The deleted
+    // round's label is taken from the record resolved above, whose shape is
+    // known, rather than from the delete result.
+    await logActivityFromReq(req, {
+      activityType: 'FundraisingRoundUpdate',
+      changesMade: `Deleted fundraising round ${roundLabel(owned)}`.trim(),
+      relatedObjects: [owned && (owned._id || owned.id)].filter(Boolean),
+    });
     res.status(200).json({ message: 'Fundraising round deleted' });
   } catch (error) {
     res.status(500).json({ error: error.message });
