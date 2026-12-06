@@ -112,6 +112,10 @@ describe('validateEnvironment', () => {
       // placeholder pay_to and agent payments cannot be received, so the
       // warning is correct rather than noise.
       process.env.X402_PLATFORM_WALLET_ADDRESS = '0x1111111111111111111111111111111111111111';
+      // Issue #2241: with RESEND_API_KEY set, a fully-configured production also
+      // wires the OpenCapStack marketing audience; without its id the sync is a
+      // dormant no-op, so the warning is correct rather than noise.
+      process.env.OPENCAPSTACK_RESEND_AUDIENCE_ID = 'aud_opencapstack_test';
       const result = validateEnvironment();
       expect(result.errors).toHaveLength(0);
       expect(result.warnings).toHaveLength(0);
@@ -140,6 +144,10 @@ describe('validateEnvironment', () => {
       // placeholder pay_to and agent payments cannot be received, so the
       // warning is correct rather than noise.
       process.env.X402_PLATFORM_WALLET_ADDRESS = '0x1111111111111111111111111111111111111111';
+      // Issue #2241: with RESEND_API_KEY set, a fully-configured production also
+      // wires the OpenCapStack marketing audience; without its id the sync is a
+      // dormant no-op, so the warning is correct rather than noise.
+      process.env.OPENCAPSTACK_RESEND_AUDIENCE_ID = 'aud_opencapstack_test';
       const result = validateEnvironment();
       expect(result.errors).toHaveLength(0);
       expect(result.warnings).toHaveLength(0);
@@ -237,6 +245,56 @@ describe('validateEnvironment', () => {
 
       const result = validateEnvironment();
       expect(result.warnings).not.toContain('NODE_ENV is not explicitly set (defaulting to development behavior)');
+    });
+  });
+
+  // Issue #2241: OpenCapStack Resend marketing-audience sync config.
+  describe('Resend marketing audience (#2241)', () => {
+    const AUDIENCE_WARNING =
+      'OPENCAPSTACK_RESEND_AUDIENCE_ID is not set — OpenCapStack users will NOT '
+      + 'be synced into the dedicated Resend marketing audience. New-signup and '
+      + 'SSO-provisioning audience sync is a no-op until it is set, and signups '
+      + 'are unaffected either way (see #2241). Create the "OpenCapStack" Resend '
+      + 'audience, capture its id, and set this variable to enable the sync.';
+
+    beforeEach(() => {
+      process.env.NODE_ENV = 'development';
+      process.env.JWT_SECRET = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6';
+      process.env.ZERODB_API_KEY = 'some-key';
+      delete process.env.RESEND_API_KEY;
+      delete process.env.OPENCAPSTACK_RESEND_AUDIENCE_ID;
+    });
+
+    it('warns when RESEND_API_KEY is set but the audience id is missing', () => {
+      process.env.RESEND_API_KEY = 're_test_key';
+      const result = validateEnvironment();
+      expect(result.warnings).toContain(AUDIENCE_WARNING);
+    });
+
+    it('does not warn (and never errors) when both are set', () => {
+      process.env.RESEND_API_KEY = 're_test_key';
+      process.env.OPENCAPSTACK_RESEND_AUDIENCE_ID = 'aud_123';
+      const result = validateEnvironment();
+      expect(result.warnings).not.toContain(AUDIENCE_WARNING);
+    });
+
+    it('does not warn when neither is set (nothing Resend-related configured)', () => {
+      const result = validateEnvironment();
+      expect(result.warnings).not.toContain(AUDIENCE_WARNING);
+    });
+
+    it('is optional — a missing audience id is never itself a production error', () => {
+      process.env.NODE_ENV = 'production';
+      process.env.RESEND_API_KEY = 're_test_key';
+      delete process.env.OPENCAPSTACK_RESEND_AUDIENCE_ID;
+      // Production validation may still throw for OTHER unrelated required vars,
+      // but the audience id must never be the reason: its absence is only ever a
+      // warning. Assert the error text (if any) does not cite it.
+      try {
+        validateEnvironment();
+      } catch (err) {
+        expect(err.message).not.toMatch(/OPENCAPSTACK_RESEND_AUDIENCE_ID/);
+      }
     });
   });
 });

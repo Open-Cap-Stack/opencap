@@ -409,6 +409,38 @@ function validateEnvironment() {
     }
   }
 
+  // Issue #2241: OpenCapStack Resend marketing-audience sync.
+  //
+  // OCS users are synced into a dedicated Resend audience ("OpenCapStack") via
+  // services/marketingAudienceService.js. That sync needs two things: a Resend
+  // API key (RESEND_API_KEY — already carried by the service for transactional
+  // mail) and the audience id (OPENCAPSTACK_RESEND_AUDIENCE_ID).
+  //
+  // BOTH ARE OPTIONAL, and this is a WARNING not an error — consistent with the
+  // Mercury/x402/SSO rules above. Audience sync is marketing, not a revenue
+  // path: a missing audience id must never fail the boot, and by contract the
+  // service no-ops (returns { skipped:true }) when either value is absent, so a
+  // signup can never fail because of it. The single warning here is the only
+  // signal that the sync is dormant, emitted once at startup rather than per
+  // signup (the service stays silent on the no-op path so it does not spam
+  // deploy logs).
+  //
+  // RESEND_API_KEY is not validated for presence on its own elsewhere — the
+  // email fail-open rule above only reads it as one of two providers — so the
+  // audience-id half is what actually gates this feature. We warn only when the
+  // key IS present but the audience id is not, i.e. when someone clearly means
+  // to have mail working but has not finished wiring the audience; warning when
+  // nothing Resend-related is configured would be noise on a bare dev box.
+  if (process.env.RESEND_API_KEY && !process.env.OPENCAPSTACK_RESEND_AUDIENCE_ID) {
+    warnings.push(
+      'OPENCAPSTACK_RESEND_AUDIENCE_ID is not set — OpenCapStack users will NOT '
+      + 'be synced into the dedicated Resend marketing audience. New-signup and '
+      + 'SSO-provisioning audience sync is a no-op until it is set, and signups '
+      + 'are unaffected either way (see #2241). Create the "OpenCapStack" Resend '
+      + 'audience, capture its id, and set this variable to enable the sync.'
+    );
+  }
+
   // Emit warnings for non-production environments
   if (warnings.length > 0) {
     warnings.forEach(w => console.warn(`WARNING: ${w}`));

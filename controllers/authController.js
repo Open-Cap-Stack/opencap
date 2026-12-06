@@ -19,6 +19,7 @@ const { OAuth2Client } = require('google-auth-library');
 const { blacklistToken, isTokenBlacklisted, provisionAINativeUser } = require('../middleware/authMiddleware');
 const { sanitizeUser } = require('../utils/sanitizeUser');
 const analyticsService = require('../services/analyticsService');
+const marketingAudienceService = require('../services/marketingAudienceService');
 const { isValidEmailFormat, EMAIL_FORMAT_ERROR } = require('../utils/emailFormat');
 
 // AINative API URL for token validation
@@ -662,6 +663,18 @@ const registerUser = async (req, res) => {
 
     // Track sign-up conversion (fire-and-forget)
     analyticsService.trackSignup(user.userId || user._id, user.email).catch(() => {});
+
+    // Issue #2241: sync the new user into the dedicated OpenCapStack Resend
+    // marketing audience. FIRE-AND-FORGET on purpose — it is explicitly NOT
+    // awaited, so it cannot add latency to the signup response and cannot fail
+    // the signup. The service never throws (every path is caught internally and
+    // returns { ok:false }); the trailing `.catch` is belt-and-suspenders in
+    // case a future change lets a rejection escape. No marketing-consent /
+    // unsubscribe flag exists on the User model today (#2241), so `unsubscribed`
+    // takes its default of false; if such a field is added, forward it here.
+    marketingAudienceService
+      .upsertContact({ email: user.email, firstName: user.firstName, lastName: user.lastName })
+      .catch(() => {});
 
     // Return success response with token for immediate login
     return res.status(201).json({

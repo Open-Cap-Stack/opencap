@@ -15,6 +15,7 @@ const jwt = require('jsonwebtoken');
 const axios = require('axios');
 const crypto = require('crypto');
 const User = require('../models/User');
+const marketingAudienceService = require('../services/marketingAudienceService');
 const { promisify } = require('util');
 
 // AINative API configuration for token validation
@@ -464,6 +465,20 @@ const provisionAINativeUser = async (ainativeUser) => {
     });
 
     console.log(`Successfully provisioned user: ${newUser.email} (${newUser.userId})`);
+
+    // Issue #2241: sync the newly-provisioned SSO user into the dedicated
+    // OpenCapStack Resend marketing audience. This sits AFTER the User.create
+    // and BEFORE the return, i.e. only on the FIRST-login provisioning path —
+    // the existing-user branch above returns early, so a returning SSO user is
+    // never re-synced (the issue requires sync on account creation only, not on
+    // every login). FIRE-AND-FORGET: not awaited, so SSO login latency and
+    // success are unaffected. The service never throws; the `.catch` guards any
+    // future regression. No marketing-consent flag exists on the User model
+    // (#2241), so `unsubscribed` defaults to false.
+    marketingAudienceService
+      .upsertContact({ email: newUser.email, firstName: newUser.firstName, lastName: newUser.lastName })
+      .catch(() => {});
+
     return newUser;
   } catch (error) {
     console.error('Failed to provision AINative user:', error.message);
