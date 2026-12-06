@@ -16,6 +16,8 @@ const {
   // the same thing differently.
   resourceCompanyId,
 } = require('../middleware/companyScope');
+// Issue #2229: emit audit-trail activity records on mutations. Never throws.
+const { logActivityFromReq } = require('../services/activityLogService');
 
 exports.createDataRoom = async (req, res) => {
   try {
@@ -64,6 +66,12 @@ exports.createDataRoom = async (req, res) => {
     try { await DataRoom.logActivity(dataRoom.dataRoomId, { action: 'data_room_created', userId: req.user?.userId, details: { name } }); } catch (e) {
       console.error('Failed to log activity:', e.message);
     }
+    // Issue #2229: also record on the global activity audit trail.
+    await logActivityFromReq(req, {
+      activityType: 'DataRoomUpdate',
+      changesMade: `Created data room ${name}`,
+      relatedObjects: dataRoom.dataRoomId ? [dataRoom.dataRoomId] : [],
+    });
     res.status(201).json(transformDataRoom(dataRoom));
   } catch (error) {
     console.error('Failed to create data room:', error);
@@ -547,6 +555,12 @@ exports.updateDataRoom = async (req, res) => {
     await DataRoom.updateOne({ dataRoomId: req.params.id }, { $set: updateData });
     try { await DataRoom.logActivity(req.params.id, { action: 'data_room_updated', userId: req.user?.userId, details: { updatedFields: Object.keys(updateData) } }); } catch (e) {}
     const updatedRoom = await DataRoom.findByDataRoomId(req.params.id);
+    // Issue #2229: record on the global activity audit trail.
+    await logActivityFromReq(req, {
+      activityType: 'DataRoomUpdate',
+      changesMade: `Updated data room ${updatedRoom?.name || dataRoom.name || req.params.id}`,
+      relatedObjects: [req.params.id],
+    });
     res.status(200).json(transformDataRoom(updatedRoom));
   } catch (error) { res.status(500).json({ message: error.message }); }
 };
@@ -557,6 +571,12 @@ exports.deleteDataRoom = async (req, res) => {
     if (!dataRoom) return res.status(404).json({ message: 'Data room not found' });
     if (!DataRoom.hasPermission(dataRoom, req.user?.userId, 'admin') && !isPlatformRole(req.user?.role)) return res.status(403).json({ message: 'Admin permission required' });
     await DataRoom.softDelete(req.params.id);
+    // Issue #2229: record on the global activity audit trail.
+    await logActivityFromReq(req, {
+      activityType: 'DataRoomUpdate',
+      changesMade: `Deleted data room ${dataRoom.name || req.params.id}`,
+      relatedObjects: [req.params.id],
+    });
     res.status(200).json({ message: 'Data room deleted successfully' });
   } catch (error) { res.status(500).json({ message: error.message }); }
 };
@@ -655,6 +675,12 @@ exports.addDocument = async (req, res) => {
     if (!await assertDocumentInRoomCompany(req, res, documentId, dataRoom)) return undefined;
     await DataRoom.addDocument(req.params.id, documentId, req.user?.userId);
     try { await DataRoom.logActivity(req.params.id, { action: 'document_added', userId: req.user?.userId, details: { documentId } }); } catch (e) {}
+    // Issue #2229: record on the global activity audit trail.
+    await logActivityFromReq(req, {
+      activityType: 'DataRoomUpdate',
+      changesMade: `Added document to data room ${dataRoom.name || req.params.id}`,
+      relatedObjects: [req.params.id, documentId].filter(Boolean),
+    });
     res.status(201).json({ message: 'Document added successfully', documentId });
   } catch (error) {
     if (error.message === 'Document already in data room') return res.status(400).json({ message: error.message });

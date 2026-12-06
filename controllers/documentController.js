@@ -37,6 +37,8 @@ const { unwrapRows } = require('../services/zerodbRowUnwrap');
 // stream. `controllers/exportController.js:14-17` already documented this exact
 // hazard and used this helper; this controller had no import for it at all.
 const { numericField } = require('../utils/numericField');
+// Issue #2229: emit audit-trail activity records on mutations. Never throws.
+const { logActivityFromReq } = require('../services/activityLogService');
 const TABLE_NAME = 'documents';
 
 /**
@@ -304,6 +306,14 @@ exports.createDocument = async (req, res) => {
             title: 'New Document Created',
             message: `${savedDocument.title} has been created`,
             data: { documentId: savedDocument.id || savedDocument._id }
+        });
+
+        // Issue #2229: record the upload on the activity audit trail.
+        const docName = savedDocument.title || savedDocument.name || savedDocument.fileName || resolvedId;
+        await logActivityFromReq(req, {
+            activityType: 'DocumentUpload',
+            changesMade: `Uploaded document ${docName}`,
+            relatedObjects: [resolvedId].filter(Boolean),
         });
 
         res.status(201).json({ success: true, data: savedDocument });
@@ -691,6 +701,14 @@ exports.updateDocumentById = async (req, res) => {
             data: { documentId: document.id || document._id }
         });
 
+        // Issue #2229: record the update on the activity audit trail.
+        const docName = document.title || document.name || document.fileName || req.params.id;
+        await logActivityFromReq(req, {
+            activityType: 'DocumentUpload',
+            changesMade: `Updated document ${docName}`,
+            relatedObjects: [document.id || document._id || req.params.id].filter(Boolean),
+        });
+
         res.status(200).json(document);
     } catch (error) {
         errorResponse(res, 400, error.message, error);
@@ -735,6 +753,13 @@ exports.deleteDocumentById = async (req, res) => {
             title: 'Document Deleted',
             message: `${document.title} has been deleted`,
             data: { documentId: document.id || document._id }
+        });
+
+        // Issue #2229: record the deletion on the activity audit trail.
+        await logActivityFromReq(req, {
+            activityType: 'DocumentDeleted',
+            changesMade: `Deleted document ${req.params.id}`,
+            relatedObjects: [document.id || document._id || req.params.id].filter(Boolean),
         });
 
         res.status(200).json({ message: 'Document deleted' });

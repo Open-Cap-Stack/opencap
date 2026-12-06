@@ -20,6 +20,9 @@ const {
   resourceCompanyId,
 } = require('../middleware/companyScope');
 
+// Issue #2229: emit audit-trail activity records on mutations. Never throws.
+const { logActivityFromReq } = require('../services/activityLogService');
+
 const isAdminRole = (role) => ADMIN_ROLES.has(String(role || '').toLowerCase());
 
 /**
@@ -408,6 +411,15 @@ exports.createValuationRequest = async (req, res) => {
 
     const valuation = await Valuation409A.create(valuationData);
 
+    // Issue #2229: record the mutation on the activity audit trail. Only after
+    // the write succeeded, and never fatal to the request.
+    const valuationName = valuationData.reasonDetails || valuation.valuationId || 'valuation';
+    await logActivityFromReq(req, {
+      activityType: 'ValuationRequested',
+      changesMade: `Requested 409A valuation ${valuationName}`,
+      relatedObjects: valuation.valuationId ? [valuation.valuationId] : [],
+    });
+
     res.status(201).json({
       success: true,
       data: valuation
@@ -585,6 +597,13 @@ exports.updateValuation = async (req, res) => {
     await Valuation409A.updateOne(filterKey, { $set: updates });
     const updated = await Valuation409A.findOne(filterKey);
 
+    // Issue #2229: record the update on the activity audit trail.
+    await logActivityFromReq(req, {
+      activityType: 'ValuationRequested',
+      changesMade: `Updated valuation ${resolvedId}`,
+      relatedObjects: [resolvedId],
+    });
+
     res.json({
       success: true,
       data: updated
@@ -628,6 +647,14 @@ exports.deleteValuation = async (req, res) => {
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Valuation not found' });
     }
+
+    // Issue #2229: record the deletion on the activity audit trail.
+    const deletedId = existing.valuationId || existing.row_id || existing._id || valuationId;
+    await logActivityFromReq(req, {
+      activityType: 'ValuationRequested',
+      changesMade: `Deleted valuation ${deletedId}`,
+      relatedObjects: [deletedId],
+    });
 
     return res.json({ success: true, message: 'Valuation deleted' });
   } catch (error) {
@@ -849,6 +876,13 @@ exports.addDocument = async (req, res) => {
     if (!assertDocumentTypeDeclared(res, type)) return undefined;
 
     const updated = await Valuation409A.addDocument(valuationId, { documentId, type, name }, req.user._id);
+
+    // Issue #2229: record the document attachment on the activity audit trail.
+    await logActivityFromReq(req, {
+      activityType: 'DocumentUpload',
+      changesMade: `Added document ${name || documentId} to valuation ${valuationId}`,
+      relatedObjects: [valuationId, documentId].filter(Boolean),
+    });
 
     res.json({
       success: true,
