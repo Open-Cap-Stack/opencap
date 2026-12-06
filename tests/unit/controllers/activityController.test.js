@@ -11,8 +11,9 @@
 const httpMocks = require('node-mocks-http');
 const activityController = require('../../../controllers/activityController');
 const databaseAdapter = require('../../../services/databaseAdapter');
+const Activity = require('../../../models/Activity');
 
-// Mock the database adapter
+// Mock the database adapter (still used by the write handlers)
 jest.mock('../../../services/databaseAdapter', () => ({
   initialized: true,
   create: jest.fn(),
@@ -22,6 +23,19 @@ jest.mock('../../../services/databaseAdapter', () => ({
   findByIdAndUpdate: jest.fn(),
   findByIdAndDelete: jest.fn(),
   count: jest.fn()
+}));
+
+// Issue #2229: the READ handlers (getActivities, getActivityById) now go
+// through the Activity model (audit_logs + isActivityRow discriminator), so
+// their collaborators are mocked here. The write handlers still use the adapter.
+jest.mock('../../../models/Activity', () => ({
+  find: jest.fn(),
+  countDocuments: jest.fn(),
+  findByActivityId: jest.fn(),
+  findById: jest.fn(),
+  create: jest.fn(),
+  findByIdAndUpdate: jest.fn(),
+  findByIdAndDelete: jest.fn(),
 }));
 
 describe('ActivityController', () => {
@@ -121,8 +135,8 @@ describe('ActivityController', () => {
         { _id: 'mongo_2', ActivityID: 'ACT-002', Type: 'SHARE_TRANSFER' }
       ];
 
-      databaseAdapter.find.mockResolvedValue(mockActivities);
-      databaseAdapter.count.mockResolvedValue(2);
+      Activity.find.mockResolvedValue(mockActivities);
+      Activity.countDocuments.mockResolvedValue(2);
 
       await activityController.getActivities(req, res);
 
@@ -130,8 +144,10 @@ describe('ActivityController', () => {
       // Issue #893: this used to assert an empty `{}` filter — i.e. that the
       // query was unconstrained and returned EVERY tenant's activities. That
       // was the leak. The read is now always company-scoped.
-      expect(databaseAdapter.find).toHaveBeenCalledWith(
-        'Activity', expect.objectContaining({ companyId: 'COMP-001' }), expect.any(Object)
+      // Issue #2229: the read now goes through the Activity model, so the
+      // model-name argument is gone from the call.
+      expect(Activity.find).toHaveBeenCalledWith(
+        expect.objectContaining({ companyId: 'COMP-001' }), expect.any(Object)
       );
       const data = JSON.parse(res._getData());
       expect(data).toHaveProperty('activities');
@@ -140,8 +156,8 @@ describe('ActivityController', () => {
     });
 
     it('should return empty array when no activities exist', async () => {
-      databaseAdapter.find.mockResolvedValue([]);
-      databaseAdapter.count.mockResolvedValue(0);
+      Activity.find.mockResolvedValue([]);
+      Activity.countDocuments.mockResolvedValue(0);
 
       await activityController.getActivities(req, res);
 
@@ -153,7 +169,7 @@ describe('ActivityController', () => {
     });
 
     it('should handle database errors', async () => {
-      databaseAdapter.find.mockRejectedValue(new Error('Database error'));
+      Activity.find.mockRejectedValue(new Error('Database error'));
 
       await activityController.getActivities(req, res);
 
@@ -164,13 +180,12 @@ describe('ActivityController', () => {
       req.query = { page: 2, limit: 10 };
       const mockActivities = [{ _id: 'mongo_1', ActivityID: 'ACT-001' }];
 
-      databaseAdapter.find.mockResolvedValue(mockActivities);
-      databaseAdapter.count.mockResolvedValue(15);
+      Activity.find.mockResolvedValue(mockActivities);
+      Activity.countDocuments.mockResolvedValue(15);
 
       await activityController.getActivities(req, res);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith(
-        'Activity',
+      expect(Activity.find).toHaveBeenCalledWith(
         // Issue #893: the read is now always company-scoped, never an empty filter.
         expect.objectContaining({ companyId: 'COMP-001' }),
         expect.objectContaining({ skip: 10, limit: 10 })
@@ -187,18 +202,23 @@ describe('ActivityController', () => {
         Type: 'EQUITY_GRANT'
       };
 
-      databaseAdapter.findById.mockResolvedValue(mockActivity);
+      // Issue #2229: getActivityById resolves through the model —
+      // findByActivityId (business id) first, then findById (_id/row_id). For a
+      // bare _id lookup the business-id finder misses and the _id finder hits.
+      Activity.findByActivityId.mockResolvedValue(null);
+      Activity.findById.mockResolvedValue(mockActivity);
 
       await activityController.getActivityById(req, res);
 
       expect(res.statusCode).toBe(200);
-      expect(databaseAdapter.findById).toHaveBeenCalledWith('Activity', 'mongo_123');
+      expect(Activity.findById).toHaveBeenCalledWith('mongo_123');
     });
 
     it('should return 404 when activity not found', async () => {
       req.params = { id: 'nonexistent_id' };
 
-      databaseAdapter.findById.mockResolvedValue(null);
+      Activity.findByActivityId.mockResolvedValue(null);
+      Activity.findById.mockResolvedValue(null);
 
       await activityController.getActivityById(req, res);
 
@@ -208,7 +228,7 @@ describe('ActivityController', () => {
     it('should handle invalid ID format', async () => {
       req.params = { id: 'invalid-id' };
 
-      databaseAdapter.findById.mockRejectedValue(new Error('Invalid ID format'));
+      Activity.findByActivityId.mockRejectedValue(new Error('Invalid ID format'));
 
       await activityController.getActivityById(req, res);
 
@@ -344,7 +364,9 @@ describe('ActivityController', () => {
         ActivityID: 'ACT-001'
       };
 
-      databaseAdapter.findById.mockResolvedValue(parallelResult);
+      // Issue #2229: resolved through the model now.
+      Activity.findByActivityId.mockResolvedValue(null);
+      Activity.findById.mockResolvedValue(parallelResult);
 
       await activityController.getActivityById(req, res);
 

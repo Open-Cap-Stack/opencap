@@ -83,81 +83,97 @@ function modelTableFor(modelFile) {
   return m ? m[1] : null;
 }
 
-describe('#1910 the two sources of truth about where activities live', () => {
-  it('still disagree — this is the defect, recorded so the fix is not misread', () => {
-    // Deliberately asserting the disagreement EXISTS rather than fixing it.
-    // Unifying the two names is a migration question (both tables may hold
-    // real rows), and this change is a routing fix, not a data repair.
+/*
+ * Issue #2229 (read-path fix) UPDATE to this suite.
+ *
+ * #1910 recorded the mismatch and, for piece A, moved the ONE reader it knew of
+ * (stakeholderReportService) onto the adapter so reader and writers agreed on
+ * `activities`. That premise held only while the activity feed had no real
+ * writers. #2229 then added the real ones: services/activityLogService.js
+ * writes through the Activity MODEL (Activity.create -> `audit_logs`) on every
+ * cap-table / fundraise / board / document / valuation mutation. So the rows the
+ * compliance "Audit Trail" must show now live in `audit_logs`, and
+ * activityController.getActivities — which read `activities` via the adapter —
+ * returned {activities:[],total:0} against a table those rows were never in.
+ *
+ * The #2229 read-path fix routes the controller's READS (getActivities,
+ * getActivityById) through the model, so the feed reads the same `audit_logs`
+ * the writer writes, and inherits the model's #1636/#1675 isActivityRow guard
+ * that excludes SecurityAudit rows. The adapter mapping is intentionally left
+ * at `activities`: the controller's own write handlers and bulkMessageService
+ * still use it, and the adapter never applies the discriminator.
+ *
+ * These assertions are updated to that reality rather than deleted, so they
+ * still fail on a REVERT of the read-path fix (the controller reading
+ * `activities` again) and on a drift of the model's table binding.
+ */
+describe('#1910/#2229 where activities live', () => {
+  it('the adapter still maps Activity -> activities, the model still binds audit_logs', () => {
+    // Both sources of truth are unchanged by the #2229 read-path fix: the fix
+    // moved the READER, not the mapping. (Repointing the adapter would send the
+    // controller's write handlers and bulkMessageService at a table none of
+    // their rows are in, and would skip the shared-table discriminator the
+    // model applies.)
     expect(adapterTableFor('Activity')).toBe('activities');
     expect(modelTableFor('models/Activity.js')).toBe('audit_logs');
-    expect(adapterTableFor('Activity')).not.toBe(modelTableFor('models/Activity.js'));
   });
 
-  it('audit_logs is a shared table, so the activity feed must not be moved onto it', () => {
-    // The reason the fix moved the reader and not the mapping. If SecurityAudit
-    // ever stops sharing that table, revisit the choice — hence an assertion
-    // rather than a sentence.
+  it('audit_logs is a shared table — Activity and SecurityAudit both bind it', () => {
+    // Why reads MUST go through the model: the model owns the isActivityRow
+    // discriminator that excludes SecurityAudit rows. A raw adapter read of
+    // audit_logs would return them as activities.
     expect(modelTableFor('models/SecurityAudit.js')).toBe('audit_logs');
     expect(modelTableFor('models/Activity.js')).toBe('audit_logs');
   });
 });
 
-describe('#1910 the reader and the writers agree on one table', () => {
-  const READER = 'services/stakeholderReportService.js';
+describe('#2229 the activity feed reader reads the table the writer writes', () => {
+  const FEED = 'controllers/activityController.js';
+  const WRITER = 'services/activityLogService.js';
 
-  it('the transactions reader goes through the adapter, not the model', () => {
-    const src = read(READER);
-    expect(src).toMatch(/databaseAdapter\.find\(\s*'Activity'/);
+  it('the feed controller reads through the Activity model, not the adapter', () => {
+    const rawSrc = read(FEED);
+    // Strip comments before scanning for call shapes: this file's own #2229
+    // comment QUOTES the old `databaseAdapter.find('Activity', ...)` pattern to
+    // explain what was removed, and a naive scan trips on that prose — the
+    // exact "a source scan trips on the documentation of the invariant it is
+    // checking" trap recorded in activitySecurityAuditTableDiscrimination.test.js.
+    const src = rawSrc
+      .replace(/\/\*[\s\S]*?\*\//g, '')   // block comments
+      .replace(/(^|[^:])\/\/[^\n]*/g, '$1'); // line comments (not URLs)
+
+    // getActivities/getActivityById resolve through the model (audit_logs +
+    // discriminator) ...
+    expect(rawSrc).toMatch(/require\(\s*['"]\.\.\/models\/Activity['"]\s*\)/);
+    expect(src).toMatch(/Activity\.find\(/);
+    expect(src).toMatch(/Activity\.countDocuments\(/);
+    // ... and no longer READ via the adapter. The adapter is still used for the
+    // write handlers, so this asserts the specific read ops are gone from the
+    // ACTIVE code, not that the adapter is absent from the file.
+    expect(src).not.toMatch(/databaseAdapter\.find\(\s*['"]Activity['"]/);
+    expect(src).not.toMatch(/databaseAdapter\.count\(\s*['"]Activity['"]/);
   });
 
-  it('the reader does not import models/Activity at all', () => {
-    // Stronger than "does not call it": an unused import is how the mismatched
-    // read gets reintroduced, by a later edit reaching for a name already in
-    // scope. Also what keeps this file's own premise honest — a `models/Activity`
-    // mock in a suite the service no longer requires would be vacuous (#1512).
-    const src = read(READER);
-    expect(src).not.toMatch(/require\(\s*['"]\.\.\/models\/Activity['"]\s*\)/);
+  it('the activity-trail writer also goes through the model, so reader and writer agree', () => {
+    // The row the feed must surface is written here, through the model, into
+    // audit_logs. Reader (model) and this writer (model) therefore resolve to
+    // the same physical table — the property #1910 was pinning, now pinned for
+    // the real writer instead of a reader that had no rows to find.
+    const src = read(WRITER);
+    expect(src).toMatch(/require\(\s*['"]\.\.\/models\/Activity['"]\s*\)/);
+    expect(src).toMatch(/Activity\.create\(/);
+    expect(modelTableFor('models/Activity.js')).toBe('audit_logs');
   });
 
-  it('every repo-wide activity read and write resolves to the same table', () => {
-    // The assertion that actually pins the fix. Collects both kinds of call
-    // site from source and requires one resolved table across all of them,
-    // rather than restating 'activities' as a literal.
-    const files = [];
-    for (const dir of ['controllers', 'services', 'jobs', 'utils', 'middleware']) {
-      let entries = [];
-      try {
-        entries = fs.readdirSync(path.join(REPO_ROOT, dir));
-      } catch (e) {
-        continue;
-      }
-      for (const f of entries) if (f.endsWith('.js')) files.push(path.join(dir, f));
-    }
-
-    const adapterSites = [];
-    const modelSites = [];
-    for (const rel of files) {
-      const src = read(rel);
-      // databaseAdapter.<op>('Activity', …) -> the adapter's table
-      if (/databaseAdapter\.\w+\(\s*['"]Activity['"]/.test(src)) adapterSites.push(rel);
-      // a real import of the Activity model (the model's table). Exclude the
-      // model itself and comment-only mentions by requiring the require form.
-      if (rel !== 'models/Activity.js'
-          && /require\(\s*['"][^'"]*models\/Activity['"]\s*\)/.test(src)) modelSites.push(rel);
-    }
-
-    // Non-vacuity: if the walk found no adapter sites at all, something is
-    // wrong with the scan rather than right with the code.
-    expect(adapterSites.length).toBeGreaterThan(0);
-
-    const tables = new Set();
-    if (adapterSites.length) tables.add(adapterTableFor('Activity'));
-    if (modelSites.length) tables.add(modelTableFor('models/Activity.js'));
-
-    expect({ tables: [...tables], modelSites }).toEqual({
-      tables: ['activities'],
-      modelSites: [],
-    });
+  it('the feed reader and the trail writer resolve to one table: audit_logs', () => {
+    // Derived from the model's own binding rather than restated as a literal,
+    // so a drift of createModel('audit_logs', …) fails here.
+    const feedSrc = read(FEED);
+    const writerSrc = read(WRITER);
+    const bothThroughModel =
+      /Activity\.find\(/.test(feedSrc) && /Activity\.create\(/.test(writerSrc);
+    expect(bothThroughModel).toBe(true);
+    expect(modelTableFor('models/Activity.js')).toBe('audit_logs');
   });
 });
 

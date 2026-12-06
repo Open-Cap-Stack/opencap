@@ -10,6 +10,19 @@
  */
 
 const databaseAdapter = require('../services/databaseAdapter');
+// Issue #2229 (read path): the activity audit trail is WRITTEN through the
+// Activity model (services/activityLogService -> Activity.create), so the rows
+// land in the `audit_logs` table that models/Activity binds to. The reads below
+// used `databaseAdapter.find('Activity', ...)`, which resolves `Activity` ->
+// `activities` via the adapter's tableNameMap — a DIFFERENT physical table — so
+// GET /activities returned `{activities:[],total:0}` even though the rows
+// existed. Routing the reads through the model makes them read the same table
+// the writes land in, AND inherits the model's #1636/#1675 `isActivityRow`
+// discriminator so SecurityAudit rows (which also live in `audit_logs`, keyed
+// on `eventId` / `_type:'security_audit'`, never on `activityId`) are excluded.
+// The adapter is NOT repointed at `audit_logs`, because `databaseAdapter.*`
+// never applies that discriminator and still backs the write handlers below.
+const Activity = require('../models/Activity');
 const {
   isCompanyScopeSatisfied,
   ADMIN_ROLES,
@@ -188,13 +201,21 @@ exports.getActivities = async (req, res) => {
       skip = (page - 1) * limit;
     }
 
+    // Issue #2229: read through the Activity MODEL, not
+    // `databaseAdapter.find/count('Activity', ...)`. The model owns the
+    // `audit_logs` table the writes land in and the `isActivityRow` guard that
+    // excludes SecurityAudit rows; the adapter owns neither. `Activity.find`
+    // forwards `{ limit, skip, sort }` to the same ZeroDB scan the adapter used,
+    // so pagination/sort are unchanged, and `Activity.countDocuments` counts
+    // through the same guarded read so the total matches the rows actually
+    // returned. `filter` (company scope, type, date range) is unchanged.
     const [rawActivities, rawTotal] = await Promise.all([
-      databaseAdapter.find('Activity', filter, {
+      Activity.find(filter, {
         limit,
         skip,
         sort: { timestamp: -1 }
       }),
-      databaseAdapter.count('Activity', filter)
+      Activity.countDocuments(filter)
     ]);
 
     // Issue #893: ZeroDB substring-matches string fields and the read path does
@@ -236,7 +257,16 @@ exports.getActivities = async (req, res) => {
  */
 exports.getActivityById = async (req, res) => {
   try {
-    const activity = await databaseAdapter.findById('Activity', req.params.id);
+    // Issue #2229: same table mismatch as getActivities — this read also went
+    // through `databaseAdapter.findById('Activity', ...)`, which reads the
+    // `activities` table rather than the `audit_logs` table the writes land in.
+    // Resolve through the model instead. `findByActivityId` matches the
+    // business id the API advertises (`activity_…`, the #964 resolution the
+    // adapter provided) and is guarded; `findById` covers an `_id`/`row_id`
+    // lookup. Both read `audit_logs` and exclude SecurityAudit rows.
+    const activity =
+      (await Activity.findByActivityId(req.params.id)) ||
+      (await Activity.findById(req.params.id));
     if (!activity) {
       return res.status(404).send({ message: 'Activity not found' });
     }

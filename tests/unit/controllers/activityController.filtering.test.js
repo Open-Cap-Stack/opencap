@@ -7,7 +7,24 @@
 
 process.env.SKIP_DB_SETUP = 'true';
 
-// Mock must be before any requires
+// Mock must be before any requires.
+//
+// Issue #2229: getActivities now reads through the Activity MODEL
+// (Activity.find / Activity.countDocuments on the `audit_logs` table), not
+// through databaseAdapter.find/count (which read the `activities` table). These
+// filtering tests exercise the filter/pagination/response SHAPE, so they mock
+// the collaborator the controller actually calls. The databaseAdapter mock is
+// kept because the write handlers in this controller still use it.
+jest.mock('../../../models/Activity', () => ({
+  find: jest.fn(),
+  countDocuments: jest.fn(),
+  findByActivityId: jest.fn(),
+  findById: jest.fn(),
+  create: jest.fn(),
+  findByIdAndUpdate: jest.fn(),
+  findByIdAndDelete: jest.fn(),
+}));
+
 jest.mock('../../../services/databaseAdapter', () => ({
   initialized: true,
   create: jest.fn(),
@@ -21,7 +38,7 @@ jest.mock('../../../services/databaseAdapter', () => ({
 
 const httpMocks = require('node-mocks-http');
 const activityController = require('../../../controllers/activityController');
-const databaseAdapter = require('../../../services/databaseAdapter');
+const Activity = require('../../../models/Activity');
 
 describe('Activity Controller - Filtering (Issue #124)', () => {
   let req, res;
@@ -47,14 +64,13 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
           { _id: 'act2', activityId: 'ACT-002', companyId: 'COMP-001', activityType: 'UserLogin' }
         ];
 
-        databaseAdapter.find.mockResolvedValue(mockActivities);
-        databaseAdapter.count.mockResolvedValue(2);
+        Activity.find.mockResolvedValue(mockActivities);
+        Activity.countDocuments.mockResolvedValue(2);
 
         await activityController.getActivities(req, res);
 
         expect(res.statusCode).toBe(200);
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.objectContaining({ companyId: 'COMP-001' }),
           expect.any(Object)
         );
@@ -63,8 +79,8 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
       it('should return empty array when no activities match companyId', async () => {
         req.query = { companyId: 'NONEXISTENT' };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(0);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(0);
 
         await activityController.getActivities(req, res);
 
@@ -82,14 +98,13 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
           { _id: 'act1', activityId: 'ACT-001', activityType: 'DocumentUpload' }
         ];
 
-        databaseAdapter.find.mockResolvedValue(mockActivities);
-        databaseAdapter.count.mockResolvedValue(1);
+        Activity.find.mockResolvedValue(mockActivities);
+        Activity.countDocuments.mockResolvedValue(1);
 
         await activityController.getActivities(req, res);
 
         expect(res.statusCode).toBe(200);
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.objectContaining({ activityType: 'DocumentUpload' }),
           expect.any(Object)
         );
@@ -102,14 +117,13 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
           { _id: 'act2', activityType: 'UserLogin' }
         ];
 
-        databaseAdapter.find.mockResolvedValue(mockActivities);
-        databaseAdapter.count.mockResolvedValue(2);
+        Activity.find.mockResolvedValue(mockActivities);
+        Activity.countDocuments.mockResolvedValue(2);
 
         await activityController.getActivities(req, res);
 
         expect(res.statusCode).toBe(200);
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.objectContaining({
             activityType: { $in: ['DocumentUpload', 'UserLogin'] }
           }),
@@ -123,14 +137,13 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
         const startDate = '2024-01-01T00:00:00.000Z';
         req.query = { startDate };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(0);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(0);
 
         await activityController.getActivities(req, res);
 
         expect(res.statusCode).toBe(200);
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.objectContaining({
             timestamp: expect.objectContaining({ $gte: new Date(startDate) })
           }),
@@ -142,14 +155,13 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
         const endDate = '2024-12-31T23:59:59.999Z';
         req.query = { endDate };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(0);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(0);
 
         await activityController.getActivities(req, res);
 
         expect(res.statusCode).toBe(200);
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.objectContaining({
             timestamp: expect.objectContaining({ $lte: new Date(endDate) })
           }),
@@ -162,14 +174,13 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
         const endDate = '2024-12-31T23:59:59.999Z';
         req.query = { startDate, endDate };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(0);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(0);
 
         await activityController.getActivities(req, res);
 
         expect(res.statusCode).toBe(200);
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.objectContaining({
             timestamp: {
               $gte: new Date(startDate),
@@ -185,13 +196,12 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
       it('should support limit parameter', async () => {
         req.query = { limit: '10' };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(50);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(50);
 
         await activityController.getActivities(req, res);
 
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.any(Object),
           expect.objectContaining({ limit: 10 })
         );
@@ -200,13 +210,12 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
       it('should support offset parameter', async () => {
         req.query = { offset: '20' };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(50);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(50);
 
         await activityController.getActivities(req, res);
 
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.any(Object),
           expect.objectContaining({ skip: 20 })
         );
@@ -215,13 +224,12 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
       it('should support both limit and offset together', async () => {
         req.query = { limit: '10', offset: '20' };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(50);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(50);
 
         await activityController.getActivities(req, res);
 
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.any(Object),
           expect.objectContaining({ limit: 10, skip: 20 })
         );
@@ -230,13 +238,12 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
       it('should default limit to 100 and offset to 0', async () => {
         req.query = {};
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(0);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(0);
 
         await activityController.getActivities(req, res);
 
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.any(Object),
           expect.objectContaining({ limit: 100, skip: 0 })
         );
@@ -251,8 +258,8 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
           { _id: 'act2', activityId: 'ACT-002' }
         ];
 
-        databaseAdapter.find.mockResolvedValue(mockActivities);
-        databaseAdapter.count.mockResolvedValue(25);
+        Activity.find.mockResolvedValue(mockActivities);
+        Activity.countDocuments.mockResolvedValue(25);
 
         await activityController.getActivities(req, res);
 
@@ -272,8 +279,8 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
           { _id: 'act1', activityId: 'ACT-001' }
         ];
 
-        databaseAdapter.find.mockResolvedValue(mockActivities);
-        databaseAdapter.count.mockResolvedValue(1);
+        Activity.find.mockResolvedValue(mockActivities);
+        Activity.countDocuments.mockResolvedValue(1);
 
         await activityController.getActivities(req, res);
 
@@ -295,13 +302,12 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
           offset: '5'
         };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(0);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(0);
 
         await activityController.getActivities(req, res);
 
-        expect(databaseAdapter.find).toHaveBeenCalledWith(
-          'Activity',
+        expect(Activity.find).toHaveBeenCalledWith(
           expect.objectContaining({
             companyId: 'COMP-001',
             activityType: 'DocumentUpload',
@@ -318,7 +324,7 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
     describe('error handling', () => {
       it('should return 500 on database error', async () => {
         req.query = { companyId: 'COMP-001' };
-        databaseAdapter.find.mockRejectedValue(new Error('Database connection error'));
+        Activity.find.mockRejectedValue(new Error('Database connection error'));
 
         await activityController.getActivities(req, res);
 
@@ -328,8 +334,8 @@ describe('Activity Controller - Filtering (Issue #124)', () => {
       it('should handle invalid date format gracefully', async () => {
         req.query = { startDate: 'invalid-date' };
 
-        databaseAdapter.find.mockResolvedValue([]);
-        databaseAdapter.count.mockResolvedValue(0);
+        Activity.find.mockResolvedValue([]);
+        Activity.countDocuments.mockResolvedValue(0);
 
         await activityController.getActivities(req, res);
 

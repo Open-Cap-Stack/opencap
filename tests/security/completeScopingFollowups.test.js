@@ -24,7 +24,22 @@ jest.mock('../../services/databaseAdapter', () => ({
   findById: jest.fn(),
   count: jest.fn(),
   create: jest.fn(),
-  findOne: jest.fn()
+  findOne: jest.fn(),
+  findByIdAndUpdate: jest.fn(),
+  findByIdAndDelete: jest.fn()
+}));
+
+// Issue #2229: the activity feed READS now go through the Activity model
+// (audit_logs + isActivityRow discriminator). The write handlers (#904, below)
+// still use the adapter, so both mocks are present.
+jest.mock('../../models/Activity', () => ({
+  find: jest.fn(),
+  countDocuments: jest.fn(),
+  findByActivityId: jest.fn(),
+  findById: jest.fn(),
+  create: jest.fn(),
+  findByIdAndUpdate: jest.fn(),
+  findByIdAndDelete: jest.fn()
 }));
 
 jest.mock('../../models/SPV', () => ({
@@ -40,6 +55,7 @@ const httpMocks = require('node-mocks-http');
 const activityController = require('../../controllers/activityController');
 const spvNested = require('../../controllers/SPVNested');
 const databaseAdapter = require('../../services/databaseAdapter');
+const Activity = require('../../models/Activity');
 const SPV = require('../../models/SPV');
 const SPVAsset = require('../../models/SPVAssetModel');
 const SPVInvestment = require('../../models/SPVInvestment');
@@ -63,55 +79,55 @@ describe('Issue #893 — activity feed company scoping', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    databaseAdapter.find.mockResolvedValue([act(CO_A)]);
-    databaseAdapter.count.mockResolvedValue(1);
+    Activity.find.mockResolvedValue([act(CO_A)]);
+    Activity.countDocuments.mockResolvedValue(1);
   });
 
   it('returns nothing to a caller with no company scope', async () => {
-    databaseAdapter.find.mockResolvedValue([]);
-    databaseAdapter.count.mockResolvedValue(0);
+    Activity.find.mockResolvedValue([]);
+    Activity.countDocuments.mockResolvedValue(0);
 
     const { res, body } = await call({ user: { userId: 'u1', role: 'founder', companyId: null } });
 
     expect(res.statusCode).toBe(200);
     expect(body.activities).toEqual([]);
     // Never an unconstrained filter — that was the bug.
-    const used = databaseAdapter.find.mock.calls[0][1];
+    const used = Activity.find.mock.calls[0][0];
     expect(Object.keys(used)).toContain('companyId');
     expect(used.companyId).toBeTruthy();
   });
 
   it.each([undefined, ''])('returns nothing when companyId is %p', async (companyId) => {
-    databaseAdapter.find.mockResolvedValue([]);
-    databaseAdapter.count.mockResolvedValue(0);
+    Activity.find.mockResolvedValue([]);
+    Activity.countDocuments.mockResolvedValue(0);
 
     await call({ user: { userId: 'u1', role: 'founder', companyId } });
 
-    const used = databaseAdapter.find.mock.calls[0][1];
+    const used = Activity.find.mock.calls[0][0];
     expect(used.companyId).toBeTruthy();
   });
 
   it('scopes to the caller company', async () => {
     await call({ user: { userId: 'u1', role: 'founder', companyId: CO_A } });
 
-    expect(databaseAdapter.find).toHaveBeenCalledWith(
-      'Activity', expect.objectContaining({ companyId: CO_A }), expect.anything()
+    expect(Activity.find).toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: CO_A }), expect.anything()
     );
   });
 
   it('ignores a companyId query override from a non-admin', async () => {
     await call({ user: { userId: 'u1', role: 'founder', companyId: CO_B }, query: { companyId: CO_A } });
 
-    expect(databaseAdapter.find).toHaveBeenCalledWith(
-      'Activity', expect.objectContaining({ companyId: CO_B }), expect.anything()
+    expect(Activity.find).toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: CO_B }), expect.anything()
     );
   });
 
   it('honours a companyId query param for an admin', async () => {
     await call({ user: { userId: 'a1', role: 'super_admin', companyId: CO_B }, query: { companyId: CO_A } });
 
-    expect(databaseAdapter.find).toHaveBeenCalledWith(
-      'Activity', expect.objectContaining({ companyId: CO_A }), expect.anything()
+    expect(Activity.find).toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: CO_A }), expect.anything()
     );
   });
 
@@ -123,22 +139,22 @@ describe('Issue #893 — activity feed company scoping', () => {
   it('does NOT let a scopeless plain admin read platform-wide', async () => {
     await call({ user: { userId: 'a1', role: 'admin', companyId: null } });
 
-    const used = databaseAdapter.find.mock.calls[0][1];
+    const used = Activity.find.mock.calls[0][0];
     expect(used.companyId).toBe('__no_company_scope__');
   });
 
   it('still lets a scopeless super_admin read platform-wide', async () => {
     await call({ user: { userId: 'sa', role: 'super_admin', companyId: null } });
 
-    const used = databaseAdapter.find.mock.calls[0][1];
+    const used = Activity.find.mock.calls[0][0];
     expect(used.companyId).toBeUndefined();
   });
 
   // ZeroDB substring-matches string fields; "ainative-studio" is a prefix of
   // "ainative-studio-team", so the filter alone is not a guarantee.
   it('post-filters a prefix companyId match', async () => {
-    databaseAdapter.find.mockResolvedValue([act(CO_B), act(CO_A)]);
-    databaseAdapter.count.mockResolvedValue(2);
+    Activity.find.mockResolvedValue([act(CO_B), act(CO_A)]);
+    Activity.countDocuments.mockResolvedValue(2);
 
     const { body } = await call({ user: { userId: 'u1', role: 'founder', companyId: CO_B } });
 
@@ -147,8 +163,8 @@ describe('Issue #893 — activity feed company scoping', () => {
   });
 
   it('keeps rows that carry no companyId at all (legacy/global)', async () => {
-    databaseAdapter.find.mockResolvedValue([{ activityId: 'legacy', activityType: 'created' }]);
-    databaseAdapter.count.mockResolvedValue(1);
+    Activity.find.mockResolvedValue([{ activityId: 'legacy', activityType: 'created' }]);
+    Activity.countDocuments.mockResolvedValue(1);
 
     const { body } = await call({ user: { userId: 'u1', role: 'founder', companyId: CO_A } });
 
@@ -156,8 +172,8 @@ describe('Issue #893 — activity feed company scoping', () => {
   });
 
   it('keeps hasMore consistent after post-filtering', async () => {
-    databaseAdapter.find.mockResolvedValue([act(CO_B), act(CO_A)]);
-    databaseAdapter.count.mockResolvedValue(2);
+    Activity.find.mockResolvedValue([act(CO_B), act(CO_A)]);
+    Activity.countDocuments.mockResolvedValue(2);
 
     const { body } = await call({ user: { userId: 'u1', role: 'founder', companyId: CO_B } });
 
@@ -180,7 +196,11 @@ describe('Issue #893 — activity feed company scoping', () => {
     };
 
     beforeEach(() => {
-      databaseAdapter.findById.mockResolvedValue(act(CO_A));
+      // Issue #2229: getActivityById resolves through the model —
+      // findByActivityId (business id, the `a-1` shape here) first, then
+      // findById. The ownership check that this suite asserts is unchanged.
+      Activity.findByActivityId.mockResolvedValue(act(CO_A));
+      Activity.findById.mockResolvedValue(null);
     });
 
     it('does not serve another company\'s activity', async () => {
@@ -221,13 +241,14 @@ describe('Issue #893 — activity feed company scoping', () => {
     // are the caller's own legacy rows — whereas reaching a SINGLE record by id
     // requires guessing that id, so an unattributable row must be denied.
     it('REFUSES a record whose tenancy cannot be determined', async () => {
-      databaseAdapter.findById.mockResolvedValue({ activityId: 'legacy' });
+      Activity.findByActivityId.mockResolvedValue({ activityId: 'legacy' });
       const { res } = await byId({ userId: 'u1', role: 'founder', companyId: CO_A });
       expect(res.statusCode).toBe(404);
     });
 
     it('still 404s a genuinely missing activity', async () => {
-      databaseAdapter.findById.mockResolvedValue(null);
+      Activity.findByActivityId.mockResolvedValue(null);
+      Activity.findById.mockResolvedValue(null);
       const { res } = await byId({ userId: 'u1', role: 'founder', companyId: CO_A });
       expect(res.statusCode).toBe(404);
     });
