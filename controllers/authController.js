@@ -1046,6 +1046,26 @@ const oauthLogin = async (req, res) => {
           oauthProvider: provider,
           oauthId: userInfo.sub
         });
+
+        // Issue #2248 (gap in #2241): sync the newly-created SOCIAL signup into
+        // the dedicated OpenCapStack Resend marketing audience. #2241 hooked
+        // only registerUser (email signup) and provisionAINativeUser (AINative
+        // SSO), leaving this third self-serve path — Google / LinkedIn / GitHub
+        // via POST /api/v1/auth/oauth-login — silently absent from the audience.
+        //
+        // Placed INSIDE the success branch of the create, deliberately: the
+        // `catch` below is the duplicate-race re-fetch, where the account
+        // already existed and was already synced at its real creation, so
+        // syncing there would be a redundant upsert on every racing login.
+        //
+        // FIRE-AND-FORGET, same contract as the other two hook sites: not
+        // awaited, so it adds no latency to the auth response and cannot fail
+        // the login. The service never throws; the `.catch` guards regressions.
+        // No marketing-consent flag exists on the User model (#2241), so
+        // `unsubscribed` takes its default of false.
+        marketingAudienceService
+          .upsertContact({ email: user.email, firstName: user.firstName, lastName: user.lastName })
+          .catch(() => {});
       } catch (createError) {
         // If creation failed due to a duplicate (race condition),
         // the other request already created the user - fetch it
