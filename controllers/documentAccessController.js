@@ -19,6 +19,45 @@ const { resolveTargetCompanyId, assertCompanyOwnership,
 } = require('../middleware/companyScope');
 const TABLE_NAME = 'document_access';
 
+/**
+ * Flatten a single ZeroDB row to the shape the rest of the app expects.
+ *
+ * Issue #2230: ZeroDB stores rows as `{ row_id, row_data: {...} }` and returns
+ * them that way, so the real fields (User, AccessLevel, documentName,
+ * RelatedDocument, companyId, accessId) live NESTED under `row_data`. Every
+ * consumer — the frontend Access Control table, the companyId tenant check, the
+ * exact-id match in resolveOwnedAccess — reads those fields at the TOP level.
+ * Lift them up (preserving the internal row_id) so a read returns the same flat
+ * shape the create response already does (unwrapInserted, issue #2227). A row
+ * that is already flat (the `{ rows: [...] }` mock shape) is returned unchanged.
+ *
+ * @param {Object} row - a raw row, either flat or `{ row_id, row_data }`
+ * @returns {Object} the flattened row
+ */
+function unwrapRow(row) {
+    if (row && typeof row === 'object' && row.row_data && typeof row.row_data === 'object') {
+        return { ...row.row_data, row_id: row.row_id };
+    }
+    return row;
+}
+
+/**
+ * Normalise the varied shapes zerodbService.queryTable can return into a bare
+ * array of raw rows. The live response is `{ total, data: [...] }`; older/mocked
+ * paths return `{ rows: [...] }` or a bare array. Reading `result.rows || result`
+ * alone left the whole `{ total, data }` object in hand (not an array), which is
+ * how the #2230 list read skipped its array post-filter and returned raw rows.
+ *
+ * @param {*} result - a zerodbService.queryTable result
+ * @returns {Array} the rows (possibly still `{ row_data }`-wrapped), never null
+ */
+function toRowArray(result) {
+    if (Array.isArray(result)) return result;
+    if (result && Array.isArray(result.rows)) return result.rows;
+    if (result && Array.isArray(result.data)) return result.data;
+    return [];
+}
+
 // Roles with legitimate platform-wide access. Matches the set
 // assertCompanyOwnership() and resolveTargetCompanyId() use.
 // Issue #1007/#1008: this file used to define its own
@@ -77,11 +116,16 @@ const resolveOwnedAccess = async (req, res) => {
         // Tolerate a missing or non-array payload rather than throwing a 500 —
         // ZeroDB answers an unknown table with [] and a dropped response with
         // undefined, and neither means "server error".
-        const rows = (result && (result.rows || result)) || [];
+        //
+        // Issue #2230: flatten the candidate before inspecting it. The live row
+        // is `{ row_id, row_data: {...} }`, so `accessId` is nested and the
+        // internal `row_id` is at the top level; the exact-id match below and
+        // the downstream companyId ownership check both read these fields at the
+        // top level, and would otherwise miss the match (404) on the real shape.
+        const candidate = unwrapRow(toRowArray(result)[0]) || null;
         // ZeroDB substring-matches string fields, so require exact equality
         // before trusting the hit — a prefix of a real id must not resolve a
         // different grant, which on the delete path would destroy the wrong row.
-        const candidate = Array.isArray(rows) ? rows[0] : null;
         if (candidate && candidate[field] === id) {
             access = candidate;
             break;
@@ -214,9 +258,8 @@ function unwrapInserted(result) {
     if (!result) return result;
     if (Array.isArray(result.rows)) return result.rows[0];
     if (Array.isArray(result.data)) {
-        const row = result.data[0];
         // ZeroDB rows are { row_id, row_data }; expose the stored fields.
-        return row && row.row_data ? { ...row.row_data, row_id: row.row_id } : row;
+        return unwrapRow(result.data[0]);
     }
     return result;
 }
@@ -244,12 +287,22 @@ exports.getDocumentAccesses = async (req, res) => {
         if (companyId) filter.companyId = companyId;
 
         const result = await zerodbService.queryTable(TABLE_NAME, { filter });
-        const rows = result.rows || result;
+
+        // Issue #2230: the live response is `{ total, data: [...] }` and each row
+        // is `{ row_id, row_data: {...} }`. Normalise to an array first, then
+        // flatten every row so its fields (User, AccessLevel, documentName,
+        // RelatedDocument, companyId) sit at the top level — the shape the
+        // frontend Access Control table reads, and the shape the tenant filter
+        // below needs. Previously `result.rows || result` left the whole
+        // `{ total, data }` object in hand, so the array branch was skipped and
+        // raw, nested rows were returned (every column rendered "—").
+        const rows = toRowArray(result).map(unwrapRow);
 
         // ZeroDB substring-matches string fields, so a company whose id is a
         // prefix of another's could pull in the neighbour's rows. Pin to exact
-        // matches after the query (the #897 post-filter lesson).
-        const accesses = companyId && Array.isArray(rows)
+        // matches after the query on the now-flattened companyId (the #897
+        // post-filter lesson).
+        const accesses = companyId
             ? rows.filter((r) => r && r.companyId === companyId)
             : rows;
 
@@ -312,8 +365,14 @@ exports.updateDocumentAccess = async (req, res) => {
             limit: 1
         });
 
-        const accesses = result.rows || result;
-        const access = (Array.isArray(accesses) ? accesses : []).find(
+        // Issue #2230: normalise the live `{ total, data: [...] }` response and
+        // flatten each `{ row_id, row_data }` row, so the match below reads the
+        // top-level accessId and the response returns flat fields (the same
+        // shape the frontend and the create response use). The previous
+        // `result.rows || result` left a non-array object here, so the re-fetch
+        // matched nothing and a successful update answered 404.
+        const accesses = toRowArray(result).map(unwrapRow);
+        const access = accesses.find(
             (r) => r && r.accessId === existing.accessId
         );
 

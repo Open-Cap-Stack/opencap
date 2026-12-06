@@ -198,9 +198,135 @@ describe('Document Access Controller - ZeroDB Migration', () => {
       expect(mockStatus).toHaveBeenCalledWith(500);
       expect(mockJson).toHaveBeenCalledWith({ error: 'Query failed' });
     });
+
+    // Issue #2230: the live ZeroDB queryTable response is shaped
+    // `{ total, data: [{ row_id, row_data: {...} }] }` — the real fields are
+    // NESTED under row_data, and the response is NOT `{ rows: [...] }`. The old
+    // code read `result.rows || result`, which left `rows` as the whole
+    // `{ total, data }` object (not an array), skipped the array post-filter,
+    // and returned raw `{ row_data }` rows. The frontend reads fields at the top
+    // level, so the Access Control table rendered "—" for every column.
+    //
+    // The handler must (1) normalise the response to an array of rows,
+    // (2) unwrap each row's row_data to the top level, and (3) run the exact
+    // companyId tenant post-filter on the FLATTENED fields.
+    it('should flatten row_data and exact-match companyId for the { data: [...] } shape', async () => {
+      zerodbService.queryTable = jest.fn().mockResolvedValue({
+        total: 2,
+        data: [
+          {
+            row_id: 'row-1',
+            row_data: {
+              accessId: 'access-001',
+              companyId: 'company-123',
+              User: 'user-1',
+              AccessLevel: 'Read',
+              documentName: 'Cap Table.pdf',
+              RelatedDocument: 'doc-1'
+            }
+          },
+          {
+            row_id: 'row-2',
+            row_data: {
+              accessId: 'access-002',
+              companyId: 'other-company',
+              User: 'user-2',
+              AccessLevel: 'Write',
+              documentName: 'Secret.pdf',
+              RelatedDocument: 'doc-2'
+            }
+          }
+        ]
+      });
+
+      await documentAccessController.getDocumentAccesses(mockReq, mockRes);
+
+      expect(mockStatus).toHaveBeenCalledWith(200);
+
+      const returned = mockJson.mock.calls[0][0];
+      // Only the caller's company row survives the tenant post-filter.
+      expect(Array.isArray(returned)).toBe(true);
+      expect(returned).toHaveLength(1);
+
+      const [row] = returned;
+      // Fields are flattened to the top level (what the frontend reads), not
+      // left nested under row_data.
+      expect(row).toEqual(expect.objectContaining({
+        row_id: 'row-1',
+        accessId: 'access-001',
+        companyId: 'company-123',
+        User: 'user-1',
+        AccessLevel: 'Read',
+        documentName: 'Cap Table.pdf',
+        RelatedDocument: 'doc-1'
+      }));
+      expect(row.row_data).toBeUndefined();
+      // The foreign-company row is excluded entirely.
+      expect(returned.find((r) => r.companyId === 'other-company')).toBeUndefined();
+    });
+
+    // Issue #2230: a non-admin caller is scoped to their own company. The
+    // nested foreign-company row must be dropped by the flattened-field exact
+    // match, preserving the #897 tenant-scoping lesson.
+    it('should exclude a foreign-company nested row for a company-scoped caller', async () => {
+      mockReq.user = { _id: 'u-9', userId: 'u-9', role: 'manager', companyId: 'company-123' };
+
+      zerodbService.queryTable = jest.fn().mockResolvedValue({
+        data: [
+          { row_id: 'r1', row_data: { accessId: 'a1', companyId: 'company-123', User: 'ok' } },
+          { row_id: 'r2', row_data: { accessId: 'a2', companyId: 'company-999', User: 'leak' } }
+        ]
+      });
+
+      await documentAccessController.getDocumentAccesses(mockReq, mockRes);
+
+      expect(mockStatus).toHaveBeenCalledWith(200);
+      const returned = mockJson.mock.calls[0][0];
+      expect(returned).toHaveLength(1);
+      expect(returned[0].User).toBe('ok');
+    });
   });
 
   describe('getDocumentAccessById', () => {
+    // Issue #2230: the by-ID read resolves through the same raw ZeroDB rows and
+    // must also flatten row_data, both so the response exposes top-level fields
+    // and so the exact-id match and tenant-ownership check (which read fields at
+    // the top level) operate on the flattened row rather than failing against a
+    // nested { row_data } shape.
+    it('should flatten a row_data-shaped row and pass the ownership check', async () => {
+      mockReq.params = { id: 'access-123' };
+
+      zerodbService.queryTable = jest.fn().mockResolvedValue({
+        data: [
+          {
+            row_id: 'row-abc',
+            row_data: {
+              accessId: 'access-123',
+              companyId: 'company-123',
+              User: 'user-789',
+              AccessLevel: 'Read',
+              documentName: 'Deck.pdf',
+              RelatedDocument: 'doc-456'
+            }
+          }
+        ]
+      });
+
+      await documentAccessController.getDocumentAccessById(mockReq, mockRes);
+
+      expect(mockStatus).toHaveBeenCalledWith(200);
+      const returned = mockJson.mock.calls[0][0];
+      expect(returned).toEqual(expect.objectContaining({
+        row_id: 'row-abc',
+        accessId: 'access-123',
+        companyId: 'company-123',
+        User: 'user-789',
+        AccessLevel: 'Read',
+        documentName: 'Deck.pdf'
+      }));
+      expect(returned.row_data).toBeUndefined();
+    });
+
     it('should get document access by ID using ZeroDB queryTable', async () => {
       mockReq.params = { id: 'access-123' };
 
