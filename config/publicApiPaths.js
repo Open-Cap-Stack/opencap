@@ -82,6 +82,12 @@ const UNAUTHENTICATED_PATHS = Object.freeze([
   '/support',
   '/spv/join',
   '/digital-signatures/public',
+  // #2242: GET /api/v1/terms/current must be readable with no token — a visitor
+  // needs the current terms_version before they have an account to authenticate
+  // with. Only this public router mounts under /terms; the authenticated accept
+  // endpoint lives under /auth (/auth/me/terms/accept) and keeps its own
+  // authenticateToken.
+  '/terms',
 ]);
 
 /**

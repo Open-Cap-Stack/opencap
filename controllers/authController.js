@@ -21,6 +21,11 @@ const { sanitizeUser } = require('../utils/sanitizeUser');
 const analyticsService = require('../services/analyticsService');
 const marketingAudienceService = require('../services/marketingAudienceService');
 const { isValidEmailFormat, EMAIL_FORMAT_ERROR } = require('../utils/emailFormat');
+// Issue #2242: terms-acceptance contract. Config holds the current versions +
+// the TERMS_REQUIRED_AT_SIGNUP flag; the controller holds the record/status
+// helpers shared by register, login, SSO provisioning and /me.
+const termsConfig = require('../config/terms');
+const termsController = require('./termsController');
 
 // AINative API URL for token validation
 // Issue #1325: this was
@@ -354,6 +359,30 @@ const registerUser = async (req, res) => {
       });
     }
 
+    // Issue #2242: terms-acceptance gate at signup.
+    //
+    // Behind TERMS_REQUIRED_AT_SIGNUP (default false). When ON, the caller must
+    // send `accept_terms === true` and a `terms_version` that matches the
+    // current version, else 422 — rejected BEFORE User.create, so no account is
+    // created without an accepted-terms record. When OFF, the signup is accepted
+    // regardless; a valid acceptance, if sent, is still recorded below after
+    // the user exists (recorded-but-optional). The flip to true is config-only,
+    // done once the frontend (#475) ships the checkbox.
+    const acceptTermsRequested = req.body.accept_terms === true;
+    const submittedTermsVersion = req.body.terms_version;
+    const currentTermsVersion = termsConfig.getCurrentTermsVersion();
+    const termsVersionMatches = submittedTermsVersion === currentTermsVersion;
+
+    if (termsConfig.isTermsRequiredAtSignup()) {
+      if (!acceptTermsRequested || !termsVersionMatches) {
+        return res.status(422).json({
+          message: 'You must accept the current Terms of Service and Privacy Policy to register.',
+          code: 'TERMS_NOT_ACCEPTED',
+          terms_version: currentTermsVersion,
+        });
+      }
+    }
+
     // Issue #851: the caller does NOT choose their own role on public registration.
     // Everyone starts at the least-privileged role; the only exception is the
     // accountant path, which already proves authority with a shared invite code.
@@ -468,6 +497,25 @@ const registerUser = async (req, res) => {
         return res.status(400).json({ message: 'User already exists' });
       }
       throw createError;
+    }
+
+    // Issue #2242: record the terms acceptance in the SAME operation as the
+    // user create. Recorded when the caller sent a valid acceptance — which is
+    // guaranteed when the flag is ON (gated above) and optional when OFF
+    // (recorded-but-optional). One append-only row per document. A recording
+    // failure must not undo a successful signup, so it is logged, not fatal.
+    if (acceptTermsRequested && termsVersionMatches) {
+      try {
+        await termsController.recordCurrentAcceptance(user.userId || user._id, {
+          ip: termsController.clientIp(req),
+          user_agent: termsController.userAgent(req),
+          source: 'register',
+        });
+      } catch (termsErr) {
+        console.error(
+          `[#2242] Failed to record terms acceptance at signup for ${user.email}: ${termsErr.message}`
+        );
+      }
     }
 
     // Issue #851: when activation is gated on verification, the send is awaited.
@@ -791,11 +839,18 @@ const loginUser = async (req, res) => {
     // Remove sensitive fields from response
     const userResponse = sanitizeUser(user);
 
+    // Issue #2242: flag an existing user who has no acceptance row at the
+    // current version so the frontend (#475) shows the one-time blocking modal
+    // at next sign-in. This NEVER fails the login — getTermsStatus degrades to
+    // "required" on any read error rather than throwing.
+    const termsStatus = await termsController.getTermsStatus(userId);
+
     return res.status(200).json({
       message: 'Login successful',
       accessToken,
       refreshToken,
-      user: userResponse
+      user: userResponse,
+      ...termsStatus
     });
   } catch (error) {
     console.error('Login error:', error.message);

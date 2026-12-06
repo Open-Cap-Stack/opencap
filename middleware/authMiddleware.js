@@ -479,6 +479,22 @@ const provisionAINativeUser = async (ainativeUser) => {
       .upsertContact({ email: newUser.email, firstName: newUser.firstName, lastName: newUser.lastName })
       .catch(() => {});
 
+    // Issue #2242: a NEW user provisioned via AINative SSO accepts the current
+    // terms as part of first-account creation (per the contract — the frontend
+    // shows the checkbox before the first SSO account is created). Record one
+    // append-only row per document. Best-effort: a recording failure must never
+    // block SSO login.
+    try {
+      const termsController = require('../controllers/termsController');
+      await termsController.recordCurrentAcceptance(newUser.userId || newUser._id, {
+        source: 'sso',
+      });
+    } catch (termsErr) {
+      console.error(
+        `[#2242] Failed to record terms acceptance for SSO user ${newUser.email}: ${termsErr.message}`
+      );
+    }
+
     return newUser;
   } catch (error) {
     console.error('Failed to provision AINative user:', error.message);

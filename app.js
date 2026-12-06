@@ -373,6 +373,8 @@ const routes = {
   investorRoutes: safeRequire(path.join(__dirname, 'routes/v1/investorRoutes')),
   companyRoutes: safeRequire(path.join(__dirname, 'routes/v1/companyRoutes')),
   authRoutes: safeRequire(path.join(__dirname, 'routes/v1/authRoutes')),
+  // Issue #2242: public terms-version endpoint (GET /api/v1/terms/current).
+  termsRoutes: safeRequire(path.join(__dirname, 'routes/v1/termsRoutes')),
   communicationRoutes: safeRequire(path.join(__dirname, 'routes/v1/communicationRoutes')),
   notificationRoutes: safeRequire(path.join(__dirname, 'routes/v1/notificationRoutes')),
   inviteManagementRoutes: safeRequire(path.join(__dirname, 'routes/v1/inviteManagementRoutes')),
@@ -1153,6 +1155,10 @@ Object.entries(routes).forEach(([key, route]) => {
     // Special case for auth routes
     if (key === 'authRoutes') {
       path = '/api/v1/auth';
+    } else if (key === 'termsRoutes') {
+      // #2242: public — GET /api/v1/terms/current. '/terms' is in
+      // UNAUTHENTICATED_PATHS so the global auth/company gates stand down.
+      path = '/api/v1/terms';
     } else if (key === 'investmentTrackerRoutes') {
       path = '/api/v1/investments';
     } else if (key === 'financialReportRoutes') {

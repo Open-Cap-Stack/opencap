@@ -82,6 +82,11 @@ router.get('/me', authenticateToken, async (req, res) => {
         fullUser = await User.findById(userId);
       }
     }
+    // Issue #2242: flag whether this user still owes an acceptance at the
+    // current version, so a client restoring a session (not just one that just
+    // logged in) can show the one-time modal. Never fails /me.
+    const termsController = require('../../controllers/termsController');
+    const termsStatus = await termsController.getTermsStatus(req.user.userId);
     res.status(200).json({
       user: {
         userId: req.user.userId,
@@ -93,7 +98,8 @@ router.get('/me', authenticateToken, async (req, res) => {
         onboardingCompleted: fullUser?.onboardingCompleted || false,
         profileCompleted: fullUser?.profileCompleted || false
       },
-      provisioned: true
+      provisioned: true,
+      ...termsStatus
     });
   } catch (err) {
     res.status(200).json({
@@ -111,6 +117,11 @@ router.get('/me', authenticateToken, async (req, res) => {
     });
   }
 });
+
+// Issue #2242: POST /api/v1/auth/me/terms/accept — authenticated, idempotent.
+// Records acceptance of the current version of every document for the caller.
+const termsControllerModule = require('../../controllers/termsController');
+router.post('/me/terms/accept', authenticateToken, termsControllerModule.acceptTerms);
 
 // Change password (authenticated)
 router.put('/change-password', authenticateToken, auditAction('change_password', 'auth'), authController.changePassword);
