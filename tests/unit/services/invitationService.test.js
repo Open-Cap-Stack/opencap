@@ -9,6 +9,7 @@
 jest.mock('../../../models/User', () => ({
   findByEmail: jest.fn(),
   create: jest.fn(),
+  find: jest.fn(),
 }));
 jest.mock('../../../services/emailService', () => ({
   sendEmployeeInvite: jest.fn(),
@@ -126,5 +127,91 @@ describe('invitationService.provisionEmployeeInvite (#2259)', () => {
       if (prev === undefined) delete process.env.FRONTEND_URL;
       else process.env.FRONTEND_URL = prev;
     }
+  });
+});
+
+describe('invitationService.listCompanyInvites (#2267)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  const pendingUser = {
+    userId: 'user_new',
+    email: 'marko@example.com',
+    firstName: 'Marko',
+    lastName: 'M',
+    role: 'employee',
+    status: 'pending',
+    companyId: 'company_123',
+    invitedBy: 'admin_1',
+    createdAt: '2026-12-10T00:00:00.000Z',
+    // Secrets that must NOT escape in the list (#922/#937).
+    password: '$2b$10$hashed',
+    inviteToken: 'a'.repeat(64),
+    inviteTokenExpires: '2026-12-13T00:00:00.000Z',
+  };
+
+  it('returns the company pending users as invite-shaped records', async () => {
+    User.find.mockResolvedValue([pendingUser]);
+
+    const invites = await invitationService.listCompanyInvites('company_123');
+
+    // Company-scoped query against pending users only.
+    expect(User.find).toHaveBeenCalledWith({ companyId: 'company_123', status: 'pending' });
+    expect(invites).toHaveLength(1);
+    expect(invites[0]).toEqual(
+      expect.objectContaining({
+        id: 'user_new',
+        userId: 'user_new',
+        email: 'marko@example.com',
+        role: 'employee',
+        status: 'pending',
+        companyId: 'company_123',
+        invitedBy: 'admin_1',
+        invitedAt: '2026-12-10T00:00:00.000Z',
+        source: 'user',
+      })
+    );
+  });
+
+  it('strips the single-use invite token and password from each record', async () => {
+    User.find.mockResolvedValue([pendingUser]);
+
+    const [invite] = await invitationService.listCompanyInvites('company_123');
+
+    expect(invite).not.toHaveProperty('inviteToken');
+    expect(invite).not.toHaveProperty('inviteTokenExpires');
+    expect(invite).not.toHaveProperty('password');
+  });
+
+  it('falls back to createdAt when no explicit invitedAt exists', async () => {
+    User.find.mockResolvedValue([pendingUser]);
+
+    const [invite] = await invitationService.listCompanyInvites('company_123');
+
+    expect(invite.invitedAt).toBe('2026-12-10T00:00:00.000Z');
+  });
+
+  it('returns [] and does not query when no companyId is given (no cross-tenant read)', async () => {
+    const invites = await invitationService.listCompanyInvites(undefined);
+
+    expect(invites).toEqual([]);
+    expect(User.find).not.toHaveBeenCalled();
+  });
+
+  it('returns [] when the company has no pending users', async () => {
+    User.find.mockResolvedValue([]);
+
+    const invites = await invitationService.listCompanyInvites('company_123');
+
+    expect(invites).toEqual([]);
+  });
+
+  it('tolerates a non-array result from the store', async () => {
+    User.find.mockResolvedValue(null);
+
+    const invites = await invitationService.listCompanyInvites('company_123');
+
+    expect(invites).toEqual([]);
   });
 });

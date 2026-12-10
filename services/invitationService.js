@@ -26,6 +26,7 @@
 
 const crypto = require('crypto');
 const User = require('../models/User');
+const { sanitizeUser } = require('../utils/sanitizeUser');
 const emailService = require('./emailService');
 
 // Keep the TTL identical to employeeInviteController so a token minted through
@@ -151,9 +152,73 @@ async function provisionEmployeeInvite({
   };
 }
 
+/**
+ * Issue #2267: normalize a pending `User` row (the record an employee invite
+ * actually creates — see `provisionEmployeeInvite`) into the invite shape the
+ * Team UI "Invitations" list reads: `{ email, role, status, invitedAt }` plus
+ * identifiers for per-row actions (re-send / revoke).
+ *
+ * The user row is sanitized first so the single-use `inviteToken` — a full
+ * account-takeover credential (#922/#937) — never rides out in the list, the
+ * way `listEmployees` leaked it before sanitizeUser owned that field.
+ *
+ * `invitedAt` prefers the explicit invite timestamp if one is ever set, else
+ * the row's `createdAt` (synthesised by the base model on create), so the UI
+ * always has a time to show.
+ *
+ * @param {Object} user - a pending User row
+ * @returns {Object} invite-shaped record
+ */
+function normalizePendingUserInvite(user) {
+  const safe = sanitizeUser(user) || {};
+  return {
+    id: safe.userId || safe._id || null,
+    userId: safe.userId || null,
+    email: safe.email || null,
+    firstName: safe.firstName || null,
+    lastName: safe.lastName || null,
+    role: safe.role || null,
+    status: safe.status || 'pending',
+    companyId: safe.companyId || null,
+    invitedBy: safe.invitedBy || null,
+    invitedAt: safe.invitedAt || safe.createdAt || null,
+    createdAt: safe.createdAt || null,
+    // Flags the UI/consumer that this invite is backed by a pending User row
+    // (the employee-invite path), not an `invite_management` row.
+    source: 'user',
+  };
+}
+
+/**
+ * Issue #2267: list a company's pending invitations that live on `User` rows.
+ *
+ * ROOT CAUSE this addresses: `POST /api/v1/invites` with role `employee`
+ * provisions a pending `User` (status `pending`) and NEVER writes an
+ * `invite_management` row, but `GET /api/v1/invites` only read the
+ * `invite_management` table — so the Team UI list was always empty even though
+ * the invite (and its email) had gone out. This returns those pending users in
+ * the invite shape the list expects, so `GET /invites` can merge them with any
+ * `invite_management` rows.
+ *
+ * Company-scoped (#1145): the caller passes the server-resolved companyId; the
+ * query is pinned to it, so one company never sees another's pending invitees
+ * (whose rows carry email addresses).
+ *
+ * @param {string} companyId - server-resolved company scope (required)
+ * @returns {Promise<Array<Object>>} normalized pending invites (empty if none)
+ */
+async function listCompanyInvites(companyId) {
+  if (!companyId) return [];
+  const pendingUsers = await User.find({ companyId, status: 'pending' });
+  if (!Array.isArray(pendingUsers)) return [];
+  return pendingUsers.map(normalizePendingUserInvite);
+}
+
 module.exports = {
   provisionEmployeeInvite,
   buildInviteLink,
   generateInviteToken,
+  listCompanyInvites,
+  normalizePendingUserInvite,
   INVITE_TOKEN_TTL_HOURS,
 };

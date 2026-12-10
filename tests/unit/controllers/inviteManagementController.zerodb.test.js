@@ -28,6 +28,10 @@ jest.mock('../../../models/User', () => ({
 // own suite, invitationService.test.js).
 jest.mock('../../../services/invitationService', () => ({
   provisionEmployeeInvite: jest.fn(),
+  // Issue #2267: getAllInvites merges pending User-backed invites from the
+  // service with the invite_management rows. Default to none so the existing
+  // suite keeps asserting the invite_management side in isolation.
+  listCompanyInvites: jest.fn().mockResolvedValue([]),
 }));
 const invitationService = require('../../../services/invitationService');
 
@@ -205,6 +209,12 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
   });
 
   describe('getAllInvites', () => {
+    beforeEach(() => {
+      // Default: no pending User-backed invites, so these assert the
+      // invite_management side in isolation (#2267).
+      invitationService.listCompanyInvites.mockResolvedValue([]);
+    });
+
     it('should return all invites', async () => {
       const mockInvites = [
         { _id: '1', email: 'user1@example.com', role: 'Stakeholder' },
@@ -236,6 +246,57 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
 
       expect(res.status).toHaveBeenCalledWith(500);
       expect(res.json).toHaveBeenCalledWith({ message: 'Internal Server Error' });
+    });
+
+    // Issue #2267: the Team UI list was empty after POST /invites because the
+    // employee-invite path records the pending state on a User row, not an
+    // invite_management row. GET must return those pending User-backed invites.
+    it('returns pending User-backed invites (the employee-invite path) in the list', async () => {
+      databaseAdapter.find.mockResolvedValue([]); // no invite_management rows
+      const pendingInvite = {
+        id: 'user_new',
+        userId: 'user_new',
+        email: 'marko@example.com',
+        role: 'employee',
+        status: 'pending',
+        companyId: 'company_123',
+        invitedAt: '2026-12-10T00:00:00.000Z',
+        source: 'user',
+      };
+      invitationService.listCompanyInvites.mockResolvedValue([pendingInvite]);
+
+      await getAllInvites(req, res);
+
+      // Company-scoped server-side: the service is asked for THIS company only.
+      expect(invitationService.listCompanyInvites).toHaveBeenCalledWith('company_123');
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith([pendingInvite]);
+    });
+
+    it('merges invite_management rows with pending User-backed invites', async () => {
+      const mgmtRow = { _id: 'inv1', email: 'sp@example.com', role: 'service_provider', companyId: 'company_123' };
+      const userInvite = {
+        id: 'user_new', userId: 'user_new', email: 'marko@example.com',
+        role: 'employee', status: 'pending', companyId: 'company_123', source: 'user',
+      };
+      databaseAdapter.find.mockResolvedValue([mgmtRow]);
+      invitationService.listCompanyInvites.mockResolvedValue([userInvite]);
+
+      await getAllInvites(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith([mgmtRow, userInvite]);
+    });
+
+    it('does not call the service for a caller with no company scope (no cross-tenant leak)', async () => {
+      req.user = { userId: 'rogue', role: 'manager' }; // no companyId
+
+      await getAllInvites(req, res);
+
+      expect(invitationService.listCompanyInvites).not.toHaveBeenCalled();
+      expect(databaseAdapter.find).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith([]);
     });
   });
 

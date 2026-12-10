@@ -155,7 +155,25 @@ exports.getAllInvites = async (req, res) => {
     // invite rows carry the invitee's email address.
     const companyId = resolveTargetCompanyId(req);
     if (!companyId) return res.status(200).json([]);
-    const invites = await databaseAdapter.find(MODEL_NAME, { companyId });
+
+    // Issue #2267: the Team UI "Invitations" list was always empty because the
+    // employee-invite path (the common case — see createInvite / #2259) records
+    // the pending state on a `User` row (status `pending`), NOT on an
+    // `invite_management` row, yet this handler only read `invite_management`.
+    //
+    // Return BOTH: the legacy `invite_management` rows (non-employee invites)
+    // AND the company's pending `User`-backed invites, each company-scoped
+    // server-side (#1145). invitationService normalizes the pending users into
+    // the invite shape and strips the single-use token before it leaves.
+    const [managementInvites, userInvites] = await Promise.all([
+      databaseAdapter.find(MODEL_NAME, { companyId }),
+      invitationService.listCompanyInvites(companyId),
+    ]);
+
+    const invites = [
+      ...(Array.isArray(managementInvites) ? managementInvites : []),
+      ...(Array.isArray(userInvites) ? userInvites : []),
+    ];
     res.status(200).json(invites);
   } catch (error) {
     console.error('Error fetching invites:', error);
