@@ -449,6 +449,7 @@ const routes = {
   reportLibraryRoutes: safeRequire(path.join(__dirname, 'routes/v1/reportLibraryRoutes')), // Issue #199: Report Library Categorization
   integrationMarketplaceRoutes: safeRequire(path.join(__dirname, 'routes/v1/integrationMarketplaceRoutes')), // Issue #202: Integration Marketplace
   documentTemplateRoutes: safeRequire(path.join(__dirname, 'routes/v1/documentTemplateRoutes')), // Issue #193: Document Template System
+  documentTemplateCatalogRoutes: safeRequire(path.join(__dirname, 'routes/v1/documentTemplateCatalogRoutes')), // Issue #2275: global grant-letter/legal document-template library (read-only)
   fundraisingAnalyticsRoutes: safeRequire(path.join(__dirname, 'routes/v1/fundraisingAnalyticsRoutes')), // Issue #196: Fundraising Analytics Service
   billingRoutes: safeRequire(path.join(__dirname, 'routes/v1/billingRoutes')), // Issue #201: Billing Dashboard APIs
   stakeholderReportRoutes: safeRequire(path.join(__dirname, 'routes/v1/stakeholderReportRoutes')), // Issue #198: Stakeholder Report Generation
@@ -1283,6 +1284,13 @@ Object.entries(routes).forEach(([key, route]) => {
       path = '/api/v1/integrations'; // Issue #202: Integration Marketplace
     } else if (key === 'documentTemplateRoutes') {
       path = '/api/v1/templates'; // Issue #193: Document Template System
+    } else if (key === 'documentTemplateCatalogRoutes') {
+      // Issue #2275: the global grant-letter/legal document-template LIBRARY,
+      // read-only. Distinct from documentTemplateRoutes (/templates, the
+      // per-company CRUD store) and from /equity-grants/templates
+      // (grant-config/vesting presets). The generic fallback would mount this
+      // at /documenttemplatecatalog, so it needs its own explicit path.
+      path = '/api/v1/document-templates';
     } else if (key === 'fundraisingAnalyticsRoutes') {
       path = '/api/v1/fundraising'; // Issue #196: Fundraising Analytics Service
     } else if (key === 'billingRoutes') {

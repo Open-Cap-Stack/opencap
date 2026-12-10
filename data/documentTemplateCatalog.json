@@ -1,0 +1,207 @@
+[
+  {
+    "id": "stock-option-grant",
+    "name": "Stock Option Grant Agreement",
+    "category": "Equity",
+    "categorySlug": "equity",
+    "description": "Standard ISO/NSO stock option grant agreement covering vesting schedule, exercise price, and terms of the option.",
+    "body": "STOCK OPTION GRANT AGREEMENT\n\nThis Stock Option Grant Agreement (this \"Agreement\") is entered into as of [DATE] between [COMPANY NAME], a Delaware corporation (the \"Company\"), and [GRANTEE NAME] (the \"Optionee\").\n\n1. GRANT OF OPTION\nSubject to the terms and conditions of this Agreement and the Company's [YEAR] Equity Incentive Plan (the \"Plan\"), the Company hereby grants to the Optionee an option to purchase up to [NUMBER] shares of the Company's Common Stock at an exercise price of $[PRICE] per share.\n\n2. VESTING SCHEDULE\nThe option shall vest over a four (4) year period, with 25% of the shares vesting on the one-year anniversary of the Vesting Commencement Date and the remaining shares vesting monthly thereafter over the following 36 months, subject to Optionee's continued service.\n\n3. TERM\nThe option shall expire on the tenth (10th) anniversary of the Grant Date, unless terminated earlier in accordance with the Plan.\n\n[Additional provisions omitted — use full template for complete agreement]",
+    "mergeFields": [
+      "[Additional provisions omitted — use full template for complete agreement]",
+      "[COMPANY NAME]",
+      "[DATE]",
+      "[GRANTEE NAME]",
+      "[NUMBER]",
+      "[PRICE]",
+      "[YEAR]"
+    ]
+  },
+  {
+    "id": "safe-yc-post-money",
+    "name": "SAFE Agreement — YC Post-Money",
+    "category": "SAFE",
+    "categorySlug": "safe",
+    "description": "Y Combinator Post-Money SAFE (Simple Agreement for Future Equity) template for early-stage fundraising.",
+    "body": "SIMPLE AGREEMENT FOR FUTURE EQUITY (POST-MONEY SAFE)\n\nTHIS CERTIFIES THAT in exchange for the payment by [INVESTOR NAME] (the \"Investor\") of $[INVESTMENT AMOUNT] (the \"Purchase Amount\") on or about [DATE], [COMPANY NAME], a Delaware corporation (the \"Company\"), hereby issues to the Investor the right to certain shares of the Company's capital stock, subject to the terms set forth below.\n\n1. EVENTS\n  (a) Equity Financing. If there is an Equity Financing before the expiration or termination of this instrument, the Company will automatically issue to the Investor a number of shares of Safe Preferred Stock equal to the Purchase Amount divided by the Conversion Price.\n\n2. DEFINITIONS\n  \"Post-Money Valuation Cap\" means $[VALUATION CAP].\n  \"Discount Rate\" means [DISCOUNT]%.\n  \"Conversion Price\" means the lower of (i) the Safe Price or (ii) the Discount Price.\n\n[Additional provisions omitted — use full template for complete agreement]",
+    "mergeFields": [
+      "[Additional provisions omitted — use full template for complete agreement]",
+      "[COMPANY NAME]",
+      "[DATE]",
+      "[DISCOUNT]",
+      "[INVESTMENT AMOUNT]",
+      "[INVESTOR NAME]",
+      "[VALUATION CAP]"
+    ]
+  },
+  {
+    "id": "board-consent-option-grant",
+    "name": "Board Consent — Option Grant",
+    "category": "Board",
+    "categorySlug": "board",
+    "description": "Written consent of the board of directors approving stock option grants to employees and service providers.",
+    "body": "WRITTEN CONSENT OF THE BOARD OF DIRECTORS\nOF [COMPANY NAME]\n\nIn lieu of a special meeting, the undersigned, being all of the members of the Board of Directors (the \"Board\") of [COMPANY NAME], a Delaware corporation (the \"Company\"), hereby consent to and adopt the following resolutions:\n\nWHEREAS, the Board has determined that it is in the best interests of the Company and its stockholders to grant stock options to the employees and service providers listed below;\n\nNOW, THEREFORE, BE IT RESOLVED, that the Company is hereby authorized and directed to grant options to purchase shares of Common Stock as follows:\n\n  Grantee: [NAME]\n  Shares: [NUMBER]\n  Exercise Price: $[PRICE] per share\n  Vesting: 4-year, 1-year cliff\n\nRESOLVED FURTHER, that the officers of the Company are authorized to execute all documents necessary to effect the foregoing.\n\n____________________________\n[Director Name], Director   Date: __________",
+    "mergeFields": [
+      "[COMPANY NAME]",
+      "[Director Name]",
+      "[NAME]",
+      "[NUMBER]",
+      "[PRICE]"
+    ]
+  },
+  {
+    "id": "rspa",
+    "name": "Restricted Stock Purchase Agreement",
+    "category": "Equity",
+    "categorySlug": "equity",
+    "description": "Agreement for the purchase of restricted shares subject to vesting and right of repurchase by the company.",
+    "body": "RESTRICTED STOCK PURCHASE AGREEMENT\n\nThis Restricted Stock Purchase Agreement (this \"Agreement\") is made as of [DATE] between [COMPANY NAME], a Delaware corporation (the \"Company\"), and [PURCHASER NAME] (the \"Purchaser\").\n\n1. PURCHASE AND SALE OF RESTRICTED STOCK\nSubject to the terms of this Agreement, the Company hereby sells to the Purchaser and the Purchaser hereby purchases from the Company [NUMBER] shares of Common Stock (the \"Shares\") at a purchase price of $[PRICE] per share, for a total purchase price of $[TOTAL].\n\n2. RESTRICTED STOCK\nThe Shares shall be subject to the Company's right of repurchase as follows:\n  (a) Unvested Shares may be repurchased by the Company at the original purchase price upon termination of the Purchaser's service.\n  (b) Shares vest monthly over [PERIOD], subject to continued service.\n\n3. SECTION 83(b) ELECTION\nPurchaser acknowledges the advisability of filing an election under Section 83(b) of the Internal Revenue Code within 30 days of the date of this Agreement.\n\n[Additional provisions omitted — use full template for complete agreement]",
+    "mergeFields": [
+      "[Additional provisions omitted — use full template for complete agreement]",
+      "[COMPANY NAME]",
+      "[DATE]",
+      "[NUMBER]",
+      "[PERIOD]",
+      "[PRICE]",
+      "[PURCHASER NAME]",
+      "[TOTAL]"
+    ]
+  },
+  {
+    "id": "cap-table-snapshot",
+    "name": "Cap Table Snapshot Export",
+    "category": "Cap Table",
+    "categorySlug": "cap-table",
+    "description": "Standardized cap table snapshot template for sharing ownership data with investors and legal counsel.",
+    "body": "CAP TABLE SNAPSHOT\n[COMPANY NAME]\nAs of [DATE]\n\n===================================================\nFULLY DILUTED CAPITALIZATION SUMMARY\n===================================================\n\nCOMMON STOCK\n  Founders                    [SHARES]    [%]\n  Employees (issued)          [SHARES]    [%]\n  ─────────────────────────────────────────────\n  Total Common Outstanding    [SHARES]    [%]\n\nPREFERRED STOCK\n  Series Seed                 [SHARES]    [%]\n  Series A                    [SHARES]    [%]\n  ─────────────────────────────────────────────\n  Total Preferred Outstanding [SHARES]    [%]\n\nOPTION POOL\n  Options granted (vested)    [SHARES]    [%]\n  Options granted (unvested)  [SHARES]    [%]\n  Options available           [SHARES]    [%]\n  ─────────────────────────────────────────────\n  Total Option Pool           [SHARES]    [%]\n\nWARRANTS                      [SHARES]    [%]\nSAFEs (converted equiv.)      [SHARES]    [%]\n\n===================================================\nTOTAL FULLY DILUTED             [SHARES]  100.00%\n===================================================\n\nNote: This snapshot is for informational purposes only.",
+    "mergeFields": [
+      "[%]",
+      "[COMPANY NAME]",
+      "[DATE]",
+      "[SHARES]"
+    ]
+  },
+  {
+    "id": "investor-update",
+    "name": "Investor Update Template",
+    "category": "Legal",
+    "categorySlug": "legal",
+    "description": "Monthly/quarterly investor update template covering key metrics, highlights, and asks.",
+    "body": "INVESTOR UPDATE — [MONTH YEAR]\n\nHi [Investor First Name],\n\nHere is our update for [PERIOD].\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nKEY METRICS\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n  ARR:          $[AMOUNT] ([+/-]% MoM)\n  MRR:          $[AMOUNT]\n  Customers:    [NUMBER] ([+/-] this month)\n  Runway:       [X] months\n  Cash on hand: $[AMOUNT]\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nHIGHLIGHTS\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n  • [Highlight 1]\n  • [Highlight 2]\n  • [Highlight 3]\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nLOWLIGHTS / CHALLENGES\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n  • [Challenge 1]\n  • [Challenge 2]\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nASKS\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n  • [Intro to X]\n  • [Feedback on Y]\n\nThank you for your continued support.\n\n[FOUNDER NAME]\n[TITLE], [COMPANY NAME]",
+    "mergeFields": [
+      "[+/-]",
+      "[AMOUNT]",
+      "[COMPANY NAME]",
+      "[Challenge 1]",
+      "[Challenge 2]",
+      "[FOUNDER NAME]",
+      "[Feedback on Y]",
+      "[Highlight 1]",
+      "[Highlight 2]",
+      "[Highlight 3]",
+      "[Intro to X]",
+      "[Investor First Name]",
+      "[MONTH YEAR]",
+      "[NUMBER]",
+      "[PERIOD]",
+      "[TITLE]",
+      "[X]"
+    ]
+  },
+  {
+    "id": "safe-yc-valuation-cap",
+    "name": "SAFE — Valuation Cap, No Discount (YC)",
+    "category": "SAFE",
+    "categorySlug": "safe",
+    "description": "Y Combinator Post-Money SAFE with valuation cap only. The most common SAFE structure for pre-seed and seed rounds.",
+    "body": "SIMPLE AGREEMENT FOR FUTURE EQUITY\n(\"SAFE\" — Valuation Cap, No Discount)\n\nTHIS CERTIFIES THAT in exchange for the payment by [INVESTOR NAME] (the \"Investor\") of $[PURCHASE AMOUNT] (the \"Purchase Amount\") on or about [DATE], [COMPANY NAME], a Delaware corporation (the \"Company\"), hereby issues to the Investor the right to certain shares of the Company's capital stock, subject to the terms set forth below.\n\n1. EVENTS\n  (a) Equity Financing. If there is an Equity Financing before the termination of this instrument, the Company will automatically issue to the Investor a number of shares of Safe Preferred Stock equal to the Purchase Amount divided by the Safe Price.\n  (b) Liquidity Event. If there is a Liquidity Event before the termination of this instrument, the Investor will receive the greater of (i) the Purchase Amount or (ii) a number of shares of Common Stock equal to the Purchase Amount divided by the Liquidity Price.\n\n2. DEFINITIONS\n  \"Post-Money Valuation Cap\" means $[VALUATION CAP].\n  \"Safe Price\" means the Post-Money Valuation Cap divided by the Company Capitalization.\n\n[Full YC SAFE terms apply — consult legal counsel before use]",
+    "mergeFields": [
+      "[COMPANY NAME]",
+      "[DATE]",
+      "[Full YC SAFE terms apply — consult legal counsel before use]",
+      "[INVESTOR NAME]",
+      "[PURCHASE AMOUNT]",
+      "[VALUATION CAP]"
+    ]
+  },
+  {
+    "id": "safe-yc-discount",
+    "name": "SAFE — Discount, No Valuation Cap (YC)",
+    "category": "SAFE",
+    "categorySlug": "safe",
+    "description": "Y Combinator Post-Money SAFE with discount rate only and no valuation cap. Used when parties agree on a discount rather than a cap.",
+    "body": "SIMPLE AGREEMENT FOR FUTURE EQUITY\n(\"SAFE\" — Discount, No Valuation Cap)\n\nTHIS CERTIFIES THAT in exchange for the payment by [INVESTOR NAME] (the \"Investor\") of $[PURCHASE AMOUNT] (the \"Purchase Amount\") on or about [DATE], [COMPANY NAME], a Delaware corporation (the \"Company\"), hereby issues to the Investor the right to certain shares of the Company's capital stock, subject to the terms set forth below.\n\n1. EVENTS\n  (a) Equity Financing. The Company will automatically issue to the Investor a number of shares of Safe Preferred Stock equal to the Purchase Amount divided by the Discount Price.\n\n2. DEFINITIONS\n  \"Discount Rate\" means [DISCOUNT]%.\n  \"Discount Price\" means the price per share of the Standard Preferred Stock sold in the Equity Financing multiplied by the Discount Rate.\n\n[Full YC SAFE terms apply — consult legal counsel before use]",
+    "mergeFields": [
+      "[COMPANY NAME]",
+      "[DATE]",
+      "[DISCOUNT]",
+      "[Full YC SAFE terms apply — consult legal counsel before use]",
+      "[INVESTOR NAME]",
+      "[PURCHASE AMOUNT]"
+    ]
+  },
+  {
+    "id": "safe-yc-mfn",
+    "name": "SAFE — MFN, No Cap, No Discount (YC)",
+    "category": "SAFE",
+    "categorySlug": "safe",
+    "description": "Y Combinator \"Most Favored Nation\" SAFE with no valuation cap and no discount. The investor gets the best terms offered to any subsequent SAFE investor.",
+    "body": "SIMPLE AGREEMENT FOR FUTURE EQUITY\n(\"SAFE\" — MFN, No Valuation Cap, No Discount)\n\nTHIS CERTIFIES THAT in exchange for the payment by [INVESTOR NAME] (the \"Investor\") of $[PURCHASE AMOUNT] (the \"Purchase Amount\") on or about [DATE], [COMPANY NAME], a Delaware corporation (the \"Company\"), hereby issues to the Investor the right to certain shares of the Company's capital stock, subject to the terms set forth below.\n\n1. EVENTS\n  (a) Equity Financing. The Company will automatically issue to the Investor a number of shares of Safe Preferred Stock equal to the Purchase Amount divided by the price per share of Standard Preferred Stock.\n\n2. MFN PROVISION\n  If the Company issues any subsequent SAFE instruments with more favorable terms (including valuation cap or discount), this SAFE will automatically be amended to include those terms at the Investor's option.\n\n[Full YC SAFE terms apply — consult legal counsel before use]",
+    "mergeFields": [
+      "[COMPANY NAME]",
+      "[DATE]",
+      "[Full YC SAFE terms apply — consult legal counsel before use]",
+      "[INVESTOR NAME]",
+      "[PURCHASE AMOUNT]"
+    ]
+  },
+  {
+    "id": "pro-rata-side-letter",
+    "name": "Pro Rata Side Letter (YC)",
+    "category": "SAFE",
+    "categorySlug": "safe",
+    "description": "Y Combinator Pro Rata Side Letter granting SAFE investors the right to participate in future equity financing rounds on a pro rata basis.",
+    "body": "PRO RATA SIDE LETTER\n\nThis Pro Rata Side Letter (this \"Letter\") is entered into as of [DATE] by and between [COMPANY NAME], a Delaware corporation (the \"Company\"), and [INVESTOR NAME] (the \"Investor\").\n\n1. PRO RATA RIGHT\nThe Company hereby grants to the Investor the right to purchase its Pro Rata Share of Standard Preferred Stock sold in the next Equity Financing (the \"Pro Rata Right\").\n\n2. DEFINITIONS\n  \"Pro Rata Share\" means the ratio of (a) the number of shares of capital stock of the Company owned by the Investor immediately prior to the issuance of Standard Preferred Stock in the Equity Financing (on an as-converted basis) to (b) the total number of outstanding shares of capital stock of the Company on a fully-diluted basis immediately prior to such issuance.\n\n3. TERMINATION\nThis Pro Rata Right shall expire upon the earlier of (a) the closing of the Equity Financing, (b) the closing of a Liquidity Event, or (c) the dissolution of the Company.\n\n[Consult legal counsel before use]",
+    "mergeFields": [
+      "[COMPANY NAME]",
+      "[Consult legal counsel before use]",
+      "[DATE]",
+      "[INVESTOR NAME]"
+    ]
+  },
+  {
+    "id": "section-83b-election",
+    "name": "Section 83(b) Election",
+    "category": "Legal",
+    "categorySlug": "legal",
+    "description": "IRS Section 83(b) election form for restricted stock. Must be filed within 30 days of the stock grant date to elect to be taxed on the grant date value.",
+    "body": "ELECTION UNDER SECTION 83(b)\nOF THE INTERNAL REVENUE CODE OF 1986\n\nThe undersigned taxpayer hereby elects, pursuant to Section 83(b) of the Internal Revenue Code of 1986, as amended, to include in gross income the excess (if any) of the fair market value of the property described below at the time of transfer over the amount paid for such property.\n\n1. Name: [TAXPAYER NAME]\n2. Address: [ADDRESS]\n3. Social Security Number: [SSN]\n4. Tax Year: [YEAR]\n\n5. Property Description: [NUMBER] shares of Common Stock of [COMPANY NAME]\n6. Date of Transfer: [DATE]\n7. Nature of Restrictions: [VESTING SCHEDULE]\n8. Fair Market Value at Transfer: $[FMV]\n9. Amount Paid for Property: $[AMOUNT PAID]\n10. Excess of FMV over Amount Paid: $[EXCESS]\n\nIMPORTANT: This election must be filed with the IRS within 30 days of the date of transfer. Consult a tax advisor.",
+    "mergeFields": [
+      "[ADDRESS]",
+      "[AMOUNT PAID]",
+      "[COMPANY NAME]",
+      "[DATE]",
+      "[EXCESS]",
+      "[FMV]",
+      "[NUMBER]",
+      "[SSN]",
+      "[TAXPAYER NAME]",
+      "[VESTING SCHEDULE]",
+      "[YEAR]"
+    ]
+  },
+  {
+    "id": "ciia-agreement",
+    "name": "Confidential Information & Invention Assignment (CIIAA)",
+    "category": "Legal",
+    "categorySlug": "legal",
+    "description": "Standard employee confidentiality and IP assignment agreement. Ensures company ownership of work product and protects trade secrets.",
+    "body": "CONFIDENTIAL INFORMATION AND\nINVENTION ASSIGNMENT AGREEMENT\n\nThis Agreement is entered into by [EMPLOYEE NAME] (\"Employee\") in favor of [COMPANY NAME] (the \"Company\"), effective as of [START DATE].\n\n1. CONFIDENTIAL INFORMATION\nEmployee agrees to hold in confidence and not disclose any Confidential Information of the Company, including but not limited to: business plans, customer lists, financial data, technical data, trade secrets, and proprietary information.\n\n2. INVENTION ASSIGNMENT\nEmployee hereby assigns to the Company all right, title, and interest in and to any inventions, discoveries, developments, or improvements made during employment that relate to the Company's business.\n\n3. NON-SOLICITATION\nFor [12/24] months following termination, Employee shall not solicit any employee or contractor of the Company.\n\n4. RETURN OF MATERIALS\nUpon termination, Employee shall return all Company property and Confidential Information.\n\n[Consult legal counsel before use — state-specific provisions may apply]",
+    "mergeFields": [
+      "[12/24]",
+      "[COMPANY NAME]",
+      "[Consult legal counsel before use — state-specific provisions may apply]",
+      "[EMPLOYEE NAME]",
+      "[START DATE]"
+    ]
+  }
+]
