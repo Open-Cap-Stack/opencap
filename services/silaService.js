@@ -119,11 +119,31 @@ function _normalizePrivKey(privHex) {
   if (!privHex || typeof privHex !== 'string') {
     throw new Error('A hex private key is required for signing');
   }
-  const hex = (privHex.startsWith('0x') || privHex.startsWith('0X'))
-    ? privHex.slice(2)
-    : privHex;
+  // Issue #2283: a Railway/.env secret is frequently pasted with surrounding
+  // whitespace, a trailing newline, or wrapping quotes — none of which are part
+  // of the key, all of which a strict `^[0-9a-fA-F]+$` test rejects. The live
+  // sandbox /sila/status call failed for exactly this reason ("SILA_PRIVATE_KEY
+  // must be a hex-encoded secp256k1 key") even though the stored value was a
+  // valid key with trailing framing. Strip that framing before validating.
+  let hex = privHex.trim();
+  // Strip one layer of wrapping single/double quotes, then re-trim.
+  if ((hex.startsWith('"') && hex.endsWith('"')) ||
+      (hex.startsWith("'") && hex.endsWith("'"))) {
+    hex = hex.slice(1, -1).trim();
+  }
+  if (hex.startsWith('0x') || hex.startsWith('0X')) {
+    hex = hex.slice(2);
+  }
+  // Remove any internal whitespace (e.g. a key split across lines by the host).
+  hex = hex.replace(/\s+/g, '');
   if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0) {
-    throw new Error('SILA_PRIVATE_KEY must be a hex-encoded secp256k1 key');
+    // Report the SHAPE only — never the key bytes — so a failing /sila/status
+    // call pinpoints the cause (wrong length, non-hex chars, PEM/base64) without
+    // leaking the secret.
+    const shape = /^[0-9a-fA-F]*$/.test(hex)
+      ? `hex but ${hex.length} chars (odd length)`
+      : `contains non-hex chars (len ${hex.length})`;
+    throw new Error(`SILA_PRIVATE_KEY must be a hex-encoded secp256k1 key — got ${shape}`);
   }
   const bytes = new Uint8Array(hex.length / 2);
   for (let i = 0; i < bytes.length; i++) {

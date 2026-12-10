@@ -344,6 +344,26 @@ describe('silaService', () => {
       expect(() => sila._sign('{}', 'zzzz')).toThrow(/hex-encoded secp256k1/i);
       expect(() => sila._sign('{}', 'abc')).toThrow(/hex-encoded secp256k1/i); // odd length
     });
+
+    // Issue #2283: a Railway/.env secret commonly carries trailing framing. The
+    // strict check used to reject it, which broke the live /sila/status signed
+    // call. Normalization must strip surrounding whitespace, newlines, and quotes.
+    it('tolerates a trailing newline / surrounding whitespace on the key', () => {
+      const sila = loadSilaFreshWith();
+      expect(sila._sign(KNOWN_BODY, `  ${KNOWN_PRIV}\n`)).toBe(KNOWN_SIG);
+    });
+
+    it('tolerates wrapping quotes and a 0x prefix together', () => {
+      const sila = loadSilaFreshWith();
+      expect(sila._sign(KNOWN_BODY, `"0x${KNOWN_PRIV}"`)).toBe(KNOWN_SIG);
+    });
+
+    it('reports the shape (never the bytes) on a non-hex key', () => {
+      const sila = loadSilaFreshWith();
+      // 'xyz' is non-hex: the error names the charset problem, not the value.
+      expect(() => sila._sign('{}', 'xyz')).toThrow(/non-hex chars/i);
+      expect(() => sila._sign('{}', 'xyz')).not.toThrow(/xyz/);
+    });
   });
 
   describe('rate limiter helpers', () => {
