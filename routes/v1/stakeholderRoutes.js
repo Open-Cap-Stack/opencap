@@ -41,12 +41,23 @@ router.get('/import/template', hasRole(['super_admin', 'admin', 'founder', 'mana
 
 /**
  * POST /api/v1/stakeholders/import
- * Issue #2254: bulk import stakeholders from a CSV/XLSX upload (multipart field
- * `file`) OR a JSON `rows` array. Company-scoped from the auth context only;
- * idempotent by email within the company. Returns { created, updated, skipped,
- * errors }. Declared BEFORE `/:id` for the same reason as the template route.
+ * Issue #2254 + #2263: bulk import stakeholders from a CSV/XLSX upload (multipart
+ * field `file`) OR a JSON `rows` array. Company-scoped from the auth context
+ * only; idempotent by email within the company. Starts a BACKGROUND job and
+ * returns 202 + { jobId } immediately (#2263) — a 350–500 row import no longer
+ * blocks the request past the gateway timeout. Declared BEFORE `/:id` for the
+ * same reason as the template route.
  */
 router.post('/import', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), importUpload.single('file'), auditAction('import_stakeholders', 'stakeholder'), stakeholderImportController.importStakeholders);
+
+/**
+ * GET /api/v1/stakeholders/import/status/:jobId
+ * Issue #2263: poll the progress and final result of an import job started by
+ * POST /stakeholders/import. Company-scoped — a job is only readable by the
+ * company that created it (another tenant's job id returns 404). Declared BEFORE
+ * `/:id` so `/import/status/...` is not captured by the id param route.
+ */
+router.get('/import/status/:jobId', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), stakeholderImportController.getImportStatus);
 
 /**
  * GET /api/v1/stakeholders

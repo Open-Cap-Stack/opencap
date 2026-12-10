@@ -388,11 +388,16 @@ async function runBounded(items, limit, worker) {
  * @param {Object} params.model - the Stakeholder model (injectable for tests)
  * @param {Function} [params.onCreated] - async (stakeholder, row) called after
  *   each create, for the controller to write an audit-log activity
+ * @param {Function} [params.onProgress] - (processed) called after each row is
+ *   resolved (created, updated, skipped, or errored) with the running count of
+ *   rows finished so far. The async job (#2263) uses this to report progress
+ *   while the import runs in the background; it is best-effort — a throw from it
+ *   is swallowed and never fails a row or the import.
  * @param {number} [params.concurrency] - max rows written in parallel; clamped
  *   to [1, MAX_IMPORT_CONCURRENCY], defaulting to DEFAULT_IMPORT_CONCURRENCY
  * @returns {Promise<{ created, updated, skipped, errors, createdIds }>}
  */
-async function importRows({ valid, companyId, model, onCreated, concurrency } = {}) {
+async function importRows({ valid, companyId, model, onCreated, onProgress, concurrency } = {}) {
   if (!companyId) {
     throw new Error('companyId is required and must be resolved from the auth context');
   }
@@ -402,6 +407,22 @@ async function importRows({ valid, companyId, model, onCreated, concurrency } = 
 
   const result = { created: 0, updated: 0, skipped: 0, errors: [], createdIds: [] };
   const rows = Array.isArray(valid) ? valid : [];
+
+  // Running count of rows finished (created, updated, skipped, or errored). Every
+  // valid row ticks this exactly once, so a reader (the async job) sees processed
+  // climb to toWrite.length + in-file-dup skips === valid rows. Best-effort: a
+  // throw from onProgress must never fail a row, so it is swallowed.
+  let processed = 0;
+  const tick = () => {
+    processed += 1;
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(processed);
+      } catch (_progressErr) {
+        // swallow: progress reporting is bookkeeping, not part of the write
+      }
+    }
+  };
 
   // PASS 1 — SYNCHRONOUS in-file de-dupe. A file that lists the same email twice
   // must create ONE stakeholder, not two. This MUST happen before any async work
@@ -420,6 +441,7 @@ async function importRows({ valid, companyId, model, onCreated, concurrency } = 
         field: 'email',
         message: `Duplicate email "${email}" within this file — skipped`,
       });
+      tick();
       continue;
     }
     seenEmails.add(email);
@@ -471,6 +493,10 @@ async function importRows({ valid, companyId, model, onCreated, concurrency } = 
         field: null,
         message: err && err.message ? err.message : 'Failed to import row',
       });
+    } finally {
+      // Tick AFTER the row is fully resolved (created, updated, or errored) so a
+      // progress reader never sees a row counted before its write settled.
+      tick();
     }
   });
 

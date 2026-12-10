@@ -297,6 +297,43 @@ describe('stakeholderImportService — importRows', () => {
     expect(res.updated).toBe(1);
     expect(model.rows.find((r) => r.stakeholderId === 'sh_legacy').name).toBe('New Name');
   });
+
+  it('ticks onProgress once per resolved row, ending at the valid-row count (#2263)', async () => {
+    const model = makeModel();
+    const { valid } = svc.parseRows([
+      { name: 'A', email: 'a@example.com', role: 'employee' },
+      { name: 'B', email: 'b@example.com', role: 'employee' },
+      { name: 'C', email: 'c@example.com', role: 'employee' },
+    ]);
+    const seen = [];
+    await svc.importRows({ valid, companyId, model, onProgress: (p) => seen.push(p) });
+    // One tick per row, final count equals the number of valid rows, monotonic.
+    expect(seen).toHaveLength(3);
+    expect(Math.max(...seen)).toBe(3);
+    expect([...seen].sort((a, b) => a - b)).toEqual(seen);
+  });
+
+  it('counts an in-file duplicate skip as a progress tick too (#2263)', async () => {
+    const model = makeModel();
+    const { valid } = svc.parseRows([
+      { name: 'First', email: 'dup@example.com', role: 'employee' },
+      { name: 'Second', email: 'dup@example.com', role: 'employee' }, // skipped dup
+    ]);
+    let last = 0;
+    await svc.importRows({ valid, companyId, model, onProgress: (p) => { last = p; } });
+    // Both the written row and the skipped duplicate tick progress.
+    expect(last).toBe(2);
+  });
+
+  it('a throwing onProgress never fails a row (#2263)', async () => {
+    const model = makeModel();
+    const { valid } = svc.parseRows([{ name: 'A', email: 'a@example.com', role: 'employee' }]);
+    const res = await svc.importRows({
+      valid, companyId, model, onProgress: () => { throw new Error('progress blew up'); },
+    });
+    expect(res.created).toBe(1);
+    expect(res.errors).toHaveLength(0);
+  });
 });
 
 describe('stakeholderImportService — templates round-trip', () => {
