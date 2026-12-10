@@ -43,11 +43,22 @@ const axios = require('axios');
 const { keccak_256 } = require('@noble/hashes/sha3');
 const { secp256k1 } = require('@noble/curves/secp256k1');
 const zerodbService = require('./zerodbService');
+// Issue #2283: per-entity wallet private keys are stored ENCRYPTED at rest,
+// reusing the same AES-256-GCM helper Mercury/Google use (ENCRYPTION_KEY). The
+// status-reporting variant is used so a plaintext fallback is findable later.
+const {
+  decryptStoredToken,
+  encryptTokenForStorageWithStatus,
+} = require('../utils/oauthTokenStorage');
 
 const SANDBOX_HOST = 'sandbox.silamoney.com';
 const DEFAULT_SANDBOX_BASE_URL = 'https://sandbox.silamoney.com/0.2';
 const SILA_VERSION = '0.2';
 const SILA_CRYPTO = 'ETH';
+// Shared `integrations` table, mirroring Mercury's provider pattern. Each Sila
+// entity (one individual LP or one business/SPV) is one row, provider:'sila'.
+const INTEGRATIONS_TABLE = 'integrations';
+const SILA_PROVIDER = 'sila';
 
 // Rate limiter state — mirrors mercuryService's module-level limiter.
 let _rateLimitState = {
@@ -143,6 +154,59 @@ function _sign(message, privHex) {
   const s = sig.s.toString(16).padStart(64, '0');
   const v = (sig.recovery || 0).toString(16).padStart(2, '0');
   return r + s + v;
+}
+
+/**
+ * Derive the 0x-prefixed Ethereum address for a secp256k1 private key.
+ *
+ * Sila's `crypto: "ETH"` model identifies a wallet by its Ethereum address:
+ * keccak256 of the uncompressed public key (64 bytes, prefix byte dropped),
+ * last 20 bytes, hex-encoded with an `0x` prefix. This is the `crypto_address`
+ * sent in `/register`'s `crypto_entry` and `/register_wallet`'s `wallet` object.
+ *
+ * @param {string} privHex - wallet private key (hex, optional 0x prefix)
+ * @returns {string} 0x-prefixed 40-hex-char address (lowercase)
+ */
+function _deriveWalletAddress(privHex) {
+  const priv = _normalizePrivKey(privHex);
+  // Uncompressed public key is 65 bytes: 0x04 || X(32) || Y(32). Drop the prefix.
+  const pub = secp256k1.getPublicKey(priv, false).slice(1);
+  const hash = keccak_256(pub); // 32 bytes
+  const addrBytes = hash.slice(-20);
+  let hex = '';
+  for (let i = 0; i < addrBytes.length; i++) {
+    hex += addrBytes[i].toString(16).padStart(2, '0');
+  }
+  return `0x${hex}`;
+}
+
+/**
+ * Generate a fresh secp256k1 wallet keypair for a Sila entity.
+ * SANDBOX ONLY — these are throwaway per-test-entity keys, never production
+ * banking keys. The private key is returned as 64-char hex (no 0x prefix) so it
+ * matches the storage/signing format the rest of the service uses.
+ *
+ * @returns {{privateKey:string, address:string}}
+ */
+function _generateWalletKey() {
+  const priv = secp256k1.utils.randomPrivateKey(); // Uint8Array(32)
+  let privHex = '';
+  for (let i = 0; i < priv.length; i++) {
+    privHex += priv[i].toString(16).padStart(2, '0');
+  }
+  return { privateKey: privHex, address: _deriveWalletAddress(privHex) };
+}
+
+/**
+ * Sign an arbitrary message with the WALLET key and return a 0x-prefixed hex
+ * signature — the shape Sila's `/register` `crypto_entry.crypto_signature` and
+ * `/register_wallet` `wallet_verification_signature` expect.
+ * @param {string} message
+ * @param {string} walletKey
+ * @returns {string} 0x + 130 hex chars
+ */
+function _walletSignature(message, walletKey) {
+  return `0x${_sign(message, walletKey)}`;
 }
 
 /**
@@ -251,6 +315,264 @@ async function checkHandle(userHandle) {
 }
 
 /**
+ * List valid Sila business types (name + uuid). App-signed, no user key.
+ * Used to resolve `business_type`/`business_type_uuid` before a KYB /register.
+ * @returns {Promise<Object>} Sila response (business_types array)
+ */
+async function getBusinessTypes() {
+  return _signAndPost('/get_business_types', { message: 'header_msg' });
+}
+
+/**
+ * List valid NAICS categories/codes. App-signed, no user key.
+ * @returns {Promise<Object>} Sila response (naics_categories)
+ */
+async function getNaicsCategories() {
+  return _signAndPost('/get_naics_categories', { message: 'header_msg' });
+}
+
+/**
+ * Register an INDIVIDUAL entity in Sila (assigns the user_handle you pass) and
+ * attach its wallet. App-signed only (no user key needed for /register).
+ *
+ * The wallet keypair is generated here if not supplied, and its private key is
+ * returned to the caller so it can be persisted ENCRYPTED (see persistEntity).
+ * The wallet address goes into `crypto_entry`, with a wallet signature over the
+ * address string (Sila proves the registrant controls the key).
+ *
+ * @param {Object} p
+ * @param {string} p.userHandle            - desired Sila user_handle
+ * @param {string} p.firstName
+ * @param {string} p.lastName
+ * @param {string} p.email
+ * @param {string} p.phone
+ * @param {string} p.birthdate             - YYYY-MM-DD
+ * @param {string} p.ssn                   - identity_value (SANDBOX test SSN)
+ * @param {Object} p.address               - { street_address_1, city, state, postal_code, country }
+ * @param {string} [p.walletKey]           - optional existing wallet private key (hex)
+ * @returns {Promise<{response:Object, userHandle:string, wallet:{privateKey:string,address:string}}>}
+ */
+async function registerUser(p = {}) {
+  const { userHandle, firstName, lastName, email, phone, birthdate, ssn, address } = p;
+  if (!userHandle) throw new Error('userHandle is required to register an individual');
+  if (!firstName || !lastName) throw new Error('firstName and lastName are required');
+
+  const walletKey = p.walletKey || _generateWalletKey().privateKey;
+  const address0x = _deriveWalletAddress(walletKey);
+
+  const body = {
+    message: 'entity_msg',
+    address: {
+      address_alias: 'primary',
+      street_address_1: address?.street_address_1,
+      street_address_2: address?.street_address_2,
+      city: address?.city,
+      state: address?.state,
+      postal_code: address?.postal_code,
+      country: address?.country || 'US',
+    },
+    identity: { identity_alias: 'SSN', identity_value: ssn },
+    contact: { contact_alias: 'primary', phone, email },
+    crypto_entry: {
+      crypto_alias: 'default',
+      crypto_address: address0x,
+      crypto_code: SILA_CRYPTO,
+    },
+    entity: {
+      first_name: firstName,
+      last_name: lastName,
+      entity_name: `${firstName} ${lastName}`,
+      birthdate,
+      type: 'individual',
+    },
+  };
+
+  const response = await _signAndPost('/register', body, { userHandle });
+  return { response, userHandle, wallet: { privateKey: walletKey, address: address0x } };
+}
+
+/**
+ * Register a BUSINESS entity (the SPV) in Sila and attach its wallet. KYB flow.
+ * App-signed only for the /register step; member/beneficial-owner certification
+ * (businesssignature) is a later phase.
+ *
+ * @param {Object} p
+ * @param {string} p.userHandle            - desired Sila user_handle for the business
+ * @param {string} p.entityName
+ * @param {string} p.ein                   - identity_value (SANDBOX test EIN)
+ * @param {string} [p.businessType]        - e.g. 'corporation' (name OR uuid)
+ * @param {string} [p.businessTypeUuid]
+ * @param {number} [p.naicsCode]
+ * @param {string} [p.doingBusinessAs]
+ * @param {string} [p.registrationState]   - 2-char
+ * @param {string} [p.email]
+ * @param {string} [p.phone]
+ * @param {Object} p.address
+ * @param {string} [p.walletKey]
+ * @returns {Promise<{response:Object, userHandle:string, wallet:{privateKey:string,address:string}}>}
+ */
+async function registerBusiness(p = {}) {
+  const {
+    userHandle, entityName, ein, businessType, businessTypeUuid,
+    naicsCode, doingBusinessAs, registrationState, email, phone, address,
+  } = p;
+  if (!userHandle) throw new Error('userHandle is required to register a business');
+  if (!entityName) throw new Error('entityName is required for a business entity');
+
+  const walletKey = p.walletKey || _generateWalletKey().privateKey;
+  const address0x = _deriveWalletAddress(walletKey);
+
+  const entity = {
+    type: 'business',
+    entity_name: entityName,
+    doing_business_as: doingBusinessAs || entityName,
+  };
+  if (businessType) entity.business_type = businessType;
+  if (businessTypeUuid) entity.business_type_uuid = businessTypeUuid;
+  if (naicsCode !== undefined && naicsCode !== null) entity.naics_code = naicsCode;
+  if (registrationState) entity.registration_state = registrationState;
+
+  const body = {
+    message: 'entity_msg',
+    address: {
+      address_alias: 'registered',
+      street_address_1: address?.street_address_1,
+      street_address_2: address?.street_address_2,
+      city: address?.city,
+      state: address?.state,
+      postal_code: address?.postal_code,
+      country: address?.country || 'US',
+    },
+    identity: { identity_alias: 'EIN', identity_value: ein },
+    contact: { contact_alias: 'primary', phone, email },
+    crypto_entry: {
+      crypto_alias: 'default',
+      crypto_address: address0x,
+      crypto_code: SILA_CRYPTO,
+    },
+    entity,
+  };
+
+  const response = await _signAndPost('/register', body, { userHandle });
+  return { response, userHandle, wallet: { privateKey: walletKey, address: address0x } };
+}
+
+/**
+ * Register an ADDITIONAL wallet for an existing user_handle. User-scoped
+ * (usersignature with the provided wallet key). Generates a fresh keypair if
+ * none is supplied.
+ * @param {string} userHandle
+ * @param {string} [walletKey] - existing wallet private key; a new one is minted if omitted
+ * @returns {Promise<{response:Object, wallet:{privateKey:string,address:string}}>}
+ */
+async function registerWallet(userHandle, walletKey) {
+  if (!userHandle) throw new Error('userHandle is required');
+  const key = walletKey || _generateWalletKey().privateKey;
+  const address0x = _deriveWalletAddress(key);
+  // Sila wants the wallet to prove control of its key: sign the address string.
+  const body = {
+    message: 'register_wallet_msg',
+    wallet: { blockchain_address: address0x, blockchain_network: 'ETH', nickname: 'default' },
+    wallet_verification_signature: _walletSignature(address0x, key),
+  };
+  const response = await _signAndPost('/register_wallet', body, { userHandle, userKey: key });
+  return { response, wallet: { privateKey: key, address: address0x } };
+}
+
+/**
+ * Start KYC/KYB verification for a registered user_handle. User-scoped.
+ * In SANDBOX, Sila auto-advances a test entity to a passed state shortly after.
+ * @param {string} userHandle
+ * @param {string} walletKey  - the entity's wallet private key (for usersignature)
+ * @param {string} [kycLevel] - omit for KYB; default KYC-STANDARD for individuals
+ * @returns {Promise<Object>} Sila response
+ */
+async function requestKyc(userHandle, walletKey, kycLevel) {
+  if (!userHandle) throw new Error('userHandle is required');
+  if (!walletKey) throw new Error('walletKey is required to sign request_kyc');
+  const body = { message: 'header_msg' };
+  if (kycLevel) body.kyc_level = kycLevel;
+  return _signAndPost('/request_kyc', body, { userHandle, userKey: walletKey });
+}
+
+/**
+ * Poll KYC/KYB status for a user_handle. User-scoped.
+ * @param {string} userHandle
+ * @param {string} walletKey - the entity's wallet private key (for usersignature)
+ * @returns {Promise<Object>} Sila response incl. verification_status / entity_type
+ */
+async function checkKyc(userHandle, walletKey) {
+  if (!userHandle) throw new Error('userHandle is required');
+  if (!walletKey) throw new Error('walletKey is required to sign check_kyc');
+  return _signAndPost('/check_kyc', { message: 'header_msg' }, { userHandle, userKey: walletKey });
+}
+
+/**
+ * Persist a Sila entity (user_handle + wallet) against an OpenCap user/company,
+ * mirroring Mercury's `integrations` provider rows. The wallet PRIVATE KEY is
+ * ENCRYPTED at rest (AES-256-GCM via ENCRYPTION_KEY); it is never returned by
+ * any read path. One row per Sila entity.
+ *
+ * @param {Object} p
+ * @param {string} p.userId
+ * @param {string} [p.companyId]
+ * @param {string} p.userHandle
+ * @param {string} p.walletAddress
+ * @param {string} p.walletPrivateKey - plaintext hex; encrypted before storage
+ * @param {string} p.entityType       - 'individual' | 'business'
+ * @param {string} [p.opencapEntityId]- the OpenCap SPV/stakeholder this maps to
+ * @returns {Promise<Object>} the stored row (WITHOUT any key material)
+ */
+async function persistEntity(p = {}) {
+  const enc = encryptTokenForStorageWithStatus(p.walletPrivateKey);
+  const row = {
+    userId: p.userId,
+    companyId: p.companyId || null,
+    provider: SILA_PROVIDER,
+    userHandle: p.userHandle,
+    walletAddress: p.walletAddress,
+    walletPrivateKey: enc.value,
+    walletKeyEncrypted: enc.encrypted,
+    entityType: p.entityType,
+    opencapEntityId: p.opencapEntityId || null,
+    connectedAt: new Date().toISOString(),
+  };
+  await zerodbService.insertRow(INTEGRATIONS_TABLE, row);
+  // Never leak key material to callers.
+  const { walletPrivateKey, walletKeyEncrypted, ...safe } = row;
+  return safe;
+}
+
+/**
+ * Load a persisted Sila entity by user_handle and return the DECRYPTED wallet
+ * private key for signing user-scoped calls. INTERNAL — callers must not expose
+ * the returned privateKey in any HTTP response.
+ * @param {string} userHandle
+ * @param {Object} [filter] - extra constraints, e.g. { userId } for tenancy
+ * @returns {Promise<Object|null>} { userHandle, walletAddress, walletPrivateKey, entityType, ... } or null
+ */
+async function getEntity(userHandle, filter = {}) {
+  const result = await zerodbService.queryRows(
+    INTEGRATIONS_TABLE,
+    { provider: SILA_PROVIDER, userHandle, ...filter },
+    { limit: 1 }
+  );
+  const rows = result?.data || [];
+  if (rows.length === 0) return null;
+  const record = rows[0].row_data || {};
+  return {
+    userHandle: record.userHandle,
+    walletAddress: record.walletAddress,
+    walletPrivateKey: decryptStoredToken(record.walletPrivateKey),
+    entityType: record.entityType,
+    userId: record.userId,
+    companyId: record.companyId,
+    opencapEntityId: record.opencapEntityId || null,
+    connectedAt: record.connectedAt || null,
+  };
+}
+
+/**
  * Make ONE real signed sandbox call to prove auth + signing work end to end.
  * Does NOT throw on a Sila error — returns a structured result so a caller
  * (e.g. a thin authed status endpoint) can report health without a 500.
@@ -330,12 +652,25 @@ module.exports = {
   checkHandle,
   ping,
   getConnectionStatus,
+  // Issue #2283: register + KYC/KYB + persistence.
+  getBusinessTypes,
+  getNaicsCategories,
+  registerUser,
+  registerBusiness,
+  registerWallet,
+  requestKyc,
+  checkKyc,
+  persistEntity,
+  getEntity,
   // Internals exposed for tests / later phases.
   _sign,
   _buildHeader,
   _signAndPost,
   _getBaseUrl,
   _assertSandbox,
+  _deriveWalletAddress,
+  _generateWalletKey,
+  _walletSignature,
   _resetRateLimiter,
   _getRateLimitRemaining,
   _getRateLimitStatus,

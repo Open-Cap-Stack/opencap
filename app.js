@@ -485,6 +485,7 @@ const routes = {
   googleIntegrationRoutes: safeRequire(path.join(__dirname, 'routes/v1/googleIntegrationRoutes')), // Issue #234: Google Drive/Gmail integration
   emailTemplateRoutes: safeRequire(path.join(__dirname, 'routes/v1/emailTemplateRoutes')), // Email template CRUD
   mercuryRoutes: safeRequire(path.join(__dirname, 'routes/v1/mercuryRoutes')), // Issue #671: Mercury banking integration
+  silaRoutes: safeRequire(path.join(__dirname, 'routes/v1/silaRoutes')), // Issue #2283: Sila ACH integration (register entity + KYC/KYB, sandbox)
   quickbooksRoutes: safeRequire(path.join(__dirname, 'routes/v1/quickbooksRoutes')), // Issue #763: QuickBooks transaction sync
   capitalReconciliationRoutes: safeRequire(path.join(__dirname, 'routes/v1/capitalReconciliationRoutes')), // Issue #766: capital reconciliation actions
   // Issue #1336: mercuryWebhookRoutes is NOT listed here. It is mounted far
@@ -1370,6 +1371,12 @@ Object.entries(routes).forEach(([key, route]) => {
       path = '/api/v1/email-templates'; // Email template CRUD
     } else if (key === 'mercuryRoutes') {
       path = '/api/v1/integrations/mercury'; // Issue #671: Mercury banking integration
+    } else if (key === 'silaRoutes') {
+      // Issue #2283: Sila ACH integration (register entity + KYC/KYB, sandbox).
+      // The acceptance criteria pin the exact paths /api/v1/sila/status,
+      // /api/v1/sila/entities and /api/v1/sila/entities/:handle/kyc, so this is
+      // mounted at /api/v1/sila rather than under /integrations like Mercury.
+      path = '/api/v1/sila';
     } else if (key === 'quickbooksRoutes') {
       path = '/api/v1/integrations/quickbooks'; // Issue #763: QuickBooks transaction sync
         } else if (key === 'capitalReconciliationRoutes') {
