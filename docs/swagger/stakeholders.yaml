@@ -1,0 +1,167 @@
+# Stakeholder bulk-import API specification
+#
+# IMPORTANT: this is an ASYNCHRONOUS import. It is a DIFFERENT contract from the
+# synchronous /api/v1/financial-data/import endpoint. POST returns 202 with a
+# jobId immediately and the work runs in a background job; you must poll
+# /api/v1/stakeholders/import/status/{jobId} for the result. The multipart
+# field name is `file`.
+
+/api/v1/stakeholders/import:
+  post:
+    tags:
+      - Stakeholders
+    summary: Bulk-import stakeholders (asynchronous)
+    description: >
+      Import stakeholders from a CSV or XLSX upload (multipart field `file`),
+      or alternatively a JSON body with a `rows` array. Company-scoped from the
+      authenticated context; idempotent by email within the company (an existing
+      email is updated rather than duplicated). Starts a BACKGROUND job and
+      returns 202 immediately with a `jobId` and a `statusUrl` — it does NOT
+      return the imported rows. Poll the status endpoint for progress and the
+      final result. Download `/api/v1/stakeholders/import/template` for a file
+      whose headers round-trip through this endpoint.
+      Roles: super_admin, admin, founder, manager, service_provider.
+    operationId: importStakeholders
+    requestBody:
+      required: true
+      content:
+        multipart/form-data:
+          schema:
+            type: object
+            properties:
+              file:
+                type: string
+                format: binary
+                description: CSV or XLSX file with the template headers.
+        application/json:
+          schema:
+            type: object
+            properties:
+              rows:
+                type: array
+                description: Alternative to a file upload — an array of stakeholder row objects.
+                items:
+                  type: object
+    responses:
+      '202':
+        description: Import job accepted and queued.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                jobId:
+                  type: string
+                status:
+                  type: string
+                  enum: [queued, running, completed, failed]
+                  description: Initial status (typically `queued`).
+                total:
+                  type: integer
+                  description: Number of rows detected in the upload.
+                statusUrl:
+                  type: string
+                  description: Relative URL to poll for progress, e.g. /api/v1/stakeholders/import/status/{jobId}.
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '403':
+        description: Caller role is not permitted to import stakeholders.
+      '500':
+        $ref: '#/components/responses/InternalServerError'
+    security:
+      - bearerAuth: []
+
+/api/v1/stakeholders/import/status/{jobId}:
+  parameters:
+    - name: jobId
+      in: path
+      required: true
+      description: The jobId returned by POST /api/v1/stakeholders/import.
+      schema:
+        type: string
+  get:
+    tags:
+      - Stakeholders
+    summary: Poll the status/result of a stakeholder import job
+    description: >
+      Returns the progress and (on completion) the final result of a background
+      import job. Company-scoped — a job is only readable by the company that
+      created it; another tenant's (or an unknown) jobId returns 404.
+      Poll until `status` is a terminal value (`completed` or `failed`).
+    operationId: getStakeholderImportStatus
+    responses:
+      '200':
+        description: Import job status.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                jobId:
+                  type: string
+                status:
+                  type: string
+                  enum: [queued, running, completed, failed]
+                processed:
+                  type: integer
+                total:
+                  type: integer
+                created:
+                  type: integer
+                updated:
+                  type: integer
+                  description: Rows matched by email and updated in place.
+                skipped:
+                  type: integer
+                errors:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      row:
+                        type: integer
+                      field:
+                        type: string
+                      message:
+                        type: string
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '404':
+        description: Job not found (unknown id, or belongs to another company).
+    security:
+      - bearerAuth: []
+
+/api/v1/stakeholders/import/template:
+  get:
+    tags:
+      - Stakeholders
+    summary: Download the stakeholder import template
+    description: >
+      Returns a CSV template (default) or an XLSX template (`?format=xlsx`) whose
+      headers round-trip back through POST /api/v1/stakeholders/import. Current
+      headers: firstName, lastName, email, role, type, vestingPeriod, cliffPeriod.
+      Roles: super_admin, admin, founder, manager, service_provider.
+    operationId: getStakeholderImportTemplate
+    parameters:
+      - name: format
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [csv, xlsx]
+          default: csv
+    responses:
+      '200':
+        description: Template file (Content-Disposition attachment).
+        content:
+          text/csv:
+            schema:
+              type: string
+          application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+            schema:
+              type: string
+              format: binary
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+    security:
+      - bearerAuth: []

@@ -91,6 +91,11 @@ claude mcp add opencap npx @opencapstack/mcp-server
 | `list_equity_plans` | List all equity plans |
 | `get_equity_plan` | Get details for an equity plan |
 | `create_equity_plan` | Create a new equity incentive plan |
+| `list_equity_grants` | List equity grants (filter by employee, status, or grant type) |
+| `get_equity_grant` | Get details for an equity grant by ID |
+| `create_equity_grant` | Issue a new equity grant (ISO, NSO, RSA, RSU, SAR, or phantom); requires `confirm: true` |
+| `update_equity_grant` | Update an existing equity grant |
+| `get_vesting_schedule` | Get the computed vesting schedule/status for a grant |
 | `list_safes` | List all SAFE instruments |
 | `get_safe` | Get details for a SAFE by ID |
 | `create_safe` | Record a new SAFE |
@@ -107,6 +112,11 @@ claude mcp add opencap npx @opencapstack/mcp-server
 | `list_financial_reports` | List financial reports |
 | `get_financial_report` | Get a financial report by ID |
 | `create_financial_report` | Generate a new financial report |
+
+> Not MCP tools: bulk stakeholder import (`POST /api/v1/stakeholders/import`),
+> employee invitations (`/api/v1/invites`), and employee self-service
+> (`/api/v1/me/*`) are REST endpoints, not MCP tools. See the REST API docs
+> under `docs/swagger/`.
 
 ---
 

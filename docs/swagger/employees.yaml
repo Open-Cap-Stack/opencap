@@ -436,7 +436,14 @@
     tags:
       - Employee Management
     summary: Get employee equity grants
-    description: Returns all equity grants for a specific employee
+    deprecated: true
+    description: >
+      DEPRECATED / legacy non-versioned, admin-scoped path (reads any employee's
+      grants by id). For an EMPLOYEE self-service portal use GET /api/v1/me/equity,
+      which is self-scoped and returns only the caller's own grants (see
+      self-service.yaml). For an admin listing use
+      GET /api/v1/equity-grants?employeeId=... (see equity-plans.yaml). Employee
+      invitations are documented in invites.yaml (/api/v1/invites).
     operationId: getEmployeeEquityGrants
     responses:
       '200':

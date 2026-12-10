@@ -1,0 +1,121 @@
+# Employee self-service (/api/v1/me/*) API specification
+#
+# These endpoints are SELF-SCOPED: every handler resolves ONLY the caller's own
+# records within the caller's own company, keyed by the authenticated user's
+# email. This is the EMPLOYEE-FACING surface. It is deliberately distinct from
+# the admin equity-grants surface (/api/v1/equity-grants) which can read any
+# grantee's grants in the company — do NOT wire an employee portal to the admin
+# endpoint, as that would re-expose other stakeholders' grants.
+
+/api/v1/me/equity:
+  get:
+    tags:
+      - Self-Service
+    summary: Get the authenticated employee's own equity grants
+    description: >
+      Returns ONLY the grants belonging to the authenticated caller, resolved by
+      their email within their own company, each with its vesting schedule. An
+      employee cannot see any other stakeholder's grants through this endpoint.
+      Returns an empty array when the caller has no grants.
+    operationId: getMyEquity
+    responses:
+      '200':
+        description: The caller's own equity grants.
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/EquityGrant'
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+    security:
+      - bearerAuth: []
+
+/api/v1/me/documents:
+  get:
+    tags:
+      - Self-Service
+    summary: Get the authenticated employee's own documents
+    description: >
+      Returns the documents visible to the caller (e.g. their offer letter and
+      grant agreements), self-scoped. Grant agreement PDFs generated at grant
+      time appear here as downloadable `agreement` documents.
+    operationId: getMyDocuments
+    responses:
+      '200':
+        description: The caller's own documents.
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                type: object
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+    security:
+      - bearerAuth: []
+
+/api/v1/me/documents/{id}/download:
+  parameters:
+    - name: id
+      in: path
+      required: true
+      description: Document ID.
+      schema:
+        type: string
+  get:
+    tags:
+      - Self-Service
+    summary: Download one of the authenticated employee's own documents
+    description: >
+      Streams the document file. Per-document access is checked internally; the
+      caller can only download a document they are permitted to see.
+    operationId: downloadMyDocument
+    responses:
+      '200':
+        description: The document file.
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '403':
+        description: The caller is not permitted to access this document.
+      '404':
+        $ref: '#/components/responses/NotFound'
+    security:
+      - bearerAuth: []
+
+/api/v1/me/valuation:
+  get:
+    tags:
+      - Self-Service
+    summary: Get the latest valuation relevant to the authenticated employee
+    operationId: getMyValuation
+    responses:
+      '200':
+        description: Valuation data for the caller's company.
+        content:
+          application/json:
+            schema:
+              type: object
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+    security:
+      - bearerAuth: []
+
+/api/v1/me/profile:
+  get:
+    tags:
+      - Self-Service
+    summary: Get the authenticated employee's own profile
+    operationId: getMyProfile
+    responses:
+      '200':
+        description: The caller's own profile.
+        content:
+          application/json:
+            schema:
+              type: object
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+    security:
+      - bearerAuth: []

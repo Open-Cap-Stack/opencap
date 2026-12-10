@@ -1,7 +1,19 @@
 openapi: 3.0.0
 info:
   title: OpenCap Document API
-  description: Document Management and Access Control Endpoints
+  description: >
+    Document Management and Access Control Endpoints.
+
+    Grant agreements: when an equity grant is created (POST /api/v1/equity-grants)
+    for an NSO, ISO, or RSU, a stock option / RSU agreement PDF is rendered and
+    stored asynchronously (non-blocking) as a company-scoped Document with
+    `type: agreement` and `category: legal`. The document record carries the file
+    artifact fields (`fileId`, `artifactId`, `fileKey`, `size`/`fileSize`,
+    `mimeType`/`contentType`, `fileName`) so it is genuinely downloadable — not
+    inline text only. These agreements surface through the documents endpoints
+    below and through the employee self-service path GET /api/v1/me/documents
+    (see self-service.yaml). PDF generation is best-effort: if rendering/upload
+    fails, the document is still created with its inline agreement body.
   version: 1.0.0
 
 paths:

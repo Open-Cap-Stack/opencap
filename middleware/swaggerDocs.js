@@ -86,6 +86,114 @@ const swaggerDefinition = {
           },
         },
       },
+      EquityGrant: {
+        type: 'object',
+        description: 'An equity grant issued to a stakeholder under an equity plan.',
+        properties: {
+          grantId: {
+            type: 'string',
+            description: 'Stable grant identifier (e.g. GRANT-MXH9W4NE-3FE06ACF). Use this for follow-up operations.',
+          },
+          row_id: {
+            type: 'string',
+            description: 'Internal storage row id.',
+          },
+          companyId: {
+            type: 'string',
+            description: 'Owning company ID (tenant scope).',
+          },
+          employeeId: {
+            type: 'string',
+            description: 'Grantee stakeholder ID.',
+          },
+          employeeName: {
+            type: 'string',
+            description: 'Resolved grantee name, when available.',
+          },
+          grantType: {
+            type: 'string',
+            enum: ['ISO', 'NSO', 'RSA', 'RSU', 'SAR', 'phantom'],
+          },
+          numberOfShares: {
+            type: 'integer',
+          },
+          grantDate: {
+            type: 'string',
+            format: 'date',
+          },
+          status: {
+            type: 'string',
+            enum: ['pending', 'approved', 'active', 'exercised', 'cancelled', 'expired'],
+          },
+          vestingSchedule: {
+            description: 'Either a named schedule string (e.g. "4yr-1yr-cliff") or an object describing the schedule.',
+            oneOf: [
+              { type: 'string' },
+              { type: 'object' },
+            ],
+          },
+          vestingDuration: {
+            type: 'integer',
+            description: 'Total vesting period in months.',
+          },
+          cliff: {
+            type: 'integer',
+            description: 'Cliff period in months.',
+          },
+          createdAt: {
+            type: 'string',
+            format: 'date-time',
+          },
+          updatedAt: {
+            type: 'string',
+            format: 'date-time',
+          },
+        },
+      },
+      Invite: {
+        type: 'object',
+        description: 'An employee invitation to join a company.',
+        properties: {
+          id: {
+            type: 'string',
+          },
+          userId: {
+            type: 'string',
+            description: 'The provisioned pending user id (for employee invites).',
+          },
+          email: {
+            type: 'string',
+            format: 'email',
+          },
+          firstName: {
+            type: 'string',
+          },
+          lastName: {
+            type: 'string',
+          },
+          role: {
+            type: 'string',
+          },
+          status: {
+            type: 'string',
+            description: 'e.g. pending',
+          },
+          companyId: {
+            type: 'string',
+          },
+          invitedBy: {
+            type: 'string',
+          },
+          invitedAt: {
+            type: 'string',
+            format: 'date-time',
+          },
+          createdAt: {
+            type: 'string',
+            format: 'date-time',
+          },
+        },
+      },
       User: {
         type: 'object',
         properties: {

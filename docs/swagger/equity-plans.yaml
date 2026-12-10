@@ -35,7 +35,7 @@
                         description: Associated company ID
                       planType:
                         type: string
-                        enum: [ISO, NSO, RSU, SAR, PSU]
+                        enum: [ISO, NSO, RSA, RSU, SAR, phantom]
                         description: Type of equity plan
                       shareClassId:
                         type: string
@@ -101,7 +101,7 @@
                 description: Associated company ID
               planType:
                 type: string
-                enum: [ISO, NSO, RSU, SAR, PSU]
+                enum: [ISO, NSO, RSA, RSU, SAR, phantom]
                 description: Type of equity plan
               shareClassId:
                 type: string
@@ -144,7 +144,7 @@
                   description: Associated company ID
                 planType:
                   type: string
-                  enum: [ISO, NSO, RSU, SAR, PSU]
+                  enum: [ISO, NSO, RSA, RSU, SAR, phantom]
                   description: Type of equity plan
                 shareClassId:
                   type: string
@@ -209,7 +209,7 @@
                   description: Associated company ID
                 planType:
                   type: string
-                  enum: [ISO, NSO, RSU, SAR, PSU]
+                  enum: [ISO, NSO, RSA, RSU, SAR, phantom]
                   description: Type of equity plan
                 shareClassId:
                   type: string
@@ -301,7 +301,7 @@
                   description: Associated company ID
                 planType:
                   type: string
-                  enum: [ISO, NSO, RSU, SAR, PSU]
+                  enum: [ISO, NSO, RSA, RSU, SAR, phantom]
                   description: Type of equity plan
                 shareClassId:
                   type: string
@@ -387,7 +387,7 @@
                         description: Plan name
                       planType:
                         type: string
-                        enum: [ISO, NSO, RSU, SAR, PSU]
+                        enum: [ISO, NSO, RSA, RSU, SAR, phantom]
                         description: Type of equity plan
                       totalShares:
                         type: number
@@ -408,58 +408,254 @@
     security:
       - bearerAuth: []
 
-/api/equityPlans/{id}/grants:
+# NOTE: equity GRANTS are a first-class resource at /api/v1/equity-grants,
+# NOT a read-only sub-resource of an equity plan. The legacy, non-versioned
+# /api/equityPlans/{id}/grants path has been removed from these docs because it
+# does not match the shipped API. The live grant surface is documented below.
+
+/api/v1/equity-grants:
+  get:
+    tags:
+      - Equity Grants
+    summary: List equity grants (admin/company-scoped)
+    description: >
+      Returns the equity grants for the authenticated caller's company. This is
+      the ADMIN-facing surface; an employee reading only their OWN grants should
+      use `GET /api/v1/me/equity` instead (see self-service.yaml). Optional query
+      filters: `employeeId`, `status`, `grantType`.
+    operationId: listEquityGrants
+    parameters:
+      - name: employeeId
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Filter by grantee stakeholder ID
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [pending, approved, active, exercised, cancelled, expired]
+      - name: grantType
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [ISO, NSO, RSA, RSU, SAR, phantom]
+    responses:
+      '200':
+        description: A list of equity grants
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/EquityGrant'
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '500':
+        $ref: '#/components/responses/InternalServerError'
+    security:
+      - bearerAuth: []
+  post:
+    tags:
+      - Equity Grants
+    summary: Create an equity grant
+    description: >
+      Issues a new equity grant to a stakeholder. Supported grant types are
+      `ISO`, `NSO`, `RSA`, `RSU`, `SAR`, and `phantom`. A vesting schedule is
+      applied automatically (plan default, or the `vestingSchedule` override on
+      the request). After creation, a grant agreement PDF is generated and stored
+      asynchronously as a downloadable `Document` artifact (type `agreement`,
+      category `legal`) for NSO/ISO/RSU grants — see documents.yaml and
+      `/api/v1/me/documents`.
+    operationId: createEquityGrant
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - companyId
+              - employeeId
+              - equityPlanId
+              - grantType
+              - numberOfShares
+              - grantDate
+            properties:
+              companyId:
+                type: string
+              employeeId:
+                type: string
+                description: Grantee stakeholder ID
+              equityPlanId:
+                type: string
+              grantType:
+                type: string
+                enum: [ISO, NSO, RSA, RSU, SAR, phantom]
+              numberOfShares:
+                type: integer
+              grantDate:
+                type: string
+                format: date
+              vestingStartDate:
+                type: string
+                format: date
+                description: Defaults to grantDate.
+              strikePrice:
+                type: number
+                description: Exercise/strike price per share in USD (used for options).
+              vestingSchedule:
+                type: object
+                description: Overrides the equity plan's default vesting schedule.
+                properties:
+                  totalMonths:
+                    type: integer
+                  cliffMonths:
+                    type: integer
+              notes:
+                type: string
+    responses:
+      '201':
+        description: Equity grant created
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EquityGrant'
+      '400':
+        $ref: '#/components/responses/BadRequest'
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '500':
+        $ref: '#/components/responses/InternalServerError'
+    security:
+      - bearerAuth: []
+
+/api/v1/equity-grants/{id}:
   parameters:
     - name: id
       in: path
       required: true
-      description: Equity plan ID
+      description: Grant ID (the `GRANT-...` id or the row id)
       schema:
         type: string
   get:
     tags:
-      - Equity Plans
-    summary: Get grants for an equity plan
-    description: Returns all grants issued under a specific equity plan
-    operationId: getEquityPlanGrants
+      - Equity Grants
+    summary: Get a single equity grant
+    operationId: getEquityGrant
     responses:
       '200':
-        description: Equity plan grants found
+        description: Equity grant found
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EquityGrant'
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '404':
+        $ref: '#/components/responses/NotFound'
+    security:
+      - bearerAuth: []
+  put:
+    tags:
+      - Equity Grants
+    summary: Update an equity grant
+    operationId: updateEquityGrant
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EquityGrant'
+    responses:
+      '200':
+        description: Equity grant updated
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EquityGrant'
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '404':
+        $ref: '#/components/responses/NotFound'
+    security:
+      - bearerAuth: []
+  delete:
+    tags:
+      - Equity Grants
+    summary: Delete an equity grant
+    operationId: deleteEquityGrant
+    responses:
+      '204':
+        description: Equity grant deleted
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '404':
+        $ref: '#/components/responses/NotFound'
+    security:
+      - bearerAuth: []
+
+/api/v1/equity-grants/{id}/vesting:
+  parameters:
+    - name: id
+      in: path
+      required: true
+      description: Grant ID (the `GRANT-...` id or the row id)
+      schema:
+        type: string
+  get:
+    tags:
+      - Equity Grants
+    summary: Get the computed vesting status of a grant
+    description: >
+      Returns the as-of vesting computation for the grant. Vested figures are
+      only populated once the grant is `active`; a non-active grant reports
+      `vestedShares: null` with a `reason`.
+    operationId: getEquityGrantVesting
+    responses:
+      '200':
+        description: Vesting status
         content:
           application/json:
             schema:
               type: object
               properties:
-                data:
-                  type: array
-                  items:
-                    type: object
-                    properties:
-                      _id:
-                        type: string
-                        description: Grant ID
-                      employeeId:
-                        type: string
-                        description: Employee ID
-                      grantDate:
-                        type: string
-                        format: date
-                        description: Date the grant was issued
-                      sharesGranted:
-                        type: number
-                        description: Number of shares granted
-                      vestingSchedule:
-                        type: object
-                        description: Vesting schedule details
-                      status:
-                        type: string
-                        enum: [active, cancelled, exercised]
-                        description: Grant status
+                grantId:
+                  type: string
+                asOfDate:
+                  type: string
+                  format: date-time
+                vestedShares:
+                  type: integer
+                  nullable: true
+                vestedPercentage:
+                  type: number
+                  nullable: true
+                unvestedShares:
+                  type: integer
+                  nullable: true
+                monthsElapsed:
+                  type: integer
+                monthsUntilFullVesting:
+                  type: integer
+                  nullable: true
+                exercisableShares:
+                  type: integer
+                totalVested:
+                  type: integer
+                alreadyExercised:
+                  type: integer
+                reason:
+                  type: string
+                  description: Present when vested figures are null (e.g. "Grant is not active").
+                vestingSchedule:
+                  type: string
       '401':
         $ref: '#/components/responses/Unauthorized'
       '404':
         $ref: '#/components/responses/NotFound'
-      '500':
-        $ref: '#/components/responses/InternalServerError'
     security:
       - bearerAuth: []

@@ -1,0 +1,162 @@
+# Employee invitation API specification (/api/v1/invites)
+#
+# Invite a person to join the company. When the invited role is `employee`, the
+# create call provisions a pending company-scoped user and issues an accept-invite
+# token/link. All operations are company-scoped from the authenticated context.
+# Roles: super_admin, admin, founder, manager, service_provider.
+
+/api/v1/invites:
+  post:
+    tags:
+      - Invites
+    summary: Create an employee invitation
+    description: >
+      Creates an invitation for the caller's company. The company scope is taken
+      from the authenticated context (not the request body). When `role` is
+      `employee`, a pending user is provisioned and an invite token + accept link
+      are returned. `emailSent` reports whether the invitation email was
+      dispatched.
+    operationId: createInvite
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - email
+            properties:
+              email:
+                type: string
+                format: email
+              firstName:
+                type: string
+              lastName:
+                type: string
+              role:
+                type: string
+                description: e.g. employee
+              equityGrantId:
+                type: string
+                description: Optional equity grant to associate with the invited employee.
+    responses:
+      '201':
+        description: Invitation created.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                userId:
+                  type: string
+                email:
+                  type: string
+                role:
+                  type: string
+                status:
+                  type: string
+                  description: e.g. pending
+                companyId:
+                  type: string
+                inviteToken:
+                  type: string
+                inviteLink:
+                  type: string
+                emailSent:
+                  type: boolean
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '403':
+        description: Caller has no company scope / insufficient role.
+      '500':
+        $ref: '#/components/responses/InternalServerError'
+    security:
+      - bearerAuth: []
+  get:
+    tags:
+      - Invites
+    summary: List invitations for the caller's company
+    description: >
+      Returns the invitations for the authenticated caller's company. Returns an
+      empty array when the caller has no resolvable company scope.
+    operationId: getAllInvites
+    responses:
+      '200':
+        description: A list of invitations.
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/Invite'
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '500':
+        $ref: '#/components/responses/InternalServerError'
+    security:
+      - bearerAuth: []
+
+/api/v1/invites/{id}:
+  parameters:
+    - name: id
+      in: path
+      required: true
+      description: Invite / invited-user ID.
+      schema:
+        type: string
+  get:
+    tags:
+      - Invites
+    summary: Get a single invitation
+    operationId: getInviteById
+    responses:
+      '200':
+        description: Invitation found.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Invite'
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '404':
+        $ref: '#/components/responses/NotFound'
+    security:
+      - bearerAuth: []
+  put:
+    tags:
+      - Invites
+    summary: Update an invitation
+    operationId: updateInvite
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Invite'
+    responses:
+      '200':
+        description: Invitation updated.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Invite'
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '404':
+        $ref: '#/components/responses/NotFound'
+    security:
+      - bearerAuth: []
+  delete:
+    tags:
+      - Invites
+    summary: Delete an invitation
+    operationId: deleteInvite
+    responses:
+      '204':
+        description: Invitation deleted.
+      '401':
+        $ref: '#/components/responses/Unauthorized'
+      '404':
+        $ref: '#/components/responses/NotFound'
+    security:
+      - bearerAuth: []
