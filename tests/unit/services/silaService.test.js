@@ -390,6 +390,29 @@ describe('silaService', () => {
       const b64raw = Buffer.from(KNOWN_PRIV, 'hex').toString('base64'); // 44 chars
       expect(sila._sign(KNOWN_BODY, b64raw)).toBe(KNOWN_SIG);
     });
+
+    // Issue #2283 (live): the deployed key base64-decodes to 64 bytes — a
+    // concatenated secp256k1 keypair. The no-padding priv||pubX form is exactly
+    // 86 chars, matching the live /sila/status report. Must pick the private
+    // half (verified by deriving its pubkey) and sign to the canonical vector.
+    it('decodes a base64 64-byte priv||pubX keypair (86 chars) and signs identically', () => {
+      const sila = loadSilaFreshWith();
+      const { secp256k1 } = require('@noble/curves/secp256k1');
+      const priv = Buffer.from(KNOWN_PRIV, 'hex');
+      const pubX = Buffer.from(secp256k1.getPublicKey(priv, false).subarray(1, 33));
+      const b64 = Buffer.concat([priv, pubX]).toString('base64').replace(/=+$/, '');
+      expect(b64.length).toBe(86);
+      expect(sila._sign(KNOWN_BODY, b64)).toBe(KNOWN_SIG);
+    });
+
+    it('decodes a base64 64-byte pubX||priv keypair (other layout) and signs identically', () => {
+      const sila = loadSilaFreshWith();
+      const { secp256k1 } = require('@noble/curves/secp256k1');
+      const priv = Buffer.from(KNOWN_PRIV, 'hex');
+      const pubX = Buffer.from(secp256k1.getPublicKey(priv, false).subarray(1, 33));
+      const b64 = Buffer.concat([pubX, priv]).toString('base64');
+      expect(sila._sign(KNOWN_BODY, b64)).toBe(KNOWN_SIG);
+    });
   });
 
   describe('rate limiter helpers', () => {

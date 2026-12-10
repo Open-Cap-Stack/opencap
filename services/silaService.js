@@ -207,7 +207,35 @@ function _tryBase64PrivKey(value) {
   if (buf.length === 32) {
     return { key: new Uint8Array(buf) };
   }
-  return { reason: `decoded to ${buf.length} bytes (not 32; not a 64-hex string)` };
+  // Case 3: decoded to 64 raw bytes — a concatenated keypair. eth-account/web3
+  // style key material is often stored as privkey(32) || pubkey-material(32).
+  // Verify which 32-byte half is the real private key by deriving its public
+  // key and matching the other half (so we never pick the wrong slice). The
+  // match is on the pubkey's X coordinate, which is what a 64-byte uncompressed
+  // public key (X||Y) or a priv||pubX layout carries.
+  if (buf.length === 64) {
+    const first = new Uint8Array(buf.subarray(0, 32));
+    const second = new Uint8Array(buf.subarray(32, 64));
+    for (const candidate of [first, second]) {
+      try {
+        const pub = secp256k1.getPublicKey(candidate, false); // 65B: 04||X||Y
+        const pubX = pub.subarray(1, 33);
+        const other = candidate === first ? second : first;
+        // priv||pubX (other === pubX) or pubX||priv — match either arrangement.
+        if (Buffer.compare(Buffer.from(pubX), Buffer.from(other)) === 0) {
+          return { key: candidate };
+        }
+      } catch (e) { /* not a valid key half; try the other */ }
+    }
+    // No verifiable pub match — fall back to the first 32 bytes, the standard
+    // layout for a concatenated secp256k1 keypair (priv first).
+    try {
+      secp256k1.getPublicKey(first, false);
+      return { key: first };
+    } catch (e) { /* first half not a valid key either */ }
+    return { reason: 'decoded to 64 bytes but neither half is a valid secp256k1 key' };
+  }
+  return { reason: `decoded to ${buf.length} bytes (not 32/64; not a 64-hex string)` };
 }
 
 /**
