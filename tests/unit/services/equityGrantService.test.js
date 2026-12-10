@@ -294,6 +294,121 @@ describe('EquityGrant Service', () => {
     });
   });
 
+  // Issue #2265: employee self-scoping linkage — resolve the caller to their
+  // stakeholder id-shapes, then keep only grants referencing one of those
+  // shapes. This is the logic the broken #2259 userId-keyed filter should have
+  // used; grants link a person via employeeId = stakeholder id (#687), in any
+  // of the stakeholderId / _id / row_id shapes (#1064/#1784).
+  describe('resolveEmployeeStakeholderIdShapes (#2265)', () => {
+    it('collects ALL id shapes of the caller\'s stakeholder, scoped to email + company', async () => {
+      databaseAdapter.find.mockResolvedValue([
+        {
+          email: 'self@acme.com',
+          companyId: 'COMP-001',
+          stakeholderId: 'stakeholder_self',
+          _id: 'id-self',
+          row_id: 'rowid-self',
+        },
+      ]);
+
+      const shapes = await equityGrantService.resolveEmployeeStakeholderIdShapes(
+        'self@acme.com',
+        'COMP-001'
+      );
+
+      expect(shapes).toBeInstanceOf(Set);
+      expect([...shapes].sort()).toEqual(['id-self', 'rowid-self', 'stakeholder_self']);
+    });
+
+    it('re-asserts exact email, defeating ZeroDB substring matching (#979/#875)', async () => {
+      // ZeroDB would substring-match `self@acme.com` against `self@acme.com.au`.
+      databaseAdapter.find.mockResolvedValue([
+        { email: 'self@acme.com.au', companyId: 'COMP-001', _id: 'id-wrong' },
+      ]);
+
+      const shapes = await equityGrantService.resolveEmployeeStakeholderIdShapes(
+        'self@acme.com',
+        'COMP-001'
+      );
+
+      expect(shapes.size).toBe(0);
+    });
+
+    it('re-asserts exact company, dropping a cross-tenant stakeholder row', async () => {
+      databaseAdapter.find.mockResolvedValue([
+        { email: 'self@acme.com', companyId: 'COMP-OTHER', _id: 'id-foreign' },
+      ]);
+
+      const shapes = await equityGrantService.resolveEmployeeStakeholderIdShapes(
+        'self@acme.com',
+        'COMP-001'
+      );
+
+      expect(shapes.size).toBe(0);
+    });
+
+    it('returns an empty set when email or company is missing (precondition)', async () => {
+      expect((await equityGrantService.resolveEmployeeStakeholderIdShapes('', 'COMP-001')).size).toBe(0);
+      expect((await equityGrantService.resolveEmployeeStakeholderIdShapes('a@b.com', '')).size).toBe(0);
+      expect(databaseAdapter.find).not.toHaveBeenCalled();
+    });
+
+    it('returns an empty set (not a throw) when the stakeholder read fails', async () => {
+      databaseAdapter.find.mockRejectedValue(new Error('zerodb down'));
+
+      const shapes = await equityGrantService.resolveEmployeeStakeholderIdShapes(
+        'self@acme.com',
+        'COMP-001'
+      );
+
+      expect(shapes.size).toBe(0);
+    });
+  });
+
+  describe('filterGrantsForEmployee (#2265)', () => {
+    const shapes = new Set(['id-self', 'rowid-self', 'stakeholder_self']);
+
+    it('keeps grants whose employeeId matches any of the caller\'s id shapes', () => {
+      const grants = [
+        { grantId: 'G1', employeeId: 'id-self' },
+        { grantId: 'G2', employeeId: 'rowid-self' },
+        { grantId: 'G3', employeeId: 'stakeholder_self' },
+      ];
+      const kept = equityGrantService.filterGrantsForEmployee(grants, shapes).map((g) => g.grantId).sort();
+      expect(kept).toEqual(['G1', 'G2', 'G3']);
+    });
+
+    it('also matches when the shape is carried on row_id / stakeholderId / userId', () => {
+      const grants = [
+        { grantId: 'R', row_id: 'id-self' },
+        { grantId: 'S', stakeholderId: 'rowid-self' },
+        { grantId: 'U', userId: 'stakeholder_self' },
+      ];
+      const kept = equityGrantService.filterGrantsForEmployee(grants, shapes).map((g) => g.grantId).sort();
+      expect(kept).toEqual(['R', 'S', 'U']);
+    });
+
+    it('drops another employee\'s grant and an unassigned grant (deny-on-indeterminate)', () => {
+      const grants = [
+        { grantId: 'OTHER', employeeId: 'id-someone-else' },
+        { grantId: 'NONE' }, // no person field
+        { grantId: 'MINE', employeeId: 'id-self' },
+      ];
+      const kept = equityGrantService.filterGrantsForEmployee(grants, shapes).map((g) => g.grantId);
+      expect(kept).toEqual(['MINE']);
+    });
+
+    it('returns an empty array when the caller has no resolved id shapes', () => {
+      const grants = [{ grantId: 'G1', employeeId: 'id-self' }];
+      expect(equityGrantService.filterGrantsForEmployee(grants, new Set())).toEqual([]);
+      expect(equityGrantService.filterGrantsForEmployee(grants, null)).toEqual([]);
+    });
+
+    it('tolerates a non-array grants input', () => {
+      expect(equityGrantService.filterGrantsForEmployee(undefined, shapes)).toEqual([]);
+    });
+  });
+
   describe('getGrantTemplates', () => {
     it('should return all available templates', () => {
       const templates = equityGrantService.getGrantTemplates();

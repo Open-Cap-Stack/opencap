@@ -531,6 +531,95 @@ class EquityGrantService {
   }
 
   /**
+   * Issue #2265: resolve the id-shapes a logged-in employee's grants link to.
+   *
+   * #2259 added per-employee scoping to the equity-grants LIST, but keyed the
+   * self-match on the caller's `userId`. Grants do not carry a userId — the
+   * model's person field is `employeeId`, and `employeeId` holds the
+   * STAKEHOLDER id (#687), in any of the three shapes the row happens to carry:
+   * `stakeholderId`, `_id`, or `row_id` (#1064/#1784). A `user_…` id equals
+   * none of them, so the self-filter matched nothing and an employee saw ZERO of
+   * their own grants.
+   *
+   * The correct linkage is the one employeeSelfServiceController already uses
+   * for GET /api/v1/me/equity (#1173/#1380): resolve the caller to their OWN
+   * stakeholder record by email within their OWN company, then collect every id
+   * shape that record carries. This returns the SET of shapes rather than one
+   * per stakeholder, because the GRANT may reference any of the three and we do
+   * not control which the row stored.
+   *
+   * Company scope is a PRECONDITION, not one filter term among several (#970/
+   * #1033): a caller with no company gets an empty set rather than a cross-tenant
+   * match. Email is re-asserted in JS because ZeroDB substring-matches string
+   * fields (#979) and `find()` has no exact-match post-filter (#875) — otherwise
+   * `bo@acme.com` would resolve to `turbo@acme.com.au`'s stakeholder.
+   *
+   * @param {string} email - the caller's own email, from their JWT
+   * @param {string} companyId - the caller's own company, from their JWT
+   * @returns {Promise<Set<string>>} every id-shape of the caller's stakeholders
+   */
+  async resolveEmployeeStakeholderIdShapes(email, companyId) {
+    const shapes = new Set();
+    if (!email || !companyId) return shapes;
+
+    let stakeholders = [];
+    try {
+      stakeholders = await databaseAdapter.find('Stakeholder', { email, companyId });
+    } catch (error) {
+      // Resolution failure must not crash the list read, and must not widen
+      // access: an empty set means "no own grants matched", which is the safe
+      // direction for an isolation-critical filter.
+      console.error('[equityGrant #2265] stakeholder resolution failed:', error.message);
+      return shapes;
+    }
+
+    const wantEmail = String(email).toLowerCase();
+    for (const s of (Array.isArray(stakeholders) ? stakeholders : [])) {
+      if (!s) continue;
+      // Exact company AND exact email, re-asserted against ZeroDB's substring
+      // matching (#979/#875) BEFORE any id shape is admitted — so the broader
+      // id matching below never widens a cross-tenant or wrong-user leak.
+      if (String(s.companyId ?? '') !== String(companyId)) continue;
+      if (String(s.email ?? '').toLowerCase() !== wantEmail) continue;
+      for (const idShape of [s.stakeholderId, s._id, s.row_id]) {
+        if (idShape === undefined || idShape === null || idShape === '') continue;
+        shapes.add(String(idShape));
+      }
+    }
+    return shapes;
+  }
+
+  /**
+   * Issue #2265: keep only the grants that belong to the caller, given the set
+   * of their stakeholder id-shapes (from resolveEmployeeStakeholderIdShapes).
+   *
+   * A grant belongs to the caller when its person reference matches ANY of those
+   * shapes. The reference lives in `employeeId` on real rows, but `row_id`,
+   * `stakeholderId` and `userId` are checked too so the match survives the
+   * id-shape family (#1064/#1784) and any legacy userId-keyed row #2259's
+   * fixture assumed. Deny on indeterminate ownership (#970/#1178): a grant whose
+   * reference matches no shape — including one carrying no person field at all —
+   * is withheld, which is what keeps an employee from seeing another employee's
+   * grants or an unassigned row.
+   *
+   * @param {Array} grants - grants already scoped to the caller's company
+   * @param {Set<string>} idShapes - the caller's stakeholder id-shapes
+   * @returns {Array} only the caller's own grants
+   */
+  filterGrantsForEmployee(grants, idShapes) {
+    const rows = Array.isArray(grants) ? grants : [];
+    if (!(idShapes instanceof Set) || idShapes.size === 0) return [];
+    return rows.filter((g) => {
+      if (!g) return false;
+      for (const ref of [g.employeeId, g.row_id, g.stakeholderId, g.userId]) {
+        if (ref === undefined || ref === null || ref === '') continue;
+        if (idShapes.has(String(ref))) return true;
+      }
+      return false;
+    });
+  }
+
+  /**
    * Get all available grant templates
    * @returns {Array} List of grant templates
    */

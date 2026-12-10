@@ -348,19 +348,28 @@ exports.getEquityGrants = async (req, res) => {
     // company, i.e. the whole ESOP, which is exactly the cross-employee exposure
     // the Gcore "employee-level data privacy" requirement forbids.
     //
-    // Narrow to the caller's own grants here, matching the single-grant rule:
-    // ownership lives in `userId` when present, else `employeeId`. Scoped
-    // strictly to role 'employee' so no privileged role's view changes. A grant
-    // that carries NEITHER owner field is withheld from an employee (deny on
-    // indeterminate ownership — the #970/#1178 rule), since an employee has no
-    // claim to an unassigned grant.
-    const scopedGrants =
-      req.user?.role === 'employee'
-        ? grants.filter((g) => {
-            const owner = g && (g.userId || g.employeeId);
-            return !!owner && owner === req.user.userId;
-          })
-        : grants;
+    // Issue #2265: #2259 narrowed to the caller's own grants but keyed the
+    // self-match on `g.userId || g.employeeId === req.user.userId`. Grants carry
+    // no userId, and `employeeId` holds the STAKEHOLDER id (#687) — never the
+    // `user_…` id — so the filter matched NOTHING and an employee saw zero of
+    // their OWN grants too. The isolation half of #2259 was right; the "see your
+    // own" half was broken.
+    //
+    // Resolve the caller to their stakeholder id-shapes (by email, within their
+    // own company) and match grants by `employeeId`/`row_id`/`stakeholderId` —
+    // the same email → stakeholder → employeeId linkage employeeSelfServiceController
+    // uses for GET /api/v1/me/equity (#1173/#1380). Scoped strictly to role
+    // 'employee' so no privileged role's view changes, and the service returns
+    // an EMPTY set on no match, so deny-on-indeterminate still holds: an employee
+    // sees none of other employees' grants, nor an unassigned row.
+    let scopedGrants = grants;
+    if (req.user?.role === 'employee') {
+      const idShapes = await equityGrantService.resolveEmployeeStakeholderIdShapes(
+        req.user.email,
+        companyId
+      );
+      scopedGrants = equityGrantService.filterGrantsForEmployee(grants, idShapes);
+    }
 
     res.status(200).json(await withEmployeeNames(scopedGrants, companyId));
   } catch (error) {
