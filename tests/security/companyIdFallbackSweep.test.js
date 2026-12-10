@@ -62,8 +62,21 @@ jest.mock('../../models/SPVasset', () => ({
   create: jest.fn((d) => Promise.resolve({ row_id: 'new', ...d })),
 }));
 
+// Issue #2273: createEquityGrant now delegates required-field validation and
+// the "employeeId resolves to a company stakeholder" check to the service. This
+// sweep is about company pinning, not field validation, so the mocked
+// validators accept the complete `validGrant` fixtures and let the tenancy
+// assertions run. numberOfShares <= 0 still throws, so the "still validates
+// numberOfShares" case keeps its 400 without reaching the real adapter.
 jest.mock('../../services/equityGrantService', () => ({
   generateGrantId: () => 'GR-TEST-1',
+  validateCreateInput: (data = {}) => {
+    const n = Number(data.numberOfShares);
+    if (!Number.isFinite(n) || n <= 0) {
+      throw new Error('Validation error: numberOfShares must be a positive number');
+    }
+  },
+  assertEmployeeIsCompanyStakeholder: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock('../../services/fundraisingAnalyticsService', () => ({
@@ -361,7 +374,23 @@ describe('#1203 — SPVasset.createSPVAsset', () => {
 });
 
 describe('#1203 — equityGrantController.createEquityGrant', () => {
-  const validGrant = { employeeId: 'emp-1', numberOfShares: 10000, grantType: 'ISO' };
+  // Issue #2273: createEquityGrant now requires grantDate and confirms
+  // employeeId resolves to a company stakeholder. `grantDate` is added here and
+  // the stakeholder lookup is stubbed in beforeEach so these tenancy cases reach
+  // the company-pinning they assert rather than tripping the new validation.
+  const validGrant = { employeeId: 'emp-1', numberOfShares: 10000, grantType: 'ISO', grantDate: '2024-01-15' };
+
+  beforeEach(() => {
+    databaseAdapter.find.mockImplementation(async (model) => {
+      if (model === 'Stakeholder') {
+        return [
+          { stakeholderId: 'emp-1', companyId: OWN },
+          { stakeholderId: 'emp-1', companyId: VICTIM },
+        ];
+      }
+      return [];
+    });
+  });
 
   it('a SCOPELESS token cannot plant a grant in a named company', async () => {
     // Pre-fix: create('EquityGrant', { companyId: VICTIM, ... }) — a real

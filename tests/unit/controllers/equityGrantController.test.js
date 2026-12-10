@@ -53,6 +53,15 @@ describe('EquityGrant Controller', () => {
     res = httpMocks.createResponse();
     req.user = { userId: 'user_123', companyId: 'COMP-001', role: 'employee', permissions: [] };
     jest.clearAllMocks();
+
+    // Issue #2273: createEquityGrant now confirms employeeId resolves to a
+    // stakeholder in the company via databaseAdapter.find('Stakeholder', …).
+    // Default the lookup to a company stakeholder whose stakeholderId matches
+    // the EMP-001 used across the valid-flow fixtures, so those keep passing;
+    // the "does not resolve" case overrides this with an empty list.
+    databaseAdapter.find.mockResolvedValue([
+      { stakeholderId: 'EMP-001', companyId: 'COMP-001', name: 'Jane Doe' }
+    ]);
   });
 
   describe('createEquityGrant', () => {
@@ -105,6 +114,147 @@ describe('EquityGrant Controller', () => {
 
       expect(res.statusCode).toBe(400);
       expect(JSON.parse(res._getData())).toHaveProperty('error');
+    });
+
+    // Issue #2273: an empty body must be a 400 that creates NO record — the
+    // contract POST /digital-signatures already honours. Before the fix this
+    // persisted a junk grant (null employeeId/grantType/numberOfShares) and
+    // returned 201.
+    describe('required-field validation (#2273)', () => {
+      it('returns 400 and creates no grant for an empty body', async () => {
+        req.body = {};
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res._getData())).toHaveProperty('error');
+        expect(databaseAdapter.create).not.toHaveBeenCalled();
+      });
+
+      it('returns 400 when employeeId is missing', async () => {
+        const { employeeId, ...rest } = validGrantData;
+        req.body = rest;
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res._getData()).error).toMatch(/employeeId/i);
+        expect(databaseAdapter.create).not.toHaveBeenCalled();
+      });
+
+      it('returns 400 when grantType is missing', async () => {
+        const { grantType, ...rest } = validGrantData;
+        req.body = rest;
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res._getData()).error).toMatch(/grantType/i);
+        expect(databaseAdapter.create).not.toHaveBeenCalled();
+      });
+
+      it('returns 400 for an invalid grantType', async () => {
+        req.body = { ...validGrantData, grantType: 'BOGUS' };
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res._getData()).error).toMatch(/grantType must be one of/i);
+        expect(databaseAdapter.create).not.toHaveBeenCalled();
+      });
+
+      it('accepts every valid grantType', async () => {
+        databaseAdapter.create.mockResolvedValue({ _id: 'g', ...validGrantData });
+        for (const grantType of require('../../../services/equityGrantService').VALID_GRANT_TYPES) {
+          jest.clearAllMocks();
+          databaseAdapter.find.mockResolvedValue([{ stakeholderId: 'EMP-001', companyId: 'COMP-001' }]);
+          databaseAdapter.create.mockResolvedValue({ _id: 'g', ...validGrantData, grantType });
+          res = httpMocks.createResponse();
+          req.body = { ...validGrantData, grantType };
+
+          await equityGrantController.createEquityGrant(req, res);
+
+          expect(res.statusCode).toBe(201);
+        }
+      });
+
+      it('returns 400 when numberOfShares is missing', async () => {
+        const { numberOfShares, ...rest } = validGrantData;
+        req.body = rest;
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res._getData()).error).toMatch(/numberOfShares/i);
+        expect(databaseAdapter.create).not.toHaveBeenCalled();
+      });
+
+      it('returns 400 when numberOfShares is zero or negative', async () => {
+        for (const bad of [0, -5]) {
+          jest.clearAllMocks();
+          databaseAdapter.find.mockResolvedValue([{ stakeholderId: 'EMP-001', companyId: 'COMP-001' }]);
+          res = httpMocks.createResponse();
+          req.body = { ...validGrantData, numberOfShares: bad };
+
+          await equityGrantController.createEquityGrant(req, res);
+
+          expect(res.statusCode).toBe(400);
+          expect(JSON.parse(res._getData()).error).toMatch(/numberOfShares must be a positive number/i);
+          expect(databaseAdapter.create).not.toHaveBeenCalled();
+        }
+      });
+
+      it('returns 400 when grantDate is missing', async () => {
+        const { grantDate, ...rest } = validGrantData;
+        req.body = rest;
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res._getData()).error).toMatch(/grantDate/i);
+        expect(databaseAdapter.create).not.toHaveBeenCalled();
+      });
+
+      it('returns 400 when employeeId does not resolve to a company stakeholder', async () => {
+        databaseAdapter.find.mockResolvedValue([]); // no stakeholders in the company
+        req.body = { ...validGrantData, employeeId: 'GHOST-999' };
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res._getData()).error).toMatch(/stakeholder/i);
+        expect(databaseAdapter.create).not.toHaveBeenCalled();
+      });
+
+      it('surfaces an honest error (400) when the stakeholder lookup itself fails', async () => {
+        // A transient DB failure during the resolve check must not be reported
+        // as "employee not found" — it is a distinct message, still a 400 via
+        // the controller's catch.
+        databaseAdapter.find.mockRejectedValue(new Error('zerodb unreachable'));
+        req.body = { ...validGrantData };
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res._getData()).error).toMatch(/unable to verify employeeId/i);
+        expect(databaseAdapter.create).not.toHaveBeenCalled();
+      });
+
+      it('resolves employeeId against the stakeholder row_id shape too (#1064/#1784)', async () => {
+        // The grant carries the stakeholder's ZeroDB row_id, not its stakeholderId.
+        databaseAdapter.find.mockResolvedValue([
+          { stakeholderId: 'stakeholder_abc', row_id: 'row-xyz', companyId: 'COMP-001' }
+        ]);
+        databaseAdapter.create.mockResolvedValue({ _id: 'g', ...validGrantData, employeeId: 'row-xyz' });
+        req.body = { ...validGrantData, employeeId: 'row-xyz' };
+
+        await equityGrantController.createEquityGrant(req, res);
+
+        expect(res.statusCode).toBe(201);
+        expect(databaseAdapter.create).toHaveBeenCalledWith('EquityGrant', expect.objectContaining({
+          employeeId: 'row-xyz'
+        }));
+      });
     });
   });
 

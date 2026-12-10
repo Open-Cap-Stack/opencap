@@ -203,9 +203,18 @@ exports.createEquityGrant = async (req, res) => {
       status: req.body.status || 'pending'
     };
 
-    if (grantData.numberOfShares !== undefined && grantData.numberOfShares <= 0) {
-      return res.status(400).json({ error: 'numberOfShares must be a positive number' });
-    }
+    // Issue #2273: reject an incomplete body with a 400 BEFORE creating a row,
+    // the same contract POST /digital-signatures already honours. Previously the
+    // only guard here was `numberOfShares <= 0` (and only when the field was
+    // present), so an empty `{}` persisted a junk grant with null
+    // employeeId/grantType/numberOfShares that still counted on the cap table.
+    //
+    // Validation lives in the service (thin controller): the synchronous
+    // field-level check first, then the DB-backed "employeeId resolves to a
+    // stakeholder in THIS company" check. Both throw a 'Validation error: …'
+    // that the catch below turns into the field-level 400 — no new branch.
+    equityGrantService.validateCreateInput(grantData);
+    await equityGrantService.assertEmployeeIsCompanyStakeholder(targetCompanyId, grantData.employeeId);
 
     const savedGrant = await databaseAdapter.create('EquityGrant', grantData);
 

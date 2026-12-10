@@ -98,13 +98,41 @@ describe('#913 follow-up — create paths pin the company server-side', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     databaseAdapter.create.mockImplementation(async (m, d) => ({ ...d, row_id: 'row-new' }));
-    databaseAdapter.find.mockResolvedValue([]);
+    // Issue #2273: createEquityGrant now confirms employeeId resolves to a
+    // stakeholder in the SERVER-RESOLVED company. These tenancy tests must see a
+    // matching stakeholder in whichever company the row lands in, or the new
+    // validation would 400 before the tenancy assertion under test is reached.
+    // The stakeholders span both companies and every employeeId these cases use;
+    // the per-company filter inside the check still prevents a cross-tenant match.
+    databaseAdapter.find.mockImplementation(async (model) => {
+      if (model === 'Stakeholder') {
+        return [
+          { stakeholderId: 'EMP-1', companyId: ATTACKER_CO },
+          { stakeholderId: 'EMP-2', companyId: VICTIM_CO },
+          { stakeholderId: 'EMP-3', companyId: VICTIM_CO },
+          { stakeholderId: EMPLOYEE_ID, companyId: VICTIM_CO },
+          { stakeholderId: EMPLOYEE_ID, companyId: ATTACKER_CO },
+        ];
+      }
+      return [];
+    });
+  });
+
+  // Issue #2273: the tenancy cases supply a complete, valid grant body so they
+  // exercise the company-pinning they are about rather than tripping the new
+  // required-field validation first.
+  const validBody = (extra = {}) => ({
+    employeeId: EMPLOYEE_ID,
+    grantType: 'ISO',
+    numberOfShares: 1000,
+    grantDate: '2020-01-01',
+    ...extra,
   });
 
   describe('createEquityGrant', () => {
     it('ignores a companyId in the body from a company-scoped caller', async () => {
       const req = mkReq(ATTACKER_FOUNDER, {
-        body: { companyId: VICTIM_CO, numberOfShares: 1000, employeeId: 'EMP-1' }
+        body: validBody({ companyId: VICTIM_CO, employeeId: 'EMP-1' })
       });
       const res = mkRes();
 
@@ -133,7 +161,7 @@ describe('#913 follow-up — create paths pin the company server-side', () => {
 
     it('still lets super_admin target another company explicitly', async () => {
       const req = mkReq(SUPERADMIN, {
-        body: { companyId: VICTIM_CO, numberOfShares: 1000 }
+        body: validBody({ companyId: VICTIM_CO })
       });
       const res = mkRes();
 
@@ -148,7 +176,7 @@ describe('#913 follow-up — create paths pin the company server-side', () => {
     });
 
     it('still creates normally for a caller with a real scope', async () => {
-      const req = mkReq(OWNER, { body: { numberOfShares: 500, employeeId: 'EMP-2' } });
+      const req = mkReq(OWNER, { body: validBody({ numberOfShares: 500, employeeId: 'EMP-2' }) });
       const res = mkRes();
 
       await controller.createEquityGrant(req, res);

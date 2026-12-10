@@ -8,6 +8,53 @@ const databaseAdapter = require('../services/databaseAdapter');
 const User = require('../models/User');
 const { getPlanById } = require('../config/stripe');
 const invitationService = require('../services/invitationService');
+const { isValidEmailFormat } = require('../utils/emailFormat');
+
+// Issue #2273: the roles an invite may carry. Mirrors the User model's own
+// role enum (models/User.js) — an invite mints a User, so the invite's role
+// must be a role a User can hold. Lowercased comparison, since createInvite
+// already normalises role for its employee-path branch and the Team UI has
+// historically sent capitalised spellings. A create whose role is absent or
+// outside this set is a 400, not a stored invite with a null/garbage role.
+const VALID_INVITE_ROLES = [
+  'super_admin', 'admin', 'founder', 'investor',
+  'manager', 'employee', 'client', 'accountant', 'service_provider'
+];
+
+/**
+ * Issue #2273: validate POST /api/v1/invites input BEFORE any row is created.
+ *
+ * The bug: an empty `{}` body returned 201 and persisted a pending
+ * user/invite with `email: null, role: null` — an undeletable orphan that
+ * pollutes the invite list. POST /digital-signatures already rejects an
+ * incomplete body with a 400; this makes the invite create match that.
+ *
+ * THROWS a 'Validation error: …' so the single catch in createInvite can turn
+ * it into a 400 without swallowing it into the generic 500 that path otherwise
+ * returns. The message names the offending field.
+ *
+ * @param {Object} body - the request body
+ * @throws {Error} on missing/invalid email or role
+ */
+function validateInviteInput(body = {}) {
+  const { email, role } = body;
+
+  if (email === undefined || email === null || String(email).trim() === '') {
+    throw new Error('Validation error: email is required');
+  }
+  if (!isValidEmailFormat(email)) {
+    throw new Error('Validation error: email is not a valid email address');
+  }
+
+  if (role === undefined || role === null || String(role).trim() === '') {
+    throw new Error('Validation error: role is required');
+  }
+  if (!VALID_INVITE_ROLES.includes(String(role).toLowerCase())) {
+    throw new Error(
+      `Validation error: role must be one of ${VALID_INVITE_ROLES.join(', ')}`
+    );
+  }
+}
 
 const {
   resolveTargetCompanyId,
@@ -86,6 +133,18 @@ exports.createInvite = async (req, res) => {
       return res.status(403).json({ message: 'Access denied: no company scope' });
     }
     req.body.companyId = companyId;
+
+    // Issue #2273: reject an incomplete body with a 400 BEFORE provisioning a
+    // user or persisting a row. An empty `{}` previously returned 201 and
+    // created an orphan invite (null email/role). Validation runs ahead of the
+    // seat-limit check so a malformed request never consumes a seat slot either.
+    // The validation error is returned here rather than falling through to the
+    // generic 500 catch — a missing field is a client error, not a server one.
+    try {
+      validateInviteInput(req.body);
+    } catch (validationError) {
+      return res.status(400).json({ message: validationError.message });
+    }
 
     // Enforce user seat limit: count existing users + pending invites against the plan cap
     if (companyId) {

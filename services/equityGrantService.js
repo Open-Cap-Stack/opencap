@@ -15,6 +15,13 @@ const { numericField } = require('../utils/numericField');
 // GET /api/v1/equity-grants and GET /api/v1/me/equity.
 const grantVestingService = require('./grantVestingService');
 
+// Issue #2273: the grant types POST /equity-grants will accept. A create whose
+// grantType is absent or outside this set is a 400, not a stored row with a
+// null/garbage type — the same contract POST /digital-signatures already honours
+// by rejecting an empty body. Kept as a module constant (not inlined) so the
+// controller, the validator and the tests reference one list.
+const VALID_GRANT_TYPES = ['ISO', 'NSO', 'RSA', 'RSU', 'SAR', 'phantom'];
+
 // Grant templates for common grant types
 const GRANT_TEMPLATES = [
   {
@@ -185,6 +192,112 @@ class EquityGrantService {
       alreadyExercised: exercisedShares,
       vestedPercentage: vestingResult.vestedPercentage
     };
+  }
+
+  /**
+   * Issue #2273: the valid grant types, exposed on the instance so callers that
+   * already hold the service (controller, tests) need not re-import the constant.
+   */
+  get validGrantTypes() {
+    return VALID_GRANT_TYPES;
+  }
+
+  /**
+   * Issue #2273: field-level validation for POST /api/v1/equity-grants.
+   *
+   * Before this, the controller created a row whenever the body arrived — an
+   * empty `{}` produced a junk grant with `employeeId: null`, `grantType: null`
+   * and `numberOfShares: null` that still counted on the cap table. POST
+   * /digital-signatures already rejects an incomplete body with a 400
+   * ("Missing required fields"); this makes the grant create match that
+   * contract.
+   *
+   * THROWS rather than returning an error list, so the controller's existing
+   * `catch (error) { res.status(400).json({ error: error.message }) }` turns it
+   * into the field-level 400 with no new branch — the same shape
+   * digitalSignatureService uses. The message names the offending field.
+   *
+   * This is the synchronous, no-I/O half. Whether `employeeId` resolves to a
+   * real stakeholder in the company is a separate DB check
+   * (`assertEmployeeIsCompanyStakeholder`), kept apart so pure input validation
+   * stays testable without a database.
+   *
+   * @param {Object} grantData - the (tenancy-resolved) grant payload
+   * @throws {Error} 'Validation error: <field> ...' on the first failure
+   */
+  validateCreateInput(grantData = {}) {
+    const { employeeId, grantType, numberOfShares, grantDate } = grantData;
+
+    if (employeeId === undefined || employeeId === null || String(employeeId).trim() === '') {
+      throw new Error('Validation error: employeeId is required');
+    }
+
+    if (grantType === undefined || grantType === null || String(grantType).trim() === '') {
+      throw new Error('Validation error: grantType is required');
+    }
+    if (!VALID_GRANT_TYPES.includes(grantType)) {
+      throw new Error(
+        `Validation error: grantType must be one of ${VALID_GRANT_TYPES.join(', ')}`
+      );
+    }
+
+    // numberOfShares arrives as a number from JSON, but ZeroDB round-trips
+    // numerics as strings (#1779/#1800), so coerce before the > 0 test rather
+    // than letting a string slip past a numeric comparison.
+    if (numberOfShares === undefined || numberOfShares === null || String(numberOfShares).trim() === '') {
+      throw new Error('Validation error: numberOfShares is required');
+    }
+    const shares = Number(numberOfShares);
+    if (!Number.isFinite(shares) || shares <= 0) {
+      throw new Error('Validation error: numberOfShares must be a positive number');
+    }
+
+    if (grantDate === undefined || grantDate === null || String(grantDate).trim() === '') {
+      throw new Error('Validation error: grantDate is required');
+    }
+  }
+
+  /**
+   * Issue #2273: confirm `employeeId` resolves to a stakeholder IN THE COMPANY.
+   *
+   * A grant's `employeeId` is not guaranteed to equal the stakeholder's
+   * `stakeholderId` — it may hold the stakeholder's `_id` or ZeroDB `row_id`
+   * (the recurring row_id-vs-_id family, #1064/#1784). So, exactly as
+   * grantAgreementService.resolveGranteeName and the controller's
+   * withEmployeeNames do, match the id against all three shapes of every
+   * company-scoped stakeholder. The company guard runs before any id is
+   * considered, so ZeroDB's substring reads (#979) cannot satisfy this with
+   * another tenant's stakeholder.
+   *
+   * THROWS a 400-shaped validation error when it does not resolve, so a grant is
+   * never created against a non-existent (or cross-company) employee.
+   *
+   * @param {string} companyId  - the server-resolved tenant
+   * @param {string} employeeId - the grant's employeeId
+   * @throws {Error} 'Validation error: employeeId does not resolve to a stakeholder in this company'
+   */
+  async assertEmployeeIsCompanyStakeholder(companyId, employeeId) {
+    let stakeholders = [];
+    try {
+      stakeholders = await databaseAdapter.find('Stakeholder', { companyId });
+    } catch (err) {
+      // A lookup failure must not masquerade as "employee not found" — that
+      // would turn a transient DB blip into a misleading validation 400. Surface
+      // it so the controller returns its honest error instead.
+      throw new Error(`Validation error: unable to verify employeeId (${err.message})`);
+    }
+
+    const target = String(employeeId);
+    const resolved = (Array.isArray(stakeholders) ? stakeholders : []).some((s) => {
+      if (!s || typeof s !== 'object') return false;
+      if (String(s.companyId ?? '') !== String(companyId)) return false;
+      return [s.stakeholderId, s._id, s.row_id]
+        .some((shape) => shape !== undefined && shape !== null && String(shape) === target);
+    });
+
+    if (!resolved) {
+      throw new Error('Validation error: employeeId does not resolve to a stakeholder in this company');
+    }
   }
 
   /**
@@ -683,3 +796,6 @@ class EquityGrantService {
 }
 
 module.exports = new EquityGrantService();
+// Issue #2273: the canonical grant-type list, so callers/tests can assert
+// against the same source the validator uses rather than re-declaring it.
+module.exports.VALID_GRANT_TYPES = VALID_GRANT_TYPES;

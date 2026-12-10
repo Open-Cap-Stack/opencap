@@ -65,9 +65,14 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
 
   describe('createInvite', () => {
     it('should create an invite successfully', async () => {
+      // Issue #2273: the role must now be one the User model admits (an invite
+      // mints a User). 'service_provider' is a valid non-employee role, so it
+      // still exercises the generic row-create path. The capitalised
+      // 'Stakeholder' this fixture used before is NOT a User role and is now a
+      // 400 — covered explicitly below.
       const inviteData = {
         email: 'test@example.com',
-        role: 'Stakeholder',
+        role: 'service_provider',
         invitedBy: 'admin@company.com',
         status: 'pending',
       };
@@ -92,13 +97,110 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
     });
 
     it('should return 500 on database error', async () => {
-      req.body = { email: 'test@example.com', role: 'Stakeholder' };
+      req.body = { email: 'test@example.com', role: 'service_provider' };
       databaseAdapter.create.mockRejectedValue(new Error('Database error'));
 
       await createInvite(req, res);
 
       expect(res.status).toHaveBeenCalledWith(500);
       expect(res.json).toHaveBeenCalledWith({ message: 'Internal Server Error' });
+    });
+  });
+
+  // Issue #2273: an empty or malformed body must be a 400 that creates NO
+  // record — the contract POST /digital-signatures already honours. Before the
+  // fix, POST /invites with `{}` returned 201 and persisted an orphan invite
+  // (null email/role) that could not be deleted through /invites/:id.
+  describe('createInvite — required-field validation (#2273)', () => {
+    beforeEach(() => {
+      req.user = { userId: 'admin_1', companyId: 'company_123', role: 'founder' };
+    });
+
+    it('returns 400 and creates nothing for an empty body', async () => {
+      req.body = {};
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(databaseAdapter.create).not.toHaveBeenCalled();
+      expect(invitationService.provisionEmployeeInvite).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when email is missing', async () => {
+      req.body = { role: 'service_provider' };
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringMatching(/email/i) })
+      );
+      expect(databaseAdapter.create).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 for a malformed email', async () => {
+      req.body = { email: 'not-an-email', role: 'service_provider' };
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringMatching(/valid email/i) })
+      );
+      expect(databaseAdapter.create).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when role is missing', async () => {
+      req.body = { email: 'test@example.com' };
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringMatching(/role is required/i) })
+      );
+      expect(databaseAdapter.create).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 for a role outside the enum', async () => {
+      req.body = { email: 'test@example.com', role: 'overlord' };
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringMatching(/role must be one of/i) })
+      );
+      expect(databaseAdapter.create).not.toHaveBeenCalled();
+      expect(invitationService.provisionEmployeeInvite).not.toHaveBeenCalled();
+    });
+
+    it('validates BEFORE the employee-provisioning path (invalid email + role=employee)', async () => {
+      req.body = { email: 'bad', role: 'employee', firstName: 'Ed', lastName: 'E' };
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(invitationService.provisionEmployeeInvite).not.toHaveBeenCalled();
+    });
+
+    it('accepts a valid email + valid role (201)', async () => {
+      req.body = { email: 'valid@example.com', role: 'service_provider' };
+      databaseAdapter.create.mockResolvedValue({ _id: 'inv1' });
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(201);
+      expect(databaseAdapter.create).toHaveBeenCalled();
+    });
+
+    it('accepts role case-insensitively (Service_Provider)', async () => {
+      req.body = { email: 'valid@example.com', role: 'Service_Provider' };
+      databaseAdapter.create.mockResolvedValue({ _id: 'inv1' });
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(201);
     });
   });
 
