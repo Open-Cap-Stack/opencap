@@ -235,6 +235,26 @@ describe('silaService', () => {
       await expect(sila._signAndPost('/x', {})).rejects.toThrow(/authentication/i);
     });
 
+    // Issue #2291: a bare "bad signature or app handle" conflates distinct Sila
+    // 401 causes. Append Sila's own 401 `message` so a diagnostic can tell a
+    // genuine bad signature apart from an unregistered handle/address, while the
+    // leading phrase stays so /authentication/i matchers keep working.
+    it('appends Sila\'s 401 message when present (keeps the authentication phrase)', async () => {
+      const sila = loadSilaFreshWith();
+      mockAxiosPost.mockRejectedValueOnce({
+        response: { status: 401, data: { status: 'FAILURE', message: 'Signature is invalid' } },
+      });
+      await expect(sila._signAndPost('/x', {})).rejects.toThrow(/authentication failed.*Signature is invalid/i);
+    });
+
+    it('still maps a 401 with no body to the bare authentication error', async () => {
+      const sila = loadSilaFreshWith();
+      mockAxiosPost.mockRejectedValueOnce({ response: { status: 401, data: {} } });
+      await expect(sila._signAndPost('/x', {})).rejects.toThrow(
+        /^Sila API authentication failed \(bad signature or app handle\)$/
+      );
+    });
+
     it('maps a 429 to a rate-limit error', async () => {
       const sila = loadSilaFreshWith();
       mockAxiosPost.mockRejectedValueOnce({ response: { status: 429 } });
@@ -303,6 +323,29 @@ describe('silaService', () => {
       const res = await sila.ping();
       expect(res.ok).toBe(false);
       expect(res.error).toMatch(/authentication/i);
+    });
+
+    // Issue #2291 diagnostics: ping reports the PUBLIC app handle + the Ethereum
+    // address derived from the app key, so a failing /sila/status can show
+    // whether the deployed key's address is the one registered on the Sila app.
+    it('ping reports the app handle and the derived (public) app address', async () => {
+      const sila = loadSilaFreshWith();
+      mockAxiosPost.mockResolvedValueOnce({ data: { status: 'SUCCESS' } });
+      const res = await sila.ping();
+      expect(res.appHandle).toBe('ainative');
+      // Private key 0x0...01 derives to this canonical secp256k1/Ethereum address.
+      expect(res.appAddress).toBe('0x7e5f4552091a69125d5dfcb7b8c2659029395bdf');
+    });
+
+    it('ping still reports appAddress on a failed (ok:false) call', async () => {
+      const sila = loadSilaFreshWith();
+      mockAxiosPost.mockRejectedValueOnce({
+        response: { status: 401, data: { message: 'Signature is invalid' } },
+      });
+      const res = await sila.ping();
+      expect(res.ok).toBe(false);
+      expect(res.appAddress).toBe('0x7e5f4552091a69125d5dfcb7b8c2659029395bdf');
+      expect(res.error).toMatch(/Signature is invalid/);
     });
   });
 

@@ -403,7 +403,18 @@ async function _signAndPost(path, body, opts = {}) {
     return data;
   } catch (err) {
     if (err.response?.status === 401) {
-      throw new Error('Sila API authentication failed (bad signature or app handle)');
+      // Issue #2291: a bare "bad signature or app handle" hides WHICH of several
+      // very different causes Sila actually reported (invalid signature vs an
+      // unknown/unregistered app handle vs a crypto address not registered under
+      // the handle). Sila's 401 body carries a specific `message` that is NOT a
+      // secret (the signing keys never appear in a Sila response), so append it
+      // when present. The leading phrase is preserved verbatim so callers/tests
+      // that match /authentication/i keep working.
+      const silaDetail = err.response?.data?.message;
+      throw new Error(
+        'Sila API authentication failed (bad signature or app handle)' +
+        (silaDetail ? `: ${silaDetail}` : '')
+      );
     }
     if (err.response?.status === 429) {
       throw new Error('Sila API rate limit exceeded');
@@ -699,30 +710,53 @@ async function getEntity(userHandle, filter = {}) {
 }
 
 /**
+ * The Ethereum address derived from the configured app private key. This is the
+ * address Sila's verifier recovers from the authsignature and matches against
+ * the app handle's registered crypto address. It is PUBLIC (derived from the
+ * public key — not a secret), so a diagnostic can safely report it to confirm
+ * the deployed key matches the address registered on the Sila app. Returns null
+ * if no key is configured (never throws — this is for diagnostics).
+ * @returns {string|null}
+ */
+function _appAddress() {
+  const appKey = process.env.SILA_PRIVATE_KEY;
+  if (!appKey) return null;
+  try {
+    return _deriveWalletAddress(appKey);
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * Make ONE real signed sandbox call to prove auth + signing work end to end.
  * Does NOT throw on a Sila error — returns a structured result so a caller
  * (e.g. a thin authed status endpoint) can report health without a 500.
- * @returns {Promise<{ok:boolean, env:string, baseUrl:string, status?:string, error?:string}>}
+ *
+ * Issue #2291: also reports `appAddress` — the Ethereum address derived from the
+ * configured app key. Sila recovers exactly this address from the signature and
+ * matches it to the app handle; surfacing it lets a failing /sila/status prove
+ * whether the deployed key's address is the one registered on the Sila app,
+ * which a "bad signature" error alone cannot tell apart from a wrong signature.
+ * The address is public (not a secret).
+ *
+ * @returns {Promise<{ok:boolean, env:string, baseUrl:string, appHandle?:string, appAddress?:string, status?:string, error?:string}>}
  */
 async function ping() {
   const baseUrl = _getBaseUrl();
+  const base = {
+    env: process.env.SILA_ENV,
+    baseUrl,
+    appHandle: process.env.SILA_APP_HANDLE || null,
+    appAddress: _appAddress(),
+  };
   try {
     // check_handle for an arbitrary probe handle is a safe, side-effect-free
     // app-signed call that still exercises the full sign-and-POST path.
     const res = await checkHandle(`ocs-ping-${Date.now()}`);
-    return {
-      ok: true,
-      env: process.env.SILA_ENV,
-      baseUrl,
-      status: res?.status,
-    };
+    return { ok: true, ...base, status: res?.status };
   } catch (err) {
-    return {
-      ok: false,
-      env: process.env.SILA_ENV,
-      baseUrl,
-      error: err.message,
-    };
+    return { ok: false, ...base, error: err.message };
   }
 }
 

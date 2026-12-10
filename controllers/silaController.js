@@ -35,6 +35,12 @@ exports.getStatus = async (req, res) => {
       ok: result.ok === true,
       env: result.env,
       baseUrl: result.baseUrl,
+      // Issue #2291 diagnostics — all PUBLIC, never credentials. appAddress is
+      // the Ethereum address derived from the app key; compare it to the address
+      // registered on the Sila app to tell a signing bug apart from a key that
+      // simply isn't the registered one.
+      appHandle: result.appHandle,
+      appAddress: result.appAddress,
       status: result.status || null,
       // Only present on failure; it is a Sila/axios message, never a credential.
       error: result.ok ? undefined : result.error,
