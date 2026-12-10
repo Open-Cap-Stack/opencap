@@ -271,7 +271,18 @@ describe('silaService', () => {
       const body = mockAxiosPost.mock.calls[0][1];
       const parsed = typeof body === 'string' ? JSON.parse(body) : body;
       expect(parsed.user_handle).toBe('somehandle');
+      // #2283 (live 400 fix): header-message endpoint — message + handle in header.
+      expect(parsed.message).toBe('header_msg');
+      expect(parsed.header.user_handle).toBe('somehandle');
       expect(res.status).toBe('SUCCESS');
+    });
+
+    it('surfaces Sila\'s message on a 400 (not a bare axios error)', async () => {
+      const sila = loadSilaFreshWith();
+      mockAxiosPost.mockRejectedValueOnce({
+        response: { status: 400, data: { status: 'FAILURE', message: 'invalid request body' } },
+      });
+      await expect(sila.checkHandle('h')).rejects.toThrow(/Sila API error \(400\).*invalid request body/);
     });
 
     it('ping makes one signed sandbox call and reports ok on success', async () => {

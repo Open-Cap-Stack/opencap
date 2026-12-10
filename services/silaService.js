@@ -403,6 +403,14 @@ async function _signAndPost(path, body, opts = {}) {
     if (err.response?.status === 429) {
       throw new Error('Sila API rate limit exceeded');
     }
+    // For any other Sila error (e.g. a 400 validation response), surface Sila's
+    // own `message` so a failing diagnostic says WHAT Sila rejected. Sila's
+    // error body is `{ status, message, ... }` describing the request, not a
+    // secret — the signing keys never appear in a Sila response.
+    const silaMsg = err.response?.data?.message;
+    if (silaMsg) {
+      throw new Error(`Sila API error (${err.response.status}) on ${path}: ${silaMsg}`);
+    }
     throw err;
   }
 }
@@ -417,7 +425,14 @@ async function _signAndPost(path, body, opts = {}) {
  */
 async function checkHandle(userHandle) {
   if (!userHandle) throw new Error('userHandle is required');
-  return _signAndPost('/check_handle', { user_handle: userHandle });
+  // /check_handle is a header-message endpoint: it wants `message: "header_msg"`
+  // and the handle under test in the HEADER (user_handle), with the body echoing
+  // it too. Sending only a bare body returns a 400 validation error.
+  return _signAndPost(
+    '/check_handle',
+    { message: 'header_msg', user_handle: userHandle },
+    { userHandle }
+  );
 }
 
 /**
