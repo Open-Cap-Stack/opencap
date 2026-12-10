@@ -361,8 +361,15 @@ describe('silaService', () => {
     it('reports the shape (never the bytes) on a non-hex, non-base64 key', () => {
       const sila = loadSilaFreshWith();
       // '!!!!' is neither hex nor base64: the error names the problem, not the value.
-      expect(() => sila._sign('{}', '!!!!')).toThrow(/not valid base64/i);
+      expect(() => sila._sign('{}', '!!!!')).toThrow(/base64 alphabet/i);
       expect(() => sila._sign('{}', '!!!!')).not.toThrow(/!!!!/);
+    });
+
+    it('decodes URL-safe base64 (- and _) of the hex key and signs identically', () => {
+      const sila = loadSilaFreshWith();
+      const urlSafe = Buffer.from(KNOWN_PRIV, 'utf8').toString('base64')
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      expect(sila._sign(KNOWN_BODY, urlSafe)).toBe(KNOWN_SIG);
     });
 
     // Issue #2283 (live): the deployed Railway SILA_PRIVATE_KEY is base64 of the

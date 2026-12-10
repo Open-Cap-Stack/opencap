@@ -143,14 +143,14 @@ function _normalizePrivKey(privHex) {
   // value isn't hex, try base64-decoding it and accept the result if it is
   // either a valid hex string (the real case here) or exactly 32 raw key bytes.
   if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0) {
-    const decoded = _tryBase64PrivKey(hex);
-    if (decoded) return decoded;
+    const attempt = _tryBase64PrivKey(hex);
+    if (attempt.key) return attempt.key;
     // Report the SHAPE only — never the key bytes — so a failing /sila/status
     // call pinpoints the cause (wrong length, non-hex chars, bad base64) without
-    // leaking the secret.
+    // leaking the secret. `attempt.reason` says how base64 decoding fell short.
     const shape = /^[0-9a-fA-F]*$/.test(hex)
       ? `hex but ${hex.length} chars (odd length)`
-      : `non-hex, not valid base64 of a key (len ${hex.length})`;
+      : `non-hex (len ${hex.length}); base64 attempt: ${attempt.reason}`;
     throw new Error(`SILA_PRIVATE_KEY must be a hex-encoded secp256k1 key — got ${shape}`);
   }
   return _hexToBytes(hex);
@@ -171,35 +171,43 @@ function _hexToBytes(hex) {
 
 /**
  * Best-effort decode of a base64-encoded private key into 32 key bytes.
- * Handles the two realistic hosted-secret encodings:
- *   1. base64 of the 64-char HEX STRING (the live Railway case) — decodes to an
- *      ASCII hex string, which we then hex-decode.
+ * Handles the realistic hosted-secret encodings:
+ *   1. base64 (standard OR URL-safe) of the 64-char HEX STRING (the live Railway
+ *      case) — decodes to an ASCII hex string, which we then hex-decode.
  *   2. base64 of the 32 RAW key bytes — decodes straight to 32 bytes.
- * Returns null if the value is not usable as either (so the caller can raise a
- * shape-only error). Never logs or returns the value on failure.
+ * Returns { key } on success, or { reason } (a shape-only explanation, never the
+ * value) on failure.
  * @param {string} value - de-framed candidate (no 0x/quotes/whitespace)
- * @returns {Uint8Array|null}
+ * @returns {{key?:Uint8Array, reason?:string}}
  */
 function _tryBase64PrivKey(value) {
-  // base64 alphabet only (allow a small amount of '=' padding).
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
+  // Accept both standard and URL-safe base64; normalize URL-safe to standard and
+  // re-pad to a multiple of 4 so Buffer decodes it faithfully.
+  let b64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4;
+  if (pad === 2) b64 += '==';
+  else if (pad === 3) b64 += '=';
+  else if (pad === 1) return { reason: `bad base64 length ${value.length}` };
+
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    return { reason: 'has chars outside the base64 alphabet' };
+  }
   let buf;
   try {
-    buf = Buffer.from(value, 'base64');
+    buf = Buffer.from(b64, 'base64');
   } catch (e) {
-    return null;
+    return { reason: 'base64 decode failed' };
   }
   // Case 1: decoded bytes are the ASCII HEX key string (optionally 0x-prefixed).
-  // A secp256k1 key is exactly 32 bytes == 64 hex chars.
   const asText = buf.toString('utf8').trim().replace(/^0x/i, '');
   if (/^[0-9a-fA-F]{64}$/.test(asText)) {
-    return _hexToBytes(asText);
+    return { key: _hexToBytes(asText) };
   }
   // Case 2: decoded to exactly 32 raw key bytes.
   if (buf.length === 32) {
-    return new Uint8Array(buf);
+    return { key: new Uint8Array(buf) };
   }
-  return null;
+  return { reason: `decoded to ${buf.length} bytes (not 32; not a 64-hex string)` };
 }
 
 /**
