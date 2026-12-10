@@ -113,6 +113,44 @@ describe('POST /stakeholders/import — JSON rows body', () => {
     expect(Stakeholder.__rows[0].role).toBe('manager');
   });
 
+  it('imports a 350-row file end-to-end, aggregating the full result (#2257)', async () => {
+    // The whole file in one request — this is Gcore's scale. The controller must
+    // return a single aggregated { created, total } for all 350 rows, not just a
+    // first chunk, and must write one StakeholderCreated audit per created row.
+    const rows = [];
+    for (let i = 0; i < 350; i += 1) {
+      rows.push({ name: `User ${i}`, email: `user${i}@example.com`, role: 'employee' });
+    }
+    const { req, res } = makeReqRes({ body: { rows } });
+    await controller.importStakeholders(req, res);
+    expect(res.statusCode).toBe(200);
+    const data = res._getJSONData();
+    expect(data.total).toBe(350);
+    expect(data.created).toBe(350);
+    expect(data.errors).toHaveLength(0);
+    expect(Stakeholder.__rows).toHaveLength(350);
+    expect(logActivityFromReq).toHaveBeenCalledTimes(350);
+  });
+
+  it('a 500-row file with scattered invalid rows reports the full count (#2257)', async () => {
+    const rows = [];
+    for (let i = 0; i < 500; i += 1) {
+      rows.push(i % 10 === 0
+        ? { name: `Bad ${i}`, email: `not-an-email-${i}`, role: 'employee' } // invalid
+        : { name: `User ${i}`, email: `user${i}@example.com`, role: 'employee' });
+    }
+    const { req, res } = makeReqRes({ body: { rows } });
+    await controller.importStakeholders(req, res);
+    expect(res.statusCode).toBe(200);
+    const data = res._getJSONData();
+    expect(data.total).toBe(500);
+    expect(data.created).toBe(450);
+    expect(data.errors).toHaveLength(50);
+    // Errors are reported in file order with row + field.
+    expect(data.errors[0]).toEqual(expect.objectContaining({ row: 1, field: 'email' }));
+    expect(Stakeholder.__rows).toHaveLength(450);
+  });
+
   it('cross-tenant import is impossible — body/row companyId is ignored', async () => {
     const { req, res } = makeReqRes({
       body: {

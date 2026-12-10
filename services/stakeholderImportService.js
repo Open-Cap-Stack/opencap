@@ -73,6 +73,20 @@ const STAKEHOLDER_TYPES = [
 // unbounded.
 const MAX_IMPORT_ROWS = 10000;
 
+// Issue #2257: how many row writes may be in flight at once. The #2254 importer
+// wrote rows strictly one-at-a-time — each row is a ZeroDB network round-trip,
+// so a 350-row file ran for minutes (linear in row count) and tripped the proxy
+// timeout, leaving a partial, non-transactional import. Writing a bounded number
+// of rows in parallel cuts wall-clock by ~this factor (350 rows at ~2 trips/row
+// drops from hundreds of serial trips to tens of batches), which brings a
+// 350–500 row import comfortably inside the request budget.
+//
+// The ceiling is deliberately modest: high enough to erase the linear blow-up,
+// low enough not to open hundreds of simultaneous sockets to ZeroDB (which would
+// just move the failure) or starve other requests sharing the process.
+const DEFAULT_IMPORT_CONCURRENCY = 10;
+const MAX_IMPORT_CONCURRENCY = 20;
+
 // Tenancy field spellings stripped from every imported row before it is written
 // (#1145 / companyScope COMPANY_ID_ALIASES). Kept local so this service does not
 // depend on importing the middleware for a pure-data operation, and so the list
@@ -325,7 +339,48 @@ function parseRows(rows) {
 }
 
 /**
+ * Clamp a requested concurrency into [1, MAX_IMPORT_CONCURRENCY], defaulting when
+ * it is not a usable positive number. A caller can tune it down, but never above
+ * the ceiling (which protects ZeroDB / the process) and never to 0 (which would
+ * stall the import).
+ */
+function resolveConcurrency(requested) {
+  const n = Number(requested);
+  if (!Number.isFinite(n) || n < 1) return DEFAULT_IMPORT_CONCURRENCY;
+  return Math.min(Math.floor(n), MAX_IMPORT_CONCURRENCY);
+}
+
+/**
+ * Run `worker(item)` over `items` with at most `limit` promises in flight at
+ * once, in item order of dispatch. A fixed pool of `limit` runners each pulls
+ * the next index until the list is drained. No external dependency — a p-limit /
+ * p-map would do this, but neither is a project dependency and the loop is tiny.
+ *
+ * Each worker is expected to NEVER reject (the per-row task below captures its
+ * own errors into the shared result), so one bad row cannot sink the pool.
+ */
+async function runBounded(items, limit, worker) {
+  let next = 0;
+  const runners = new Array(Math.min(limit, items.length || 1)).fill(null).map(async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      // eslint-disable-next-line no-await-in-loop -- intentional: this is ONE of
+      // `limit` runners, so up to `limit` rows are in flight across the pool.
+      await worker(items[index], index);
+    }
+  });
+  await Promise.all(runners);
+}
+
+/**
  * Persist a set of ALREADY-VALIDATED rows for one company. Idempotent by email.
+ *
+ * Issue #2257: writes run with BOUNDED CONCURRENCY (up to `concurrency` rows in
+ * flight at once) instead of strictly serially, so a 350–500 row file completes
+ * well inside the HTTP request budget. The per-row semantics are unchanged from
+ * #2254 — company scope from the argument only, idempotent by email, GET→merge→
+ * PUT on update-existing, onCreated audit hook, per-row error capture.
  *
  * @param {Object} params
  * @param {Array<{rowNumber, data}>} params.valid - from parseRows().valid
@@ -333,9 +388,11 @@ function parseRows(rows) {
  * @param {Object} params.model - the Stakeholder model (injectable for tests)
  * @param {Function} [params.onCreated] - async (stakeholder, row) called after
  *   each create, for the controller to write an audit-log activity
+ * @param {number} [params.concurrency] - max rows written in parallel; clamped
+ *   to [1, MAX_IMPORT_CONCURRENCY], defaulting to DEFAULT_IMPORT_CONCURRENCY
  * @returns {Promise<{ created, updated, skipped, errors, createdIds }>}
  */
-async function importRows({ valid, companyId, model, onCreated } = {}) {
+async function importRows({ valid, companyId, model, onCreated, concurrency } = {}) {
   if (!companyId) {
     throw new Error('companyId is required and must be resolved from the auth context');
   }
@@ -344,28 +401,40 @@ async function importRows({ valid, companyId, model, onCreated } = {}) {
   }
 
   const result = { created: 0, updated: 0, skipped: 0, errors: [], createdIds: [] };
+  const rows = Array.isArray(valid) ? valid : [];
 
-  // De-dupe WITHIN the file: a file that lists the same email twice must create
-  // one stakeholder, not two. Later duplicates are reported as skipped.
+  // PASS 1 — SYNCHRONOUS in-file de-dupe. A file that lists the same email twice
+  // must create ONE stakeholder, not two. This MUST happen before any async work
+  // so that two rows with the same email can never both win a create under
+  // concurrency (which they would if the dedup check lived inside the async
+  // task). Later duplicates are recorded as skipped here; only the survivors go
+  // on to the bounded write pool below. Dispatch order is preserved.
   const seenEmails = new Set();
+  const toWrite = [];
+  for (const entry of rows) {
+    const email = entry.data.email;
+    if (seenEmails.has(email)) {
+      result.skipped += 1;
+      result.errors.push({
+        row: entry.rowNumber,
+        field: 'email',
+        message: `Duplicate email "${email}" within this file — skipped`,
+      });
+      continue;
+    }
+    seenEmails.add(email);
+    toWrite.push(entry);
+  }
 
-  for (const { rowNumber, data } of valid) {
-    const email = data.email;
+  // PASS 2 — write the survivors with bounded concurrency. Each task owns its own
+  // try/catch so a single failed row is reported ({row, field, message}) and the
+  // rest of the pool keeps going; the worker never rejects.
+  const limit = resolveConcurrency(concurrency);
+  await runBounded(toWrite, limit, async ({ rowNumber, data }) => {
     try {
-      if (seenEmails.has(email)) {
-        result.skipped += 1;
-        result.errors.push({
-          row: rowNumber,
-          field: 'email',
-          message: `Duplicate email "${email}" within this file — skipped`,
-        });
-        continue;
-      }
-      seenEmails.add(email);
-
       // Idempotency by email WITHIN the company. Query is company-scoped so a
       // same-email stakeholder in another tenant is never matched or touched.
-      const existing = await model.findOne({ companyId, email });
+      const existing = await model.findOne({ companyId, email: data.email });
 
       if (existing) {
         // Update-existing: findOneAndUpdate does a GET -> merge -> PUT of the
@@ -379,7 +448,7 @@ async function importRows({ valid, companyId, model, onCreated } = {}) {
             : { _id: existing._id };
         await model.findOneAndUpdate(key, { $set: data }, { new: true });
         result.updated += 1;
-        continue;
+        return;
       }
 
       // Create-new. companyId is applied here, from the trusted argument only.
@@ -403,7 +472,11 @@ async function importRows({ valid, companyId, model, onCreated } = {}) {
         message: err && err.message ? err.message : 'Failed to import row',
       });
     }
-  }
+  });
+
+  // Concurrent completion order is nondeterministic; sort so the error report is
+  // stable and reads in file order (matches what the controller returns).
+  result.errors.sort((a, b) => (a.row || 0) - (b.row || 0));
 
   return result;
 }
@@ -438,6 +511,8 @@ module.exports = {
   STAKEHOLDER_ROLES,
   STAKEHOLDER_TYPES,
   MAX_IMPORT_ROWS,
+  DEFAULT_IMPORT_CONCURRENCY,
+  MAX_IMPORT_CONCURRENCY,
   parseBuffer,
   parseRows,
   normalizeRow,

@@ -334,3 +334,202 @@ describe('stakeholderImportService — 350-row scale', () => {
     expect(model.rows).toHaveLength(350);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #2257: the #2254 importer wrote rows one at a time — each row was a
+// sequential network round-trip, so a 350-row file ran for minutes and blew
+// past the proxy timeout, leaving a partial, non-transactional import. The fix
+// is BOUNDED-CONCURRENCY writes: several rows in flight at once so wall-clock is
+// cut by the concurrency factor, with a ceiling so a huge file cannot open
+// thousands of simultaneous sockets. These tests pin that behavior with an
+// instrumented model double — no real ZeroDB writes.
+// ---------------------------------------------------------------------------
+
+/**
+ * A model double that records how many writes are in flight simultaneously, so
+ * a test can assert the importer actually parallelizes AND stays under a cap.
+ * Each create/findOne/update yields a microtask tick so overlap is observable.
+ */
+function makeConcurrencyTrackingModel() {
+  const rows = [];
+  let counter = 0;
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const track = async (fn) => {
+    inFlight += 1;
+    peakInFlight = Math.max(peakInFlight, inFlight);
+    try {
+      await tick();
+      return fn();
+    } finally {
+      inFlight -= 1;
+    }
+  };
+  return {
+    rows,
+    get peakInFlight() { return peakInFlight; },
+    create: jest.fn((data) => track(() => {
+      const row = { row_id: `row_${counter}`, stakeholderId: `sh_${counter}`, ...data };
+      counter += 1;
+      rows.push(row);
+      return row;
+    })),
+    findOne: jest.fn((query) => track(() => (
+      rows.find((r) => r.companyId === query.companyId && r.email === query.email) || null
+    ))),
+    findOneAndUpdate: jest.fn((key, update) => track(() => {
+      const data = update.$set || update;
+      const row = rows.find(
+        (r) => (key.row_id && r.row_id === key.row_id)
+          || (key.stakeholderId && r.stakeholderId === key.stakeholderId)
+          || (key._id && r._id === key._id)
+      );
+      if (!row) return null;
+      Object.assign(row, data);
+      return row;
+    })),
+  };
+}
+
+describe('stakeholderImportService — bounded-concurrency writes (#2257)', () => {
+  const companyId = 'company_1';
+
+  function makeRows(n, opts = {}) {
+    const { invalidEvery = 0 } = opts;
+    const rows = [];
+    for (let i = 0; i < n; i += 1) {
+      if (invalidEvery && i % invalidEvery === 0) {
+        // A deliberately bad email so parseRows rejects it with row+field+reason.
+        rows.push({ name: `Bad ${i}`, email: `not-an-email-${i}`, role: 'employee' });
+      } else {
+        rows.push({ name: `User ${i}`, email: `user${i}@example.com`, role: 'employee' });
+      }
+    }
+    return rows;
+  }
+
+  it('runs writes in parallel but never exceeds the concurrency ceiling', async () => {
+    const model = makeConcurrencyTrackingModel();
+    const { valid } = svc.parseRows(makeRows(60));
+    const concurrency = 8;
+    const res = await svc.importRows({ valid, companyId, model, concurrency });
+    expect(res.created).toBe(60);
+    // Actually parallel — a purely sequential importer would peak at 1.
+    expect(model.peakInFlight).toBeGreaterThan(1);
+    // ...but bounded — never more than `concurrency` writes in flight at once.
+    expect(model.peakInFlight).toBeLessThanOrEqual(concurrency);
+  });
+
+  it('defaults to a sane bounded concurrency when none is given', async () => {
+    const model = makeConcurrencyTrackingModel();
+    const { valid } = svc.parseRows(makeRows(40));
+    const res = await svc.importRows({ valid, companyId, model });
+    expect(res.created).toBe(40);
+    expect(model.peakInFlight).toBeGreaterThan(1);
+    // A hard upper bound regardless of file size (no thousands of open sockets).
+    expect(model.peakInFlight).toBeLessThanOrEqual(svc.MAX_IMPORT_CONCURRENCY);
+  });
+
+  it('clamps an out-of-range concurrency to the allowed bounds', async () => {
+    const model = makeConcurrencyTrackingModel();
+    const { valid } = svc.parseRows(makeRows(50));
+    // Ask for something absurd; must be clamped to MAX_IMPORT_CONCURRENCY.
+    await svc.importRows({ valid, companyId, model, concurrency: 100000 });
+    expect(model.peakInFlight).toBeLessThanOrEqual(svc.MAX_IMPORT_CONCURRENCY);
+
+    const model2 = makeConcurrencyTrackingModel();
+    const { valid: valid2 } = svc.parseRows(makeRows(50));
+    // Zero / negative must not stall — floors to at least 1.
+    const res = await svc.importRows({ valid: valid2, companyId, model: model2, concurrency: 0 });
+    expect(res.created).toBe(50);
+  });
+
+  it('de-dupes repeated emails within the file even under concurrency', async () => {
+    const model = makeConcurrencyTrackingModel();
+    // 10 copies of the same email interleaved with uniques; concurrency would
+    // let them race if dedup were done inside the async task. It must not.
+    const raw = [];
+    for (let i = 0; i < 20; i += 1) {
+      raw.push({ name: `U${i}`, email: `u${i}@example.com`, role: 'employee' });
+      raw.push({ name: `Dup${i}`, email: 'dup@example.com', role: 'employee' });
+    }
+    const { valid } = svc.parseRows(raw);
+    const res = await svc.importRows({ valid, companyId, model, concurrency: 8 });
+    // Exactly one row for the duplicated email; the other 19 are skipped.
+    expect(res.created).toBe(21); // 20 uniques + 1 for the dup
+    expect(res.skipped).toBe(19);
+    expect(model.rows.filter((r) => r.email === 'dup@example.com')).toHaveLength(1);
+  });
+
+  it('imports a 500-row file with mixed valid/invalid, aggregating the full result', async () => {
+    const model = makeConcurrencyTrackingModel();
+    // 500 rows, every 10th invalid -> 50 invalid, 450 valid.
+    const { valid, errors } = svc.parseRows(makeRows(500, { invalidEvery: 10 }));
+    expect(errors).toHaveLength(50);
+    const res = await svc.importRows({ valid, companyId, model, concurrency: 10 });
+    // The result reflects the WHOLE file, not just the first chunk.
+    expect(res.created).toBe(450);
+    expect(model.rows).toHaveLength(450);
+    expect(model.peakInFlight).toBeLessThanOrEqual(10);
+  });
+
+  it('a single row failure is reported with its row number and does not abort the rest', async () => {
+    const model = makeConcurrencyTrackingModel();
+    // Make exactly one create reject; the batch must still import the others.
+    model.create.mockImplementationOnce(() => Promise.reject(new Error('zerodb boom')));
+    const { valid } = svc.parseRows(makeRows(30));
+    const res = await svc.importRows({ valid, companyId, model, concurrency: 8 });
+    expect(res.created).toBe(29);
+    expect(res.errors).toHaveLength(1);
+    expect(res.errors[0]).toEqual(expect.objectContaining({
+      row: expect.any(Number),
+      message: expect.stringMatching(/boom/i),
+    }));
+  });
+
+  it('is idempotent after a partial import: re-running the same file creates no duplicates', async () => {
+    // First pass imports only some rows (simulating an interruption) by seeding
+    // the model as if a prior run had already written the first 100.
+    const model = makeConcurrencyTrackingModel();
+    const raw = makeRows(350);
+    const { valid } = svc.parseRows(raw);
+
+    // Pre-write the first 100 as a prior (interrupted) run would have.
+    for (let i = 0; i < 100; i += 1) {
+      model.rows.push({ row_id: `seed_${i}`, stakeholderId: `seed_sh_${i}`, companyId, email: `user${i}@example.com`, name: `User ${i}`, role: 'employee' });
+    }
+
+    const res = await svc.importRows({ valid, companyId, model, concurrency: 10 });
+    // The 100 already-present emails are UPDATED, the remaining 250 are CREATED.
+    expect(res.created).toBe(250);
+    expect(res.updated).toBe(100);
+    // No duplicate email rows for this company.
+    const emails = model.rows.filter((r) => r.companyId === companyId).map((r) => r.email);
+    expect(new Set(emails).size).toBe(emails.length);
+    expect(model.rows).toHaveLength(350);
+  });
+
+  it('invokes onCreated once per created row under concurrency', async () => {
+    const model = makeConcurrencyTrackingModel();
+    const onCreated = jest.fn().mockResolvedValue();
+    const { valid } = svc.parseRows(makeRows(25));
+    await svc.importRows({ valid, companyId, model, onCreated, concurrency: 8 });
+    expect(onCreated).toHaveBeenCalledTimes(25);
+  });
+
+  it('treats a missing/undefined valid set as an empty import (no writes)', async () => {
+    const model = makeConcurrencyTrackingModel();
+    const res = await svc.importRows({ companyId, model }); // no `valid`
+    expect(res.created).toBe(0);
+    expect(res.updated).toBe(0);
+    expect(res.skipped).toBe(0);
+    expect(res.errors).toHaveLength(0);
+    expect(model.create).not.toHaveBeenCalled();
+  });
+
+  it('exposes the default and max concurrency as constants', () => {
+    expect(svc.DEFAULT_IMPORT_CONCURRENCY).toBeGreaterThanOrEqual(1);
+    expect(svc.MAX_IMPORT_CONCURRENCY).toBeGreaterThanOrEqual(svc.DEFAULT_IMPORT_CONCURRENCY);
+  });
+});
