@@ -94,6 +94,34 @@ describe('ALL_TOOLS registry', () => {
     expect(toolNames).toContain('get_vesting_schedule');
   });
 
+  it('contains the employee-equity lifecycle tools (issue #2276)', () => {
+    // P0
+    expect(toolNames).toContain('import_stakeholders');
+    expect(toolNames).toContain('get_import_status');
+    expect(toolNames).toContain('get_import_template');
+    expect(toolNames).toContain('invite_employee');
+    expect(toolNames).toContain('list_invites');
+    expect(toolNames).toContain('get_my_equity');
+    expect(toolNames).toContain('get_my_documents');
+  });
+
+  it('contains the P1 lifecycle tools (issue #2276)', () => {
+    // signatures
+    expect(toolNames).toContain('request_signature');
+    expect(toolNames).toContain('send_signature_request');
+    expect(toolNames).toContain('get_signature_status');
+    expect(toolNames).toContain('get_signature_audit_trail');
+    expect(toolNames).toContain('list_signature_requests');
+    // exercise + templates + per-employee grants
+    expect(toolNames).toContain('exercise_grant');
+    expect(toolNames).toContain('get_exercise_request');
+    expect(toolNames).toContain('list_exercise_requests');
+    expect(toolNames).toContain('list_grant_templates');
+    expect(toolNames).toContain('create_grant_from_template');
+    expect(toolNames).toContain('get_employee_grants');
+    expect(toolNames).toContain('get_employee_grant_summary');
+  });
+
   it('has no duplicate tool names', () => {
     const unique = new Set(toolNames);
     expect(unique.size).toBe(toolNames.length);

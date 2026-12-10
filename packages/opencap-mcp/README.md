@@ -113,10 +113,40 @@ claude mcp add opencap npx @opencapstack/mcp-server
 | `get_financial_report` | Get a financial report by ID |
 | `create_financial_report` | Generate a new financial report |
 
-> Not MCP tools: bulk stakeholder import (`POST /api/v1/stakeholders/import`),
-> employee invitations (`/api/v1/invites`), and employee self-service
-> (`/api/v1/me/*`) are REST endpoints, not MCP tools. See the REST API docs
-> under `docs/swagger/`.
+### Employee-equity lifecycle
+
+| Tool | Description |
+| --- | --- |
+| `get_import_template` | Get the CSV header template for bulk stakeholder import |
+| `import_stakeholders` | Bulk-import a team of stakeholders from CSV (async: returns a `jobId`); requires `confirm: true` |
+| `get_import_status` | Get the status/result of an async import job by `jobId` |
+| `list_invites` | List employee/stakeholder invitations (email, role, status) |
+| `invite_employee` | Invite an employee/stakeholder by email; sends an email, requires `confirm: true` |
+| `get_my_equity` | Employee self-service: the caller's own equity grants (not the whole cap table) |
+| `get_my_documents` | Employee self-service: the caller's own documents |
+| `list_grant_templates` | List built-in equity-grant templates (type + default vesting) |
+| `create_grant_from_template` | Issue a grant from a named template; requires `confirm: true` |
+| `exercise_grant` | Exercise all/part of an option grant; requires `confirm: true` |
+| `get_exercise_request` | Get an option-exercise request by ID |
+| `list_exercise_requests` | List a company's option-exercise requests |
+| `get_employee_grants` | Get all grants for a specific employee (admin/founder view) |
+| `get_employee_grant_summary` | Get an employee's granted/vested/exercised/outstanding summary |
+
+### Digital signatures
+
+| Tool | Description |
+| --- | --- |
+| `list_signature_requests` | List digital-signature requests (document, signer, status) |
+| `request_signature` | Create a signature request for a document (e.g. a grant letter); requires `confirm: true` |
+| `send_signature_request` | Email a created signature request to its signer; requires `confirm: true` |
+| `get_signature_status` | Get a signature request's status (sent/viewed/signed/declined/expired) |
+| `get_signature_audit_trail` | Get the full event audit trail for a signature request |
+
+> The table above documents the most commonly used tools. The server exposes
+> additional tools (board management, KYC, Mercury banking, portfolio views,
+> QuickBooks reconciliation, document/data-room operations). Run the `whoami`
+> and `list_workflows` tools, or inspect the MCP `tools/list` response, for the
+> full set.
 
 ---
 

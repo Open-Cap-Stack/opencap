@@ -1,6 +1,6 @@
 {
   "name": "@opencapstack/mcp-server",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "MCP server for OpenCap Stack \u2014 manage your cap table via Claude, Cursor, and any MCP-compatible client",
   "type": "module",
   "bin": {
@@ -9,8 +9,11 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
+    "gen:version": "node scripts/gen-version.cjs",
+    "prebuild": "node scripts/gen-version.cjs",
     "build": "tsc",
-    "dev": "tsx src/index.ts",
+    "dev": "node scripts/gen-version.cjs && tsx src/index.ts",
+    "pretest": "node scripts/gen-version.cjs",
     "test": "jest",
     "prepublishOnly": "npm run build",
     "postinstall": "node scripts/postinstall.cjs"

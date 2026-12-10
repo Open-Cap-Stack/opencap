@@ -31,8 +31,11 @@ import { kycTools } from './tools/kyc.js';
 import { mercuryTools } from './tools/mercury.js';
 import { boardTools } from './tools/board.js';
 import { reconciliationTools } from './tools/reconciliation.js';
+import { esopTools } from './tools/esop.js';
+import { signatureTools } from './tools/signatures.js';
 import { type ToolDefinition } from './types.js';
 import { formatMcpError } from './errors.js';
+import { getServerVersion } from './version.js';
 
 const ALL_TOOLS: ToolDefinition[] = [
   ...metaTools,
@@ -55,13 +58,22 @@ const ALL_TOOLS: ToolDefinition[] = [
   // Issue #767: QuickBooks capital reconciliation. Write tools here gate on
   // an explicit `confirm` flag — see tools/reconciliation.ts.
   ...reconciliationTools,
+  // Issue #2276: employee-equity lifecycle — bulk import, invites, employee
+  // self-service (esop.ts) and the digital-signature suite (signatures.ts).
+  // The exercise / grant-from-template / per-employee grant tools live with
+  // the rest of the grant tools in equityGrants.ts.
+  ...esopTools,
+  ...signatureTools,
 ];
 
 export function createServer(client: AxiosInstance): Server {
   const server = new Server(
     {
       name: 'opencap-mcp',
-      version: '1.10.0',
+      // Issue #2276: read from package.json so the handshake version can never
+      // drift from the published version again (it was pinned at '1.10.0'
+      // while the package was already 1.11.0).
+      version: getServerVersion(),
     },
     {
       capabilities: {
