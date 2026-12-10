@@ -258,7 +258,12 @@ function _sign(message, privHex) {
   const sig = secp256k1.sign(msgHash, priv);
   const r = sig.r.toString(16).padStart(64, '0');
   const s = sig.s.toString(16).padStart(64, '0');
-  const v = (sig.recovery || 0).toString(16).padStart(2, '0');
+  // Issue #2283 (live): Sila verifies with eth_account, which uses the Ethereum
+  // v convention v = recovery + 27 (i.e. 27 or 28 → 0x1b/0x1c), NOT the bare
+  // recovery id 0/1. Signing with v=0/1 produced a 65-byte signature Sila's
+  // verifier recovered to the WRONG address, returning 401 "bad signature". The
+  // +27 offset is what makes the recovered app address match the app handle.
+  const v = ((sig.recovery || 0) + 27).toString(16).padStart(2, '0');
   return r + s + v;
 }
 

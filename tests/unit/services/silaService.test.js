@@ -36,9 +36,11 @@ const zerodbService = require('../../../services/zerodbService');
 // ---------------------------------------------------------------------------
 const KNOWN_PRIV = '0000000000000000000000000000000000000000000000000000000000000001';
 const KNOWN_BODY = '{"header":{"created":1234567890,"app_handle":"ainative"}}';
+// v byte is the Ethereum convention recovery + 27 (0x1b here), which is what
+// Sila's eth_account-based verifier expects (#2283 live 401 fix).
 const KNOWN_SIG =
   '02456aca07822af3f6facd23632b1101c5219e68c44b49127866b0e197e42f7e' +
-  '1f192dd3d3eac8956725136a7f1beb707dd2e7735957f16575f572adf5b2020700';
+  '1f192dd3d3eac8956725136a7f1beb707dd2e7735957f16575f572adf5b202071b';
 
 const SANDBOX_URL = 'https://sandbox.silamoney.com/0.2';
 
