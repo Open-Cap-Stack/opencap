@@ -253,6 +253,16 @@ describe('EquityGrant Controller', () => {
   });
 
   describe('getEquityGrants', () => {
+    // Issue #2259: the full-company list view is a PRIVILEGED-role capability.
+    // A plain `employee` now sees only their own grants (employee self-service
+    // privacy — covered in equityGrantEmployeeListScope.test.js), so these
+    // "whole company" list/filter assertions run as a founder. The file's
+    // default `employee` role stays for the getEquityGrantById self-service
+    // tests below, which depend on it.
+    beforeEach(() => {
+      req.user = { userId: 'founder_1', companyId: 'COMP-001', role: 'founder', permissions: [] };
+    });
+
     it('should return all equity grants', async () => {
       const mockGrants = [
         { _id: 'grant1', grantId: 'GRANT-001', employeeId: 'EMP-001', numberOfShares: 10000, companyId: 'COMP-001' },

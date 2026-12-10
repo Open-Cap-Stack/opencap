@@ -7,6 +7,7 @@
 const databaseAdapter = require('../services/databaseAdapter');
 const User = require('../models/User');
 const { getPlanById } = require('../config/stripe');
+const invitationService = require('../services/invitationService');
 
 const {
   resolveTargetCompanyId,
@@ -39,7 +40,21 @@ const resolveOwnedInvite = async (req, res) => {
   if (!assertCompanyOwnership(req, res, invite)) return null;
   return invite;
 };
-const MODEL_NAME = 'Invite';
+// Issue #2259: the model name MUST be one `databaseAdapter._modelToTableName`
+// can resolve. 'Invite' is NOT in its `tableNameMap` and NOT grandfathered in
+// `FALLBACK_ALLOWED_MODELS`, so every adapter call here threw
+// `UNMAPPED_MODEL_TABLE` (#1023's fail-fast guard) and was caught into a blanket
+// 500 — the exact symptom reported: GET/POST /api/v1/invites returned 500 even
+// with a valid founder token. The existing unit test MOCKED databaseAdapter, so
+// `_modelToTableName` never ran and the bug was invisible to it; it only
+// manifested against the real adapter in production.
+//
+// 'InviteManagement' IS mapped (-> the real `invite_management` table, the same
+// table models/inviteManagementModel.js declares via createModel), so the
+// handlers resolve a known table and stop throwing. A guard test now exercises
+// the REAL adapter resolution for this name so a mocked unit test can never hide
+// a recurrence (tests/security/inviteModelResolvable.test.js).
+const MODEL_NAME = 'InviteManagement';
 
 const { getCompanyPlanId: resolveCompanyPlanId } = require('../utils/activeSubscription');
 
@@ -93,6 +108,35 @@ exports.createInvite = async (req, res) => {
             pending: pendingInviteCount
           });
         }
+      }
+    }
+
+    // Issue #2259: an EMPLOYEE invite must actually provision a login, not just
+    // persist a row. Delegate to invitationService, which creates a pending
+    // `User` carrying a single-use invite token and sends the accept-invite
+    // email — the SAME primitives the dedicated POST /employees/invite flow
+    // uses, so there is one account-creation mechanism (the #1546 lesson). The
+    // companyId is the server-resolved one above, never the body's (#1145).
+    const role = String(req.body.role || '').toLowerCase();
+    if (role === 'employee') {
+      try {
+        const provisioned = await invitationService.provisionEmployeeInvite({
+          email: req.body.email,
+          firstName: req.body.firstName,
+          lastName: req.body.lastName,
+          companyId,
+          companyName: req.user?.companyName || null,
+          invitedBy: req.user?.userId || null,
+          equityGrantId: req.body.equityGrantId,
+        });
+        return res.status(201).json(provisioned);
+      } catch (err) {
+        // Validation / duplicate errors carry an explicit HTTP status; surface
+        // it rather than collapsing a 400/409 into a 500.
+        if (err && err.status) {
+          return res.status(err.status).json({ message: err.message });
+        }
+        throw err;
       }
     }
 

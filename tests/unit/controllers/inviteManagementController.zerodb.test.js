@@ -22,6 +22,15 @@ jest.mock('../../../models/User', () => ({
   findOne: jest.fn(),
 }));
 
+// Issue #2259: the employee branch of createInvite delegates provisioning to
+// invitationService. Mock it so these controller tests assert the DELEGATION and
+// the HTTP shape, not the service internals (those are covered by the service's
+// own suite, invitationService.test.js).
+jest.mock('../../../services/invitationService', () => ({
+  provisionEmployeeInvite: jest.fn(),
+}));
+const invitationService = require('../../../services/invitationService');
+
 // Import controller after mocking
 const {
   createInvite,
@@ -71,7 +80,7 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
       await createInvite(req, res);
 
       expect(databaseAdapter.create).toHaveBeenCalledWith(
-        'Invite',
+        'InviteManagement',
         expect.objectContaining({ ...inviteData, companyId: 'company_123' })
       );
       expect(res.status).toHaveBeenCalledWith(201);
@@ -89,6 +98,112 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
     });
   });
 
+  // Issue #2259: POST /invites with role:'employee' must PROVISION a login
+  // (create a pending user + send the accept-invite email), not just persist a
+  // bare row. These assert the controller delegates to invitationService with
+  // the server-resolved companyId (never the body's) and surfaces its result.
+  describe('createInvite — employee provisioning (#2259)', () => {
+    it('provisions an employee invite via invitationService for role=employee', async () => {
+      req.user = { userId: 'admin_1', companyId: 'company_123', role: 'founder', companyName: 'Acme' };
+      req.body = {
+        email: 'emp@example.com',
+        role: 'employee',
+        firstName: 'Ed',
+        lastName: 'Employee',
+      };
+
+      const provisioned = {
+        userId: 'user_new',
+        email: 'emp@example.com',
+        role: 'employee',
+        status: 'pending',
+        companyId: 'company_123',
+        inviteToken: 'tok',
+        inviteLink: 'https://opencapstack.com/accept-invite?token=tok',
+        emailSent: true,
+      };
+      invitationService.provisionEmployeeInvite.mockResolvedValue(provisioned);
+
+      await createInvite(req, res);
+
+      // companyId comes from auth context, never the request body (#1145).
+      expect(invitationService.provisionEmployeeInvite).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: 'emp@example.com',
+          firstName: 'Ed',
+          lastName: 'Employee',
+          companyId: 'company_123',
+          invitedBy: 'admin_1',
+        })
+      );
+      // The generic row-create path is NOT used for an employee invite.
+      expect(databaseAdapter.create).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(201);
+      expect(res.json).toHaveBeenCalledWith(provisioned);
+    });
+
+    it('ignores a body companyId and pins provisioning to the caller company', async () => {
+      req.user = { userId: 'admin_1', companyId: 'company_123', role: 'founder' };
+      req.body = {
+        email: 'emp@example.com',
+        role: 'employee',
+        firstName: 'Ed',
+        lastName: 'Employee',
+        companyId: 'VICTIM-CO',
+      };
+      invitationService.provisionEmployeeInvite.mockResolvedValue({ userId: 'u' });
+
+      await createInvite(req, res);
+
+      expect(invitationService.provisionEmployeeInvite).toHaveBeenCalledWith(
+        expect.objectContaining({ companyId: 'company_123' })
+      );
+      expect(invitationService.provisionEmployeeInvite).not.toHaveBeenCalledWith(
+        expect.objectContaining({ companyId: 'VICTIM-CO' })
+      );
+    });
+
+    it('surfaces a 409 from the service (duplicate email) rather than a 500', async () => {
+      req.user = { userId: 'admin_1', companyId: 'company_123', role: 'founder' };
+      req.body = { email: 'dup@example.com', role: 'employee', firstName: 'Ed', lastName: 'E' };
+
+      const err = new Error('A user with that email already exists');
+      err.status = 409;
+      invitationService.provisionEmployeeInvite.mockRejectedValue(err);
+
+      await createInvite(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(409);
+      expect(res.json).toHaveBeenCalledWith({ message: 'A user with that email already exists' });
+    });
+
+    it('matches role case-insensitively (Employee -> provisioning path)', async () => {
+      req.user = { userId: 'admin_1', companyId: 'company_123', role: 'founder' };
+      req.body = { email: 'emp@example.com', role: 'Employee', firstName: 'Ed', lastName: 'E' };
+      invitationService.provisionEmployeeInvite.mockResolvedValue({ userId: 'u' });
+
+      await createInvite(req, res);
+
+      expect(invitationService.provisionEmployeeInvite).toHaveBeenCalled();
+      expect(databaseAdapter.create).not.toHaveBeenCalled();
+    });
+
+    it('a non-employee role still takes the generic row-create path', async () => {
+      req.user = { userId: 'admin_1', companyId: 'company_123', role: 'founder' };
+      req.body = { email: 'sp@example.com', role: 'service_provider' };
+      databaseAdapter.create.mockResolvedValue({ _id: 'inv1' });
+
+      await createInvite(req, res);
+
+      expect(invitationService.provisionEmployeeInvite).not.toHaveBeenCalled();
+      expect(databaseAdapter.create).toHaveBeenCalledWith(
+        'InviteManagement',
+        expect.objectContaining({ companyId: 'company_123' })
+      );
+      expect(res.status).toHaveBeenCalledWith(201);
+    });
+  });
+
   describe('getAllInvites', () => {
     it('should return all invites', async () => {
       const mockInvites = [
@@ -100,7 +215,7 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
 
       await getAllInvites(req, res);
 
-      expect(databaseAdapter.find).toHaveBeenCalledWith('Invite', { companyId: 'company_123' });
+      expect(databaseAdapter.find).toHaveBeenCalledWith('InviteManagement', { companyId: 'company_123' });
       expect(res.status).toHaveBeenCalledWith(200);
       expect(res.json).toHaveBeenCalledWith(mockInvites);
     });
@@ -138,7 +253,7 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
 
       await getInviteById(req, res);
 
-      expect(databaseAdapter.findById).toHaveBeenCalledWith('Invite', 'invite123');
+      expect(databaseAdapter.findById).toHaveBeenCalledWith('InviteManagement', 'invite123');
       expect(res.status).toHaveBeenCalledWith(200);
       expect(res.json).toHaveBeenCalledWith(mockInvite);
     });
@@ -190,7 +305,7 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
       await updateInvite(req, res);
 
       expect(databaseAdapter.findByIdAndUpdate).toHaveBeenCalledWith(
-        'Invite',
+        'InviteManagement',
         'invite123',
         updateData,
         { new: true }
@@ -247,7 +362,7 @@ describe('Invite Management Controller - ZeroDB Migration', () => {
 
       await deleteInvite(req, res);
 
-      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('Invite', 'invite123');
+      expect(databaseAdapter.findByIdAndDelete).toHaveBeenCalledWith('InviteManagement', 'invite123');
       expect(res.status).toHaveBeenCalledWith(204);
       expect(res.send).toHaveBeenCalled();
     });

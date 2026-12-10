@@ -312,7 +312,29 @@ exports.getEquityGrants = async (req, res) => {
     }
 
     const grants = await databaseAdapter.find('EquityGrant', query);
-    res.status(200).json(await withEmployeeNames(grants, companyId));
+
+    // Issue #2259: employee self-service privacy. getEquityGrantById already
+    // refuses a plain `employee` any grant that is not their own (via
+    // assertUserOwnership), but the LIST read was scoped only by companyId — so
+    // an invited employee calling GET /equity-grants received EVERY grant in the
+    // company, i.e. the whole ESOP, which is exactly the cross-employee exposure
+    // the Gcore "employee-level data privacy" requirement forbids.
+    //
+    // Narrow to the caller's own grants here, matching the single-grant rule:
+    // ownership lives in `userId` when present, else `employeeId`. Scoped
+    // strictly to role 'employee' so no privileged role's view changes. A grant
+    // that carries NEITHER owner field is withheld from an employee (deny on
+    // indeterminate ownership — the #970/#1178 rule), since an employee has no
+    // claim to an unassigned grant.
+    const scopedGrants =
+      req.user?.role === 'employee'
+        ? grants.filter((g) => {
+            const owner = g && (g.userId || g.employeeId);
+            return !!owner && owner === req.user.userId;
+          })
+        : grants;
+
+    res.status(200).json(await withEmployeeNames(scopedGrants, companyId));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
