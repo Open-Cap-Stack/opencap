@@ -20,8 +20,8 @@ jest.mock('../../../services/databaseAdapter', () => ({
   count: jest.fn()
 }));
 
-jest.mock('../../../services/documentTemplateService', () => ({
-  generateDocument: jest.fn().mockResolvedValue({ content: 'Generated content', htmlContent: '<p>Generated content</p>' })
+jest.mock('../../../services/grantAgreementService', () => ({
+  buildGrantAgreement: jest.fn()
 }));
 
 // Issue #1261: exerciseGrant no longer writes the ledger itself — it delegates
@@ -39,7 +39,7 @@ const httpMocks = require('node-mocks-http');
 const equityGrantController = require('../../../controllers/equityGrantController');
 const databaseAdapter = require('../../../services/databaseAdapter');
 const EquityGrant = require('../../../models/EquityGrant');
-const documentTemplateService = require('../../../services/documentTemplateService');
+const grantAgreementService = require('../../../services/grantAgreementService');
 
 describe('EquityGrant Controller', () => {
   let req, res;
@@ -125,10 +125,12 @@ describe('EquityGrant Controller', () => {
       req.body = validGrantData;
       const mockSavedGrant = { _id: 'grant-doc-1', ...validGrantData, status: 'pending' };
       databaseAdapter.create.mockResolvedValue(mockSavedGrant);
-      databaseAdapter.find.mockResolvedValue([{ stakeholderId: 'EMP-001', name: 'Jane Doe' }]);
-      documentTemplateService.generateDocument.mockResolvedValue({
+      grantAgreementService.buildGrantAgreement.mockResolvedValue({
+        granteeName: 'Jane Doe',
+        companyName: 'Acme Inc',
         content: 'Agreement text',
-        htmlContent: '<p>Agreement text</p>'
+        htmlContent: '<p>Agreement text</p>',
+        usedFallback: false
       });
 
       await equityGrantController.createEquityGrant(req, res);
@@ -138,7 +140,15 @@ describe('EquityGrant Controller', () => {
       // Wait for the non-blocking promise to resolve
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      // Verify document was created with correct fields
+      // The grant's own grantType/companyId/templateId are handed to the
+      // agreement service (NSO maps to the single hardcoded template).
+      expect(grantAgreementService.buildGrantAgreement).toHaveBeenCalledWith(
+        mockSavedGrant,
+        { templateId: 'TMPL-MPZ0NKFV-41ABB149' }
+      );
+
+      // Issue #2256: the persisted document now carries a non-empty rendered
+      // body and the grantee's real name — not content:"" / "Unknown".
       expect(databaseAdapter.create).toHaveBeenCalledWith('Document', expect.objectContaining({
         name: 'Stock Option Agreement — Jane Doe',
         type: 'agreement',
@@ -147,15 +157,23 @@ describe('EquityGrant Controller', () => {
         stakeholderId: 'EMP-001',
         companyId: 'COMP-001',
         generatedFrom: 'TMPL-MPZ0NKFV-41ABB149',
-        grantId: 'GRANT-DOC-001'
+        grantId: 'GRANT-DOC-001',
+        content: 'Agreement text',
+        htmlContent: '<p>Agreement text</p>'
       }));
     });
 
-    it('should use stakeholder name from lookup', async () => {
+    it('should use the grantee name resolved by the agreement service', async () => {
       req.body = { ...validGrantData, grantType: 'ISO' };
       const mockSavedGrant = { _id: 'grant-doc-2', ...validGrantData, grantType: 'ISO', status: 'pending' };
       databaseAdapter.create.mockResolvedValue(mockSavedGrant);
-      databaseAdapter.find.mockResolvedValue([{ stakeholderId: 'EMP-001', name: 'John Smith' }]);
+      grantAgreementService.buildGrantAgreement.mockResolvedValue({
+        granteeName: 'John Smith',
+        companyName: 'Acme Inc',
+        content: 'body',
+        htmlContent: '<p>body</p>',
+        usedFallback: false
+      });
 
       await equityGrantController.createEquityGrant(req, res);
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -165,27 +183,65 @@ describe('EquityGrant Controller', () => {
       }));
     });
 
+    it('should persist the built-in fallback body when the template is missing', async () => {
+      req.body = validGrantData;
+      const mockSavedGrant = { _id: 'grant-doc-5', ...validGrantData, status: 'pending' };
+      databaseAdapter.create.mockResolvedValue(mockSavedGrant);
+      grantAgreementService.buildGrantAgreement.mockResolvedValue({
+        granteeName: 'Elena Petrov',
+        companyName: 'Acme Inc',
+        content: 'Fallback agreement body for Elena Petrov',
+        htmlContent: '<div>Fallback agreement body</div>',
+        usedFallback: true
+      });
+
+      await equityGrantController.createEquityGrant(req, res);
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      const docCall = databaseAdapter.create.mock.calls.find(c => c[0] === 'Document');
+      expect(docCall).toBeDefined();
+      expect(docCall[1].name).toBe('Stock Option Agreement — Elena Petrov');
+      expect(docCall[1].content.length).toBeGreaterThan(0);
+      expect(docCall[1].htmlContent.length).toBeGreaterThan(0);
+    });
+
+    it('should not generate a document for an unmapped grant type', async () => {
+      req.body = { ...validGrantData, grantType: 'WARRANT' };
+      const mockSavedGrant = { _id: 'grant-doc-6', ...validGrantData, grantType: 'WARRANT', status: 'pending' };
+      databaseAdapter.create.mockResolvedValue(mockSavedGrant);
+
+      await equityGrantController.createEquityGrant(req, res);
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      expect(grantAgreementService.buildGrantAgreement).not.toHaveBeenCalled();
+      const docCall = databaseAdapter.create.mock.calls.find(c => c[0] === 'Document');
+      expect(docCall).toBeUndefined();
+    });
+
     it('should still create grant when document generation fails', async () => {
       req.body = validGrantData;
       const mockSavedGrant = { _id: 'grant-doc-3', ...validGrantData, status: 'pending' };
-      // First call for EquityGrant, second for Document
-      databaseAdapter.create
-        .mockResolvedValueOnce(mockSavedGrant)
-        .mockRejectedValueOnce(new Error('Document creation failed'));
-      databaseAdapter.find.mockResolvedValue([]);
+      databaseAdapter.create.mockResolvedValue(mockSavedGrant);
+      grantAgreementService.buildGrantAgreement.mockRejectedValue(new Error('Agreement build failed'));
 
       await equityGrantController.createEquityGrant(req, res);
 
-      // Grant creation should still succeed
+      // Grant creation should still succeed — document generation is non-blocking.
       expect(res.statusCode).toBe(201);
       expect(JSON.parse(res._getData())).toEqual(mockSavedGrant);
     });
 
-    it('should use Unknown when stakeholder lookup fails', async () => {
+    it('should use Unknown only when no grantee can be resolved', async () => {
       req.body = validGrantData;
       const mockSavedGrant = { _id: 'grant-doc-4', ...validGrantData, status: 'pending' };
       databaseAdapter.create.mockResolvedValue(mockSavedGrant);
-      databaseAdapter.find.mockRejectedValue(new Error('Stakeholder lookup failed'));
+      grantAgreementService.buildGrantAgreement.mockResolvedValue({
+        granteeName: '',
+        companyName: '',
+        content: 'body',
+        htmlContent: '<p>body</p>',
+        usedFallback: true
+      });
 
       await equityGrantController.createEquityGrant(req, res);
       await new Promise(resolve => setTimeout(resolve, 50));

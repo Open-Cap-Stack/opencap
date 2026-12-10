@@ -10,7 +10,7 @@ const databaseAdapter = require('../services/databaseAdapter');
 // recordExercise rather than carrying a second copy of the same rules.
 const EquityGrant = require('../models/EquityGrant');
 const equityGrantService = require('../services/equityGrantService');
-const documentTemplateService = require('../services/documentTemplateService');
+const grantAgreementService = require('../services/grantAgreementService');
 const { assertCompanyOwnership, assertUserOwnership, resolveTargetCompanyId, stripTenancyFields } = require('../middleware/companyScope');
 const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
 
@@ -27,44 +27,38 @@ const GRANT_TYPE_TEMPLATE_MAP = {
 /**
  * Auto-generate a stock option agreement document after equity grant creation.
  * Runs asynchronously so it does not block the grant creation response.
+ *
+ * Issue #2256: the previous implementation produced an empty, "Unknown"-named
+ * shell on every real grant. Two defects, both fixed by delegating to
+ * grantAgreementService:
+ *
+ *   1. Grantee name resolved with a single-id-shape stakeholder lookup, so a
+ *      grant whose `employeeId` holds the stakeholder's `_id`/`row_id` rather
+ *      than its `stakeholderId` (#1064/#1784) fell back to "Unknown" even
+ *      though the stakeholder exists. The service reuses the same three-shape
+ *      index withEmployeeNames already relies on.
+ *
+ *   2. The template referenced by `generatedFrom` has no seed, so
+ *      generateDocument threw "Template not found", the bare catch swallowed
+ *      it, and content/htmlContent persisted as "". The service renders a
+ *      built-in agreement with the real grant values whenever the DB template
+ *      is missing or renders empty, so the stored document always has a body.
  */
 async function autoGenerateGrantDocument(savedGrant) {
   const grantType = savedGrant.grantType || 'NSO';
   const templateMapping = GRANT_TYPE_TEMPLATE_MAP[grantType];
   if (!templateMapping) return;
 
-  // Look up stakeholder to get name/email
-  let stakeholderName = 'Unknown';
-  try {
-    const stakeholders = await databaseAdapter.find('Stakeholder', { stakeholderId: savedGrant.employeeId });
-    const stakeholder = (stakeholders || []).find(s => s.stakeholderId === savedGrant.employeeId);
-    if (stakeholder) {
-      stakeholderName = stakeholder.name || stakeholder.legalName || stakeholderName;
-    }
-  } catch (_) {
-    // Continue with default name if lookup fails
-  }
+  const agreement = await grantAgreementService.buildGrantAgreement(savedGrant, {
+    templateId: templateMapping.templateId
+  });
 
-  // Generate document content from template
-  const variables = {
-    companyName: savedGrant.companyId,
-    optioneeName: stakeholderName,
-    numberOfShares: savedGrant.numberOfShares,
-    strikePrice: savedGrant.strikePrice,
-    grantDate: savedGrant.grantDate,
-    vestingSchedule: savedGrant.vestingSchedule
-  };
+  // The document name carries the grantee's real name when the stakeholder
+  // exists; "Unknown" is used only when no stakeholder can be resolved at all.
+  const granteeName = agreement.granteeName || 'Unknown';
 
-  let generatedContent = {};
-  try {
-    generatedContent = await documentTemplateService.generateDocument(templateMapping.templateId, variables);
-  } catch (_) {
-    // Template may not exist in DB yet; proceed with empty content
-  }
-
-  // Create the document record
   await databaseAdapter.create('Document', {
-    name: `Stock Option Agreement — ${stakeholderName}`,
+    name: `Stock Option Agreement — ${granteeName}`,
     type: 'agreement',
     category: 'legal',
     status: 'pending_signature',
@@ -72,8 +66,8 @@ async function autoGenerateGrantDocument(savedGrant) {
     companyId: savedGrant.companyId,
     generatedFrom: templateMapping.templateId,
     grantId: savedGrant.grantId,
-    content: generatedContent.content || '',
-    htmlContent: generatedContent.htmlContent || ''
+    content: agreement.content || '',
+    htmlContent: agreement.htmlContent || ''
   });
 }
 
