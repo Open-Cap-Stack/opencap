@@ -21,7 +21,11 @@ jest.mock('../../../services/databaseAdapter', () => ({
 }));
 
 jest.mock('../../../services/grantAgreementService', () => ({
-  buildGrantAgreement: jest.fn()
+  buildGrantAgreement: jest.fn(),
+  // Issue #2261: the controller now also stores a ZeroDB artifact for the
+  // agreement; default to null (no artifact) so the pre-existing suite, which
+  // only asserts inline content, keeps passing.
+  storeGrantAgreementArtifact: jest.fn().mockResolvedValue(null)
 }));
 
 // Issue #1261: exerciseGrant no longer writes the ledger itself — it delegates
@@ -249,6 +253,81 @@ describe('EquityGrant Controller', () => {
       expect(databaseAdapter.create).toHaveBeenCalledWith('Document', expect.objectContaining({
         name: 'Stock Option Agreement — Unknown'
       }));
+    });
+
+    // Issue #2261: the generated agreement is stored as a real ZeroDB artifact
+    // and its reference (fileId/artifactId + size + mimeType) is written onto
+    // the document record alongside the inline content.
+    it('persists the stored artifact reference on the document record', async () => {
+      req.body = validGrantData;
+      const mockSavedGrant = { _id: 'grant-doc-art-1', ...validGrantData, status: 'pending' };
+      databaseAdapter.create.mockResolvedValue(mockSavedGrant);
+      grantAgreementService.buildGrantAgreement.mockResolvedValue({
+        granteeName: 'Jane Doe',
+        companyName: 'Acme Inc',
+        content: 'Agreement text',
+        htmlContent: '<p>Agreement text</p>',
+        usedFallback: false
+      });
+      grantAgreementService.storeGrantAgreementArtifact.mockResolvedValue({
+        fileId: 'file-xyz-789',
+        artifactId: 'file-xyz-789',
+        fileKey: 'opencap/files/1-agreement.pdf',
+        size: 5120,
+        mimeType: 'application/pdf',
+        fileName: 'stock-option-agreement-Jane-Doe-GRANT-DOC-001.pdf',
+        fileContentBase64: 'JVBERi0xLjQK'
+      });
+
+      await equityGrantController.createEquityGrant(req, res);
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      // The artifact is stored from the built agreement + the saved grant.
+      expect(grantAgreementService.storeGrantAgreementArtifact).toHaveBeenCalledWith(
+        expect.objectContaining({ content: 'Agreement text' }),
+        mockSavedGrant,
+        expect.objectContaining({ granteeName: 'Jane Doe' })
+      );
+
+      const docCall = databaseAdapter.create.mock.calls.find(c => c[0] === 'Document');
+      expect(docCall).toBeDefined();
+      expect(docCall[1]).toMatchObject({
+        fileId: 'file-xyz-789',
+        artifactId: 'file-xyz-789',
+        size: 5120,
+        fileSize: 5120,
+        mimeType: 'application/pdf',
+        contentType: 'application/pdf',
+        fileName: 'stock-option-agreement-Jane-Doe-GRANT-DOC-001.pdf',
+        fileContentBase64: 'JVBERi0xLjQK'
+      });
+      // Inline content is kept in addition to the artifact.
+      expect(docCall[1].content).toBe('Agreement text');
+      expect(docCall[1].htmlContent).toBe('<p>Agreement text</p>');
+    });
+
+    it('still creates the document with inline content when artifact storage returns null', async () => {
+      req.body = validGrantData;
+      const mockSavedGrant = { _id: 'grant-doc-art-2', ...validGrantData, status: 'pending' };
+      databaseAdapter.create.mockResolvedValue(mockSavedGrant);
+      grantAgreementService.buildGrantAgreement.mockResolvedValue({
+        granteeName: 'Jane Doe',
+        companyName: 'Acme Inc',
+        content: 'Agreement text',
+        htmlContent: '<p>Agreement text</p>',
+        usedFallback: false
+      });
+      grantAgreementService.storeGrantAgreementArtifact.mockResolvedValue(null);
+
+      await equityGrantController.createEquityGrant(req, res);
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      const docCall = databaseAdapter.create.mock.calls.find(c => c[0] === 'Document');
+      expect(docCall).toBeDefined();
+      // No artifact fields written (not even as nulls) when storage fails.
+      expect(docCall[1].fileId).toBeUndefined();
+      expect(docCall[1].artifactId).toBeUndefined();
+      expect(docCall[1].content).toBe('Agreement text');
     });
   });
 

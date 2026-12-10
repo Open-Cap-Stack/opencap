@@ -27,8 +27,10 @@
  * to a built-in agreement so a grant never produces a silently-empty document.
  */
 
+const PDFDocument = require('pdfkit');
 const databaseAdapter = require('./databaseAdapter');
 const documentTemplateService = require('./documentTemplateService');
+const fileStorageService = require('./fileStorageService');
 
 /**
  * Resolve a stakeholder's display name from a row, tolerating the several
@@ -322,6 +324,154 @@ function hasText(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/**
+ * Issue #2261: a filesystem-safe fragment for the stored artifact's filename.
+ * Collapses anything outside [A-Za-z0-9._-] to a single dash so a grantee name
+ * like "O'Brien, Jr." cannot smuggle a path separator or a quote into the
+ * file_name the storage layer and the Content-Disposition header both echo.
+ * @param {string} value
+ * @returns {string}
+ */
+function slugifyForFilename(value) {
+  const base = String(value ?? '').trim();
+  if (!base) return '';
+  return base
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+}
+
+/**
+ * Issue #2261: render the agreement to a real PDF document (Buffer).
+ *
+ * The 409A report path (services/valuation409APdfService.js) already proves
+ * pdfkit is the repo's PDF engine; this reuses it but builds an in-memory
+ * Buffer via the data/end events rather than writing a temp file, so the bytes
+ * can be handed straight to the storage layer with no disk round-trip.
+ *
+ * The agreement already carries a plain-text `content` (the built-in renderer
+ * and the DB-template renderer both populate it). We lay that out verbatim so
+ * the PDF reads exactly as the stored inline text — there is one source of
+ * truth for the agreement body, not a second hand-maintained copy.
+ *
+ * @param {{ content: string, htmlContent: string }} agreement
+ * @param {Object} [meta]
+ * @param {string} [meta.title] - document title drawn at the top of page 1
+ * @returns {Promise<Buffer>} the rendered PDF bytes
+ */
+function renderAgreementPdf(agreement, meta = {}) {
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({ size: 'LETTER', margin: 54 });
+      const chunks = [];
+      doc.on('data', chunk => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      const title = meta.title || 'Grant Agreement';
+      doc.fontSize(16).font('Helvetica-Bold').text(title, { align: 'left' });
+      doc.moveDown(0.5);
+
+      const body = hasText(agreement && agreement.content)
+        ? agreement.content
+        : 'This agreement was generated automatically and is pending signature.';
+
+      doc.fontSize(11).font('Helvetica');
+      // Preserve the blank-line paragraph breaks the text body uses.
+      for (const paragraph of String(body).split('\n')) {
+        if (paragraph.trim().length === 0) {
+          doc.moveDown(0.5);
+        } else {
+          doc.text(paragraph, { align: 'left' });
+        }
+      }
+
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+/**
+ * Issue #2261: render the built agreement to a PDF artifact and persist it to
+ * ZeroDB file storage, scoped to the grant's company.
+ *
+ * Reuses fileStorageService.uploadFile — the repo's one file-bytes path, which
+ * posts the content to the configured project's /database/files endpoint and
+ * stamps file_metadata.companyId. That companyId stamp is what makes the
+ * artifact company-scoped: fileStorageService.listFiles refuses to return a
+ * file whose metadata.companyId does not match the caller's, so the agreement
+ * cannot be enumerated cross-tenant. The ZeroDB client, project id and token
+ * all come from that shared service — no second client, no inline token.
+ *
+ * Failure is non-fatal and surfaced as a null return: a storage outage must not
+ * block grant creation or the inline-text document that already carries the
+ * agreement body. The caller keeps the inline content regardless.
+ *
+ * @param {{ content: string, htmlContent: string }} agreement
+ * @param {Object} grant - the saved EquityGrant row
+ * @param {Object} [options]
+ * @param {string} [options.granteeName] - resolved grantee name for the filename
+ * @param {string} [options.uploadedBy] - acting user id, for file metadata
+ * @returns {Promise<null|{ fileId: string, artifactId: string, fileKey: string, size: number, mimeType: string, fileName: string, fileContentBase64: string }>}
+ */
+async function storeGrantAgreementArtifact(agreement, grant, options = {}) {
+  if (!agreement || !grant || !grant.companyId) return null;
+
+  const granteeSlug = slugifyForFilename(options.granteeName) || 'grantee';
+  const grantSlug = slugifyForFilename(grant.grantId) || 'grant';
+  const fileName = `stock-option-agreement-${granteeSlug}-${grantSlug}.pdf`;
+
+  let pdfBuffer;
+  try {
+    // Called via module.exports so the renderer is a seam the suite can
+    // override to exercise the render-failure path without driving pdfkit to
+    // throw mid-stream.
+    pdfBuffer = await module.exports.renderAgreementPdf(agreement, {
+      title: `Stock Option Agreement — ${options.granteeName || 'Grantee'}`
+    });
+  } catch (err) {
+    // Rendering failed — leave the grant with inline content only.
+    return null;
+  }
+
+  try {
+    const uploaded = await fileStorageService.uploadFile(pdfBuffer, fileName, {
+      companyId: grant.companyId,
+      uploadedBy: options.uploadedBy,
+      category: 'legal',
+      metadata: {
+        grantId: grant.grantId,
+        documentType: 'agreement',
+        generatedFrom: 'grantAgreementService'
+      }
+    });
+
+    const fileId = uploaded && (uploaded.id || uploaded.fileId || uploaded.fileKey);
+    if (!fileId) return null;
+
+    return {
+      fileId,
+      // `artifactId` is the issue's vocabulary; the storage layer returns a
+      // single id, so both names resolve to it rather than inventing a second.
+      artifactId: fileId,
+      fileKey: uploaded.fileKey || null,
+      size: uploaded.size || pdfBuffer.length,
+      mimeType: uploaded.contentType || 'application/pdf',
+      fileName: uploaded.fileName || fileName,
+      // Kept alongside the storage reference so the download endpoint's
+      // base64 path (its preferred, Railway-safe branch) can serve the exact
+      // bytes without a storage round-trip; `fileId` still points at the
+      // persisted artifact for the remote-fetch branch and the preview size.
+      fileContentBase64: pdfBuffer.toString('base64')
+    };
+  } catch (err) {
+    // Upload failed — non-fatal; inline content remains on the document.
+    return null;
+  }
+}
+
 module.exports = {
   resolveGranteeName,
   resolveCompanyName,
@@ -330,5 +480,8 @@ module.exports = {
   formatPrice,
   grantTypeLabel,
   renderBuiltInAgreement,
-  buildGrantAgreement
+  buildGrantAgreement,
+  slugifyForFilename,
+  renderAgreementPdf,
+  storeGrantAgreementArtifact
 };

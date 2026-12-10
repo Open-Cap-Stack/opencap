@@ -57,6 +57,33 @@ async function autoGenerateGrantDocument(savedGrant) {
   // exists; "Unknown" is used only when no stakeholder can be resolved at all.
   const granteeName = agreement.granteeName || 'Unknown';
 
+  // Issue #2261: render the agreement to a real PDF and store it as a
+  // company-scoped ZeroDB artifact, then reference it on the document record so
+  // the document is genuinely downloadable/previewable with a real size — not
+  // inline text only. The store is non-blocking and non-fatal: a null return
+  // (render or upload failure) leaves the document with its inline body, which
+  // is still a valid, readable agreement. The artifact fields are spread in
+  // only when present, so a failed upload does not overwrite them with nulls.
+  const artifact = await grantAgreementService.storeGrantAgreementArtifact(
+    agreement,
+    savedGrant,
+    { granteeName: agreement.granteeName, uploadedBy: savedGrant.createdBy }
+  );
+
+  const artifactFields = artifact
+    ? {
+        fileId: artifact.fileId,
+        artifactId: artifact.artifactId,
+        fileKey: artifact.fileKey,
+        size: artifact.size,
+        fileSize: artifact.size,
+        mimeType: artifact.mimeType,
+        contentType: artifact.mimeType,
+        fileName: artifact.fileName,
+        fileContentBase64: artifact.fileContentBase64
+      }
+    : {};
+
   await databaseAdapter.create('Document', {
     name: `Stock Option Agreement — ${granteeName}`,
     type: 'agreement',
@@ -67,7 +94,8 @@ async function autoGenerateGrantDocument(savedGrant) {
     generatedFrom: templateMapping.templateId,
     grantId: savedGrant.grantId,
     content: agreement.content || '',
-    htmlContent: agreement.htmlContent || ''
+    htmlContent: agreement.htmlContent || '',
+    ...artifactFields
   });
 }
 
