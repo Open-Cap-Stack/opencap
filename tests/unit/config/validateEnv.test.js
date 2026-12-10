@@ -441,4 +441,129 @@ describe('validateEnvironment', () => {
       }
     });
   });
+
+  // Issue #2281: Sila Money (ACH integration phase 1) boot report — SANDBOX ONLY.
+  //
+  // Three states, like the QuickBooks report above: not configured (quiet info
+  // note), partially configured (loud warning), fully + sandbox-configured
+  // (info line naming the resolved base URL). A non-sandbox target is a loud
+  // warning (the service itself refuses to run in that state). None of this may
+  // ever throw — Sila is optional.
+  describe('Sila Money integration (#2281)', () => {
+    const ALL_SILA = [
+      'SILA_ENV', 'SILA_BASE_URL', 'SILA_APP_HANDLE', 'SILA_PRIVATE_KEY',
+      'SILA_API_KEY', 'SILA_APP_ID', 'SILA_OWNER_USER_ID',
+    ];
+
+    const partialWarning = (w) => w.includes('Sila Money integration is only PARTIALLY configured');
+    const notConfiguredNote = (n) => n.includes('Sila Money integration is not configured');
+    const notSandboxWarning = (w) => w.includes('NOT unambiguously pointed at the')
+      && w.includes('SANDBOX');
+    const hostNote = (n) => n.includes('Sila Money host in use') && n.includes('[SANDBOX]');
+
+    beforeEach(() => {
+      process.env.NODE_ENV = 'development';
+      process.env.JWT_SECRET = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6';
+      process.env.ZERODB_API_KEY = 'some-key';
+      process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+      ALL_SILA.forEach((v) => delete process.env[v]);
+    });
+
+    it('notes "not configured" (no warning) when none of the SILA vars are set', () => {
+      const result = validateEnvironment();
+      expect((result.info || []).some(notConfiguredNote)).toBe(true);
+      expect((result.warnings || []).some(partialWarning)).toBe(false);
+    });
+
+    it('warns when PARTIALLY configured (some SILA vars but missing a required one)', () => {
+      // app handle present, but no private key → cannot sign.
+      process.env.SILA_ENV = 'sandbox';
+      process.env.SILA_BASE_URL = 'https://sandbox.silamoney.com/0.2';
+      process.env.SILA_APP_HANDLE = 'ainative';
+      const result = validateEnvironment();
+      const w = (result.warnings || []).find(partialWarning);
+      expect(w).toBeDefined();
+      expect(w).toMatch(/SILA_PRIVATE_KEY/);
+      expect((result.info || []).some(notConfiguredNote)).toBe(false);
+    });
+
+    it('is quiet (no partial warning, no not-configured note) and reports the SANDBOX host when fully configured', () => {
+      process.env.SILA_ENV = 'sandbox';
+      process.env.SILA_BASE_URL = 'https://sandbox.silamoney.com/0.2';
+      process.env.SILA_APP_HANDLE = 'ainative';
+      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      const result = validateEnvironment();
+      expect((result.warnings || []).some(partialWarning)).toBe(false);
+      expect((result.warnings || []).some(notSandboxWarning)).toBe(false);
+      expect((result.info || []).some(notConfiguredNote)).toBe(false);
+      const note = (result.info || []).find(hostNote);
+      expect(note).toBeDefined();
+      expect(note).toMatch(/sandbox\.silamoney\.com/);
+    });
+
+    it('defaults to the sandbox base URL in the host report when SILA_BASE_URL is unset', () => {
+      process.env.SILA_ENV = 'sandbox';
+      process.env.SILA_APP_HANDLE = 'ainative';
+      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      const result = validateEnvironment();
+      const note = (result.info || []).find(hostNote);
+      expect(note).toMatch(/https:\/\/sandbox\.silamoney\.com\/0\.2/);
+    });
+
+    it('warns loudly when configured for a PRODUCTION Sila host', () => {
+      process.env.SILA_ENV = 'production';
+      process.env.SILA_BASE_URL = 'https://api.silamoney.com/0.2';
+      process.env.SILA_APP_HANDLE = 'ainative';
+      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      const result = validateEnvironment();
+      expect((result.warnings || []).some(notSandboxWarning)).toBe(true);
+      // Must NOT emit the sandbox host note for a non-sandbox config.
+      expect((result.info || []).some(hostNote)).toBe(false);
+    });
+
+    it('warns when SILA_ENV is sandbox but the base URL is a non-sandbox host', () => {
+      process.env.SILA_ENV = 'sandbox';
+      process.env.SILA_BASE_URL = 'https://evil.example.com/0.2';
+      process.env.SILA_APP_HANDLE = 'ainative';
+      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      const result = validateEnvironment();
+      expect((result.warnings || []).some(notSandboxWarning)).toBe(true);
+    });
+
+    it('never throws on account of Sila, even in production with Sila fully unset', () => {
+      process.env.NODE_ENV = 'production';
+      process.env.JWT_SECRET = 'a]3kF9!mZ#qR7wL$2pX8nC&5vB0jT*6d';
+      process.env.JWT_REFRESH_SECRET = 'r1e2f3r4e5s6h7s8e9c0r1e2t3k4e5y6';
+      process.env.ZERODB_API_KEY = 'valid-key';
+      process.env.PLUGIN_CLIENT_ID = 'x';
+      process.env.PLUGIN_CLIENT_SECRET = 'y';
+      process.env.PLUGIN_REDIRECT_URI = 'https://example.com/cb';
+      process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+      ALL_SILA.forEach((v) => delete process.env[v]);
+      try {
+        const result = validateEnvironment();
+        expect((result.errors || []).some((e) => /SILA/.test(e))).toBe(false);
+      } catch (err) {
+        expect(err.message).not.toMatch(/SILA/);
+      }
+    });
+
+    it('does not fail the boot even when Sila is configured for production (only warns)', () => {
+      process.env.NODE_ENV = 'production';
+      process.env.JWT_SECRET = 'a]3kF9!mZ#qR7wL$2pX8nC&5vB0jT*6d';
+      process.env.JWT_REFRESH_SECRET = 'r1e2f3r4e5s6h7s8e9c0r1e2t3k4e5y6';
+      process.env.ZERODB_API_KEY = 'valid-key';
+      process.env.PLUGIN_CLIENT_ID = 'x';
+      process.env.PLUGIN_CLIENT_SECRET = 'y';
+      process.env.PLUGIN_REDIRECT_URI = 'https://example.com/cb';
+      process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+      process.env.SILA_ENV = 'production';
+      process.env.SILA_BASE_URL = 'https://api.silamoney.com/0.2';
+      process.env.SILA_APP_HANDLE = 'ainative';
+      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      // validateEnv must not throw on account of Sila; the refusal lives in the
+      // service, not the boot validator.
+      expect(() => validateEnvironment()).not.toThrow();
+    });
+  });
 });

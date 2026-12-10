@@ -560,6 +560,89 @@ function validateEnvironment() {
     }
   }
 
+  // Issue #2281: Sila Money (ACH integration phase 1) boot report — SANDBOX ONLY.
+  //
+  // Three distinguishable states in the deploy log, consistent with the
+  // Mercury/x402/QuickBooks rules above (none of this may fail the boot — Sila
+  // is an optional integration and the rest of the API is fully usable without
+  // it):
+  //   - not configured at all → a quiet INFO note,
+  //   - partially configured   → a loud WARNING naming the missing vars (the
+  //     dangerous case: healthy at boot, failing only when Sila is first called),
+  //   - fully configured       → an INFO line reporting the resolved base URL
+  //     and that it is the SANDBOX.
+  //
+  // THE REPORT IS DERIVED FROM THE SAME VALUES services/silaService.js READS,
+  // not re-spelled — the x402 rule above: "a warning that disagrees with the
+  // thing it reports on is worse than none." The resolved base URL and the
+  // sandbox-only guard here match the service's _getBaseUrl() / _assertSandbox()
+  // exactly, so the report cannot drift from the code it describes.
+  //
+  // CRITICAL: the Sila service HARD-REFUSES to run unless SILA_ENV==='sandbox'
+  // AND the base URL contains 'sandbox.silamoney.com'. This block reports a
+  // production-pointed config as a WARNING so the misconfiguration is loud in
+  // the deploy log, but — like Mercury/QuickBooks — does not fail the boot; the
+  // refusal happens in the service itself the moment it is required/called.
+  {
+    // The vars that signal an intent to configure Sila at all.
+    const silaIdentityVars = {
+      SILA_APP_HANDLE: process.env.SILA_APP_HANDLE,
+      SILA_PRIVATE_KEY: process.env.SILA_PRIVATE_KEY,
+      SILA_API_KEY: process.env.SILA_API_KEY,
+      SILA_APP_ID: process.env.SILA_APP_ID,
+      SILA_ENV: process.env.SILA_ENV,
+      SILA_BASE_URL: process.env.SILA_BASE_URL,
+    };
+    const anySilaIntent = Object.values(silaIdentityVars).some(Boolean);
+
+    if (!anySilaIntent) {
+      info.push(
+        'Sila Money integration is not configured (no SILA_APP_HANDLE / '
+        + 'SILA_PRIVATE_KEY / SILA_ENV). This is an optional, SANDBOX-ONLY '
+        + 'integration (ACH integration phase 1, #2281).'
+      );
+    } else {
+      // Resolve the base URL exactly as services/silaService._getBaseUrl() does.
+      const resolvedBaseUrl = process.env.SILA_BASE_URL
+        || 'https://sandbox.silamoney.com/0.2';
+
+      // The vars the service requires to actually sign and send a request:
+      // SILA_APP_HANDLE (header) and SILA_PRIVATE_KEY (authsignature).
+      const missing = [];
+      if (!process.env.SILA_APP_HANDLE) missing.push('SILA_APP_HANDLE');
+      if (!process.env.SILA_PRIVATE_KEY) missing.push('SILA_PRIVATE_KEY');
+      if (missing.length > 0) {
+        warnings.push(
+          'Sila Money integration is only PARTIALLY configured — some SILA_* '
+          + 'env vars are set but these required ones are missing: '
+          + `${missing.join(', ')}. The integration will look healthy at boot and `
+          + 'fail only when Sila is first called (#2281).'
+        );
+      }
+
+      // The SANDBOX-ONLY guard, mirrored from silaService._assertSandbox(). A
+      // config that is NOT unambiguously sandbox is reported loudly here; the
+      // service itself refuses to run in that state.
+      const envIsSandbox = process.env.SILA_ENV === 'sandbox';
+      const urlIsSandbox = resolvedBaseUrl.includes('sandbox.silamoney.com');
+      if (!envIsSandbox || !urlIsSandbox) {
+        warnings.push(
+          'Sila Money is configured but NOT unambiguously pointed at the '
+          + `SANDBOX (SILA_ENV=${process.env.SILA_ENV || 'unset'}, base URL `
+          + `${resolvedBaseUrl}). silaService is SANDBOX-ONLY and will REFUSE to `
+          + "run unless SILA_ENV==='sandbox' and the base URL contains "
+          + "'sandbox.silamoney.com'. It will never touch Sila production or move "
+          + 'real money (#2281).'
+        );
+      } else {
+        info.push(
+          `Sila Money host in use: ${resolvedBaseUrl} [SANDBOX]. `
+          + 'silaService is SANDBOX-ONLY and refuses any non-sandbox target (#2281).'
+        );
+      }
+    }
+  }
+
   // Emit warnings for non-production environments
   if (warnings.length > 0) {
     warnings.forEach(w => console.warn(`WARNING: ${w}`));
