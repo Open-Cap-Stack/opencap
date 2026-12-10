@@ -371,11 +371,48 @@ exports.getEquityGrants = async (req, res) => {
       scopedGrants = equityGrantService.filterGrantsForEmployee(grants, idShapes);
     }
 
-    res.status(200).json(await withEmployeeNames(scopedGrants, companyId));
+    const named = await withEmployeeNames(scopedGrants, companyId);
+    res.status(200).json(withVesting(named));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 };
+
+/**
+ * Issue #2270: attach the ACTUAL vested position to each grant on the LIST read.
+ *
+ * Before this, GET /api/v1/equity-grants returned rows with `vestedShares`,
+ * `vestedPercentage` and `monthsElapsed` all null — so the admin Employee Equity
+ * list and the /vesting "Vested %" bar showed 0% even for grants years past
+ * their cliff. The computation is delegated to the shared grantVestingService
+ * (the same one GET /api/v1/me/equity uses), so the two endpoints cannot
+ * disagree.
+ *
+ * Thin by design: the controller only maps the service's result onto each row.
+ * Enrichment NEVER fails the request — a row whose vesting cannot be computed is
+ * returned unchanged rather than dropped, the same posture as withEmployeeNames.
+ *
+ * @param {Array} grants - rows already scoped and name-enriched
+ * @returns {Array} the rows with vesting fields populated
+ */
+function withVesting(grants) {
+  const rows = Array.isArray(grants) ? grants : [];
+  const asOf = new Date();
+  return rows.map((grant) => {
+    try {
+      const v = equityGrantService.calculateVestedShares(grant, asOf);
+      return {
+        ...grant,
+        vestedShares: v.vestedShares,
+        vestedPercentage: v.vestedPercentage,
+        unvestedShares: v.unvestedShares,
+        monthsElapsed: v.monthsElapsed
+      };
+    } catch {
+      return grant;
+    }
+  });
+}
 
 /**
  * Get a single equity grant by ID

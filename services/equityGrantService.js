@@ -11,6 +11,9 @@ const { v4: uuidv4 } = require('uuid');
 // Issue #1800: the shared numeric coercion (#1779/#1784). ZeroDB returns
 // numeric fields as STRINGS for real rows, and `+` on strings concatenates.
 const { numericField } = require('../utils/numericField');
+// Issue #2270: one shared, tested vesting computation used by both
+// GET /api/v1/equity-grants and GET /api/v1/me/equity.
+const grantVestingService = require('./grantVestingService');
 
 // Grant templates for common grant types
 const GRANT_TEMPLATES = [
@@ -90,39 +93,41 @@ class EquityGrantService {
    * @returns {Object} Vesting calculation result
    */
   calculateVestedShares(grant, asOfDate = new Date()) {
-    const {
-      vestingSchedule
-    } = grant;
-
     /**
-     * Issue #1800: coerced ONCE, at the top, so every return path below is a
-     * number.
+     * Issue #2270: the vesting math now lives in the shared `grantVestingService`
+     * so GET /api/v1/equity-grants and GET /api/v1/me/equity compute the SAME
+     * numbers from one definition. That service is also what fixed the two live
+     * defects this method carried:
      *
-     * Previously `numberOfShares` was destructured raw and returned verbatim
-     * on three of the four paths, so this function's RETURN TYPE depended on
-     * where in the vesting timeline the grant was:
+     *   1. It only read a NESTED `vestingSchedule` object
+     *      (`vestingPeriodMonths`/`cliffMonths`). Real grant rows store the
+     *      schedule as TOP-LEVEL `cliff`/`vestingDuration`/`grantDate` with
+     *      `vestingSchedule` holding a STRING LABEL ("4yr-1yr-cliff"), so
+     *      `cliffMonths`/`effectiveVestingMonths` were `undefined` and the
+     *      straight-line math divided by `undefined` -> `NaN` -> null on the
+     *      wire. A grant 36/48 months in reported 0% / null.
+     *   2. `_monthsBetween` read a UTC-parsed date-only string through LOCAL
+     *      getters, under-counting by a month on hosts west of UTC (#2069 family).
      *
-     *   no vestingSchedule   -> vestedShares   = "1000000"  string
-     *   before cliff         -> unvestedShares = "1000000"  string
-     *   fully vested         -> vestedShares   = "1000000"  string
-     *   partially vested     -> vestedShares   = 500000     number (`*` coerces)
+     * `grantVestingService.computeGrantVesting` normalises both field shapes and
+     * does the date math on explicit Y/M/D integers. The legacy extra fields
+     * (`monthsUntilNextVest`, `fullyVested`, `monthsUntilFullVesting`) are
+     * preserved here so existing consumers see no contract change — only the
+     * previously-null values are now populated.
      *
-     * No caller could tell which it was getting without checking. The two
-     * in-repo consumers survive only because they happen to use coercing
-     * operators (`Math.max(0, vested - exercised)` and `-`) — luck, not
-     * design, and the next caller that writes `+` reintroduces #1772 a fifth
-     * time. These values also reach the client verbatim via
-     * `summary.grants[].vestedShares`.
-     *
-     * Fallback 0 here rather than `undefined`: unlike the summary totals
-     * above, this function has no channel for reporting a bad row, and
-     * `undefined` would propagate NaN into every percentage and date
-     * calculation below it. The summary's `unreadableShareCounts` is where a
-     * corrupt row is surfaced.
+     * The no-vestingSchedule-and-no-date case stays "fully vested" for backward
+     * compatibility: a grant with neither a schedule nor a grant date is treated
+     * as immediately/fully vested, as before #2270.
      */
     const numberOfShares = numericField(grant.numberOfShares);
 
-    if (!vestingSchedule) {
+    const hasSchedule = grant.vestingSchedule || grant.cliff !== undefined
+      || grant.vestingDuration !== undefined;
+    const hasStart = grant.vestingStartDate
+      || (grant.vestingSchedule && typeof grant.vestingSchedule === 'object' && grant.vestingSchedule.vestingStartDate)
+      || grant.grantDate;
+
+    if (!hasSchedule && !hasStart) {
       return {
         vestedShares: numberOfShares,
         vestedPercentage: 100,
@@ -130,68 +135,28 @@ class EquityGrantService {
       };
     }
 
-    const {
-      vestingPeriodMonths,
-      totalMonths,
-      cliffMonths,
-      vestingFrequency
-    } = vestingSchedule;
+    const v = grantVestingService.computeGrantVesting(grant, asOfDate);
 
-    // vestingStartDate may be top-level on the grant or nested in vestingSchedule
-    const startDate = new Date(grant.vestingStartDate || vestingSchedule.vestingStartDate || grant.grantDate);
-    // Support both vestingPeriodMonths and totalMonths field names
-    const effectiveVestingMonths = vestingPeriodMonths || totalMonths;
-    const checkDate = new Date(asOfDate);
-
-    // Calculate months elapsed
-    const monthsElapsed = this._monthsBetween(startDate, checkDate);
-
-    // Before cliff - no vesting
-    if (monthsElapsed < cliffMonths) {
-      return {
-        vestedShares: 0,
-        vestedPercentage: 0,
-        unvestedShares: numberOfShares,
-        monthsElapsed,
-        monthsUntilNextVest: cliffMonths - monthsElapsed
-      };
-    }
-
-    // After full vesting period
-    if (monthsElapsed >= effectiveVestingMonths) {
-      return {
-        vestedShares: numberOfShares,
-        vestedPercentage: 100,
-        unvestedShares: 0,
-        monthsElapsed,
-        fullyVested: true
-      };
-    }
-
-    // Calculate vested amount based on frequency
-    let vestedMonths;
-    switch (vestingFrequency) {
-      case 'quarterly':
-        vestedMonths = Math.floor(monthsElapsed / 3) * 3;
-        break;
-      case 'annually':
-        vestedMonths = Math.floor(monthsElapsed / 12) * 12;
-        break;
-      case 'monthly':
-      default:
-        vestedMonths = monthsElapsed;
-    }
-
-    const vestedPercentage = (vestedMonths / effectiveVestingMonths) * 100;
-    const vestedShares = Math.floor((vestedMonths / effectiveVestingMonths) * numberOfShares);
-
-    return {
-      vestedShares,
-      vestedPercentage: Math.round(vestedPercentage * 100) / 100,
-      unvestedShares: numberOfShares - vestedShares,
-      monthsElapsed,
-      monthsUntilFullVesting: effectiveVestingMonths - monthsElapsed
+    const result = {
+      vestedShares: v.vestedShares,
+      vestedPercentage: v.vestedPercentage,
+      unvestedShares: v.unvestedShares,
+      monthsElapsed: v.monthsElapsed,
+      cliffReached: v.cliffReached
     };
+
+    // Preserve the legacy ancillary fields the pre-#2270 shape exposed.
+    const { cliffMonths, durationMonths } =
+      grantVestingService._normalizeVestingInputs(grant);
+    if (!v.cliffReached) {
+      result.monthsUntilNextVest = Math.max(0, cliffMonths - v.monthsElapsed);
+    } else if (v.monthsElapsed >= durationMonths) {
+      result.fullyVested = true;
+    } else {
+      result.monthsUntilFullVesting = Math.max(0, durationMonths - v.monthsElapsed);
+    }
+
+    return result;
   }
 
   /**

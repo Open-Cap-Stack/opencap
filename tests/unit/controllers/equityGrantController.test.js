@@ -353,7 +353,79 @@ describe('EquityGrant Controller', () => {
 
       expect(databaseAdapter.find).toHaveBeenCalledWith('EquityGrant', { companyId: 'COMP-001' });
       expect(res.statusCode).toBe(200);
-      expect(JSON.parse(res._getData())).toEqual(mockGrants);
+      // Issue #2270: the list now enriches each grant with its computed vesting
+      // position. These mock grants carry no schedule/grantDate, so they take the
+      // "no schedule" branch (fully vested). Assert the original fields survive
+      // AND the vesting fields are populated (non-null) rather than exact-equals
+      // the bare mock, which no longer matches the richer response.
+      const body = JSON.parse(res._getData());
+      expect(body).toHaveLength(2);
+      body.forEach((g, i) => {
+        expect(g.grantId).toBe(mockGrants[i].grantId);
+        expect(g.numberOfShares).toBe(mockGrants[i].numberOfShares);
+        expect(g.vestedShares).not.toBeNull();
+        expect(g.vestedPercentage).not.toBeNull();
+        expect(g.unvestedShares).not.toBeNull();
+      });
+    });
+
+    // Issue #2270: the real live grant shape — top-level cliff/vestingDuration/
+    // grantDate with a STRING vestingSchedule label — must compute actual vested
+    // amounts on the list, not null. This runs the real equityGrantService (the
+    // controller suite does not mock it), so it exercises the whole path.
+    it('populates ACTUAL vested shares/% for a 36/48-month grant past its cliff (#2270)', async () => {
+      const mockGrants = [
+        {
+          _id: 'g-elena', grantId: 'GRANT-ELENA', companyId: 'COMP-001',
+          employeeId: 'stk-elena', numberOfShares: 8000,
+          grantDate: '2023-12-01', cliff: 12, vestingDuration: 48,
+          vestingSchedule: '4yr-1yr-cliff'
+        }
+      ];
+      databaseAdapter.find.mockResolvedValue(mockGrants);
+
+      await equityGrantController.getEquityGrants(req, res);
+
+      expect(res.statusCode).toBe(200);
+      const [grant] = JSON.parse(res._getData());
+      // 2023-12-01 -> at least 36 months ago (test runs 2026-12+), so >= 75%.
+      expect(grant.monthsElapsed).toBeGreaterThanOrEqual(36);
+      expect(grant.vestedPercentage).toBeGreaterThanOrEqual(75);
+      expect(grant.vestedShares).toBeGreaterThanOrEqual(6000);
+      expect(grant.vestedShares).toBeLessThan(8000);
+      expect(grant.unvestedShares).toBe(8000 - grant.vestedShares);
+      // No nulls on any vesting field.
+      expect(grant.vestedShares).not.toBeNull();
+      expect(grant.vestedPercentage).not.toBeNull();
+      expect(grant.monthsElapsed).not.toBeNull();
+    });
+
+    it('reports 0 vested before the cliff and 100% past the end date (#2270)', async () => {
+      const mockGrants = [
+        {
+          grantId: 'G-PRECLIFF', companyId: 'COMP-001', employeeId: 'stk-a',
+          numberOfShares: 5000, grantDate: '2026-03-01', cliff: 12,
+          vestingDuration: 48, vestingSchedule: '4yr-1yr-cliff'
+        },
+        {
+          grantId: 'G-DONE', companyId: 'COMP-001', employeeId: 'stk-b',
+          numberOfShares: 1000, grantDate: '2018-01-01', cliff: 12,
+          vestingDuration: 48, vestingSchedule: '4yr-1yr-cliff'
+        }
+      ];
+      databaseAdapter.find.mockResolvedValue(mockGrants);
+
+      await equityGrantController.getEquityGrants(req, res);
+
+      const body = JSON.parse(res._getData());
+      const pre = body.find((g) => g.grantId === 'G-PRECLIFF');
+      const done = body.find((g) => g.grantId === 'G-DONE');
+      expect(pre.vestedShares).toBe(0);
+      expect(pre.vestedPercentage).toBe(0);
+      expect(pre.unvestedShares).toBe(5000);
+      expect(done.vestedShares).toBe(1000);
+      expect(done.vestedPercentage).toBe(100);
+      expect(done.unvestedShares).toBe(0);
     });
 
     it('should filter grants by employeeId', async () => {
