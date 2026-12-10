@@ -136,20 +136,70 @@ function _normalizePrivKey(privHex) {
   }
   // Remove any internal whitespace (e.g. a key split across lines by the host).
   hex = hex.replace(/\s+/g, '');
+
+  // Issue #2283 (live): the deployed Railway SILA_PRIVATE_KEY is NOT raw hex — a
+  // failing /sila/status reported "contains non-hex chars (len 86)". 86 chars is
+  // base64 of 64 bytes, i.e. base64 of the 64-char hex KEY STRING. So when the
+  // value isn't hex, try base64-decoding it and accept the result if it is
+  // either a valid hex string (the real case here) or exactly 32 raw key bytes.
   if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0) {
+    const decoded = _tryBase64PrivKey(hex);
+    if (decoded) return decoded;
     // Report the SHAPE only — never the key bytes — so a failing /sila/status
-    // call pinpoints the cause (wrong length, non-hex chars, PEM/base64) without
+    // call pinpoints the cause (wrong length, non-hex chars, bad base64) without
     // leaking the secret.
     const shape = /^[0-9a-fA-F]*$/.test(hex)
       ? `hex but ${hex.length} chars (odd length)`
-      : `contains non-hex chars (len ${hex.length})`;
+      : `non-hex, not valid base64 of a key (len ${hex.length})`;
     throw new Error(`SILA_PRIVATE_KEY must be a hex-encoded secp256k1 key — got ${shape}`);
   }
+  return _hexToBytes(hex);
+}
+
+/**
+ * Convert an even-length hex string to a Uint8Array. Caller guarantees validity.
+ * @param {string} hex
+ * @returns {Uint8Array}
+ */
+function _hexToBytes(hex) {
   const bytes = new Uint8Array(hex.length / 2);
   for (let i = 0; i < bytes.length; i++) {
     bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
   }
   return bytes;
+}
+
+/**
+ * Best-effort decode of a base64-encoded private key into 32 key bytes.
+ * Handles the two realistic hosted-secret encodings:
+ *   1. base64 of the 64-char HEX STRING (the live Railway case) — decodes to an
+ *      ASCII hex string, which we then hex-decode.
+ *   2. base64 of the 32 RAW key bytes — decodes straight to 32 bytes.
+ * Returns null if the value is not usable as either (so the caller can raise a
+ * shape-only error). Never logs or returns the value on failure.
+ * @param {string} value - de-framed candidate (no 0x/quotes/whitespace)
+ * @returns {Uint8Array|null}
+ */
+function _tryBase64PrivKey(value) {
+  // base64 alphabet only (allow a small amount of '=' padding).
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
+  let buf;
+  try {
+    buf = Buffer.from(value, 'base64');
+  } catch (e) {
+    return null;
+  }
+  // Case 1: decoded bytes are the ASCII HEX key string (optionally 0x-prefixed).
+  // A secp256k1 key is exactly 32 bytes == 64 hex chars.
+  const asText = buf.toString('utf8').trim().replace(/^0x/i, '');
+  if (/^[0-9a-fA-F]{64}$/.test(asText)) {
+    return _hexToBytes(asText);
+  }
+  // Case 2: decoded to exactly 32 raw key bytes.
+  if (buf.length === 32) {
+    return new Uint8Array(buf);
+  }
+  return null;
 }
 
 /**

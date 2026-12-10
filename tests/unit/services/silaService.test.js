@@ -358,11 +358,30 @@ describe('silaService', () => {
       expect(sila._sign(KNOWN_BODY, `"0x${KNOWN_PRIV}"`)).toBe(KNOWN_SIG);
     });
 
-    it('reports the shape (never the bytes) on a non-hex key', () => {
+    it('reports the shape (never the bytes) on a non-hex, non-base64 key', () => {
       const sila = loadSilaFreshWith();
-      // 'xyz' is non-hex: the error names the charset problem, not the value.
-      expect(() => sila._sign('{}', 'xyz')).toThrow(/non-hex chars/i);
-      expect(() => sila._sign('{}', 'xyz')).not.toThrow(/xyz/);
+      // '!!!!' is neither hex nor base64: the error names the problem, not the value.
+      expect(() => sila._sign('{}', '!!!!')).toThrow(/not valid base64/i);
+      expect(() => sila._sign('{}', '!!!!')).not.toThrow(/!!!!/);
+    });
+
+    // Issue #2283 (live): the deployed Railway SILA_PRIVATE_KEY is base64 of the
+    // 64-char hex key STRING (the /sila/status failure reported "len 86"). The
+    // normalizer must decode base64 to the real key and sign identically.
+    it('decodes a base64-of-hex-string key (the live Railway shape) and signs identically', () => {
+      const sila = loadSilaFreshWith();
+      const b64 = Buffer.from(KNOWN_PRIV, 'utf8').toString('base64'); // 88 chars (padded)
+      expect(sila._sign(KNOWN_BODY, b64)).toBe(KNOWN_SIG);
+      // Also the 86-char no-padding form the live error reported.
+      const b64NoPad = b64.replace(/=+$/, '');
+      expect(b64NoPad.length).toBe(86);
+      expect(sila._sign(KNOWN_BODY, b64NoPad)).toBe(KNOWN_SIG);
+    });
+
+    it('decodes a base64-of-32-raw-bytes key and signs identically', () => {
+      const sila = loadSilaFreshWith();
+      const b64raw = Buffer.from(KNOWN_PRIV, 'hex').toString('base64'); // 44 chars
+      expect(sila._sign(KNOWN_BODY, b64raw)).toBe(KNOWN_SIG);
     });
   });
 
