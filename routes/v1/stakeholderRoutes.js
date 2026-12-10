@@ -4,13 +4,23 @@
  */
 
 const express = require('express');
+const multer = require('multer');
 const router = express.Router();
 const stakeholderController = require('../../controllers/stakeholderController');
+const stakeholderImportController = require('../../controllers/stakeholderImportController');
 const bulkReportsController = require('../../controllers/bulkReportsController');
 const { authenticateToken } = require('../../middleware/authMiddleware');
 const { hasRole } = require('../../middleware/rbacMiddleware');
 const { auditAction } = require('../../middleware/auditLog');
 const qsbsEligibilityService = require('../../services/qsbsEligibilityService');
+
+// Issue #2254: CSV/XLSX upload for bulk import. Memory storage (the buffer is
+// parsed in-process, never written to disk) with a 10 MB cap — a 350-row sheet
+// is a few hundred KB, so this is generous while bounding memory per request.
+const importUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
 
 // Apply authentication to all stakeholder routes
 router.use(authenticateToken);
@@ -20,6 +30,23 @@ router.use(authenticateToken);
  * Generate bulk reports for multiple stakeholders
  */
 router.post('/reports/bulk', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), bulkReportsController.generateBulkReports);
+
+/**
+ * GET /api/v1/stakeholders/import/template
+ * Issue #2254: download a CSV (or ?format=xlsx) template whose headers
+ * round-trip through POST /stakeholders/import. Declared BEFORE `/:id` so the
+ * literal path is not captured by the id param route.
+ */
+router.get('/import/template', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), stakeholderImportController.getImportTemplate);
+
+/**
+ * POST /api/v1/stakeholders/import
+ * Issue #2254: bulk import stakeholders from a CSV/XLSX upload (multipart field
+ * `file`) OR a JSON `rows` array. Company-scoped from the auth context only;
+ * idempotent by email within the company. Returns { created, updated, skipped,
+ * errors }. Declared BEFORE `/:id` for the same reason as the template route.
+ */
+router.post('/import', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), importUpload.single('file'), auditAction('import_stakeholders', 'stakeholder'), stakeholderImportController.importStakeholders);
 
 /**
  * GET /api/v1/stakeholders
