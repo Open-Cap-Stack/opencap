@@ -409,7 +409,11 @@ exports.createSPV = async (req, res) => {
       platformCarryPercentage: 5
     });
 
-    res.status(201).json(savedSPV);
+    // Issue #2279: the create response must carry the lowercase `name` clients
+    // read, not only the PascalCase `Name` the row stores — otherwise a caller
+    // reads back `name: null` on the SPV it just named. Shaped through the same
+    // helper the detail/list reads use, so the three responses agree.
+    res.status(201).json(withFounderLedShape(savedSPV));
   } catch (error) {
     res.status(500).json({ message: 'Failed to create SPV', error: error.message });
   }
@@ -430,8 +434,20 @@ exports.createSPV = async (req, res) => {
  * Non-destructive: it only fills in what the row does not already carry, and
  * touches nothing else.
  *
+ * Issue #2279: it also exposes a lowercase `name` alias for the stored `Name`
+ * field. SPV rows persist the name as PascalCase `Name` (that is what
+ * createSPV writes and what every read carries), but the frontend and API
+ * consumers read `spv.name`. getSPVs already built that alias inline per row;
+ * getSPVById and the create response did not, so both returned `name: null`
+ * for a correctly-saved SPV — the row had `Name` but no `name`. Resolving the
+ * alias here, on the one helper every read path runs through, keeps the three
+ * responses in agreement instead of each re-deriving the mapping (the drift
+ * that left the detail read nameless while the list showed a name). An
+ * existing lowercase `name` on the row is preserved; `status`/`spvId` are
+ * aliased the same way for symmetry with the list handler.
+ *
  * @param {Object} spv - Raw SPV row
- * @returns {Object} The row with spvType and hasSponsorCompany resolved
+ * @returns {Object} The row with spvType, hasSponsorCompany and name resolved
  */
 function withFounderLedShape(spv) {
   if (!spv || typeof spv !== 'object') return spv;
@@ -440,6 +456,11 @@ function withFounderLedShape(spv) {
     : (spv.spvType || 'fund_lead');
   return {
     ...spv,
+    // #2279: surface the saved name under the key clients read. `?? ` not `||`
+    // so an intentionally empty string is preserved rather than masked.
+    name: spv.name ?? spv.Name,
+    status: spv.status ?? spv.Status,
+    spvId: spv.spvId ?? spv.SPVID,
     spvType,
     hasSponsorCompany:
       spv.hasSponsorCompany !== undefined

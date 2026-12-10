@@ -90,7 +90,13 @@ describe('SPV Controller', () => {
       SPV.create.mockResolvedValue(mockSaved);
       await spvController.createSPV(req, res);
       expect(res.statusCode).toBe(201);
-      expect(JSON.parse(res._getData())).toEqual(mockSaved);
+      // Issue #2279: the create response is shaped through withFounderLedShape,
+      // so it carries every saved field plus the lowercase `name` alias clients
+      // read (the row stores PascalCase `Name`). Assert the saved fields survive
+      // and the alias is present, rather than byte-equality against the raw row.
+      const payload = JSON.parse(res._getData());
+      expect(payload).toMatchObject(mockSaved);
+      expect(payload.name).toBe('Test SPV');
     });
 
     it('should return 400 when required fields are missing', async () => {
