@@ -11,12 +11,14 @@ const settingsController = require('../../../controllers/settingsController');
 const Settings = require('../../../models/Settings');
 const User = require('../../../models/User');
 const Company = require('../../../models/Company');
+const fileStorageService = require('../../../services/fileStorageService');
 const httpMocks = require('node-mocks-http');
 
 // Mock the models
 jest.mock('../../../models/Settings');
 jest.mock('../../../models/User');
 jest.mock('../../../models/Company');
+jest.mock('../../../services/fileStorageService');
 
 describe('Settings Controller', () => {
     let req, res;
@@ -522,6 +524,190 @@ describe('Settings Controller', () => {
             await settingsController.resetCompanySettings(req, res);
 
             expect(res.statusCode).toBe(200);
+        });
+    });
+
+    // ── Issue #2298: company logo upload / read ──────────────────────────────
+    describe('uploadCompanyLogo', () => {
+        const companyId = 'company_logo';
+        const userId = 'founder_1';
+        // 1x1 transparent PNG — a valid image stand-in for an uploaded logo.
+        const tinyPng = Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+            'base64'
+        );
+
+        const setupAuthorized = () => {
+            req.params = { id: companyId };
+            req.user = { userId, role: 'founder', companyId };
+            Company.findByCompanyId.mockResolvedValue({ companyId });
+            User.findByUserId.mockResolvedValue({ userId, role: 'founder', companyId });
+        };
+
+        it('stores the returned fileId in Settings.branding.logo and returns it', async () => {
+            setupAuthorized();
+            req.file = { buffer: tinyPng, originalname: 'logo.png', mimetype: 'image/png' };
+
+            fileStorageService.uploadFile.mockResolvedValue({
+                id: 'file_abc123',
+                fileName: 'logo.png',
+                contentType: 'image/png',
+                size: tinyPng.length,
+            });
+            Settings.getCompanySettings.mockResolvedValue({ companyId, branding: { logo: null } });
+            Settings.updateCompanySettings.mockResolvedValue({
+                companyId,
+                branding: { logo: 'file_abc123', primaryColor: '#000000' },
+            });
+
+            await settingsController.uploadCompanyLogo(req, res);
+
+            // Reused the shared storage service, scoped to the company.
+            expect(fileStorageService.uploadFile).toHaveBeenCalledWith(
+                tinyPng,
+                'logo.png',
+                expect.objectContaining({ companyId, category: 'company-logo' })
+            );
+            // Persisted the fileId into branding.logo via a partial (deep-merge) update.
+            expect(Settings.updateCompanySettings).toHaveBeenCalledWith(companyId, {
+                branding: { logo: 'file_abc123' },
+            });
+
+            expect(res.statusCode).toBe(200);
+            const data = JSON.parse(res._getData());
+            expect(data.logo).toBe('file_abc123');
+            expect(data.logoFileId).toBe('file_abc123');
+            expect(data.logoUrl).toBe('/api/v1/files/file_abc123/download');
+        });
+
+        it('creates default settings first when the company has none', async () => {
+            setupAuthorized();
+            req.file = { buffer: tinyPng, originalname: 'logo.png', mimetype: 'image/png' };
+
+            fileStorageService.uploadFile.mockResolvedValue({ id: 'file_x', fileName: 'logo.png' });
+            Settings.getCompanySettings.mockResolvedValue(null);
+            Settings.createCompanySettings.mockResolvedValue({ companyId, branding: { logo: null } });
+            Settings.updateCompanySettings.mockResolvedValue({ companyId, branding: { logo: 'file_x' } });
+
+            await settingsController.uploadCompanyLogo(req, res);
+
+            expect(Settings.createCompanySettings).toHaveBeenCalledWith(companyId);
+            expect(res.statusCode).toBe(200);
+        });
+
+        it('returns 400 when no file is provided', async () => {
+            setupAuthorized();
+            req.file = undefined;
+
+            await settingsController.uploadCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(400);
+            expect(fileStorageService.uploadFile).not.toHaveBeenCalled();
+        });
+
+        it('returns 400 when the storage service rejects the type/size', async () => {
+            setupAuthorized();
+            req.file = { buffer: tinyPng, originalname: 'logo.bmp', mimetype: 'image/bmp' };
+            fileStorageService.uploadFile.mockRejectedValue(new Error('File type not allowed'));
+
+            await settingsController.uploadCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(400);
+            expect(Settings.updateCompanySettings).not.toHaveBeenCalled();
+        });
+
+        it('returns 404 when the company does not exist', async () => {
+            req.params = { id: companyId };
+            req.user = { userId, role: 'founder', companyId };
+            Company.findByCompanyId.mockResolvedValue(null);
+            Company.findById.mockResolvedValue(null);
+
+            await settingsController.uploadCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(404);
+        });
+
+        it('returns 403 for a caller outside the company (non-platform role)', async () => {
+            req.params = { id: companyId };
+            req.user = { userId, role: 'founder', companyId: 'other_company' };
+            Company.findByCompanyId.mockResolvedValue({ companyId });
+            User.findByUserId.mockResolvedValue({ userId, role: 'founder', companyId: 'other_company' });
+            req.file = { buffer: tinyPng, originalname: 'logo.png', mimetype: 'image/png' };
+
+            await settingsController.uploadCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(403);
+            expect(fileStorageService.uploadFile).not.toHaveBeenCalled();
+        });
+
+        it('returns 500 on an unexpected (non-type/size) storage error', async () => {
+            setupAuthorized();
+            req.file = { buffer: tinyPng, originalname: 'logo.png', mimetype: 'image/png' };
+            fileStorageService.uploadFile.mockRejectedValue(new Error('ZeroDB unreachable'));
+
+            await settingsController.uploadCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(500);
+            expect(Settings.updateCompanySettings).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('getCompanyLogo', () => {
+        const companyId = 'company_logo_read';
+        const userId = 'admin_1';
+
+        const setupAuthorized = () => {
+            req.params = { id: companyId };
+            req.user = { userId, role: 'admin', companyId };
+            Company.findByCompanyId.mockResolvedValue({ companyId });
+            User.findByUserId.mockResolvedValue({ userId, role: 'admin', companyId });
+        };
+
+        it('returns the current logo fileId and a fetch URL', async () => {
+            setupAuthorized();
+            Settings.getCompanySettings.mockResolvedValue({
+                companyId,
+                branding: { logo: 'file_logo_99' },
+            });
+
+            await settingsController.getCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(200);
+            const data = JSON.parse(res._getData());
+            expect(data.logo).toBe('file_logo_99');
+            expect(data.logoUrl).toBe('/api/v1/files/file_logo_99/download');
+        });
+
+        it('returns a 200 with null logo when none is set (not a 404)', async () => {
+            setupAuthorized();
+            Settings.getCompanySettings.mockResolvedValue({ companyId, branding: { logo: null } });
+
+            await settingsController.getCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(200);
+            const data = JSON.parse(res._getData());
+            expect(data.logo).toBeNull();
+            expect(data.logoUrl).toBeNull();
+        });
+
+        it('returns 403 for a caller outside the company', async () => {
+            req.params = { id: companyId };
+            req.user = { userId, role: 'admin', companyId: 'other' };
+            Company.findByCompanyId.mockResolvedValue({ companyId });
+            User.findByUserId.mockResolvedValue({ userId, role: 'admin', companyId: 'other' });
+
+            await settingsController.getCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(403);
+        });
+
+        it('returns 500 when settings lookup throws', async () => {
+            setupAuthorized();
+            Settings.getCompanySettings.mockRejectedValue(new Error('db down'));
+
+            await settingsController.getCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(500);
         });
     });
 });

@@ -12,6 +12,11 @@ const fileStorageService = require('../services/fileStorageService');
 const eventStreamingService = require('../services/eventStreamingService');
 const documentGeneratorService = require('../services/documentGeneratorService');
 const DocumentFolder = require('../models/DocumentFolder');
+// Issue #2298: generated documents carry the company's uploaded logo in the
+// letterhead slot the design system (#2297) reserves. The logo's fileId lives
+// in Settings.branding.logo; generateDocument resolves it and passes the image
+// bytes to the generator.
+const Settings = require('../models/Settings');
 const { errorResponse } = require('../middleware/errorResponse');
 const {
     assertCompanyOwnership,
@@ -2079,6 +2084,62 @@ exports.getFolderContents = async (req, res) => {
 };
 
 /**
+ * Resolve the company's uploaded logo to image BYTES the PDF generator can draw
+ * (issue #2298), or `null` to fall back to the neutral monogram.
+ *
+ * Returns null — never throws — for every path that is not a fetchable raster
+ * image, so a missing, broken, or SVG logo degrades to the #2297 monogram
+ * fallback rather than failing document generation:
+ *   - no companyId, no settings, or no stored logo    -> null
+ *   - stored logo is an SVG (PDFKit's doc.image cannot rasterise SVG) -> null
+ *   - the file row is gone / download fails            -> null (logged)
+ *
+ * PNG and JPEG are returned as a Buffer, which renderLetterhead draws via
+ * doc.image(buffer, ...). Any other raster type ZeroDB happens to hold is passed
+ * through as a Buffer too; PDFKit will reject an unsupported one and the
+ * generator's own try/catch then falls back — so an unexpected type still cannot
+ * break generation.
+ *
+ * @param {string} companyId
+ * @returns {Promise<Buffer|null>}
+ */
+async function resolveCompanyLogo(companyId) {
+    if (!companyId) {
+        return null;
+    }
+
+    try {
+        const settings = await Settings.getCompanySettings(companyId);
+        const logoFileId = settings && settings.branding && settings.branding.logo;
+        if (!logoFileId) {
+            return null;
+        }
+
+        const file = await fileStorageService.downloadFile(logoFileId, { includeMetadata: true });
+        if (!file || !file.data) {
+            return null;
+        }
+
+        // SVG cannot be drawn by PDFKit's doc.image — fall back to the monogram.
+        // Detect via the stored content type AND a sniff of the bytes (the stored
+        // type can be application/octet-stream for a drag-dropped .svg).
+        const contentType = String(file.contentType || '').toLowerCase();
+        const buffer = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data);
+        const head = buffer.slice(0, 256).toString('utf8').toLowerCase();
+        if (contentType.includes('svg') || head.includes('<svg') || head.includes('<?xml')) {
+            return null;
+        }
+
+        return buffer;
+    } catch (error) {
+        // Branding is best-effort: a logo that cannot be resolved must never
+        // block the document. Log and fall back.
+        console.warn(`Could not resolve company logo for ${companyId}: ${error.message}`);
+        return null;
+    }
+}
+
+/**
  * Generate a legal document PDF (RSPA, Stock Certificate, or 83(b) Election)
  * and store it as a document record in ZeroDB.
  *
@@ -2129,8 +2190,18 @@ exports.generateDocument = async (req, res) => {
             return errorResponse(res, 400, `Missing required fields: ${missing.join(', ')}`);
         }
 
+        // Issue #2298: resolve the company's uploaded logo and hand its bytes to
+        // the generator, which draws it in the letterhead slot (#2297). A caller
+        // may still override with an explicit `params.logo`; otherwise the
+        // stored company logo is used, and when none resolves the generator
+        // renders the neutral monogram fallback. resolveCompanyLogo never throws.
+        const targetCompanyId = resolveTargetCompanyId(req);
+        const resolvedLogo =
+            params.logo !== undefined ? params.logo : await resolveCompanyLogo(targetCompanyId);
+        const generatorParams = { ...params, logo: resolvedLogo };
+
         // Generate the PDF
-        const pdfBuffer = await generator.fn(params);
+        const pdfBuffer = await generator.fn(generatorParams);
 
         // Build a document record and persist to ZeroDB
         const now = new Date().toISOString();

@@ -10,8 +10,10 @@
 const Settings = require('../models/Settings');
 const User = require('../models/User');
 const Company = require('../models/Company');
+const fileStorageService = require('../services/fileStorageService');
 
 const { isPlatformRole } = require('../middleware/companyScope');
+const { LOGO_ALLOWED_SERVICE_TYPES, MAX_LOGO_SIZE_BYTES } = require('../middleware/logoUploadFilter');
 
 /**
  * Issue #1094: decide whether a caller may act on a company's settings.
@@ -397,11 +399,172 @@ const resetCompanySettings = async (req, res) => {
     }
 };
 
+/**
+ * Resolve the caller, the target company, and the access decision shared by the
+ * logo handlers. Returns `{ ok: false, status, error }` when the request must be
+ * refused, or `{ ok: true, companyId }` to proceed. Keeping this in one place
+ * means the logo read and write apply the SAME scope rule (#1094) as the
+ * settings read/write above, rather than drifting into a fourth hand-rolled
+ * check — the exact divergence #1094 was filed about.
+ */
+const resolveLogoAccess = async (req) => {
+    const { id: companyId } = req.params;
+
+    const company = await Company.findByCompanyId(companyId) || await Company.findById(companyId);
+    if (!company) {
+        return { ok: false, status: 404, error: 'Company not found' };
+    }
+
+    const userId = req.user && req.user.userId;
+    const user = await User.findByUserId(userId) || await User.findById(userId);
+    if (!user) {
+        return { ok: false, status: 401, error: 'User not found' };
+    }
+
+    if (!mayAccessCompanySettings(user, companyId, company)) {
+        return { ok: false, status: 403, error: 'Access denied to company settings' };
+    }
+
+    return { ok: true, companyId };
+};
+
+/**
+ * Shape the public logo view: the stored fileId plus a relative fetch URL the
+ * frontend and the PDF generator can both resolve. The URL is built from the
+ * existing file-storage download route (`GET /api/v1/files/:id/download`) rather
+ * than minting a presigned URL here — presigning is a per-request concern and
+ * the stored value must stay stable.
+ */
+const logoView = (branding) => {
+    const logoFileId = branding && branding.logo ? branding.logo : null;
+    return {
+        logo: logoFileId,
+        logoFileId,
+        logoUrl: logoFileId ? `/api/v1/files/${logoFileId}/download` : null,
+    };
+};
+
+/**
+ * Upload (or replace) the company logo.
+ * @route POST /api/v1/companies/:id/logo
+ *
+ * Reuses fileStorageService.uploadFile() — the same base64-into-ZeroDB path as
+ * POST /api/v1/files — rather than inventing a storage mechanism, then persists
+ * the returned fileId into Settings.branding.logo for this company. The route
+ * wires multer (memory storage), the image-only `logoFileFilter`, the 2MB cap,
+ * and `hasRole(['super_admin','admin','founder'])`; this handler adds the
+ * company-scope decision and the storage.
+ */
+const uploadCompanyLogo = async (req, res) => {
+    try {
+        const access = await resolveLogoAccess(req);
+        if (!access.ok) {
+            return res.status(access.status).json({ error: access.error });
+        }
+        const { companyId } = access;
+
+        if (!req.file || !req.file.buffer) {
+            return res.status(400).json({ error: 'No logo file provided' });
+        }
+
+        // Upload the image into ZeroDB via the shared service. `allowedTypes`
+        // and `maxSize` are passed so the service's own validateFile() agrees
+        // with the multer filter — SVG is not in the service's default list, so
+        // it must be named explicitly here.
+        let uploaded;
+        try {
+            uploaded = await fileStorageService.uploadFile(
+                req.file.buffer,
+                req.file.originalname,
+                {
+                    companyId,
+                    uploadedBy: req.user && req.user.userId,
+                    category: 'company-logo',
+                    allowedTypes: LOGO_ALLOWED_SERVICE_TYPES,
+                    maxSize: MAX_LOGO_SIZE_BYTES,
+                    metadata: { purpose: 'company-logo' },
+                }
+            );
+        } catch (uploadError) {
+            if (
+                uploadError.message &&
+                (uploadError.message.includes('size') || uploadError.message.includes('not allowed'))
+            ) {
+                return res.status(400).json({ error: uploadError.message });
+            }
+            throw uploadError;
+        }
+
+        const fileId = uploaded.id;
+
+        // Store the fileId in Settings.branding.logo. updateCompanySettings
+        // deep-merges, so only branding.logo changes; other branding fields and
+        // every other settings category are preserved (the GET→merge→PUT rule).
+        let settings = await Settings.getCompanySettings(companyId);
+        if (!settings) {
+            settings = await Settings.createCompanySettings(companyId);
+        }
+
+        const updated = await Settings.updateCompanySettings(companyId, {
+            branding: { logo: fileId },
+        });
+
+        return res.status(200).json({
+            message: 'Company logo uploaded',
+            ...logoView(updated && updated.branding),
+            fileName: uploaded.fileName,
+            contentType: uploaded.contentType,
+            size: uploaded.size,
+        });
+    } catch (error) {
+        console.error('Error uploading company logo:', error);
+        return res.status(500).json({
+            error: 'Error uploading company logo',
+            message: error.message,
+        });
+    }
+};
+
+/**
+ * Get the company's current logo (fileId + a fetch URL).
+ * @route GET /api/v1/companies/:id/logo
+ *
+ * Exposes the logo in a small, dedicated shape so the Settings → Company Assets
+ * page and the generator can both read it without parsing the full settings
+ * blob. Returns `{ logo: null, logoUrl: null }` when no logo is set — a 200, not
+ * a 404, because "this company has no logo yet" is a normal state the UI renders
+ * (the monogram fallback), not an error.
+ */
+const getCompanyLogo = async (req, res) => {
+    try {
+        const access = await resolveLogoAccess(req);
+        if (!access.ok) {
+            return res.status(access.status).json({ error: access.error });
+        }
+        const { companyId } = access;
+
+        let settings = await Settings.getCompanySettings(companyId);
+        if (!settings) {
+            settings = await Settings.createCompanySettings(companyId);
+        }
+
+        return res.status(200).json(logoView(settings && settings.branding));
+    } catch (error) {
+        console.error('Error fetching company logo:', error);
+        return res.status(500).json({
+            error: 'Error fetching company logo',
+            message: error.message,
+        });
+    }
+};
+
 module.exports = {
     getUserSettings,
     updateUserSettings,
     getCompanySettings,
     updateCompanySettings,
     resetUserSettings,
-    resetCompanySettings
+    resetCompanySettings,
+    uploadCompanyLogo,
+    getCompanyLogo
 };
