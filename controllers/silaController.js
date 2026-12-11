@@ -35,12 +35,12 @@ exports.getStatus = async (req, res) => {
       ok: result.ok === true,
       env: result.env,
       baseUrl: result.baseUrl,
-      // Issue #2291 diagnostics — all PUBLIC, never credentials. appAddress is
-      // the Ethereum address derived from the app key; compare it to the address
-      // registered on the Sila app to tell a signing bug apart from a key that
-      // simply isn't the registered one.
+      // Diagnostics — all PUBLIC, never credentials. Issue #2295: auth is the
+      // OAuth2 JWT (`/auth_token`) flow, so there is no ECDSA app address to
+      // report; `authMode` names the auth path and `appHandle` (the #2294
+      // diagnostic) stays. Sila's error message is still surfaced below.
       appHandle: result.appHandle,
-      appAddress: result.appAddress,
+      authMode: result.authMode,
       status: result.status || null,
       // Only present on failure; it is a Sila/axios message, never a credential.
       error: result.ok ? undefined : result.error,

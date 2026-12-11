@@ -1,14 +1,14 @@
 'use strict';
 
 /**
- * Sila Money Service — SANDBOX ONLY (Issue #2281)
+ * Sila Money Service — SANDBOX ONLY (Issue #2281, #2295)
  *
  * Foundation for the Sila Money ACH integration (ACH integration phase 1).
- * Authenticates to Sila's SANDBOX and ECDSA-signs every request so later phases
- * (register entity / KYC-KYB, link bank, issue/redeem ACH, webhooks) can call
- * Sila safely. Mirrors services/mercuryService.js conventions (axios client,
- * config strictly from env, module-level rate limiter, 401/429 mapping, a
- * getConnectionStatus reading the shared `integrations` table).
+ * Authenticates to Sila's SANDBOX so later phases (register entity / KYC-KYB,
+ * link bank, issue/redeem ACH, webhooks) can call Sila safely. Mirrors
+ * services/mercuryService.js conventions (axios client, config strictly from
+ * env, module-level rate limiter, 401/429 mapping, a getConnectionStatus
+ * reading the shared `integrations` table).
  *
  * ============================= SAFETY ===================================
  * SANDBOX ONLY. This service must NEVER touch Sila production and NEVER move
@@ -20,22 +20,29 @@
  * non-negotiable: later phases that move money inherit it from this file.
  * ========================================================================
  *
- * Sila request signing (docs.silamoney.com):
- *   - Every call is an HTTP POST carrying a JSON body with a `header` object
- *     (`created` epoch secs, `app_handle`, `user_handle`, `reference`,
- *     `version:"0.2"`, `crypto:"ETH"`).
- *   - Serialize the body to a JSON string (WHITESPACE-SENSITIVE — the signature
- *     is over the exact bytes sent on the wire), hash with Keccak-256, and sign
- *     the hash with ECDSA secp256k1.
- *   - `authsignature` header = signed by the app private key (SILA_PRIVATE_KEY),
- *     required on every request. `usersignature` = signed by the end-user's
- *     wallet key, for user-scoped calls.
+ * Authentication — OAuth2 JWT (`/auth_token`) flow (Issue #2295):
+ *   Our `opencapstack` Sila app is a JWT app (Client ID + Secret) with NO
+ *   registered ECDSA signing address, so the legacy ECDSA `authsignature`
+ *   path can NEVER authenticate ("derived address … is not registered to
+ *   app opencapstack"). New Sila apps are REQUIRED to use OAuth2 JWT; the
+ *   ECDSA signature path is being sunset. Per docs.silamoney.com:
+ *     1. POST /auth_token with `Authorization: Basic base64(CLIENT_ID:SECRET)`
+ *        and body `{ header: { created, app_handle } }` → 200 with
+ *        `access_token.token` (a JWT) and `access_token.expiration` (unix secs,
+ *        ~8h life).
+ *     2. The JWT is cached in-memory (module-level) and reused until <30 min
+ *        remaining, then re-minted.
+ *     3. Every other call sends `Authorization: Bearer <jwt>` and its normal
+ *        `header` object. Under JWT, `authsignature` and `usersignature` are
+ *        NOT required and are dropped entirely.
+ *   (Verified live against sandbox.silamoney.com/0.2 with the deployed creds.)
  *
- * Crypto is delegated to maintained, audited libraries — NOT hand-rolled —
- * and both are ALREADY dependencies of this repo (no new dep added):
- *   - @noble/hashes/sha3 `keccak_256` for Keccak-256 (Node's built-in crypto
- *     only offers SHA3-256, which uses different padding and would produce the
- *     wrong hash).
+ * The ECDSA helpers below (_sign / _walletSignature / _normalizePrivKey /
+ * _deriveWalletAddress) are retained UNUSED for request auth to keep this
+ * diff reviewable (#2295); they are not referenced when building auth headers.
+ * They remain available for wallet-address derivation. Crypto is delegated to
+ * maintained, audited libraries — NOT hand-rolled — both ALREADY dependencies:
+ *   - @noble/hashes/sha3 `keccak_256` for Keccak-256.
  *   - @noble/curves/secp256k1 for ECDSA (RFC6979 deterministic, low-s canonical).
  */
 
@@ -60,6 +67,10 @@ const SILA_CRYPTO = 'ETH';
 const INTEGRATIONS_TABLE = 'integrations';
 const SILA_PROVIDER = 'sila';
 
+// Issue #2295: re-mint the JWT once it has less than this many seconds of life
+// left (Sila tokens live ~8h; re-request only in the final 30-min window).
+const TOKEN_REFRESH_WINDOW_SECONDS = 30 * 60; // 1800s
+
 // Rate limiter state — mirrors mercuryService's module-level limiter.
 let _rateLimitState = {
   count: 0,
@@ -67,6 +78,11 @@ let _rateLimitState = {
   limit: 100,
   windowMs: 60000,
 };
+
+// Issue #2295: module-level cache of the OAuth2 JWT. `token` is the raw JWT and
+// `expiration` is its unix-seconds expiry (both from Sila's /auth_token
+// response). Reused across calls until <30 min remaining, then re-minted.
+let _authTokenCache = { token: null, expiration: 0 };
 
 /**
  * Resolve the Sila base URL from env. Defaults to the sandbox base URL when
@@ -356,79 +372,163 @@ function _bumpRateLimit() {
 }
 
 /**
- * Serialize the body deterministically, Keccak-256 + ECDSA sign it with the app
- * private key (→ authsignature), optionally sign with a user wallet key
- * (→ usersignature), and POST to the sandbox base URL + path.
+ * Map an axios/Sila error to a consistent Error, shared by the auth-token mint
+ * and every authed POST. Preserves the #2291/#2294 behavior exactly:
+ *   - 401 → "Sila API authentication failed (bad signature or app handle)",
+ *     with Sila's own 401 `message` appended when present (the /authentication/i
+ *     leading phrase is kept so existing matchers keep working).
+ *   - 429 → "Sila API rate limit exceeded".
+ *   - any other response with a `message` → surface it with status + path.
+ *   - everything else → rethrow unchanged.
+ * Sila's error body is `{ status, message, ... }` describing the request, never
+ * a credential — the client secret and JWT never appear in a Sila response.
+ * @param {Error} err  - the caught axios error
+ * @param {string} path - the Sila path being called (for the generic message)
+ * @returns {never} always throws
+ */
+function _throwSilaError(err, path) {
+  if (err.response?.status === 401) {
+    const silaDetail = err.response?.data?.message;
+    throw new Error(
+      'Sila API authentication failed (bad signature or app handle)' +
+      (silaDetail ? `: ${silaDetail}` : '')
+    );
+  }
+  if (err.response?.status === 429) {
+    throw new Error('Sila API rate limit exceeded');
+  }
+  const silaMsg = err.response?.data?.message;
+  if (silaMsg) {
+    throw new Error(`Sila API error (${err.response.status}) on ${path}: ${silaMsg}`);
+  }
+  throw err;
+}
+
+/**
+ * Mint (or reuse a cached) OAuth2 JWT for the Sila app. (Issue #2295.)
  *
- * The signature is computed over the EXACT serialized string that is sent as
- * the request body, so the two can never diverge.
+ * POST /auth_token with `Authorization: Basic base64(CLIENT_ID:SECRET)` and a
+ * minimal `{ header: { created, app_handle } }` body. Sila returns
+ * `{ success, access_token: { token, expiration, expiration_dt }, status }`.
+ *
+ * The JWT is cached module-level and reused until it has less than
+ * TOKEN_REFRESH_WINDOW_SECONDS (30 min) of life remaining — then re-minted.
+ * Sila tokens live ~8h, so this mints roughly once per 7.5h of steady use.
+ *
+ * @param {Object} [opts]
+ * @param {boolean} [opts.forceRefresh] - bypass the cache and mint a fresh token
+ * @returns {Promise<string>} the raw JWT
+ */
+async function _getAuthToken({ forceRefresh = false } = {}) {
+  _assertSandbox(); // per-call defence in depth
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Reuse the cached token while it still has > 30 min of life remaining.
+  if (
+    !forceRefresh &&
+    _authTokenCache.token &&
+    _authTokenCache.expiration - nowSec >= TOKEN_REFRESH_WINDOW_SECONDS
+  ) {
+    return _authTokenCache.token;
+  }
+
+  const clientId = process.env.SILA_CLIENT_ID;
+  const clientSecret = process.env.SILA_CLIENT_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new Error(
+      'SILA_CLIENT_ID and SILA_CLIENT_SECRET are required for the Sila OAuth2 ' +
+      'JWT auth flow (#2295)'
+    );
+  }
+  const appHandle = process.env.SILA_APP_HANDLE;
+  if (!appHandle) {
+    throw new Error(
+      'SILA_APP_HANDLE is not set — cannot mint a Sila auth token (#2295)'
+    );
+  }
+
+  const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+  const body = { header: { created: nowSec, app_handle: appHandle } };
+
+  _bumpRateLimit();
+
+  let data;
+  try {
+    ({ data } = await axios.post(`${_getBaseUrl()}/auth_token`, body, {
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Basic ${basic}`,
+      },
+    }));
+  } catch (err) {
+    _throwSilaError(err, '/auth_token');
+  }
+
+  const token = data?.access_token?.token;
+  const expiration = data?.access_token?.expiration;
+  if (!token) {
+    throw new Error(
+      'Sila /auth_token did not return an access_token.token' +
+      (data?.message ? `: ${data.message}` : '')
+    );
+  }
+
+  // Cache the JWT and its expiry. If Sila omits an expiration (should not
+  // happen), treat the token as already due for refresh next call so we never
+  // serve a token we cannot age out.
+  _authTokenCache = {
+    token,
+    expiration: typeof expiration === 'number' ? expiration : 0,
+  };
+  return token;
+}
+
+/**
+ * Build the Sila request body (injecting the `header` object) and POST it to the
+ * sandbox base URL + path with an `Authorization: Bearer <jwt>` header.
+ * (Issue #2295.)
+ *
+ * Under the OAuth2 JWT flow, Sila does NOT require (and this never sends) an
+ * `authsignature` or `usersignature` header — the Bearer JWT is the sole
+ * credential. opts.userHandle/reference flow into the body header; opts.userKey
+ * (a legacy ECDSA wallet key) is accepted for call-site compatibility but is
+ * NOT used to build any auth header.
  *
  * @param {string} path - Sila endpoint path, e.g. '/check_handle'
  * @param {Object} body - request body WITHOUT the header (the header is injected here)
  * @param {Object} [opts]
- * @param {string} [opts.userKey]    - user wallet private key for usersignature
  * @param {string} [opts.userHandle] - user_handle for the header
  * @param {string} [opts.reference]  - header reference
  * @returns {Promise<Object>} the Sila response body
  */
-async function _signAndPost(path, body, opts = {}) {
+async function _authedPost(path, body, opts = {}) {
   _assertSandbox(); // per-call defence in depth
 
-  const appKey = process.env.SILA_PRIVATE_KEY;
-  if (!appKey) {
-    throw new Error(
-      'SILA_PRIVATE_KEY is not set — cannot sign the authsignature header (#2281)'
-    );
-  }
-
+  const token = await _getAuthToken();
   const header = _buildHeader({ userHandle: opts.userHandle, reference: opts.reference });
   const fullBody = { header, ...body };
 
-  // Serialize ONCE; sign and send the very same string so the signature is
-  // guaranteed to cover the bytes on the wire.
-  const serialized = JSON.stringify(fullBody);
-
   const headers = {
     'Content-Type': 'application/json',
-    authsignature: _sign(serialized, appKey),
+    Authorization: `Bearer ${token}`,
   };
-  if (opts.userKey) {
-    headers.usersignature = _sign(serialized, opts.userKey);
-  }
 
   _bumpRateLimit();
 
   try {
-    const { data } = await axios.post(`${_getBaseUrl()}${path}`, serialized, { headers });
+    const { data } = await axios.post(`${_getBaseUrl()}${path}`, fullBody, { headers });
     return data;
   } catch (err) {
-    if (err.response?.status === 401) {
-      // Issue #2291: a bare "bad signature or app handle" hides WHICH of several
-      // very different causes Sila actually reported (invalid signature vs an
-      // unknown/unregistered app handle vs a crypto address not registered under
-      // the handle). Sila's 401 body carries a specific `message` that is NOT a
-      // secret (the signing keys never appear in a Sila response), so append it
-      // when present. The leading phrase is preserved verbatim so callers/tests
-      // that match /authentication/i keep working.
-      const silaDetail = err.response?.data?.message;
-      throw new Error(
-        'Sila API authentication failed (bad signature or app handle)' +
-        (silaDetail ? `: ${silaDetail}` : '')
-      );
-    }
-    if (err.response?.status === 429) {
-      throw new Error('Sila API rate limit exceeded');
-    }
-    // For any other Sila error (e.g. a 400 validation response), surface Sila's
-    // own `message` so a failing diagnostic says WHAT Sila rejected. Sila's
-    // error body is `{ status, message, ... }` describing the request, not a
-    // secret — the signing keys never appear in a Sila response.
-    const silaMsg = err.response?.data?.message;
-    if (silaMsg) {
-      throw new Error(`Sila API error (${err.response.status}) on ${path}: ${silaMsg}`);
-    }
-    throw err;
+    _throwSilaError(err, path);
   }
+}
+
+/**
+ * Reset the cached JWT. Exposed for tests (deterministic caching/refresh
+ * assertions) and callers that must force a fresh mint after a credential swap.
+ */
+function _resetAuthToken() {
+  _authTokenCache = { token: null, expiration: 0 };
 }
 
 // --- Public methods ---
@@ -444,7 +544,7 @@ async function checkHandle(userHandle) {
   // /check_handle is a header-message endpoint: it wants `message: "header_msg"`
   // and the handle under test in the HEADER (user_handle), with the body echoing
   // it too. Sending only a bare body returns a 400 validation error.
-  return _signAndPost(
+  return _authedPost(
     '/check_handle',
     { message: 'header_msg', user_handle: userHandle },
     { userHandle }
@@ -457,7 +557,7 @@ async function checkHandle(userHandle) {
  * @returns {Promise<Object>} Sila response (business_types array)
  */
 async function getBusinessTypes() {
-  return _signAndPost('/get_business_types', { message: 'header_msg' });
+  return _authedPost('/get_business_types', { message: 'header_msg' });
 }
 
 /**
@@ -465,7 +565,7 @@ async function getBusinessTypes() {
  * @returns {Promise<Object>} Sila response (naics_categories)
  */
 async function getNaicsCategories() {
-  return _signAndPost('/get_naics_categories', { message: 'header_msg' });
+  return _authedPost('/get_naics_categories', { message: 'header_msg' });
 }
 
 /**
@@ -524,7 +624,7 @@ async function registerUser(p = {}) {
     },
   };
 
-  const response = await _signAndPost('/register', body, { userHandle });
+  const response = await _authedPost('/register', body, { userHandle });
   return { response, userHandle, wallet: { privateKey: walletKey, address: address0x } };
 }
 
@@ -590,14 +690,19 @@ async function registerBusiness(p = {}) {
     entity,
   };
 
-  const response = await _signAndPost('/register', body, { userHandle });
+  const response = await _authedPost('/register', body, { userHandle });
   return { response, userHandle, wallet: { privateKey: walletKey, address: address0x } };
 }
 
 /**
- * Register an ADDITIONAL wallet for an existing user_handle. User-scoped
- * (usersignature with the provided wallet key). Generates a fresh keypair if
- * none is supplied.
+ * Register an ADDITIONAL wallet for an existing user_handle. (Issue #2295.)
+ * Generates a fresh keypair if none is supplied, so callers still get a wallet
+ * address to persist.
+ *
+ * Under the OAuth2 JWT flow the request is Bearer-authed; Sila does NOT require
+ * a `wallet_verification_signature` (per docs.silamoney.com/docs/register_wallet
+ * that field is for the legacy ECDSA signing path). We keep the wallet address
+ * fields and omit the signature field.
  * @param {string} userHandle
  * @param {string} [walletKey] - existing wallet private key; a new one is minted if omitted
  * @returns {Promise<{response:Object, wallet:{privateKey:string,address:string}}>}
@@ -606,21 +711,22 @@ async function registerWallet(userHandle, walletKey) {
   if (!userHandle) throw new Error('userHandle is required');
   const key = walletKey || _generateWalletKey().privateKey;
   const address0x = _deriveWalletAddress(key);
-  // Sila wants the wallet to prove control of its key: sign the address string.
   const body = {
     message: 'register_wallet_msg',
     wallet: { blockchain_address: address0x, blockchain_network: 'ETH', nickname: 'default' },
-    wallet_verification_signature: _walletSignature(address0x, key),
   };
-  const response = await _signAndPost('/register_wallet', body, { userHandle, userKey: key });
+  const response = await _authedPost('/register_wallet', body, { userHandle });
   return { response, wallet: { privateKey: key, address: address0x } };
 }
 
 /**
- * Start KYC/KYB verification for a registered user_handle. User-scoped.
+ * Start KYC/KYB verification for a registered user_handle. (Issue #2295.)
  * In SANDBOX, Sila auto-advances a test entity to a passed state shortly after.
+ * Bearer-authed under the JWT flow; the wallet key is retained as a required
+ * argument for call-site compatibility (the controller loads it per entity),
+ * but it is NOT used to build any auth header.
  * @param {string} userHandle
- * @param {string} walletKey  - the entity's wallet private key (for usersignature)
+ * @param {string} walletKey  - the entity's wallet private key (kept for call-site parity)
  * @param {string} [kycLevel] - omit for KYB; default KYC-STANDARD for individuals
  * @returns {Promise<Object>} Sila response
  */
@@ -629,19 +735,20 @@ async function requestKyc(userHandle, walletKey, kycLevel) {
   if (!walletKey) throw new Error('walletKey is required to sign request_kyc');
   const body = { message: 'header_msg' };
   if (kycLevel) body.kyc_level = kycLevel;
-  return _signAndPost('/request_kyc', body, { userHandle, userKey: walletKey });
+  return _authedPost('/request_kyc', body, { userHandle });
 }
 
 /**
- * Poll KYC/KYB status for a user_handle. User-scoped.
+ * Poll KYC/KYB status for a user_handle. (Issue #2295.) Bearer-authed under the
+ * JWT flow; the wallet key is retained for call-site parity but not used for auth.
  * @param {string} userHandle
- * @param {string} walletKey - the entity's wallet private key (for usersignature)
+ * @param {string} walletKey - the entity's wallet private key (kept for call-site parity)
  * @returns {Promise<Object>} Sila response incl. verification_status / entity_type
  */
 async function checkKyc(userHandle, walletKey) {
   if (!userHandle) throw new Error('userHandle is required');
   if (!walletKey) throw new Error('walletKey is required to sign check_kyc');
-  return _signAndPost('/check_kyc', { message: 'header_msg' }, { userHandle, userKey: walletKey });
+  return _authedPost('/check_kyc', { message: 'header_msg' }, { userHandle });
 }
 
 /**
@@ -710,37 +817,17 @@ async function getEntity(userHandle, filter = {}) {
 }
 
 /**
- * The Ethereum address derived from the configured app private key. This is the
- * address Sila's verifier recovers from the authsignature and matches against
- * the app handle's registered crypto address. It is PUBLIC (derived from the
- * public key — not a secret), so a diagnostic can safely report it to confirm
- * the deployed key matches the address registered on the Sila app. Returns null
- * if no key is configured (never throws — this is for diagnostics).
- * @returns {string|null}
- */
-function _appAddress() {
-  const appKey = process.env.SILA_PRIVATE_KEY;
-  if (!appKey) return null;
-  try {
-    return _deriveWalletAddress(appKey);
-  } catch (e) {
-    return null;
-  }
-}
-
-/**
- * Make ONE real signed sandbox call to prove auth + signing work end to end.
+ * Make ONE real sandbox call to prove the OAuth2 JWT auth works end to end.
  * Does NOT throw on a Sila error — returns a structured result so a caller
  * (e.g. a thin authed status endpoint) can report health without a 500.
  *
- * Issue #2291: also reports `appAddress` — the Ethereum address derived from the
- * configured app key. Sila recovers exactly this address from the signature and
- * matches it to the app handle; surfacing it lets a failing /sila/status prove
- * whether the deployed key's address is the one registered on the Sila app,
- * which a "bad signature" error alone cannot tell apart from a wrong signature.
- * The address is public (not a secret).
+ * Issue #2295: auth is now the OAuth2 JWT (`/auth_token`) flow, so there is no
+ * ECDSA app address to recover — the #2291 `appAddress` diagnostic no longer
+ * applies and is relabeled `authMode: 'jwt'`. We keep the #2294 diagnostics:
+ * the PUBLIC `appHandle`, and surfacing Sila's own error message on failure
+ * (the Bearer JWT and client secret never appear in a Sila response).
  *
- * @returns {Promise<{ok:boolean, env:string, baseUrl:string, appHandle?:string, appAddress?:string, status?:string, error?:string}>}
+ * @returns {Promise<{ok:boolean, env:string, baseUrl:string, appHandle?:string, authMode:string, status?:string, error?:string}>}
  */
 async function ping() {
   const baseUrl = _getBaseUrl();
@@ -748,11 +835,11 @@ async function ping() {
     env: process.env.SILA_ENV,
     baseUrl,
     appHandle: process.env.SILA_APP_HANDLE || null,
-    appAddress: _appAddress(),
+    authMode: 'jwt',
   };
   try {
     // check_handle for an arbitrary probe handle is a safe, side-effect-free
-    // app-signed call that still exercises the full sign-and-POST path.
+    // Bearer-authed call that exercises the full mint-JWT-and-POST path.
     const res = await checkHandle(`ocs-ping-${Date.now()}`);
     return { ok: true, ...base, status: res?.status };
   } catch (err) {
@@ -825,7 +912,10 @@ module.exports = {
   // Internals exposed for tests / later phases.
   _sign,
   _buildHeader,
-  _signAndPost,
+  // Issue #2295: OAuth2 JWT auth path.
+  _getAuthToken,
+  _authedPost,
+  _resetAuthToken,
   _getBaseUrl,
   _assertSandbox,
   _deriveWalletAddress,

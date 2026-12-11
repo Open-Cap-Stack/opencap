@@ -584,9 +584,14 @@ function validateEnvironment() {
   // the deploy log, but — like Mercury/QuickBooks — does not fail the boot; the
   // refusal happens in the service itself the moment it is required/called.
   {
-    // The vars that signal an intent to configure Sila at all.
+    // The vars that signal an intent to configure Sila at all. Issue #2295:
+    // auth is the OAuth2 JWT flow, so SILA_CLIENT_ID / SILA_CLIENT_SECRET are
+    // the identity vars (SILA_PRIVATE_KEY is no longer the auth principal — it
+    // is neither required nor an error if still present).
     const silaIdentityVars = {
       SILA_APP_HANDLE: process.env.SILA_APP_HANDLE,
+      SILA_CLIENT_ID: process.env.SILA_CLIENT_ID,
+      SILA_CLIENT_SECRET: process.env.SILA_CLIENT_SECRET,
       SILA_PRIVATE_KEY: process.env.SILA_PRIVATE_KEY,
       SILA_API_KEY: process.env.SILA_API_KEY,
       SILA_APP_ID: process.env.SILA_APP_ID,
@@ -598,19 +603,22 @@ function validateEnvironment() {
     if (!anySilaIntent) {
       info.push(
         'Sila Money integration is not configured (no SILA_APP_HANDLE / '
-        + 'SILA_PRIVATE_KEY / SILA_ENV). This is an optional, SANDBOX-ONLY '
-        + 'integration (ACH integration phase 1, #2281).'
+        + 'SILA_CLIENT_ID / SILA_CLIENT_SECRET / SILA_ENV). This is an optional, '
+        + 'SANDBOX-ONLY integration (ACH integration phase 1, #2281).'
       );
     } else {
       // Resolve the base URL exactly as services/silaService._getBaseUrl() does.
       const resolvedBaseUrl = process.env.SILA_BASE_URL
         || 'https://sandbox.silamoney.com/0.2';
 
-      // The vars the service requires to actually sign and send a request:
-      // SILA_APP_HANDLE (header) and SILA_PRIVATE_KEY (authsignature).
+      // The vars the service requires to mint a JWT and send a request under the
+      // OAuth2 flow (#2295): SILA_APP_HANDLE (header + auth_token body),
+      // SILA_CLIENT_ID + SILA_CLIENT_SECRET (Basic auth on /auth_token).
+      // SILA_PRIVATE_KEY is intentionally NOT required.
       const missing = [];
       if (!process.env.SILA_APP_HANDLE) missing.push('SILA_APP_HANDLE');
-      if (!process.env.SILA_PRIVATE_KEY) missing.push('SILA_PRIVATE_KEY');
+      if (!process.env.SILA_CLIENT_ID) missing.push('SILA_CLIENT_ID');
+      if (!process.env.SILA_CLIENT_SECRET) missing.push('SILA_CLIENT_SECRET');
       if (missing.length > 0) {
         warnings.push(
           'Sila Money integration is only PARTIALLY configured — some SILA_* '

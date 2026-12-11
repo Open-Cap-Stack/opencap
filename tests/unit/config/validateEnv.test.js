@@ -451,8 +451,11 @@ describe('validateEnvironment', () => {
   // ever throw — Sila is optional.
   describe('Sila Money integration (#2281)', () => {
     const ALL_SILA = [
-      'SILA_ENV', 'SILA_BASE_URL', 'SILA_APP_HANDLE', 'SILA_PRIVATE_KEY',
-      'SILA_API_KEY', 'SILA_APP_ID', 'SILA_OWNER_USER_ID',
+      'SILA_ENV', 'SILA_BASE_URL', 'SILA_APP_HANDLE',
+      // Issue #2295: OAuth2 JWT auth creds (replace SILA_PRIVATE_KEY as the
+      // required auth vars).
+      'SILA_CLIENT_ID', 'SILA_CLIENT_SECRET',
+      'SILA_PRIVATE_KEY', 'SILA_API_KEY', 'SILA_APP_ID', 'SILA_OWNER_USER_ID',
     ];
 
     const partialWarning = (w) => w.includes('Sila Money integration is only PARTIALLY configured');
@@ -476,22 +479,36 @@ describe('validateEnvironment', () => {
     });
 
     it('warns when PARTIALLY configured (some SILA vars but missing a required one)', () => {
-      // app handle present, but no private key → cannot sign.
+      // Issue #2295: app handle + client id present, but no client secret →
+      // cannot mint the OAuth2 JWT.
       process.env.SILA_ENV = 'sandbox';
       process.env.SILA_BASE_URL = 'https://sandbox.silamoney.com/0.2';
       process.env.SILA_APP_HANDLE = 'ainative';
+      process.env.SILA_CLIENT_ID = 'client-id';
       const result = validateEnvironment();
       const w = (result.warnings || []).find(partialWarning);
       expect(w).toBeDefined();
-      expect(w).toMatch(/SILA_PRIVATE_KEY/);
+      expect(w).toMatch(/SILA_CLIENT_SECRET/);
       expect((result.info || []).some(notConfiguredNote)).toBe(false);
+    });
+
+    it('does NOT require SILA_PRIVATE_KEY under the JWT flow (#2295)', () => {
+      // Fully configured for JWT auth, SILA_PRIVATE_KEY absent → no partial warning.
+      process.env.SILA_ENV = 'sandbox';
+      process.env.SILA_BASE_URL = 'https://sandbox.silamoney.com/0.2';
+      process.env.SILA_APP_HANDLE = 'ainative';
+      process.env.SILA_CLIENT_ID = 'client-id';
+      process.env.SILA_CLIENT_SECRET = 'client-secret';
+      const result = validateEnvironment();
+      expect((result.warnings || []).some(partialWarning)).toBe(false);
     });
 
     it('is quiet (no partial warning, no not-configured note) and reports the SANDBOX host when fully configured', () => {
       process.env.SILA_ENV = 'sandbox';
       process.env.SILA_BASE_URL = 'https://sandbox.silamoney.com/0.2';
       process.env.SILA_APP_HANDLE = 'ainative';
-      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      process.env.SILA_CLIENT_ID = 'client-id';
+      process.env.SILA_CLIENT_SECRET = 'client-secret';
       const result = validateEnvironment();
       expect((result.warnings || []).some(partialWarning)).toBe(false);
       expect((result.warnings || []).some(notSandboxWarning)).toBe(false);
@@ -504,7 +521,8 @@ describe('validateEnvironment', () => {
     it('defaults to the sandbox base URL in the host report when SILA_BASE_URL is unset', () => {
       process.env.SILA_ENV = 'sandbox';
       process.env.SILA_APP_HANDLE = 'ainative';
-      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      process.env.SILA_CLIENT_ID = 'client-id';
+      process.env.SILA_CLIENT_SECRET = 'client-secret';
       const result = validateEnvironment();
       const note = (result.info || []).find(hostNote);
       expect(note).toMatch(/https:\/\/sandbox\.silamoney\.com\/0\.2/);
@@ -514,7 +532,8 @@ describe('validateEnvironment', () => {
       process.env.SILA_ENV = 'production';
       process.env.SILA_BASE_URL = 'https://api.silamoney.com/0.2';
       process.env.SILA_APP_HANDLE = 'ainative';
-      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      process.env.SILA_CLIENT_ID = 'client-id';
+      process.env.SILA_CLIENT_SECRET = 'client-secret';
       const result = validateEnvironment();
       expect((result.warnings || []).some(notSandboxWarning)).toBe(true);
       // Must NOT emit the sandbox host note for a non-sandbox config.
@@ -525,7 +544,8 @@ describe('validateEnvironment', () => {
       process.env.SILA_ENV = 'sandbox';
       process.env.SILA_BASE_URL = 'https://evil.example.com/0.2';
       process.env.SILA_APP_HANDLE = 'ainative';
-      process.env.SILA_PRIVATE_KEY = 'ab'.repeat(32);
+      process.env.SILA_CLIENT_ID = 'client-id';
+      process.env.SILA_CLIENT_SECRET = 'client-secret';
       const result = validateEnvironment();
       expect((result.warnings || []).some(notSandboxWarning)).toBe(true);
     });

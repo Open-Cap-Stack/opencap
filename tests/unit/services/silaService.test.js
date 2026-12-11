@@ -1,11 +1,13 @@
 /**
  * Sila Money Service Unit Tests
- * Issue #2281: Sila Money service foundation — sandbox auth + ECDSA signing + config
+ * Issue #2281: Sila Money service foundation — sandbox auth + config
+ * Issue #2295: OAuth2 JWT (`/auth_token`) auth flow — Bearer token, no ECDSA
+ *              `authsignature`/`usersignature` on requests.
  *
  * SANDBOX ONLY. These tests MOCK the HTTP layer — no live Sila calls are made
- * in CI. The ECDSA signing is tested against a known key/vector (private key
- * 0x01, whose Ethereum address 0x7e5f...95bdf is a canonical secp256k1 test
- * vector), so the signature assertion is self-verifying and deterministic.
+ * in CI. The ECDSA wallet-address derivation is tested against a known key/
+ * vector (private key 0x01, whose Ethereum address 0x7e5f...95bdf is a canonical
+ * secp256k1 test vector), so address assertions are self-verifying.
  */
 process.env.SKIP_DB_SETUP = 'true';
 
@@ -51,6 +53,9 @@ function loadSilaFreshWith(env = {}) {
     SILA_ENV: 'sandbox',
     SILA_BASE_URL: SANDBOX_URL,
     SILA_APP_HANDLE: 'ainative',
+    // Issue #2295: OAuth2 JWT auth creds (Basic auth on /auth_token).
+    SILA_CLIENT_ID: 'test-client-id',
+    SILA_CLIENT_SECRET: 'test-client-secret',
     SILA_PRIVATE_KEY: KNOWN_PRIV,
     // Issue #2283: a real 32-byte key so AES-256-GCM encryption of stored wallet
     // keys is exercised (not the plaintext fallback), making the encrypt/decrypt
@@ -59,7 +64,7 @@ function loadSilaFreshWith(env = {}) {
   };
   const merged = { ...defaults, ...env };
   // Clear any Sila env first so deletes take effect.
-  ['SILA_ENV', 'SILA_BASE_URL', 'SILA_APP_HANDLE', 'SILA_PRIVATE_KEY', 'SILA_APP_ID', 'SILA_API_KEY', 'SILA_OWNER_USER_ID']
+  ['SILA_ENV', 'SILA_BASE_URL', 'SILA_APP_HANDLE', 'SILA_CLIENT_ID', 'SILA_CLIENT_SECRET', 'SILA_PRIVATE_KEY', 'SILA_APP_ID', 'SILA_API_KEY', 'SILA_OWNER_USER_ID']
     .forEach((k) => { delete process.env[k]; });
   Object.entries(merged).forEach(([k, v]) => {
     if (v === undefined || v === null) return;
@@ -77,18 +82,62 @@ function loadSilaFreshWith(env = {}) {
   return require('../../../services/silaService');
 }
 
+// Issue #2295: a realistic /auth_token success response. The JWT and expiry
+// mirror Sila's live shape; `expiration` is far in the future so the default
+// mint is cached, not refreshed.
+function authTokenResponse(expiration = Math.floor(Date.now() / 1000) + 8 * 3600) {
+  return {
+    data: {
+      success: true,
+      access_token: { token: 'jwt.' + 'x'.repeat(220), expiration, expiration_dt: new Date(expiration * 1000).toISOString() },
+      status: 'SUCCESS',
+    },
+  };
+}
+
+// A URL-aware default: /auth_token mints a JWT; every other POST returns a bare
+// SUCCESS. This lets tests still use mockResolvedValueOnce for the ENDPOINT
+// response — the one-shot applies to the next call, which is the endpoint
+// because the token is minted-then-cached on the first call of a fresh module.
+function installDefaultPostMock() {
+  mockAxiosPost.mockImplementation((url) => {
+    if (typeof url === 'string' && url.endsWith('/auth_token')) {
+      return Promise.resolve(authTokenResponse());
+    }
+    return Promise.resolve({ data: { status: 'SUCCESS' } });
+  });
+}
+
 describe('silaService', () => {
   const ORIGINAL_ENV = { ...process.env };
 
   beforeEach(() => {
     jest.clearAllMocks();
     mockAxiosGet.mockResolvedValue({ data: {} });
-    mockAxiosPost.mockResolvedValue({ data: { status: 'SUCCESS' } });
+    installDefaultPostMock();
   });
 
   afterAll(() => {
     process.env = ORIGINAL_ENV;
   });
+
+  // Find the axios.post call made to a given Sila path (the last match), so a
+  // test can assert on the endpoint call regardless of the preceding /auth_token
+  // mint. Returns [url, body, config].
+  function postCallTo(path) {
+    const calls = mockAxiosPost.mock.calls.filter(
+      (c) => typeof c[0] === 'string' && c[0] === `${SANDBOX_URL}${path}`
+    );
+    return calls[calls.length - 1];
+  }
+
+  // Parse the JSON body of the (last) POST to a given path.
+  function bodyPostedTo(path) {
+    const call = postCallTo(path);
+    if (!call) return undefined;
+    const body = call[1];
+    return typeof body === 'string' ? JSON.parse(body) : body;
+  }
 
   // -------------------------------------------------------------------------
   // SAFETY GUARD — the non-negotiable production lockout.
@@ -184,40 +233,119 @@ describe('silaService', () => {
   });
 
   // -------------------------------------------------------------------------
-  // _signAndPost — serialize deterministically, sign, set authsignature, POST.
+  // Issue #2295: _getAuthToken — mint JWT via /auth_token, cache + refresh.
   // -------------------------------------------------------------------------
-  describe('_signAndPost', () => {
-    it('POSTs to SILA_BASE_URL + path with the authsignature header set', async () => {
+  describe('_getAuthToken (OAuth2 JWT mint + cache)', () => {
+    it('POSTs /auth_token with Basic auth and {header:{created,app_handle}}, returns access_token.token', async () => {
       const sila = loadSilaFreshWith();
-      await sila._signAndPost('/check_handle', { user_handle: 'u1' });
+      const token = await sila._getAuthToken();
 
-      expect(mockAxiosPost).toHaveBeenCalledTimes(1);
-      const [url, body, config] = mockAxiosPost.mock.calls[0];
-      expect(url).toBe(`${SANDBOX_URL}/check_handle`);
-      // authsignature must be a 130-hex-char signature of the serialized body
-      expect(config.headers.authsignature).toMatch(/^[0-9a-f]{130}$/);
-      // signature must be over the EXACT serialized body string that was sent
-      const sent = typeof body === 'string' ? body : JSON.stringify(body);
-      expect(config.headers.authsignature).toBe(sila._sign(sent, KNOWN_PRIV));
+      const call = postCallTo('/auth_token');
+      expect(call).toBeDefined();
+      const [, body, config] = call;
+      // Basic auth = base64(client_id:client_secret).
+      const expectedBasic = 'Basic ' + Buffer.from('test-client-id:test-client-secret').toString('base64');
+      expect(config.headers.Authorization).toBe(expectedBasic);
+      // NO signature headers on the mint.
+      expect(config.headers.authsignature).toBeUndefined();
+      expect(config.headers.usersignature).toBeUndefined();
+      // Body is a minimal header-only object.
+      const parsed = typeof body === 'string' ? JSON.parse(body) : body;
+      expect(parsed.header.app_handle).toBe('ainative');
+      expect(typeof parsed.header.created).toBe('number');
+      // The returned token is the JWT from access_token.token.
+      expect(token).toMatch(/^jwt\./);
     });
 
-    it('sets usersignature when a user key is supplied, else omits it', async () => {
+    it('caches the token and reuses it within the window (no second /auth_token)', async () => {
       const sila = loadSilaFreshWith();
-      await sila._signAndPost('/x', { a: 1 }, { userKey: KNOWN_PRIV });
-      const withUser = mockAxiosPost.mock.calls[0][2].headers;
-      expect(withUser.usersignature).toMatch(/^[0-9a-f]{130}$/);
+      const t1 = await sila._getAuthToken();
+      const t2 = await sila._getAuthToken();
+      expect(t2).toBe(t1);
+      // Only ONE mint — the second call read the cache.
+      const mints = mockAxiosPost.mock.calls.filter((c) => c[0] === `${SANDBOX_URL}/auth_token`);
+      expect(mints.length).toBe(1);
+    });
 
-      mockAxiosPost.mockClear();
-      await sila._signAndPost('/y', { a: 1 });
-      const withoutUser = mockAxiosPost.mock.calls[0][2].headers;
-      expect(withoutUser.usersignature).toBeUndefined();
+    it('re-mints when the cached token has <30 min of life remaining', async () => {
+      const sila = loadSilaFreshWith();
+      const nowSec = Math.floor(Date.now() / 1000);
+      // First mint: expires in 20 min (inside the 30-min refresh window).
+      mockAxiosPost.mockImplementationOnce(() => Promise.resolve(authTokenResponse(nowSec + 20 * 60)));
+      const t1 = await sila._getAuthToken();
+      expect(t1).toMatch(/^jwt\./);
+      // Next mint returns a distinguishable token.
+      mockAxiosPost.mockImplementationOnce(() =>
+        Promise.resolve({ data: { success: true, access_token: { token: 'jwt.FRESH', expiration: nowSec + 8 * 3600 }, status: 'SUCCESS' } }));
+      const t2 = await sila._getAuthToken();
+      expect(t2).toBe('jwt.FRESH');
+      const mints = mockAxiosPost.mock.calls.filter((c) => c[0] === `${SANDBOX_URL}/auth_token`);
+      expect(mints.length).toBe(2);
+    });
+
+    it('does NOT re-mint when the cached token has >30 min of life remaining', async () => {
+      const sila = loadSilaFreshWith();
+      const nowSec = Math.floor(Date.now() / 1000);
+      mockAxiosPost.mockImplementationOnce(() => Promise.resolve(authTokenResponse(nowSec + 31 * 60)));
+      await sila._getAuthToken();
+      await sila._getAuthToken();
+      const mints = mockAxiosPost.mock.calls.filter((c) => c[0] === `${SANDBOX_URL}/auth_token`);
+      expect(mints.length).toBe(1);
+    });
+
+    it('forceRefresh bypasses the cache', async () => {
+      const sila = loadSilaFreshWith();
+      await sila._getAuthToken();
+      await sila._getAuthToken({ forceRefresh: true });
+      const mints = mockAxiosPost.mock.calls.filter((c) => c[0] === `${SANDBOX_URL}/auth_token`);
+      expect(mints.length).toBe(2);
+    });
+
+    it('maps a 401 on the mint to an authentication error', async () => {
+      const sila = loadSilaFreshWith();
+      mockAxiosPost.mockRejectedValueOnce({ response: { status: 401, data: { message: 'Invalid client' } } });
+      await expect(sila._getAuthToken()).rejects.toThrow(/authentication failed.*Invalid client/i);
+    });
+
+    it('throws a clear error when SILA_CLIENT_ID / SILA_CLIENT_SECRET are missing', async () => {
+      const sila = loadSilaFreshWith({ SILA_CLIENT_ID: undefined });
+      await expect(sila._getAuthToken()).rejects.toThrow(/SILA_CLIENT_ID and SILA_CLIENT_SECRET/);
+    });
+
+    it('throws when /auth_token returns no access_token.token', async () => {
+      const sila = loadSilaFreshWith();
+      mockAxiosPost.mockImplementationOnce(() => Promise.resolve({ data: { success: false, message: 'nope' } }));
+      await expect(sila._getAuthToken()).rejects.toThrow(/did not return an access_token\.token/);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #2295: _authedPost — Bearer JWT, NO authsignature/usersignature.
+  // -------------------------------------------------------------------------
+  describe('_authedPost (Bearer JWT, no signature headers)', () => {
+    it('POSTs to SILA_BASE_URL + path with Authorization: Bearer <jwt>', async () => {
+      const sila = loadSilaFreshWith();
+      await sila._authedPost('/check_handle', { user_handle: 'u1' });
+
+      const call = postCallTo('/check_handle');
+      expect(call).toBeDefined();
+      const [url, , config] = call;
+      expect(url).toBe(`${SANDBOX_URL}/check_handle`);
+      expect(config.headers.Authorization).toMatch(/^Bearer jwt\./);
+    });
+
+    it('sends NO authsignature and NO usersignature header (even with a legacy userKey)', async () => {
+      const sila = loadSilaFreshWith();
+      await sila._authedPost('/x', { a: 1 }, { userKey: KNOWN_PRIV });
+      const config = postCallTo('/x')[2];
+      expect(config.headers.authsignature).toBeUndefined();
+      expect(config.headers.usersignature).toBeUndefined();
     });
 
     it('injects the header object into the POSTed body', async () => {
       const sila = loadSilaFreshWith();
-      await sila._signAndPost('/check_handle', { user_handle: 'u1' });
-      const body = mockAxiosPost.mock.calls[0][1];
-      const parsed = typeof body === 'string' ? JSON.parse(body) : body;
+      await sila._authedPost('/check_handle', { user_handle: 'u1' });
+      const parsed = bodyPostedTo('/check_handle');
       expect(parsed.header).toBeDefined();
       expect(parsed.header.app_handle).toBe('ainative');
       expect(parsed.header.version).toBe('0.2');
@@ -225,93 +353,101 @@ describe('silaService', () => {
 
     it('sets Content-Type application/json', async () => {
       const sila = loadSilaFreshWith();
-      await sila._signAndPost('/x', { a: 1 });
-      expect(mockAxiosPost.mock.calls[0][2].headers['Content-Type']).toBe('application/json');
+      await sila._authedPost('/x', { a: 1 });
+      expect(postCallTo('/x')[2].headers['Content-Type']).toBe('application/json');
     });
 
-    it('maps a 401 to an authentication error', async () => {
+    it('maps a 401 (on the endpoint, token already cached) to an authentication error', async () => {
       const sila = loadSilaFreshWith();
+      await sila._getAuthToken(); // prime the cache so the next POST is the endpoint
       mockAxiosPost.mockRejectedValueOnce({ response: { status: 401 } });
-      await expect(sila._signAndPost('/x', {})).rejects.toThrow(/authentication/i);
+      await expect(sila._authedPost('/x', {})).rejects.toThrow(/authentication/i);
     });
 
-    // Issue #2291: a bare "bad signature or app handle" conflates distinct Sila
-    // 401 causes. Append Sila's own 401 `message` so a diagnostic can tell a
-    // genuine bad signature apart from an unregistered handle/address, while the
-    // leading phrase stays so /authentication/i matchers keep working.
+    // Issue #2291 (preserved under #2295): append Sila's own 401 message while
+    // keeping the "authentication failed" phrase so /authentication/i matchers work.
     it('appends Sila\'s 401 message when present (keeps the authentication phrase)', async () => {
       const sila = loadSilaFreshWith();
+      await sila._getAuthToken();
       mockAxiosPost.mockRejectedValueOnce({
-        response: { status: 401, data: { status: 'FAILURE', message: 'Signature is invalid' } },
+        response: { status: 401, data: { status: 'FAILURE', message: 'Token is invalid' } },
       });
-      await expect(sila._signAndPost('/x', {})).rejects.toThrow(/authentication failed.*Signature is invalid/i);
+      await expect(sila._authedPost('/x', {})).rejects.toThrow(/authentication failed.*Token is invalid/i);
     });
 
     it('still maps a 401 with no body to the bare authentication error', async () => {
       const sila = loadSilaFreshWith();
+      await sila._getAuthToken();
       mockAxiosPost.mockRejectedValueOnce({ response: { status: 401, data: {} } });
-      await expect(sila._signAndPost('/x', {})).rejects.toThrow(
+      await expect(sila._authedPost('/x', {})).rejects.toThrow(
         /^Sila API authentication failed \(bad signature or app handle\)$/
       );
     });
 
     it('maps a 429 to a rate-limit error', async () => {
       const sila = loadSilaFreshWith();
+      await sila._getAuthToken();
       mockAxiosPost.mockRejectedValueOnce({ response: { status: 429 } });
-      await expect(sila._signAndPost('/x', {})).rejects.toThrow(/rate limit/i);
+      await expect(sila._authedPost('/x', {})).rejects.toThrow(/rate limit/i);
     });
 
     it('rethrows other errors unchanged', async () => {
       const sila = loadSilaFreshWith();
+      await sila._getAuthToken();
       const boom = new Error('network down');
       mockAxiosPost.mockRejectedValueOnce(boom);
-      await expect(sila._signAndPost('/x', {})).rejects.toThrow('network down');
+      await expect(sila._authedPost('/x', {})).rejects.toThrow('network down');
     });
 
-    it('throws a clear error when SILA_PRIVATE_KEY is missing', async () => {
-      const sila = loadSilaFreshWith({ SILA_PRIVATE_KEY: undefined });
-      await expect(sila._signAndPost('/x', {})).rejects.toThrow(/SILA_PRIVATE_KEY/);
+    it('surfaces a non-auth Sila error message with status + path', async () => {
+      const sila = loadSilaFreshWith();
+      await sila._getAuthToken();
+      mockAxiosPost.mockRejectedValueOnce({
+        response: { status: 400, data: { status: 'FAILURE', message: 'invalid request body' } },
+      });
+      await expect(sila._authedPost('/check_handle', {})).rejects.toThrow(
+        /Sila API error \(400\) on \/check_handle: invalid request body/
+      );
     });
 
     it('throws a clear error when SILA_APP_HANDLE is missing', async () => {
       const sila = loadSilaFreshWith({ SILA_APP_HANDLE: undefined });
-      await expect(sila._signAndPost('/x', {})).rejects.toThrow(/SILA_APP_HANDLE/);
+      await expect(sila._authedPost('/x', {})).rejects.toThrow(/SILA_APP_HANDLE/);
     });
   });
 
   // -------------------------------------------------------------------------
-  // checkHandle / ping — one real signed sandbox call (mocked here).
+  // checkHandle / ping — one real Bearer-authed sandbox call (mocked here).
   // -------------------------------------------------------------------------
   describe('checkHandle / ping', () => {
     it('checkHandle POSTs to /check_handle and returns the Sila response', async () => {
       const sila = loadSilaFreshWith();
-      mockAxiosPost.mockResolvedValueOnce({
-        data: { status: 'SUCCESS', message: 'handle is available' },
-      });
       const res = await sila.checkHandle('somehandle');
-      expect(mockAxiosPost.mock.calls[0][0]).toBe(`${SANDBOX_URL}/check_handle`);
-      const body = mockAxiosPost.mock.calls[0][1];
-      const parsed = typeof body === 'string' ? JSON.parse(body) : body;
+      const parsed = bodyPostedTo('/check_handle');
       expect(parsed.user_handle).toBe('somehandle');
       // #2283 (live 400 fix): header-message endpoint — message + handle in header.
       expect(parsed.message).toBe('header_msg');
       expect(parsed.header.user_handle).toBe('somehandle');
+      // #2295: Bearer-authed, never signed.
+      expect(postCallTo('/check_handle')[2].headers.Authorization).toMatch(/^Bearer jwt\./);
+      expect(postCallTo('/check_handle')[2].headers.authsignature).toBeUndefined();
       expect(res.status).toBe('SUCCESS');
     });
 
     it('surfaces Sila\'s message on a 400 (not a bare axios error)', async () => {
       const sila = loadSilaFreshWith();
+      await sila._getAuthToken(); // prime cache so the next rejection hits the endpoint
       mockAxiosPost.mockRejectedValueOnce({
         response: { status: 400, data: { status: 'FAILURE', message: 'invalid request body' } },
       });
       await expect(sila.checkHandle('h')).rejects.toThrow(/Sila API error \(400\).*invalid request body/);
     });
 
-    it('ping makes one signed sandbox call and reports ok on success', async () => {
+    it('ping makes a Bearer-authed sandbox call and reports ok on success', async () => {
       const sila = loadSilaFreshWith();
-      mockAxiosPost.mockResolvedValueOnce({ data: { status: 'SUCCESS' } });
       const res = await sila.ping();
-      expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+      // One mint + one /check_handle probe.
+      expect(postCallTo('/check_handle')).toBeDefined();
       expect(res.ok).toBe(true);
       expect(res.env).toBe('sandbox');
       expect(res.baseUrl).toBe(SANDBOX_URL);
@@ -319,33 +455,32 @@ describe('silaService', () => {
 
     it('ping reports ok:false (not throw) when the sandbox call fails', async () => {
       const sila = loadSilaFreshWith();
+      // Fail the auth_token mint itself → a 401 that ping catches.
       mockAxiosPost.mockRejectedValueOnce({ response: { status: 401 } });
       const res = await sila.ping();
       expect(res.ok).toBe(false);
       expect(res.error).toMatch(/authentication/i);
     });
 
-    // Issue #2291 diagnostics: ping reports the PUBLIC app handle + the Ethereum
-    // address derived from the app key, so a failing /sila/status can show
-    // whether the deployed key's address is the one registered on the Sila app.
-    it('ping reports the app handle and the derived (public) app address', async () => {
+    // Issue #2295 diagnostics: ping reports the PUBLIC app handle and authMode
+    // 'jwt' (the ECDSA #2291 appAddress no longer applies). A failing
+    // /sila/status still surfaces Sila's own error message.
+    it('ping reports the app handle and authMode jwt', async () => {
       const sila = loadSilaFreshWith();
-      mockAxiosPost.mockResolvedValueOnce({ data: { status: 'SUCCESS' } });
       const res = await sila.ping();
       expect(res.appHandle).toBe('ainative');
-      // Private key 0x0...01 derives to this canonical secp256k1/Ethereum address.
-      expect(res.appAddress).toBe('0x7e5f4552091a69125d5dfcb7b8c2659029395bdf');
+      expect(res.authMode).toBe('jwt');
     });
 
-    it('ping still reports appAddress on a failed (ok:false) call', async () => {
+    it('ping surfaces the Sila error message on a failed (ok:false) call', async () => {
       const sila = loadSilaFreshWith();
       mockAxiosPost.mockRejectedValueOnce({
-        response: { status: 401, data: { message: 'Signature is invalid' } },
+        response: { status: 401, data: { message: 'Token is invalid' } },
       });
       const res = await sila.ping();
       expect(res.ok).toBe(false);
-      expect(res.appAddress).toBe('0x7e5f4552091a69125d5dfcb7b8c2659029395bdf');
-      expect(res.error).toMatch(/Signature is invalid/);
+      expect(res.authMode).toBe('jwt');
+      expect(res.error).toMatch(/Token is invalid/);
     });
   });
 
@@ -472,15 +607,26 @@ describe('silaService', () => {
   });
 
   describe('rate limiter helpers', () => {
-    it('decrements remaining on each signed POST and resets cleanly', async () => {
+    it('decrements remaining on each POST and resets cleanly', async () => {
       const sila = loadSilaFreshWith();
+      await sila._getAuthToken(); // warm the cache so the endpoint POST is the only one counted below
       sila._resetRateLimiter();
       const before = sila._getRateLimitStatus();
       expect(before.remaining).toBe(before.limit);
-      await sila._signAndPost('/x', { a: 1 });
+      await sila._authedPost('/x', { a: 1 });
       expect(sila._getRateLimitRemaining()).toBe(before.limit - 1);
       sila._resetRateLimiter();
       expect(sila._getRateLimitRemaining()).toBe(before.limit);
+    });
+
+    it('counts the /auth_token mint against the limiter too', async () => {
+      const sila = loadSilaFreshWith();
+      sila._resetAuthToken();
+      sila._resetRateLimiter();
+      const before = sila._getRateLimitStatus();
+      // Cold cache: one mint + one endpoint POST = two bumps.
+      await sila._authedPost('/x', { a: 1 });
+      expect(sila._getRateLimitRemaining()).toBe(before.limit - 2);
     });
   });
 
@@ -488,9 +634,16 @@ describe('silaService', () => {
   // Issue #2283: wallet derivation, register + KYC/KYB, persistence.
   // =========================================================================
 
-  // Helper: parse the body of the Nth axios.post call into an object.
-  function postedBody(callIndex = 0) {
-    const body = mockAxiosPost.mock.calls[callIndex][1];
+  // Helper: parse the body of the POST to a given Sila path (path-aware so the
+  // preceding /auth_token mint never shifts the index). Defaults to the last
+  // endpoint call made in the test.
+  function postedBody(path) {
+    if (path) return bodyPostedTo(path);
+    const endpointCalls = mockAxiosPost.mock.calls.filter(
+      (c) => typeof c[0] === 'string' && !c[0].endsWith('/auth_token')
+    );
+    const last = endpointCalls[endpointCalls.length - 1];
+    const body = last[1];
     return typeof body === 'string' ? JSON.parse(body) : body;
   }
 
@@ -523,23 +676,23 @@ describe('silaService', () => {
     });
   });
 
-  describe('getBusinessTypes / getNaicsCategories (app-signed)', () => {
-    it('getBusinessTypes POSTs /get_business_types with message header_msg, app-signed only', async () => {
+  describe('getBusinessTypes / getNaicsCategories (Bearer-authed)', () => {
+    it('getBusinessTypes POSTs /get_business_types with message header_msg, Bearer-authed, no signature headers', async () => {
       const sila = loadSilaFreshWith();
-      mockAxiosPost.mockResolvedValueOnce({ data: { business_types: [] } });
       await sila.getBusinessTypes();
-      expect(mockAxiosPost.mock.calls[0][0]).toBe(`${SANDBOX_URL}/get_business_types`);
-      expect(postedBody().message).toBe('header_msg');
-      expect(mockAxiosPost.mock.calls[0][2].headers.authsignature).toMatch(/^[0-9a-f]{130}$/);
-      expect(mockAxiosPost.mock.calls[0][2].headers.usersignature).toBeUndefined();
+      expect(postCallTo('/get_business_types')).toBeDefined();
+      expect(postedBody('/get_business_types').message).toBe('header_msg');
+      const headers = postCallTo('/get_business_types')[2].headers;
+      expect(headers.Authorization).toMatch(/^Bearer jwt\./);
+      expect(headers.authsignature).toBeUndefined();
+      expect(headers.usersignature).toBeUndefined();
     });
 
     it('getNaicsCategories POSTs /get_naics_categories', async () => {
       const sila = loadSilaFreshWith();
-      mockAxiosPost.mockResolvedValueOnce({ data: { naics_categories: {} } });
       await sila.getNaicsCategories();
-      expect(mockAxiosPost.mock.calls[0][0]).toBe(`${SANDBOX_URL}/get_naics_categories`);
-      expect(postedBody().message).toBe('header_msg');
+      expect(postCallTo('/get_naics_categories')).toBeDefined();
+      expect(postedBody('/get_naics_categories').message).toBe('header_msg');
     });
   });
 
@@ -563,11 +716,10 @@ describe('silaService', () => {
 
     it('POSTs /register with entity_msg, the handle in the header, and a crypto_entry', async () => {
       const sila = loadSilaFreshWith();
-      mockAxiosPost.mockResolvedValueOnce({ data: { status: 'SUCCESS', user_handle: 'lp_jane_doe' } });
       const out = await sila.registerUser(validInput);
 
-      expect(mockAxiosPost.mock.calls[0][0]).toBe(`${SANDBOX_URL}/register`);
-      const body = postedBody();
+      expect(postCallTo('/register')).toBeDefined();
+      const body = postedBody('/register');
       expect(body.message).toBe('entity_msg');
       expect(body.header.user_handle).toBe('lp_jane_doe');
       expect(body.entity.first_name).toBe('IND');
@@ -583,17 +735,20 @@ describe('silaService', () => {
       expect(out.wallet.address).toBe(body.crypto_entry.crypto_address);
     });
 
-    it('register is app-signed only (no usersignature for /register)', async () => {
+    it('register is Bearer-authed with NO signature headers (#2295)', async () => {
       const sila = loadSilaFreshWith();
       await sila.registerUser(validInput);
-      expect(mockAxiosPost.mock.calls[0][2].headers.usersignature).toBeUndefined();
+      const headers = postCallTo('/register')[2].headers;
+      expect(headers.Authorization).toMatch(/^Bearer jwt\./);
+      expect(headers.authsignature).toBeUndefined();
+      expect(headers.usersignature).toBeUndefined();
     });
 
     it('reuses a supplied walletKey instead of generating one', async () => {
       const sila = loadSilaFreshWith();
       const out = await sila.registerUser({ ...validInput, walletKey: KNOWN_PRIV });
       expect(out.wallet.privateKey).toBe(KNOWN_PRIV);
-      expect(postedBody().crypto_entry.crypto_address).toBe(
+      expect(postedBody('/register').crypto_entry.crypto_address).toBe(
         '0x7e5f4552091a69125d5dfcb7b8c2659029395bdf'
       );
     });
@@ -633,10 +788,9 @@ describe('silaService', () => {
 
     it('POSTs /register with a business entity + EIN identity + crypto_entry', async () => {
       const sila = loadSilaFreshWith();
-      mockAxiosPost.mockResolvedValueOnce({ data: { status: 'SUCCESS', user_handle: 'spv_fund_i' } });
       const out = await sila.registerBusiness(validBiz);
 
-      const body = postedBody();
+      const body = postedBody('/register');
       expect(body.message).toBe('entity_msg');
       expect(body.header.user_handle).toBe('spv_fund_i');
       expect(body.entity.type).toBe('business');
@@ -657,7 +811,7 @@ describe('silaService', () => {
         ein: '111111111',
         address: validBiz.address,
       });
-      const body = postedBody();
+      const body = postedBody('/register');
       expect(body.entity.naics_code).toBeUndefined();
       expect(body.entity.business_type).toBeUndefined();
       expect(body.entity.doing_business_as).toBe('Acme SPV');
@@ -670,46 +824,53 @@ describe('silaService', () => {
     });
   });
 
-  describe('registerWallet / requestKyc / checkKyc (user-scoped)', () => {
-    it('registerWallet POSTs /register_wallet user-signed with the wallet key', async () => {
+  describe('registerWallet / requestKyc / checkKyc (Bearer-authed)', () => {
+    it('registerWallet POSTs /register_wallet Bearer-authed, wallet address kept, NO verification signature (#2295)', async () => {
       const sila = loadSilaFreshWith();
       const out = await sila.registerWallet('lp_jane_doe', KNOWN_PRIV);
-      expect(mockAxiosPost.mock.calls[0][0]).toBe(`${SANDBOX_URL}/register_wallet`);
-      const body = postedBody();
+      expect(postCallTo('/register_wallet')).toBeDefined();
+      const body = postedBody('/register_wallet');
+      // Wallet address fields are kept.
       expect(body.wallet.blockchain_address).toBe('0x7e5f4552091a69125d5dfcb7b8c2659029395bdf');
-      expect(body.wallet_verification_signature).toMatch(/^0x[0-9a-f]{130}$/);
-      // user-scoped => usersignature present, signed by the wallet key.
-      const headers = mockAxiosPost.mock.calls[0][2].headers;
-      expect(headers.usersignature).toBe(sila._sign(JSON.stringify(body), KNOWN_PRIV));
+      // The legacy ECDSA signature field is dropped under JWT.
+      expect(body.wallet_verification_signature).toBeUndefined();
+      // Bearer-authed, no signature headers.
+      const headers = postCallTo('/register_wallet')[2].headers;
+      expect(headers.Authorization).toMatch(/^Bearer jwt\./);
+      expect(headers.usersignature).toBeUndefined();
+      expect(headers.authsignature).toBeUndefined();
       expect(out.wallet.address).toBe('0x7e5f4552091a69125d5dfcb7b8c2659029395bdf');
     });
 
-    it('requestKyc POSTs /request_kyc header_msg, user-signed, with the handle', async () => {
+    it('requestKyc POSTs /request_kyc header_msg, Bearer-authed, with the handle', async () => {
       const sila = loadSilaFreshWith();
       await sila.requestKyc('lp_jane_doe', KNOWN_PRIV);
-      expect(mockAxiosPost.mock.calls[0][0]).toBe(`${SANDBOX_URL}/request_kyc`);
-      const body = postedBody();
+      expect(postCallTo('/request_kyc')).toBeDefined();
+      const body = postedBody('/request_kyc');
       expect(body.message).toBe('header_msg');
       expect(body.header.user_handle).toBe('lp_jane_doe');
-      expect(mockAxiosPost.mock.calls[0][2].headers.usersignature).toMatch(/^[0-9a-f]{130}$/);
+      const headers = postCallTo('/request_kyc')[2].headers;
+      expect(headers.Authorization).toMatch(/^Bearer jwt\./);
+      expect(headers.usersignature).toBeUndefined();
     });
 
     it('requestKyc includes kyc_level when supplied', async () => {
       const sila = loadSilaFreshWith();
       await sila.requestKyc('lp_jane_doe', KNOWN_PRIV, 'KYC-STANDARD');
-      expect(postedBody().kyc_level).toBe('KYC-STANDARD');
+      expect(postedBody('/request_kyc').kyc_level).toBe('KYC-STANDARD');
     });
 
-    it('checkKyc POSTs /check_kyc header_msg user-signed', async () => {
+    it('checkKyc POSTs /check_kyc header_msg Bearer-authed', async () => {
       const sila = loadSilaFreshWith();
+      await sila._getAuthToken(); // prime the cache so the endpoint one-shot below lands on /check_kyc
       mockAxiosPost.mockResolvedValueOnce({ data: { status: 'SUCCESS', verification_status: 'passed' } });
       const res = await sila.checkKyc('lp_jane_doe', KNOWN_PRIV);
-      expect(mockAxiosPost.mock.calls[0][0]).toBe(`${SANDBOX_URL}/check_kyc`);
-      expect(postedBody().message).toBe('header_msg');
+      expect(postCallTo('/check_kyc')).toBeDefined();
+      expect(postedBody('/check_kyc').message).toBe('header_msg');
       expect(res.verification_status).toBe('passed');
     });
 
-    it('requestKyc/checkKyc throw without a wallet key (cannot sign user calls)', async () => {
+    it('requestKyc/checkKyc throw without a wallet key (call-site parity retained)', async () => {
       const sila = loadSilaFreshWith();
       await expect(sila.requestKyc('h')).rejects.toThrow(/walletKey is required/);
       await expect(sila.checkKyc('h')).rejects.toThrow(/walletKey is required/);
