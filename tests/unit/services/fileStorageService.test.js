@@ -331,6 +331,43 @@ describe('FileStorageService', () => {
         ).rejects.toThrow('File not found');
       });
 
+      it('fetches download_url from the /download sub-endpoint, then the bytes (issue #2301)', async () => {
+        const fileId = 'file-2301';
+        const expectedContent = Buffer.from('two-step download');
+        const downloadUrl = 'https://storage.zerodb.io/download/file-2301?sig=abc';
+
+        const clientGet = jest.fn().mockResolvedValue({
+          data: {
+            download_url: downloadUrl,
+            file_name: 'brand.png',
+            content_type: 'image/png',
+            size_bytes: expectedContent.length
+          }
+        });
+        zerodbService.client = { get: clientGet };
+
+        axios.get.mockResolvedValue({
+          data: expectedContent,
+          headers: { 'content-type': 'image/png' }
+        });
+
+        const result = await fileStorageService.downloadFile(fileId);
+
+        // Step 1: the download URL is read from `.../files/{id}/download`, NOT
+        // from the bare `.../files/{id}` metadata endpoint.
+        expect(clientGet).toHaveBeenCalledTimes(1);
+        expect(clientGet.mock.calls[0][0]).toBe(
+          `/v1/public/zerodb/test-project-id/database/files/${fileId}/download`
+        );
+        // Step 2: the bytes are fetched from the resolved download_url.
+        expect(axios.get).toHaveBeenCalledWith(
+          downloadUrl,
+          expect.objectContaining({ responseType: 'arraybuffer' })
+        );
+        expect(result.data).toEqual(expectedContent);
+        expect(result.contentType).toBe('image/png');
+      });
+
       it('should stream large files', async () => {
         const fileId = 'large-file-123';
         const mockStream = { pipe: jest.fn(), on: jest.fn() };
@@ -393,23 +430,41 @@ describe('FileStorageService', () => {
 
   describe('Presigned URL Generation', () => {
     describe('getPresignedUrl', () => {
-      it('should generate presigned URL for file download', async () => {
+      it('reads download_url from the /download sub-endpoint (issue #2301)', async () => {
         const fileId = 'file-123';
 
-        zerodbService.client = {
-          get: jest.fn().mockResolvedValue({
-            data: {
-              url: 'https://storage.zerodb.io/presigned/abc123?token=xyz',
-              expires_at: new Date(Date.now() + 3600000).toISOString()
-            }
-          })
-        };
+        const clientGet = jest.fn().mockResolvedValue({
+          data: {
+            download_url: 'https://storage.zerodb.io/presigned/abc123?token=xyz',
+            expires_at: new Date(Date.now() + 3600000).toISOString()
+          }
+        });
+        zerodbService.client = { get: clientGet };
 
         const result = await fileStorageService.getPresignedUrl(fileId);
 
+        expect(clientGet.mock.calls[0][0]).toBe(
+          `/v1/public/zerodb/test-project-id/database/files/${fileId}/download`
+        );
         expect(result).toBeDefined();
         expect(result.url).toContain('presigned');
         expect(result.expiresAt).toBeDefined();
+      });
+
+      it('derives expiry from expiresIn when the endpoint omits expires_at', async () => {
+        const fileId = 'file-no-expiry';
+
+        zerodbService.client = {
+          get: jest.fn().mockResolvedValue({
+            data: { download_url: 'https://storage.zerodb.io/presigned/no-expiry' }
+          })
+        };
+
+        const result = await fileStorageService.getPresignedUrl(fileId, { expiresIn: 1800 });
+
+        expect(result.url).toContain('presigned');
+        expect(result.expiresIn).toBeGreaterThanOrEqual(1790);
+        expect(result.expiresIn).toBeLessThanOrEqual(1800);
       });
 
       it('should generate presigned URL with custom expiration', async () => {

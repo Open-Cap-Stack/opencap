@@ -10,10 +10,11 @@
 const Settings = require('../models/Settings');
 const User = require('../models/User');
 const Company = require('../models/Company');
-const fileStorageService = require('../services/fileStorageService');
 
 const { isPlatformRole } = require('../middleware/companyScope');
-const { LOGO_ALLOWED_SERVICE_TYPES, MAX_LOGO_SIZE_BYTES } = require('../middleware/logoUploadFilter');
+// Issue #2301: the logo is stored inline (base64 data URI) on the settings row,
+// not via file storage, so only the size cap is needed here.
+const { MAX_LOGO_SIZE_BYTES } = require('../middleware/logoUploadFilter');
 
 /**
  * Issue #1094: decide whether a caller may act on a company's settings.
@@ -428,32 +429,95 @@ const resolveLogoAccess = async (req) => {
     return { ok: true, companyId };
 };
 
+// A stored value that is a bare UUID is an OLD-shape fileId (issue #2298 stored
+// the logo via file storage). ZeroDB file storage is broken platform-wide —
+// uploads 201 but the bucket objects never materialise, so downloads 404 (infra
+// issue #2301) — so those fileIds are dead and must not be surfaced as a
+// renderable logo. New uploads store the image INLINE as a data URI instead.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
- * Shape the public logo view: the stored fileId plus a relative fetch URL the
- * frontend and the PDF generator can both resolve. The URL is built from the
- * existing file-storage download route (`GET /api/v1/files/:id/download`) rather
- * than minting a presigned URL here — presigning is a per-request concern and
- * the stored value must stay stable.
+ * Is `value` an inline logo we can actually render — a base64 `data:` URI
+ * (new #2301 shape)? A bare UUID (old #2298 fileId) is NOT: the bucket is dead,
+ * so it resolves to nothing and we treat it as "no logo" rather than minting a
+ * download URL that would 404.
+ * @param {*} value
+ * @returns {boolean}
+ */
+const isInlineLogo = (value) =>
+    typeof value === 'string' && value.startsWith('data:');
+
+/**
+ * Shape the public logo view for the Settings → Company Assets page.
+ *
+ * Issue #2301: the logo is now stored INLINE as a base64 `data:` URI directly on
+ * the settings row (the same ZeroDB-native pattern documents use with
+ * `fileContentBase64`), because the file-storage bucket is dead (downloads 404).
+ * The frontend previews the logo straight from the returned data URI — no second
+ * fetch, no download route.
+ *
+ * An old-shape UUID fileId resolves to `logo: null` (the bucket cannot serve it),
+ * so the UI falls back to the monogram until a new logo is uploaded.
  */
 const logoView = (branding) => {
-    const logoFileId = branding && branding.logo ? branding.logo : null;
+    const stored = branding && branding.logo ? branding.logo : null;
+    const inline = isInlineLogo(stored) ? stored : null;
     return {
-        logo: logoFileId,
-        logoFileId,
-        logoUrl: logoFileId ? `/api/v1/files/${logoFileId}/download` : null,
+        // `logo` is the renderable value (a data URI) or null.
+        logo: inline,
+        // `logoDataUri` is an explicit alias so the frontend need not guess the shape.
+        logoDataUri: inline,
+        // `hasLogo` lets the UI decide monogram-vs-image without parsing the URI.
+        hasLogo: !!inline,
     };
+};
+
+// Map the stored (dot-less) service extension back to the content type we embed
+// in the data URI, so the frontend and the PDF generator see the real MIME.
+const LOGO_EXTENSION_TO_CONTENT_TYPE = Object.freeze({
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    svg: 'image/svg+xml',
+});
+
+/**
+ * Derive the image content type for the uploaded logo. multer's declared
+ * mimetype (already matched against the extension by `logoFileFilter`) is
+ * preferred; the extension is the fallback. Defaults to image/png.
+ * @param {Object} file - req.file
+ * @returns {string}
+ */
+const resolveLogoContentType = (file) => {
+    const declared = (file && file.mimetype ? String(file.mimetype) : '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+    if (declared.startsWith('image/') || declared.includes('svg')) {
+        return declared;
+    }
+    const name = file && file.originalname ? String(file.originalname) : '';
+    const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+    return LOGO_EXTENSION_TO_CONTENT_TYPE[ext] || 'image/png';
 };
 
 /**
  * Upload (or replace) the company logo.
  * @route POST /api/v1/companies/:id/logo
  *
- * Reuses fileStorageService.uploadFile() — the same base64-into-ZeroDB path as
- * POST /api/v1/files — rather than inventing a storage mechanism, then persists
- * the returned fileId into Settings.branding.logo for this company. The route
- * wires multer (memory storage), the image-only `logoFileFilter`, the 2MB cap,
- * and `hasRole(['super_admin','admin','founder'])`; this handler adds the
- * company-scope decision and the storage.
+ * Issue #2301: the logo is stored INLINE as a base64 `data:` URI directly on the
+ * settings row, NOT via file storage. ZeroDB file storage is broken platform-wide
+ * (uploads 201 but downloads 404 — the bucket objects never materialise), so the
+ * #2298 fileId path produced a logo that could never be fetched back and every
+ * document fell through to the monogram. Documents already prove inline base64
+ * works (they embed `fileContentBase64` on the row and render fine), so we embed
+ * the logo the same way.
+ *
+ * The route wires multer (memory storage), the image-only `logoFileFilter`, the
+ * 2MB cap, and `hasRole(['super_admin','admin','founder'])`; this handler adds
+ * the company-scope decision and the inline storage. The 2MB RAW cap is enforced
+ * by multer and re-checked here; base64 inflates ~33% (a 2MB logo → ~2.7MB on the
+ * settings row), which is acceptable for a single logo.
  */
 const uploadCompanyLogo = async (req, res) => {
     try {
@@ -467,37 +531,20 @@ const uploadCompanyLogo = async (req, res) => {
             return res.status(400).json({ error: 'No logo file provided' });
         }
 
-        // Upload the image into ZeroDB via the shared service. `allowedTypes`
-        // and `maxSize` are passed so the service's own validateFile() agrees
-        // with the multer filter — SVG is not in the service's default list, so
-        // it must be named explicitly here.
-        let uploaded;
-        try {
-            uploaded = await fileStorageService.uploadFile(
-                req.file.buffer,
-                req.file.originalname,
-                {
-                    companyId,
-                    uploadedBy: req.user && req.user.userId,
-                    category: 'company-logo',
-                    allowedTypes: LOGO_ALLOWED_SERVICE_TYPES,
-                    maxSize: MAX_LOGO_SIZE_BYTES,
-                    metadata: { purpose: 'company-logo' },
-                }
-            );
-        } catch (uploadError) {
-            if (
-                uploadError.message &&
-                (uploadError.message.includes('size') || uploadError.message.includes('not allowed'))
-            ) {
-                return res.status(400).json({ error: uploadError.message });
-            }
-            throw uploadError;
+        // Defensive re-check of the 2MB RAW cap (multer enforces it first; this
+        // covers any caller path that reaches the handler with a larger buffer).
+        if (req.file.buffer.length > MAX_LOGO_SIZE_BYTES) {
+            return res.status(400).json({
+                error: `Logo size exceeds the ${MAX_LOGO_SIZE_BYTES} byte maximum`,
+            });
         }
 
-        const fileId = uploaded.id;
+        // Build the inline data URI: data:<contentType>;base64,<bytes>.
+        const contentType = resolveLogoContentType(req.file);
+        const base64 = req.file.buffer.toString('base64');
+        const dataUri = `data:${contentType};base64,${base64}`;
 
-        // Store the fileId in Settings.branding.logo. updateCompanySettings
+        // Persist the data URI into Settings.branding.logo. updateCompanySettings
         // deep-merges, so only branding.logo changes; other branding fields and
         // every other settings category are preserved (the GET→merge→PUT rule).
         let settings = await Settings.getCompanySettings(companyId);
@@ -506,15 +553,15 @@ const uploadCompanyLogo = async (req, res) => {
         }
 
         const updated = await Settings.updateCompanySettings(companyId, {
-            branding: { logo: fileId },
+            branding: { logo: dataUri },
         });
 
         return res.status(200).json({
             message: 'Company logo uploaded',
             ...logoView(updated && updated.branding),
-            fileName: uploaded.fileName,
-            contentType: uploaded.contentType,
-            size: uploaded.size,
+            fileName: req.file.originalname,
+            contentType,
+            size: req.file.buffer.length,
         });
     } catch (error) {
         console.error('Error uploading company logo:', error);

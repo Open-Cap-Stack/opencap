@@ -2085,20 +2085,27 @@ exports.getFolderContents = async (req, res) => {
 
 /**
  * Resolve the company's uploaded logo to image BYTES the PDF generator can draw
- * (issue #2298), or `null` to fall back to the neutral monogram.
+ * (issues #2298, #2301), or `null` to fall back to the neutral monogram.
  *
- * Returns null — never throws — for every path that is not a fetchable raster
+ * Issue #2301: the logo is now stored INLINE as a base64 `data:` URI directly on
+ * Settings.branding.logo (the same ZeroDB-native pattern documents use with
+ * `fileContentBase64`), because ZeroDB file storage is broken platform-wide —
+ * uploads 201 but the bucket objects never materialise, so downloads 404. The
+ * old #2298 shape stored a file-storage fileId there; a bare UUID left over from
+ * that path is DEAD (the bucket cannot serve it), so it resolves to the monogram.
+ *
+ * Returns null — never throws — for every path that is not a drawable raster
  * image, so a missing, broken, or SVG logo degrades to the #2297 monogram
  * fallback rather than failing document generation:
- *   - no companyId, no settings, or no stored logo    -> null
+ *   - no companyId, no settings, or no stored logo         -> null
+ *   - stored value is an old-shape fileId (dead bucket)    -> null
  *   - stored logo is an SVG (PDFKit's doc.image cannot rasterise SVG) -> null
- *   - the file row is gone / download fails            -> null (logged)
+ *   - malformed / undecodable data URI                     -> null
  *
  * PNG and JPEG are returned as a Buffer, which renderLetterhead draws via
- * doc.image(buffer, ...). Any other raster type ZeroDB happens to hold is passed
- * through as a Buffer too; PDFKit will reject an unsupported one and the
- * generator's own try/catch then falls back — so an unexpected type still cannot
- * break generation.
+ * doc.image(buffer, ...). Any other raster type is passed through as a Buffer
+ * too; PDFKit will reject an unsupported one and the generator's own try/catch
+ * then falls back — so an unexpected type still cannot break generation.
  *
  * @param {string} companyId
  * @returns {Promise<Buffer|null>}
@@ -2110,21 +2117,36 @@ async function resolveCompanyLogo(companyId) {
 
     try {
         const settings = await Settings.getCompanySettings(companyId);
-        const logoFileId = settings && settings.branding && settings.branding.logo;
-        if (!logoFileId) {
+        const stored = settings && settings.branding && settings.branding.logo;
+        if (!stored || typeof stored !== 'string') {
             return null;
         }
 
-        const file = await fileStorageService.downloadFile(logoFileId, { includeMetadata: true });
-        if (!file || !file.data) {
+        // Only an inline base64 data URI is renderable. A bare fileId (old #2298
+        // shape) points at the dead ZeroDB bucket, so treat it as "no logo".
+        if (!stored.startsWith('data:')) {
+            return null;
+        }
+
+        // Parse a data URI of the form: data:<contentType>;base64,<payload>.
+        const match = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(stored);
+        if (!match || !match[3]) {
+            return null;
+        }
+        const contentType = String(match[1] || '').toLowerCase();
+        const isBase64 = !!match[2];
+        const payload = match[3];
+
+        const buffer = isBase64
+            ? Buffer.from(payload, 'base64')
+            : Buffer.from(decodeURIComponent(payload), 'utf8');
+        if (!buffer || buffer.length === 0) {
             return null;
         }
 
         // SVG cannot be drawn by PDFKit's doc.image — fall back to the monogram.
-        // Detect via the stored content type AND a sniff of the bytes (the stored
-        // type can be application/octet-stream for a drag-dropped .svg).
-        const contentType = String(file.contentType || '').toLowerCase();
-        const buffer = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data);
+        // Detect via the data-URI content type AND a sniff of the decoded bytes
+        // (a drag-dropped .svg can arrive typed as application/octet-stream).
         const head = buffer.slice(0, 256).toString('utf8').toLowerCase();
         if (contentType.includes('svg') || head.includes('<svg') || head.includes('<?xml')) {
             return null;

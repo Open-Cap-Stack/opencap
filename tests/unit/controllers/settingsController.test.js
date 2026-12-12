@@ -544,50 +544,62 @@ describe('Settings Controller', () => {
             User.findByUserId.mockResolvedValue({ userId, role: 'founder', companyId });
         };
 
-        it('stores the returned fileId in Settings.branding.logo and returns it', async () => {
+        // Issue #2301: the logo is stored INLINE as a base64 data URI on the
+        // settings row (file storage is dead), so these assert the data-URI shape.
+        const expectedPngDataUri = `data:image/png;base64,${tinyPng.toString('base64')}`;
+
+        it('stores the logo INLINE as a base64 data URI in Settings.branding.logo (#2301)', async () => {
             setupAuthorized();
             req.file = { buffer: tinyPng, originalname: 'logo.png', mimetype: 'image/png' };
 
-            fileStorageService.uploadFile.mockResolvedValue({
-                id: 'file_abc123',
-                fileName: 'logo.png',
-                contentType: 'image/png',
-                size: tinyPng.length,
-            });
             Settings.getCompanySettings.mockResolvedValue({ companyId, branding: { logo: null } });
             Settings.updateCompanySettings.mockResolvedValue({
                 companyId,
-                branding: { logo: 'file_abc123', primaryColor: '#000000' },
+                branding: { logo: expectedPngDataUri, primaryColor: '#000000' },
             });
 
             await settingsController.uploadCompanyLogo(req, res);
 
-            // Reused the shared storage service, scoped to the company.
-            expect(fileStorageService.uploadFile).toHaveBeenCalledWith(
-                tinyPng,
-                'logo.png',
-                expect.objectContaining({ companyId, category: 'company-logo' })
-            );
-            // Persisted the fileId into branding.logo via a partial (deep-merge) update.
+            // No file-storage call — the bytes go inline, the same way documents
+            // embed fileContentBase64.
+            expect(fileStorageService.uploadFile).not.toHaveBeenCalled();
+            // Persisted the data URI into branding.logo via a partial (deep-merge) update.
             expect(Settings.updateCompanySettings).toHaveBeenCalledWith(companyId, {
-                branding: { logo: 'file_abc123' },
+                branding: { logo: expectedPngDataUri },
             });
 
             expect(res.statusCode).toBe(200);
             const data = JSON.parse(res._getData());
-            expect(data.logo).toBe('file_abc123');
-            expect(data.logoFileId).toBe('file_abc123');
-            expect(data.logoUrl).toBe('/api/v1/files/file_abc123/download');
+            expect(data.logo).toBe(expectedPngDataUri);
+            expect(data.logoDataUri).toBe(expectedPngDataUri);
+            expect(data.hasLogo).toBe(true);
+            expect(data.contentType).toBe('image/png');
+            expect(data.size).toBe(tinyPng.length);
+        });
+
+        it('derives image/jpeg from a .jpg upload', async () => {
+            setupAuthorized();
+            req.file = { buffer: tinyPng, originalname: 'brand.jpg', mimetype: 'image/jpeg' };
+
+            Settings.getCompanySettings.mockResolvedValue({ companyId, branding: { logo: null } });
+            Settings.updateCompanySettings.mockImplementation((id, updates) =>
+                Promise.resolve({ companyId: id, branding: { logo: updates.branding.logo } })
+            );
+
+            await settingsController.uploadCompanyLogo(req, res);
+
+            const data = JSON.parse(res._getData());
+            expect(data.logo.startsWith('data:image/jpeg;base64,')).toBe(true);
+            expect(data.contentType).toBe('image/jpeg');
         });
 
         it('creates default settings first when the company has none', async () => {
             setupAuthorized();
             req.file = { buffer: tinyPng, originalname: 'logo.png', mimetype: 'image/png' };
 
-            fileStorageService.uploadFile.mockResolvedValue({ id: 'file_x', fileName: 'logo.png' });
             Settings.getCompanySettings.mockResolvedValue(null);
             Settings.createCompanySettings.mockResolvedValue({ companyId, branding: { logo: null } });
-            Settings.updateCompanySettings.mockResolvedValue({ companyId, branding: { logo: 'file_x' } });
+            Settings.updateCompanySettings.mockResolvedValue({ companyId, branding: { logo: expectedPngDataUri } });
 
             await settingsController.uploadCompanyLogo(req, res);
 
@@ -602,13 +614,14 @@ describe('Settings Controller', () => {
             await settingsController.uploadCompanyLogo(req, res);
 
             expect(res.statusCode).toBe(400);
-            expect(fileStorageService.uploadFile).not.toHaveBeenCalled();
+            expect(Settings.updateCompanySettings).not.toHaveBeenCalled();
         });
 
-        it('returns 400 when the storage service rejects the type/size', async () => {
+        it('returns 400 when the raw buffer exceeds the 2MB cap', async () => {
             setupAuthorized();
-            req.file = { buffer: tinyPng, originalname: 'logo.bmp', mimetype: 'image/bmp' };
-            fileStorageService.uploadFile.mockRejectedValue(new Error('File type not allowed'));
+            // 2MB + 1 byte raw.
+            const tooBig = Buffer.alloc(2 * 1024 * 1024 + 1, 0);
+            req.file = { buffer: tooBig, originalname: 'logo.png', mimetype: 'image/png' };
 
             await settingsController.uploadCompanyLogo(req, res);
 
@@ -637,13 +650,13 @@ describe('Settings Controller', () => {
             await settingsController.uploadCompanyLogo(req, res);
 
             expect(res.statusCode).toBe(403);
-            expect(fileStorageService.uploadFile).not.toHaveBeenCalled();
+            expect(Settings.updateCompanySettings).not.toHaveBeenCalled();
         });
 
-        it('returns 500 on an unexpected (non-type/size) storage error', async () => {
+        it('returns 500 on an unexpected settings error', async () => {
             setupAuthorized();
             req.file = { buffer: tinyPng, originalname: 'logo.png', mimetype: 'image/png' };
-            fileStorageService.uploadFile.mockRejectedValue(new Error('ZeroDB unreachable'));
+            Settings.getCompanySettings.mockRejectedValue(new Error('ZeroDB unreachable'));
 
             await settingsController.uploadCompanyLogo(req, res);
 
@@ -663,19 +676,21 @@ describe('Settings Controller', () => {
             User.findByUserId.mockResolvedValue({ userId, role: 'admin', companyId });
         };
 
-        it('returns the current logo fileId and a fetch URL', async () => {
+        it('returns the inline logo data URI for preview (#2301)', async () => {
             setupAuthorized();
+            const dataUri = 'data:image/png;base64,aGVsbG8=';
             Settings.getCompanySettings.mockResolvedValue({
                 companyId,
-                branding: { logo: 'file_logo_99' },
+                branding: { logo: dataUri },
             });
 
             await settingsController.getCompanyLogo(req, res);
 
             expect(res.statusCode).toBe(200);
             const data = JSON.parse(res._getData());
-            expect(data.logo).toBe('file_logo_99');
-            expect(data.logoUrl).toBe('/api/v1/files/file_logo_99/download');
+            expect(data.logo).toBe(dataUri);
+            expect(data.logoDataUri).toBe(dataUri);
+            expect(data.hasLogo).toBe(true);
         });
 
         it('returns a 200 with null logo when none is set (not a 404)', async () => {
@@ -687,7 +702,22 @@ describe('Settings Controller', () => {
             expect(res.statusCode).toBe(200);
             const data = JSON.parse(res._getData());
             expect(data.logo).toBeNull();
-            expect(data.logoUrl).toBeNull();
+            expect(data.hasLogo).toBe(false);
+        });
+
+        it('treats an old-shape fileId (dead bucket) as no logo (#2301)', async () => {
+            setupAuthorized();
+            Settings.getCompanySettings.mockResolvedValue({
+                companyId,
+                branding: { logo: '550e8400-e29b-41d4-a716-446655440000' },
+            });
+
+            await settingsController.getCompanyLogo(req, res);
+
+            expect(res.statusCode).toBe(200);
+            const data = JSON.parse(res._getData());
+            expect(data.logo).toBeNull();
+            expect(data.hasLogo).toBe(false);
         });
 
         it('returns 403 for a caller outside the company', async () => {

@@ -236,9 +236,13 @@ class FileStorageService {
     const axios = require('axios');
 
     try {
-      // Get file metadata and download URL from ZeroDB
+      // Issue #2301: the download_url comes from the `/download` SUB-endpoint,
+      // not from `GET .../files/{id}` (which returns METADATA ONLY — no
+      // download_url). Calling the bare file endpoint left download_url
+      // undefined and the subsequent axios.get(undefined) failed. Fetch the
+      // download URL from the correct sub-endpoint, then fetch the bytes.
       const response = await zerodbService.client.get(
-        `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}`
+        `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/download`
       );
 
       const { download_url, file_name, content_type, size_bytes } = response.data;
@@ -312,16 +316,27 @@ class FileStorageService {
     const { expiresIn = 3600 } = options;
 
     try {
+      // Issue #2301: the download URL comes from the `/download` sub-endpoint and
+      // is carried as `download_url` (the bare `GET .../files/{id}` endpoint
+      // returns metadata only and has no URL). Read `download_url`, with
+      // `url`/`expires_at` honoured as a fallback for any endpoint variant that
+      // uses those names.
       const response = await zerodbService.client.get(
-        `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/url`,
+        `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/download`,
         { params: { expires_in: expiresIn } }
       );
 
-      const expiresAt = new Date(response.data.expires_at);
+      const url = response.data.download_url || response.data.url;
+
+      // Prefer a server-provided expiry; otherwise derive it from the requested
+      // window so callers always get a consistent `expiresAt`/`expiresIn`.
       const now = new Date();
+      const expiresAt = response.data.expires_at
+        ? new Date(response.data.expires_at)
+        : new Date(now.getTime() + expiresIn * 1000);
 
       return {
-        url: response.data.url,
+        url,
         expiresAt: expiresAt.toISOString(),
         expiresIn: Math.floor((expiresAt - now) / 1000)
       };
