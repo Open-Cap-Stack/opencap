@@ -380,18 +380,33 @@ class FileStorageService {
    * @returns {Promise<Object>} - File metadata
    */
   async getFileMetadata(fileId) {
+    // Issue #2303: ZeroDB removed the `/files/{id}/metadata` sub-path (now 404
+    // NOT_FOUND). File metadata lives at the BASE path `/files/{id}`, which
+    // returns 200 with { file_name, content_type, size_bytes, file_metadata,
+    // file_id, file_key, created_at, updated_at }. The dead sub-path call made
+    // EVERY by-id controller 500, because the #1074 ownership guard calls this
+    // method FIRST (download, presigned URL, metadata, delete, update).
+    //
+    // The return shape below is the contract the ownership guard relies on:
+    // `metadata.metadata.companyId` must resolve from the base response's
+    // `file_metadata` blob (which may be null for legacy rows). The base
+    // response identifies the row as `file_id`; older code returned `id`, so we
+    // normalise both so existing callers keep working.
     const response = await zerodbService.client.get(
-      `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/metadata`
+      `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}`
     );
 
+    const data = response.data || {};
+
     return {
-      id: response.data.id,
-      fileName: response.data.file_name,
-      contentType: response.data.content_type,
-      size: response.data.size_bytes,
-      metadata: response.data.file_metadata || {},
-      createdAt: response.data.created_at,
-      updatedAt: response.data.updated_at
+      id: data.file_id || data.id,
+      fileKey: data.file_key,
+      fileName: data.file_name,
+      contentType: data.content_type,
+      size: data.size_bytes,
+      metadata: data.file_metadata || {},
+      createdAt: data.created_at,
+      updatedAt: data.updated_at
     };
   }
 
@@ -402,28 +417,25 @@ class FileStorageService {
    * @param {Object} options - Update options
    * @returns {Promise<Object>} - Updated metadata
    */
-  async updateFileMetadata(fileId, metadata, options = {}) {
-    const { merge = false } = options;
-
-    let finalMetadata = metadata;
-
-    if (merge) {
-      const existing = await zerodbService.client.get(
-        `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/metadata`
-      );
-      finalMetadata = { ...existing.data.file_metadata, ...metadata };
-    }
-
-    const response = await zerodbService.client.patch(
-      `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/metadata`,
-      { file_metadata: finalMetadata }
+  async updateFileMetadata(fileId, metadata, options = {}) { // eslint-disable-line no-unused-vars
+    // Issue #2303: ZeroDB removed the in-place metadata-update endpoint. Probed
+    // live against project ce58ea61 on 2026-12-12:
+    //   PATCH /files/{id}/metadata -> 404 NOT_FOUND (path removed)
+    //   PATCH /files/{id}          -> 405 METHOD_NOT_ALLOWED
+    //   PUT   /files/{id}          -> 405 METHOD_NOT_ALLOWED
+    //   POST  /files/{id}          -> 405 METHOD_NOT_ALLOWED
+    // There is no verb/path that updates a stored file's metadata in place; the
+    // only writes ZeroDB accepts now are create (POST /files) and delete
+    // (DELETE /files/{id}). The old code PATCHed the dead sub-path, so every
+    // caller got a 404 wrapped as a confusing 500. Fail fast with a clear,
+    // actionable error instead. To change a file's metadata, callers should
+    // upload a new version (createVersion / re-upload) rather than mutate in
+    // place.
+    throw new Error(
+      'File metadata cannot be updated in place: ZeroDB no longer exposes a ' +
+      'metadata-update endpoint for stored files. Upload a new file/version ' +
+      'with the desired metadata instead.'
     );
-
-    return {
-      id: response.data.id,
-      metadata: response.data.file_metadata,
-      updatedAt: response.data.updated_at
-    };
   }
 
   /**
@@ -466,9 +478,11 @@ class FileStorageService {
     // on metadata.companyId) and denied to every caller by resolveOwnedFile.
     const { preserveMetadata = true, companyId } = options;
 
-    // Get original file info
+    // Get original file info. Issue #2303: the `/files/{id}/metadata` sub-path
+    // ZeroDB removed 404s; the original row's fields (file_name, content_type,
+    // version, file_metadata) all come back from the BASE path `/files/{id}`.
     const original = await zerodbService.client.get(
-      `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/metadata`
+      `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}`
     );
 
     const originalData = original.data;
@@ -516,19 +530,17 @@ class FileStorageService {
    * @param {string} fileId - File ID
    * @returns {Promise<Object>} - Version history
    */
-  async getVersionHistory(fileId) {
-    const response = await zerodbService.client.get(
-      `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/versions`
+  async getVersionHistory(fileId) { // eslint-disable-line no-unused-vars
+    // Issue #2303: probed live against project ce58ea61 on 2026-12-12 —
+    // GET /files/{id}/versions -> 404 NOT_FOUND. ZeroDB removed the server-side
+    // version-listing endpoint; there is no replacement path. The old call
+    // produced a 404 wrapped as a 500. Fail fast with a clear error. (New
+    // versions are still created as independent rows via createVersion, linked
+    // by file_metadata.previousVersion / parent_version.)
+    throw new Error(
+      'File version history is unavailable: ZeroDB no longer exposes a ' +
+      'per-file versions endpoint.'
     );
-
-    const versions = response.data.versions.sort((a, b) => a.version - b.version);
-    const currentVersion = versions.length > 0 ? versions[versions.length - 1].version : 1;
-
-    return {
-      versions,
-      currentVersion,
-      totalVersions: versions.length
-    };
   }
 
   /**
@@ -537,18 +549,15 @@ class FileStorageService {
    * @param {number} versionNumber - Version to restore
    * @returns {Promise<Object>} - Restored file details
    */
-  async restoreVersion(fileId, versionNumber) {
-    const response = await zerodbService.client.post(
-      `/v1/public/zerodb/${zerodbService.projectId}/database/files/${fileId}/restore`,
-      { version: versionNumber }
+  async restoreVersion(fileId, versionNumber) { // eslint-disable-line no-unused-vars
+    // Issue #2303: probed live against project ce58ea61 on 2026-12-12 —
+    // POST /files/{id}/restore -> 404 NOT_FOUND. ZeroDB removed the server-side
+    // restore endpoint; there is no replacement path. The old call produced a
+    // 404 wrapped as a 500. Fail fast with a clear error.
+    throw new Error(
+      'File version restore is unavailable: ZeroDB no longer exposes a ' +
+      'per-file restore endpoint.'
     );
-
-    return {
-      id: response.data.id,
-      fileName: response.data.file_name,
-      version: response.data.version,
-      restoredFrom: response.data.restored_from || versionNumber
-    };
   }
 
   /**

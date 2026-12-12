@@ -527,84 +527,89 @@ describe('FileStorageService', () => {
 
   describe('File Metadata Management', () => {
     describe('getFileMetadata', () => {
-      it('should retrieve file metadata', async () => {
+      // Issue #2303: ZeroDB removed the `/files/{id}/metadata` sub-path (404).
+      // getFileMetadata now reads the BASE path `/files/{id}`, whose response
+      // identifies the row as `file_id` and nests user metadata under
+      // `file_metadata`. These tests mock that BASE-path shape.
+      it('should retrieve file metadata from the base path', async () => {
         const fileId = 'file-123';
+        const clientGet = jest.fn().mockResolvedValue({
+          data: {
+            file_id: fileId,
+            file_key: 'opencap/files/report.pdf',
+            file_name: 'report.pdf',
+            content_type: 'application/pdf',
+            size_bytes: 1024,
+            file_metadata: {
+              documentType: 'Financial Report',
+              year: 2024,
+              companyId: 'company-xyz'
+            },
+            project_id: 'proj-1',
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          }
+        });
 
+        zerodbService.client = { get: clientGet };
+        zerodbService.projectId = 'proj-1';
+
+        const result = await fileStorageService.getFileMetadata(fileId);
+
+        expect(result).toBeDefined();
+        expect(result.id).toBe(fileId);
+        expect(result.fileKey).toBe('opencap/files/report.pdf');
+        expect(result.fileName).toBe('report.pdf');
+        expect(result.contentType).toBe('application/pdf');
+        expect(result.size).toBe(1024);
+        expect(result.metadata.documentType).toBe('Financial Report');
+        // The #1074 ownership guard reads metadata.companyId; it must survive.
+        expect(result.metadata.companyId).toBe('company-xyz');
+
+        // It must hit the BASE path, NOT the removed `/metadata` sub-path.
+        const calledUrl = clientGet.mock.calls[0][0];
+        expect(calledUrl).toContain(`/database/files/${fileId}`);
+        expect(calledUrl).not.toContain('/metadata');
+      });
+
+      it('should default metadata to an empty object for legacy rows', async () => {
+        const fileId = 'file-null-meta';
         zerodbService.client = {
           get: jest.fn().mockResolvedValue({
             data: {
-              id: fileId,
-              file_name: 'report.pdf',
-              content_type: 'application/pdf',
-              size_bytes: 1024,
-              file_metadata: {
-                documentType: 'Financial Report',
-                year: 2024
-              },
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString()
+              file_id: fileId,
+              file_name: 'legacy.txt',
+              content_type: 'text/plain',
+              size_bytes: 10,
+              file_metadata: null
             }
           })
         };
 
         const result = await fileStorageService.getFileMetadata(fileId);
 
-        expect(result).toBeDefined();
         expect(result.id).toBe(fileId);
-        expect(result.fileName).toBe('report.pdf');
-        expect(result.metadata.documentType).toBe('Financial Report');
+        expect(result.metadata).toEqual({});
       });
     });
 
     describe('updateFileMetadata', () => {
-      it('should update file metadata', async () => {
-        const fileId = 'file-123';
-        const newMetadata = {
-          documentType: 'Compliance Document',
-          confidential: true,
-          tags: ['compliance', '2024']
-        };
-
+      // Issue #2303: ZeroDB removed every in-place metadata-write endpoint
+      // (PATCH `/files/{id}/metadata` -> 404; PATCH/PUT/POST `/files/{id}` ->
+      // 405). The method now fails fast with a clear, actionable error instead
+      // of a confusing 404-wrapped 500.
+      it('should fail with a clear error (no update endpoint exists)', async () => {
         zerodbService.client = {
-          patch: jest.fn().mockResolvedValue({
-            data: {
-              id: fileId,
-              file_metadata: newMetadata,
-              updated_at: new Date().toISOString()
-            }
-          })
+          patch: jest.fn(),
+          get: jest.fn()
         };
 
-        const result = await fileStorageService.updateFileMetadata(fileId, newMetadata);
+        await expect(
+          fileStorageService.updateFileMetadata('file-123', { documentType: 'X' })
+        ).rejects.toThrow(/cannot be updated in place/i);
 
-        expect(result).toBeDefined();
-        expect(result.metadata.documentType).toBe('Compliance Document');
-        expect(result.metadata.confidential).toBe(true);
-      });
-
-      it('should merge metadata with existing values', async () => {
-        const fileId = 'file-456';
-        const existingMetadata = { year: 2024, category: 'financial' };
-        const newMetadata = { status: 'approved' };
-
-        zerodbService.client = {
-          get: jest.fn().mockResolvedValue({
-            data: { file_metadata: existingMetadata }
-          }),
-          patch: jest.fn().mockResolvedValue({
-            data: {
-              id: fileId,
-              file_metadata: { ...existingMetadata, ...newMetadata }
-            }
-          })
-        };
-
-        const result = await fileStorageService.updateFileMetadata(fileId, newMetadata, {
-          merge: true
-        });
-
-        expect(result.metadata.year).toBe(2024);
-        expect(result.metadata.status).toBe('approved');
+        // It must not call the removed ZeroDB write paths.
+        expect(zerodbService.client.patch).not.toHaveBeenCalled();
       });
     });
 
@@ -658,6 +663,12 @@ describe('FileStorageService', () => {
         expect(result).toBeDefined();
         expect(result.version).toBe(2);
         expect(result.parentVersion).toBe(originalFileId);
+
+        // Issue #2303: the original is read from the BASE path, not the removed
+        // `/files/{id}/metadata` sub-path.
+        const calledUrl = zerodbService.client.get.mock.calls[0][0];
+        expect(calledUrl).toContain(`/database/files/${originalFileId}`);
+        expect(calledUrl).not.toContain('/metadata');
       });
 
       it('should preserve metadata in new version', async () => {
@@ -693,51 +704,30 @@ describe('FileStorageService', () => {
     });
 
     describe('getVersionHistory', () => {
-      it('should retrieve version history of a file', async () => {
-        const fileId = 'file-latest';
+      // Issue #2303: ZeroDB removed GET `/files/{id}/versions` (404). The method
+      // now fails fast with a clear error rather than a 404-wrapped 500.
+      it('should fail with a clear error (no versions endpoint exists)', async () => {
+        zerodbService.client = { get: jest.fn() };
 
-        zerodbService.client = {
-          get: jest.fn().mockResolvedValue({
-            data: {
-              versions: [
-                { id: 'file-v1', version: 1, created_at: '2024-01-01T00:00:00Z' },
-                { id: 'file-v2', version: 2, created_at: '2024-02-01T00:00:00Z' },
-                { id: 'file-latest', version: 3, created_at: '2024-03-01T00:00:00Z' }
-              ]
-            }
-          })
-        };
+        await expect(
+          fileStorageService.getVersionHistory('file-latest')
+        ).rejects.toThrow(/version history is unavailable/i);
 
-        const result = await fileStorageService.getVersionHistory(fileId);
-
-        expect(result).toBeDefined();
-        expect(result.versions).toHaveLength(3);
-        expect(result.versions[0].version).toBe(1);
-        expect(result.currentVersion).toBe(3);
+        expect(zerodbService.client.get).not.toHaveBeenCalled();
       });
     });
 
     describe('restoreVersion', () => {
-      it('should restore a previous version of file', async () => {
-        const fileId = 'file-latest';
-        const versionToRestore = 1;
+      // Issue #2303: ZeroDB removed POST `/files/{id}/restore` (404). The method
+      // now fails fast with a clear error rather than a 404-wrapped 500.
+      it('should fail with a clear error (no restore endpoint exists)', async () => {
+        zerodbService.client = { post: jest.fn() };
 
-        zerodbService.client = {
-          post: jest.fn().mockResolvedValue({
-            data: {
-              id: 'file-restored',
-              version: 4,
-              restored_from: versionToRestore,
-              file_name: 'document.txt'
-            }
-          })
-        };
+        await expect(
+          fileStorageService.restoreVersion('file-latest', 1)
+        ).rejects.toThrow(/restore is unavailable/i);
 
-        const result = await fileStorageService.restoreVersion(fileId, versionToRestore);
-
-        expect(result).toBeDefined();
-        expect(result.restoredFrom).toBe(versionToRestore);
-        expect(result.version).toBe(4);
+        expect(zerodbService.client.post).not.toHaveBeenCalled();
       });
     });
   });
