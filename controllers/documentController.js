@@ -656,20 +656,16 @@ exports.updateDocumentById = async (req, res) => {
             updatedAt: new Date().toISOString()
         };
 
-        // Update in ZeroDB
+        // Write to the row the ownership check resolved. Clients address a
+        // document by its row_id, which is not the stored `id` field, so
+        // filtering on `id` alone matched nothing and answered 404.
         await zerodbService.updateRows(TABLE_NAME, {
-            filter: { id: req.params.id },
+            filter: existing.row_id ? { row_id: existing.row_id } : { id: req.params.id },
             update: updateData
         });
 
         // Fetch the updated document
-        const result = await zerodbService.queryTable(TABLE_NAME, {
-            filter: { id: req.params.id },
-            limit: 1
-        });
-
-        const documents = unwrapZeroDBResponse(result);
-        const document = documents[0];
+        const document = await findDocumentById(req.params.id);
 
         if (!document) {
             return errorResponse(res, 404, 'Document not found');

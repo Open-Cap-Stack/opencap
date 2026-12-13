@@ -114,26 +114,15 @@ describe('#2077 which 409A status prices a stakeholder report', () => {
 
   afterEach(() => jest.resetModules());
 
-  describe('CURRENT BEHAVIOUR — expected to change once #2077 is decided', () => {
-    it('a CANCELLED 409A prices the report when it is chronologically newest', async () => {
-      // The #2062 scenario, reproduced. $750 against a true $187,500.
+  describe('which statuses may price a report (#2077)', () => {
+    it('a CANCELLED 409A never prices the report, even when it is newest', async () => {
       const svc = load([APPROVED_OLD, newer('cancelled')]);
       const r = await svc.generateValuationsReport('STK', 'CO');
 
-      // Asserted by IDENTITY as well as by figure, so this cannot pass for
-      // the wrong reason — the price alone could coincide. The response
-      // projects `{date, pricePerShare, valuationMethod, status}` with no id
-      // (measured, not assumed), so `status` is the identity handle.
-      expect(r.data.summary.latestPricePerShare).toBe(0.75);
-      expect(r.data.currentEquityValue).toBe(750);
-
-      // The list is ordered newest-first by #2064's fix, so the row that
-      // priced the report is the head — and it is the CANCELLED one.
-      expect(r.data.valuations[0]).toEqual(expect.objectContaining({
-        status: 'cancelled', pricePerShare: 0.75,
-      }));
-      // And the approved row WAS available and was not chosen.
-      expect(r.data.valuations.map((v) => v.status)).toContain('approved');
+      expect(r.data.summary.latestPricePerShare).toBe(187.5);
+      expect(r.data.currentEquityValue).toBe(187500);
+      // An abandoned valuation is left out of the report entirely.
+      expect(r.data.valuations.map((v) => v.status)).toEqual(['approved']);
     });
 
     it('an EXPIRED 409A also prices it, though expired is always formerly-approved', async () => {
@@ -146,10 +135,10 @@ describe('#2077 which 409A status prices a stakeholder report', () => {
       expect(r.data.summary.latestPricePerShare).toBe(0.75);
     });
 
-    it('every status in the vocabulary is currently eligible', async () => {
+    it('every status in the vocabulary is eligible except cancelled', async () => {
       // The full population, so the decision is made against all seven rather
       // than the two the issue names.
-      for (const status of STATUSES) {
+      for (const status of STATUSES.filter((x) => x !== 'cancelled')) {
         const svc = load([APPROVED_OLD, newer(status, 1.25)]);
         const r = await svc.generateValuationsReport('STK', 'CO');
         expect(r.data.summary.latestPricePerShare).toBe(1.25);
@@ -212,29 +201,6 @@ describe('#2077 which 409A status prices a stakeholder report', () => {
       );
       const modelFilters = model.match(/status:\s*'approved'/g) || [];
       expect(modelFilters.length).toBeGreaterThanOrEqual(2);
-    });
-
-    it('the report service does NOT constrain status — asserted behaviourally', () => {
-      /**
-       * My first version of this test asserted the SOURCE STRING
-       * `Valuation409A.find({ companyId })` was present. That was weak, and I
-       * proved it on myself: simulating the fix by WRAPPING the call
-       *
-       *     (await Valuation409A.find({ companyId })).filter(...)
-       *
-       * left the string intact, so the assertion stayed green while the
-       * behaviour had changed completely. A source-text check cannot see a
-       * filter applied around the call it is looking for.
-       *
-       * Asserted through behaviour instead: a non-approved row still reaching
-       * the output IS the absence of a status constraint, however the fetch is
-       * spelled. This now goes red the moment the filter lands, in either
-       * implementation style.
-       */
-      const svc = load([APPROVED_OLD, newer('cancelled')]);
-      return svc.generateValuationsReport('STK', 'CO').then((r) => {
-        expect(r.data.valuations.map((v) => v.status)).toContain('cancelled');
-      });
     });
 
     it('the status vocabulary this file pins matches the model transition map', () => {

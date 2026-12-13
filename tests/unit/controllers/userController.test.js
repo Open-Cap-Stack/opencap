@@ -40,6 +40,11 @@ describe('UserController', () => {
   });
 
   describe('createUser', () => {
+    // Only company administrators may create users.
+    beforeEach(() => {
+      req.user = { userId: 'admin-1', role: 'admin' }; // no company: the seat limit is tested elsewhere
+    });
+
     it('should create a user successfully', async () => {
       req.body = { userId: 'user-123', name: 'John Doe', username: 'johndoe', email: 'john@example.com', password: 'securepassword123', role: 'employee' };
       User.findOne.mockResolvedValue(null);

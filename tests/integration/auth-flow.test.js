@@ -14,6 +14,15 @@ const request = require('supertest');
 const { createApp } = require('../setup/app');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
+const { useStatefulZeroDB } = require('../utils/statefulZeroDB');
+const { clearUserCache } = require('../../middleware/userCache');
+
+// Every case registers or signs in again, which would exhaust the per-endpoint
+// limits. Rate limiting has its own tests.
+jest.mock('../../middleware/rateLimiter', () => ({
+  ...jest.requireActual('../../middleware/rateLimiter'),
+  createEndpointRateLimiter: () => (req, res, next) => next()
+}));
 
 describe('Authentication Flow Integration Tests', () => {
   let app;
@@ -39,12 +48,17 @@ describe('Authentication Flow Integration Tests', () => {
     process.env.JWT_VERIFICATION_SECRET = process.env.JWT_VERIFICATION_SECRET || 'test-jwt-verification-secret-key';
     process.env.NODE_ENV = 'test';
 
+    // With no mail credential, new accounts are active without verification.
+    delete process.env.EMAIL_PASS;
+    delete process.env.RESEND_API_KEY;
+
     // Create app instance
     app = createApp();
   });
 
-  beforeEach(async () => {
-    // No-op: ZeroDB handles data isolation
+  beforeEach(() => {
+    useStatefulZeroDB();
+    clearUserCache();
   });
 
   describe('Complete Authentication Workflow', () => {

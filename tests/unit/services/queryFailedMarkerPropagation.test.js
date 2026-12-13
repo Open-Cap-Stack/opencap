@@ -415,7 +415,7 @@ describe('#1326 — findOne/findById stay structurally immune, deliberately', ()
     adapter._ensureInitialized = async () => {};
     expect(require(SERVICE)).toBe(svc);
 
-    const found = await adapter.findOne('Thing', { name: 'x' });
+    const found = await adapter.findOne('Stakeholder', { name: 'x' });
 
     expect(found).toBeNull();
   });

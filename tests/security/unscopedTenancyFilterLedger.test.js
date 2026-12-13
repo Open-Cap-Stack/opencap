@@ -134,6 +134,7 @@ const DELEGATED_GUARD = new RegExp([
   'refuseIfNoCompanyScope', 'requireCompanyScope', 'requireCompany',
   'assertCompany', 'assertTenancy', 'resolveCompanyId',
   'isCompanyScopeSatisfied', 'verifyCompanyAccess', 'enforceCompanyScope',
+  'requireBoardScope',
 ].join('|'));
 
 // ---------------------------------------------------------------------------
@@ -269,12 +270,19 @@ const GUARDED = ALL_SITES.filter((s) => s.guarded);
  * the shape with no signature at the call site.
  */
 const LEDGER = {
+  // requireBoardScope returns before this read when there is no company
+  'routes/v1/boardMemberRoutes.js': [121],
+  // importStakeholders refuses a missing company before the job starts
+  'services/stakeholderImportService.js': [454],
+  // the only caller, createEquityGrant, refuses a missing company first
+  'services/equityGrantService.js': [282],
+  // getAnalyticsSummary refuses a missing companyId before these private helpers run
+  'services/advancedAnalyticsService.js': [551, 588, 589, 648],
   // --- model statics: `findByCompany(companyId)`-style, parameter trusted ---
   'models/ASC718Expense.js': [446],
   'models/Form3921.js': [419, 501],
-  'models/Investor.js': [326, 335, 345],
+  'models/Investor.js': [336, 345, 355],
   'models/MaterialEvent.js': [695, 747],
-  'models/Rule701Disclosure.js': [477, 492, 511],
   'models/SAFE.js': [555, 565],
   'models/StakeholderReport.js': [172],
   'models/TaxWithholding.js': [362, 403, 412],
@@ -306,7 +314,7 @@ const LEDGER = {
   'controllers/employeeSelfServiceController.js': [146, 312],
   'controllers/investorDocumentsController.js': [253, 254],
   'controllers/quickbooksOAuthController.js': [284],
-  'controllers/settingsController.js': [381],
+  'controllers/settingsController.js': [384],
   'controllers/valuation409AExportController.js': [699, 812],
 };
 
@@ -344,7 +352,9 @@ describe('#1033 unscoped tenancy filter ledger', () => {
     });
 
     it('the ledger total is exactly the measured unguarded population', () => {
-      expect(LEDGER_TOTAL).toBe(64);
+      // 68: the five service reads added above are guarded by their callers,
+      // plus the two entries before them; three left with a deleted model.
+      expect(LEDGER_TOTAL).toBe(68);
       expect(UNGUARDED).toHaveLength(LEDGER_TOTAL);
     });
   });

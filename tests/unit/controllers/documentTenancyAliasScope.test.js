@@ -115,6 +115,12 @@ const ALL_DOCS = [DOC_A_COMPANYID, DOC_A_OWNERCOMPANY, DOC_B, DOC_NO_TENANCY];
  */
 function mockScopedFind(adapter, rows = ALL_DOCS) {
   adapter.find.mockImplementation(async (model, filter = {}) => {
+    // The current subscription is read as an ordered list; serve whatever the
+    // test configured on findOne.
+    if (model === 'Subscription') {
+      const subscription = await adapter.findOne('Subscription');
+      return subscription ? [subscription] : [];
+    }
     if (model !== 'Document') return [];
     const [key] = Object.keys(filter);
     if (!key) return rows; // an unfiltered read would see everything

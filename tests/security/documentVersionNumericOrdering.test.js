@@ -54,6 +54,9 @@
  * local/dev path and this suite agree with production rather than masking it.
  */
 
+// The local comparator under test lives in the real service, not the global mock.
+jest.unmock('../../services/zerodbService');
+
 const path = require('path');
 const fs = require('fs');
 

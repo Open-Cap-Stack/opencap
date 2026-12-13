@@ -73,7 +73,7 @@ const TENANCY_FILTER_KEYS = Array.from(new Set([
  */
 const FALLBACK_ALLOWED_MODELS = new Set([
   'ASC718Expense', 'AccountantQueue', 'AccountingConnection',
-  'AccountingTransaction', 'Admin', 'ApiKey', 'BalanceSheet', 'BatchJob',
+  'AccountingTransaction', 'Admin', 'ApiKey',
   'BoardMeeting', 'BoardMember', 'BoardResolution', 'BulkMessage',
   'BulkReportJob', 'CapitalReconciliation', 'CashFlowStatement',
   'ClerkyConnection', 'ComparableCompany', 'ConvertibleNote',
@@ -82,7 +82,7 @@ const FALLBACK_ALLOWED_MODELS = new Set([
   'DocumentEmbeddingModel', 'DocumentTemplate', 'EmailTracking', 'Employee',
   'EquityPlanModel', 'ExchangeRate', 'FinancialForecast', 'FinancialMetrics',
   'Form3921', 'FundraisingModel', 'FundraisingRoundModel', 'GeneratedReport',
-  'IncomeStatement', 'IndustryBenchmark', 'InvestorCommunication',
+  'IndustryBenchmark', 'InvestorCommunication',
   'InvestorRights', 'Invoice', 'KYCAuditLog', 'KYCVerification',
   'MaterialEvent', 'MessageTrigger', 'Migration', 'ModelScenario',
   'PaymentMethod', 'PendingExtraction', 'PreferredTerms', 'ReconstructionJob',
@@ -1196,7 +1196,8 @@ class DatabaseAdapter {
       'InviteManagement': 'invite_management',
       'SPVAssetModel': 'spv_asset_models',
       'FundraisingRound': 'fundraising_rounds',
-      'EmailTemplate': 'email_templates'
+      'EmailTemplate': 'email_templates',
+      'TermsAcceptance': 'terms_acceptances'
     };
 
     // Check for direct mapping first

@@ -257,7 +257,8 @@ function findJavaScriptFiles(dir, fileList = []) {
 
   for (const file of files) {
     const filePath = path.join(dir, file);
-    const stat = fs.statSync(filePath);
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink()) continue;
 
     if (stat.isDirectory()) {
       // Skip node_modules, .git, coverage, etc.

@@ -17,6 +17,7 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const { authenticate } = require('../../middleware/authMiddleware');
 const User = require('../../models/User');
+const { clearUserCache } = require('../../middleware/userCache');
 
 // Import the routes to test
 const fundraisingAnalyticsRoutes = require('../../routes/v1/fundraisingAnalyticsRoutes');
@@ -71,6 +72,9 @@ describe('Fundraising Routes Authentication', () => {
     // Create a fresh Express app for each test
     app = express();
     app.use(express.json());
+
+    // Each case mocks the lookup differently, so no user may carry over.
+    clearUserCache();
 
     // Mock User model methods
     User.findOne = jest.fn();

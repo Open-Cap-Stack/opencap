@@ -20,7 +20,20 @@ const qsbsEligibilityService = require('../../services/qsbsEligibilityService');
 const importUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
+  // Spreadsheets only. Browsers disagree on CSV mimetypes, so the extension
+  // also counts.
+  fileFilter: (req, file, cb) => {
+    if (/\.(csv|xlsx|xls)$/i.test(file.originalname) || /csv|spreadsheet|ms-excel/.test(file.mimetype)) {
+      return cb(null, true);
+    }
+    return cb(new Error('Only CSV or XLSX files can be imported'));
+  },
 });
+
+// Report a rejected or oversized upload as the caller's error, not a 500.
+const receiveImportFile = (req, res, next) => importUpload.single('file')(req, res, (err) => (
+  err ? res.status(400).json({ error: err.message }) : next()
+));
 
 // Apply authentication to all stakeholder routes
 router.use(authenticateToken);
@@ -48,7 +61,7 @@ router.get('/import/template', hasRole(['super_admin', 'admin', 'founder', 'mana
  * blocks the request past the gateway timeout. Declared BEFORE `/:id` for the
  * same reason as the template route.
  */
-router.post('/import', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), importUpload.single('file'), auditAction('import_stakeholders', 'stakeholder'), stakeholderImportController.importStakeholders);
+router.post('/import', hasRole(['super_admin', 'admin', 'founder', 'manager', 'service_provider']), receiveImportFile, auditAction('import_stakeholders', 'stakeholder'), stakeholderImportController.importStakeholders);
 
 /**
  * GET /api/v1/stakeholders/import/status/:jobId

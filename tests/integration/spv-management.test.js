@@ -12,6 +12,7 @@
 
 const request = require('supertest');
 const { createApp } = require('../setup/app');
+const { useStatefulZeroDB } = require('../utils/statefulZeroDB');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 
@@ -32,7 +33,7 @@ describe('SPV Management Integration Tests', () => {
     Name: 'Integration Test SPV',
     Purpose: 'Investment vehicle for Series A funding round',
     CreationDate: new Date().toISOString(),
-    Status: 'Active',
+    Status: 'raising',
     ParentCompanyID: 'company-123',
     ComplianceStatus: 'Compliant'
   };
@@ -42,7 +43,7 @@ describe('SPV Management Integration Tests', () => {
     Name: 'Pending SPV',
     Purpose: 'Pending investment vehicle',
     CreationDate: new Date().toISOString(),
-    Status: 'Pending',
+    Status: 'draft',
     ParentCompanyID: 'company-123',
     ComplianceStatus: 'PendingReview'
   };
@@ -59,6 +60,8 @@ describe('SPV Management Integration Tests', () => {
       {
         userId: 'admin-spv-manager',
         role: 'admin',
+        // SPV writes are scoped to the caller's company.
+        companyId: 'company-123',
         permissions: ['admin:all', 'read:spv', 'write:spv', 'delete:spv']
       },
       process.env.JWT_SECRET,
@@ -78,7 +81,8 @@ describe('SPV Management Integration Tests', () => {
   });
 
   beforeEach(async () => {
-    // No-op: ZeroDB handles data isolation
+    // Each test starts with an empty store.
+    useStatefulZeroDB();
   });
 
   describe('SPV CRUD Operations', () => {
@@ -93,7 +97,7 @@ describe('SPV Management Integration Tests', () => {
         expect(response.status).toBe(201);
         expect(response.body).toHaveProperty('SPVID', validSPV.SPVID);
         expect(response.body).toHaveProperty('Name', validSPV.Name);
-        expect(response.body).toHaveProperty('Status', 'Active');
+        expect(response.body).toHaveProperty('Status', 'raising');
         expect(response.body).toHaveProperty('ComplianceStatus', 'Compliant');
 
         createdSPVId = response.body._id || response.body.SPVID;
@@ -107,15 +111,15 @@ describe('SPV Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(201);
-        expect(response.body).toHaveProperty('Status', 'Pending');
+        expect(response.body).toHaveProperty('Status', 'draft');
         expect(response.body).toHaveProperty('ComplianceStatus', 'PendingReview');
       });
 
       it('should reject SPV creation with missing required fields', async () => {
         const incompleteSPV = {
           SPVID: 'SPV-INCOMPLETE',
-          Name: 'Incomplete SPV'
-          // Missing: Purpose, CreationDate, Status, ParentCompanyID, ComplianceStatus
+          Purpose: 'No name given'
+          // Name is the only required field; the rest have defaults.
         };
 
         const response = await request(app)
@@ -125,7 +129,7 @@ describe('SPV Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(400);
-        expect(response.body.message).toContain('Missing required fields');
+        expect(response.body.message).toContain('Name is required');
       });
 
       it('should reject SPV with invalid Status value', async () => {
@@ -201,7 +205,7 @@ describe('SPV Management Integration Tests', () => {
             ...validSPV,
             SPVID: 'SPV-2024-003',
             Name: 'Third SPV',
-            Status: 'Closed',
+            Status: 'wound_up',
             ComplianceStatus: 'NonCompliant'
           });
       });
@@ -219,7 +223,7 @@ describe('SPV Management Integration Tests', () => {
       });
 
       it('should return empty array message when no SPVs exist', async () => {
-        // Note: This test may need separate data isolation in ZeroDB
+        useStatefulZeroDB(); // discard the SPVs created in beforeEach
         const response = await request(app)
           .get('/api/spvs')
           .set('Authorization', `Bearer ${adminToken}`)
@@ -293,44 +297,44 @@ describe('SPV Management Integration Tests', () => {
             ...validSPV,
             SPVID: 'SPV-CLOSED',
             Name: 'Closed SPV',
-            Status: 'Closed'
+            Status: 'wound_up'
           });
       });
 
       it('should filter SPVs by Active status', async () => {
         const response = await request(app)
-          .get('/api/spvs/status/Active')
+          .get('/api/spvs/status/raising')
           .set('Authorization', `Bearer ${adminToken}`)
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
         expect(response.body.spvs).toBeDefined();
         response.body.spvs.forEach(spv => {
-          expect(spv.Status).toBe('Active');
+          expect(spv.Status).toBe('raising');
         });
       });
 
       it('should filter SPVs by Pending status', async () => {
         const response = await request(app)
-          .get('/api/spvs/status/Pending')
+          .get('/api/spvs/status/draft')
           .set('Authorization', `Bearer ${adminToken}`)
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
         response.body.spvs.forEach(spv => {
-          expect(spv.Status).toBe('Pending');
+          expect(spv.Status).toBe('draft');
         });
       });
 
       it('should filter SPVs by Closed status', async () => {
         const response = await request(app)
-          .get('/api/spvs/status/Closed')
+          .get('/api/spvs/status/wound_up')
           .set('Authorization', `Bearer ${adminToken}`)
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
         response.body.spvs.forEach(spv => {
-          expect(spv.Status).toBe('Closed');
+          expect(spv.Status).toBe('wound_up');
         });
       });
 
@@ -442,13 +446,13 @@ describe('SPV Management Integration Tests', () => {
         });
       });
 
-      it('should return 404 for non-existent parent company', async () => {
+      it('should refuse to list another company\'s SPVs', async () => {
         const response = await request(app)
           .get('/api/spvs/parent/non-existent-company')
           .set('Authorization', `Bearer ${adminToken}`)
           .expect('Content-Type', /json/);
 
-        expect(response.status).toBe(404);
+        expect(response.status).toBe(403);
       });
     });
 
@@ -483,11 +487,11 @@ describe('SPV Management Integration Tests', () => {
         const response = await request(app)
           .put(`/api/spvs/${createdSPVId}`)
           .set('Authorization', `Bearer ${adminToken}`)
-          .send({ Status: 'Closed' })
+          .send({ Status: 'closing' })
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
-        expect(response.body).toHaveProperty('Status', 'Closed');
+        expect(response.body).toHaveProperty('Status', 'closing');
       });
 
       it('should update SPV ComplianceStatus', async () => {
@@ -595,7 +599,7 @@ describe('SPV Management Integration Tests', () => {
           Name: 'Lifecycle Test SPV',
           Purpose: 'Testing complete lifecycle',
           CreationDate: new Date().toISOString(),
-          Status: 'Pending',
+          Status: 'raising',
           ParentCompanyID: 'company-lifecycle',
           ComplianceStatus: 'PendingReview'
         });
@@ -609,29 +613,29 @@ describe('SPV Management Integration Tests', () => {
         .set('Authorization', `Bearer ${adminToken}`);
 
       expect(readResponse.status).toBe(200);
-      expect(readResponse.body.Status).toBe('Pending');
+      expect(readResponse.body.Status).toBe('raising');
 
-      // 3. UPDATE to Active
+      // 3. UPDATE to closing
       const activateResponse = await request(app)
         .put(`/api/spvs/${spvId}`)
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
-          Status: 'Active',
+          Status: 'closing',
           ComplianceStatus: 'Compliant'
         });
 
       expect(activateResponse.status).toBe(200);
-      expect(activateResponse.body.Status).toBe('Active');
+      expect(activateResponse.body.Status).toBe('closing');
       expect(activateResponse.body.ComplianceStatus).toBe('Compliant');
 
-      // 4. UPDATE to Closed
+      // 4. UPDATE to wired
       const closeResponse = await request(app)
         .put(`/api/spvs/${spvId}`)
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ Status: 'Closed' });
+        .send({ Status: 'wired' });
 
       expect(closeResponse.status).toBe(200);
-      expect(closeResponse.body.Status).toBe('Closed');
+      expect(closeResponse.body.Status).toBe('wired');
 
       // 5. DELETE
       const deleteResponse = await request(app)
@@ -671,7 +675,7 @@ describe('SPV Management Integration Tests', () => {
 
     it('should handle empty ID parameter', async () => {
       const response = await request(app)
-        .get('/api/spvs/   ')
+        .get('/api/spvs/%20%20%20')
         .set('Authorization', `Bearer ${adminToken}`);
 
       // Should either return 400 or 404 for empty/whitespace ID

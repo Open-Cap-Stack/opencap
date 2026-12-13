@@ -88,13 +88,8 @@ const DEFAULT_IMPORT_CONCURRENCY = 10;
 const MAX_IMPORT_CONCURRENCY = 20;
 
 // Tenancy field spellings stripped from every imported row before it is written
-// (#1145 / companyScope COMPANY_ID_ALIASES). Kept local so this service does not
-// depend on importing the middleware for a pure-data operation, and so the list
-// is visible at the point of the strip.
-const TENANCY_ALIASES = [
-  'companyId', 'company_id', 'ownerCompany', 'ownerCompanyId',
-  'ParentCompanyID', 'parentCompanyId',
-];
+// (#1145).
+const { COMPANY_ID_ALIASES: TENANCY_ALIASES } = require('../middleware/companyScope');
 
 /**
  * Normalize a role string the same way the stakeholder controller does:

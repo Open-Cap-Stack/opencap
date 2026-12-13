@@ -20,26 +20,37 @@ jest.mock('../../services/vectorService');
 jest.mock('../../services/websocketService');
 jest.mock('../../services/fileStorageService');
 jest.mock('../../services/eventStreamingService');
+// The routes verify a token themselves; stand in a signed-in user. Token
+// verification has its own suites.
+jest.mock('../../middleware/authMiddleware', () => {
+  const signIn = (req, res, next) => {
+    req.user = { userId: 'test-user-123', companyId: 'test-company-456', role: 'manager' };
+    next();
+  };
+  return { authenticateToken: signIn, authenticate: signIn };
+});
 
 // Setup Express app for testing
 const app = express();
 app.use(express.json());
-
-// Mock authentication middleware
-app.use((req, res, next) => {
-    req.user = {
-        userId: 'test-user-123',
-        companyId: 'test-company-456',
-        role: 'employee'
-    };
-    next();
-});
 
 app.use('/api/v1/documents', documentRoutes);
 
 describe('Document Folder Management API - Integration Tests', () => {
     beforeEach(() => {
         jest.clearAllMocks();
+        // Every handler that takes a folder id first checks the caller's
+        // company owns it. 'non-existent' stands for a missing folder.
+        DocumentFolder.findByFolderId = jest.fn(async (folderId) => (
+            folderId === 'non-existent' ? null : { folderId, ownerCompany: 'test-company-456' }
+        ));
+    });
+
+    it('refuses a folder owned by another company', async () => {
+        DocumentFolder.findByFolderId = jest.fn().mockResolvedValue({ folderId: 'folder-9', ownerCompany: 'other-company' });
+
+        await request(app).get('/api/v1/documents/folders/folder-9').expect(404);
+        await request(app).delete('/api/v1/documents/folders/folder-9').expect(404);
     });
 
     describe('POST /api/v1/documents/folders', () => {
@@ -119,7 +130,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 .send(folderData)
                 .expect(400);
 
-            expect(response.body.message).toContain('special characters');
+            expect(response.body.error.message).toContain('special characters');
         });
 
         it('should reject circular folder reference', async () => {
@@ -137,7 +148,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 .send(folderData)
                 .expect(400);
 
-            expect(response.body.message).toBe('Circular folder reference detected');
+            expect(response.body.error.message).toBe('Circular folder reference detected');
         });
     });
 
@@ -219,7 +230,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 { folderId: 'folder-123', name: 'Q1 2026', path: '/Legal/Q1 2026' }
             ];
 
-            DocumentFolder.findByFolderId = jest.fn().mockResolvedValue(folder);
+            DocumentFolder.findByFolderId = jest.fn().mockResolvedValue({ ownerCompany: 'test-company-456', ...folder });
             DocumentFolder.getBreadcrumbs = jest.fn().mockResolvedValue(breadcrumbs);
 
             const response = await request(app)
@@ -238,7 +249,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 .get('/api/v1/documents/folders/non-existent')
                 .expect(404);
 
-            expect(response.body.message).toBe('Folder not found');
+            expect(response.body.error.message).toBe('Folder not found');
         });
     });
 
@@ -303,7 +314,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 .send(updateData)
                 .expect(400);
 
-            expect(response.body.message).toBe('Circular folder reference detected');
+            expect(response.body.error.message).toBe('Circular folder reference detected');
         });
     });
 
@@ -328,7 +339,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 .delete('/api/v1/documents/folders/folder-123')
                 .expect(400);
 
-            expect(response.body.message).toBe('Cannot delete folder with subfolders');
+            expect(response.body.error.message).toBe('Cannot delete folder with subfolders');
         });
 
         it('should reject deletion of folder with documents', async () => {
@@ -340,7 +351,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 .delete('/api/v1/documents/folders/folder-123')
                 .expect(400);
 
-            expect(response.body.message).toBe('Cannot delete folder containing documents');
+            expect(response.body.error.message).toBe('Cannot delete folder containing documents');
         });
     });
 
@@ -409,7 +420,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 .get('/api/v1/documents/folders/non-existent/contents')
                 .expect(404);
 
-            expect(response.body.message).toBe('Folder not found');
+            expect(response.body.error.message).toBe('Folder not found');
         });
     });
 
@@ -483,7 +494,7 @@ describe('Document Folder Management API - Integration Tests', () => {
                 { folderId: 'level2-1', name: '2026', path: '/Legal/Contracts/2026' }
             ];
 
-            DocumentFolder.findByFolderId = jest.fn().mockResolvedValue(folder);
+            DocumentFolder.findByFolderId = jest.fn().mockResolvedValue({ ownerCompany: 'test-company-456', ...folder });
             DocumentFolder.getBreadcrumbs = jest.fn().mockResolvedValue(breadcrumbs);
 
             const response = await request(app)

@@ -47,6 +47,10 @@ const SCAN_DIRS = ['services', 'controllers', 'models', 'jobs', 'utils', 'middle
  * call sites share that exact key (e.g. a create path and a restore path).
  */
 const LEDGER = new Map([
+  ['services/grantVestingService.js::grant.vestingDuration ?? sched.durationMonths ?? sched.vestingPeriodMonths ?? sched.totalMonths::48', {
+    policy: 'FLOOR', count: 1,
+    why: 'the duration is a divisor, so an absent or stored 0 takes the 48-month default via || 48'
+  }],
   ['models/ScheduledTrigger.js::trigger.maxAttempts::DEFAULT_MAX_ATTEMPTS', {
     policy: 'GUARD', count: 1,
     why: 'a limit of 0 means "never attempt"; stored 0/negative must fall back to 3'

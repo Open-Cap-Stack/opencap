@@ -8,6 +8,10 @@
  * authentication credentials during testing.
  */
 
+// Suites that sign or verify tokens need a secret. A developer's .env is not
+// part of the repo, so supply a test-only one when none is set.
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-only-jwt-secret';
+
 // Increase Jest timeout for setup/teardown hooks (30 seconds)
 jest.setTimeout(30000);
 

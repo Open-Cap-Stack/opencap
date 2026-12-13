@@ -107,7 +107,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // exactly like this — verified live.
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', { _id: { $in: ['rid-a1'] } });
+    const found = await adapter.find('Stakeholder', { _id: { $in: ['rid-a1'] } });
 
     expect(names(found)).toEqual(['adapter-one']);
   });
@@ -117,7 +117,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // that rewrote `_id` -> `row_id` on the wire would return nothing here.
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', { _id: { $in: ['mid-1', 'mid-2'] } });
+    const found = await adapter.find('Stakeholder', { _id: { $in: ['mid-1', 'mid-2'] } });
 
     expect(names(found)).toEqual(['model-one', 'model-two']);
   });
@@ -127,7 +127,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // and cannot know which kind each is.
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', { _id: { $in: ['mid-1', 'rid-a1'] } });
+    const found = await adapter.find('Stakeholder', { _id: { $in: ['mid-1', 'rid-a1'] } });
 
     expect(names(found)).toEqual(['adapter-one', 'model-one']);
   });
@@ -138,7 +138,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // match were skipped the caller would receive every row in the table.
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', { _id: { $in: ['nope'] } });
+    const found = await adapter.find('Stakeholder', { _id: { $in: ['nope'] } });
 
     expect(found).toEqual([]);
   });
@@ -149,7 +149,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // `recipientConfig.specificUsers`, which can legitimately be empty.
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', { _id: { $in: [] } });
+    const found = await adapter.find('Stakeholder', { _id: { $in: [] } });
 
     expect(found).toEqual([]);
   });
@@ -162,7 +162,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // leak out of a correctness bug.
     const { adapter, bodies } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', {
+    const found = await adapter.find('Stakeholder', {
       _id: { $in: ['mid-1', 'rid-a2'] },
       companyId: 'c1',
     });
@@ -176,7 +176,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
   it('does not send the unresolvable id clause to the remote', async () => {
     const { adapter, bodies } = adapterWithRows(MIXED_ROWS);
 
-    await adapter.find('Thing', { _id: { $in: ['mid-1'] } });
+    await adapter.find('Stakeholder', { _id: { $in: ['mid-1'] } });
 
     expect(bodies).toHaveLength(1);
     expect(bodies[0].filter).not.toHaveProperty('_id');
@@ -187,7 +187,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // client-side resolution rather than depending on remote $in support.
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', { row_id: { $in: ['rid-m2'] } });
+    const found = await adapter.find('Stakeholder', { row_id: { $in: ['rid-m2'] } });
 
     expect(names(found)).toEqual(['model-two']);
   });
@@ -209,7 +209,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // broke this and `databaseAdapter.test.js`'s findById case caught it.
     const { adapter, bodies } = adapterWithRows(MIXED_ROWS);
 
-    await adapter.find('Thing', { _id: 'rid-a1' });
+    await adapter.find('Stakeholder', { _id: 'rid-a1' });
 
     expect(bodies[0].filter).toEqual({ _id: 'rid-a1' });
   });
@@ -220,7 +220,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // is otherwise just as dead as the $in form.
     const { adapter, bodies } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', { _id: 'rid-a1', companyId: 'c1' });
+    const found = await adapter.find('Stakeholder', { _id: 'rid-a1', companyId: 'c1' });
 
     expect(names(found)).toEqual(['adapter-one']);
     expect(bodies[0].filter).toEqual({ companyId: 'c1' });
@@ -232,8 +232,8 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // This asymmetry is deliberate; pinning it so it is not "simplified" away.
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const byRowId = await adapter.find('Thing', { _id: { $in: ['rid-a1'] } });
-    const byModelId = await adapter.find('Thing', { _id: { $in: ['mid-1'] } });
+    const byRowId = await adapter.find('Stakeholder', { _id: { $in: ['rid-a1'] } });
+    const byModelId = await adapter.find('Stakeholder', { _id: { $in: ['mid-1'] } });
 
     expect(names(byRowId)).toEqual(['adapter-one']);
     expect(names(byModelId)).toEqual(['model-one']);
@@ -246,7 +246,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
       { row_id: 'abcdef', row_data: { name: 'DECOY' } },
     ]);
 
-    const found = await adapter.find('Thing', { _id: { $in: ['abc'] } });
+    const found = await adapter.find('Stakeholder', { _id: { $in: ['abc'] } });
 
     expect(names(found)).toEqual(['target']);
   });
@@ -257,7 +257,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
       { row_id: '77', row_data: { name: 'DECOY' } },
     ]);
 
-    const found = await adapter.find('Thing', { _id: { $in: [7] } });
+    const found = await adapter.find('Stakeholder', { _id: { $in: [7] } });
 
     expect(names(found)).toEqual(['seven']);
   });
@@ -265,7 +265,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
   it('leaves a query with no id clause completely untouched', async () => {
     const { adapter, bodies } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.find('Thing', { companyId: 'c1' });
+    const found = await adapter.find('Stakeholder', { companyId: 'c1' });
 
     expect(names(found)).toEqual(['adapter-one', 'model-one', 'model-two']);
     expect(bodies[0].filter).toEqual({ companyId: 'c1' });
@@ -276,7 +276,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // and must not be silently stripped — doing so would widen the query.
     const { adapter, bodies } = adapterWithRows(MIXED_ROWS);
 
-    await adapter.find('Thing', { status: { $in: ['active'] } });
+    await adapter.find('Stakeholder', { status: { $in: ['active'] } });
 
     expect(bodies[0].filter).toHaveProperty('status');
   });
@@ -284,7 +284,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
   it('findOne gets the same resolution', async () => {
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.findOne('Thing', { _id: { $in: ['mid-2'] } });
+    const found = await adapter.findOne('Stakeholder', { _id: { $in: ['mid-2'] } });
 
     expect(found).not.toBeNull();
     expect(found.name).toBe('model-two');
@@ -295,7 +295,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     // broadened wire query happened to put first.
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
-    const found = await adapter.findOne('Thing', { _id: { $in: ['nope'] } });
+    const found = await adapter.findOne('Stakeholder', { _id: { $in: ['nope'] } });
 
     expect(found).toBeNull();
   });
@@ -304,7 +304,7 @@ describe('#978 — bulk { _id: { $in } } resolves against both id kinds', () => 
     const { adapter } = adapterWithRows(MIXED_ROWS);
 
     const found = await adapter.find(
-      'Thing',
+      'Stakeholder',
       { _id: { $in: ['mid-1', 'mid-2', 'rid-a1'] } },
       { limit: 2 }
     );

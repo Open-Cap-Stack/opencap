@@ -213,7 +213,8 @@ function installTransport() {
 
   return {
     byRowId: (id) => rows.find((r) => r.row_id === id),
-    count: () => rows.length,
+    // Resolutions only: a successful write also appends an activity-log row.
+    count: () => rows.filter((r) => r.row_data.resolutionId).length,
     calls,
     rowEndpointCalls: () => calls.filter(([, u]) => /\/rows\/[^/?]+$/.test(u)),
   };

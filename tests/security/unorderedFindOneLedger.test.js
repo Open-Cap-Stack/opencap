@@ -170,8 +170,11 @@ const repoRoot = path.resolve(__dirname, '..', '..');
  * A drop is ratcheted as loudly as an addition, per this file's own equality
  * assertion: the check is `!==`, so leaving it at 22 would let one NEW
  * unsorted findOne land green.
+ *
+ * 21 -> 8: the 13 `Subscription` reads in group 1 now go through the ordered
+ * `findCurrentSubscription` helper.
  */
-const EXPECTED_FINDINGS = 21;
+const EXPECTED_FINDINGS = 8;
 
 describe('#1991 adapter findOne reads with no sort', () => {
   /**

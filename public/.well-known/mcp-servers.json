@@ -12,7 +12,7 @@
         "header": "Authorization",
         "instructions": "Generate an API key at https://opencapstack.com/settings → API Keys tab"
       },
-      "tools": 69,
+      "tools": 88,
       "categories": ["finance", "equity", "cap-table", "compliance"]
     }
   ]

@@ -83,8 +83,18 @@ async function getCompanyPlanId(companyId) {
 const createUser = async (req, res) => {
   const { userId, name, username, email, password, role } = req.body;
 
+  // Creating an account means choosing its role, so only company
+  // administrators may do it, and only the platform tier may mint itself.
+  if (!canAdministerUsers(req.user)) {
+    return res.status(403).json({ error: 'Admin or founder access required' });
+  }
+
   if (!userId || !name || !username || !email || !password || !role) {
     return res.status(400).json({ error: 'All fields are required' });
+  }
+
+  if (mayNotAssignRole(req.user, role)) {
+    return res.status(403).json({ error: 'You cannot assign that role' });
   }
 
   try {
@@ -116,7 +126,9 @@ const createUser = async (req, res) => {
       username,
       email,
       password,
-      role
+      role,
+      // Without a company the new account is invisible to whoever made it.
+      ...(companyId ? { companyId } : {})
     });
 
     // Issue #386: Remove password from response
@@ -290,6 +302,10 @@ const canAdministerUsers = (user) =>
   isPlatformRole(user?.role) ||
   USER_ADMIN_ROLES.includes(String(user?.role || '').toLowerCase());
 
+// A platform role reaches every company, so only a platform caller grants one.
+const mayNotAssignRole = (caller, role) =>
+  isPlatformRole(role) && !isPlatformRole(caller?.role);
+
 /**
  * Get user by ID
  * @param {Object} req - Express request object
@@ -406,6 +422,10 @@ const updateUserById = async (req, res) => {
           : 'Forbidden — changing role, permissions or status requires an admin or founder role',
         fields: escalating
       });
+    }
+
+    if (updateData.role !== undefined && mayNotAssignRole(req.user, updateData.role)) {
+      return res.status(403).json({ error: 'You cannot assign that role' });
     }
 
     // Prevent role demotion if user is the last admin/founder in their company
@@ -769,11 +789,15 @@ const uploadProfilePhoto = async (req, res) => {
     );
 
     // Update user profile with photo URLs
+    // ZeroDB does not expand dotted keys, so write the whole profile object.
     const updateData = {
-      'profile.avatar': photoUrl.url,
-      'profile.avatarThumbnail': thumbnailUrl.url,
-      'profile.avatarFileId': uploadResult.id,
-      'profile.avatarThumbnailFileId': thumbnailResult.id
+      profile: {
+        ...(user.profile || {}),
+        avatar: photoUrl.url,
+        avatarThumbnail: thumbnailUrl.url,
+        avatarFileId: uploadResult.id,
+        avatarThumbnailFileId: thumbnailResult.id
+      }
     };
 
     // ZeroDB: Use direct update without MongoDB $set operator
@@ -877,10 +901,13 @@ const deleteProfilePhoto = async (req, res) => {
 
     // Update user profile to remove photo URLs
     const updateData = {
-      'profile.avatar': null,
-      'profile.avatarThumbnail': null,
-      'profile.avatarFileId': null,
-      'profile.avatarThumbnailFileId': null
+      profile: {
+        ...(user.profile || {}),
+        avatar: null,
+        avatarThumbnail: null,
+        avatarFileId: null,
+        avatarThumbnailFileId: null
+      }
     };
 
     // ZeroDB: Use direct update without MongoDB $set operator

@@ -12,6 +12,15 @@ const zerodbService = require('../../services/zerodbService');
 
 // Mock ZeroDB service
 jest.mock('../../services/zerodbService');
+// The routes verify a token themselves; stand in a signed-in user. Token
+// verification has its own suites.
+jest.mock('../../middleware/authMiddleware', () => {
+  const signIn = (req, res, next) => {
+    req.user = { userId: 'test-user-123', companyId: 'test-company-456', role: 'admin' };
+    next();
+  };
+  return { authenticateToken: signIn, authenticate: signIn };
+});
 
 describe('Document Access Validation Integration Tests', () => {
   let app;
@@ -19,7 +28,7 @@ describe('Document Access Validation Integration Tests', () => {
   beforeAll(() => {
     app = express();
     app.use(express.json());
-    app.use('/api/v1', documentAccessRoutes);
+    app.use('/api/v1/document-accesses', documentAccessRoutes);
   });
 
   beforeEach(() => {
@@ -92,21 +101,21 @@ describe('Document Access Validation Integration Tests', () => {
       });
     });
 
-    it('should return 400 when User contains XSS attempt', async () => {
-      const response = await request(app)
+    it('stores a script tag in User escaped, so it cannot execute', async () => {
+      zerodbService.insertRow = jest.fn().mockResolvedValue({ data: [{ row_id: 'row-1' }] });
+
+      await request(app)
         .post('/api/v1/document-accesses')
         .send({
           User: '<script>alert("xss")</script>',
           RelatedDocument: 'doc-456',
           AccessLevel: 'Read'
-        });
+        })
+        .expect(201);
 
-      // Validation or sanitization should catch this and return 400
-      expect(response.status).toBe(400);
-      expect(response.body.success).toBe(false);
-      expect(response.body.error).toBeDefined();
-      // The error could come from validation middleware or sanitization middleware
-      expect(typeof response.body.error).toBe('string');
+      const [, stored] = zerodbService.insertRow.mock.calls[0];
+      expect(stored.User).not.toMatch(/[<>"]/);
+      expect(stored.User).toContain('&lt;script&gt;');
     });
 
     it('should return 400 when attempting NoSQL injection', async () => {
@@ -230,10 +239,12 @@ describe('Document Access Validation Integration Tests', () => {
     it('should successfully update with valid AccessLevel', async () => {
       const mockUpdatedAccess = {
         id: 'access-123',
-        accessId: 'access_uuid',
+        accessId: 'access-123',
         User: 'user-123',
         RelatedDocument: 'doc-456',
         AccessLevel: 'Write',
+        // The grant must belong to the caller's company to be editable.
+        companyId: 'test-company-456',
         updatedAt: new Date().toISOString()
       };
 

@@ -11,6 +11,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../../models/User');
 const Valuation409A = require('../../models/Valuation409A');
 const ValuationPartner = require('../../models/ValuationPartner');
+const { useStatefulZeroDB } = require('../utils/statefulZeroDB');
 
 describe('Valuation Routes Authentication', () => {
   let validToken;
@@ -20,8 +21,12 @@ describe('Valuation Routes Authentication', () => {
   let testCompany;
 
   beforeAll(async () => {
+    // Account status is read from the stored user, so writes must round-trip.
+    useStatefulZeroDB();
+
     // Create test user
     testUser = await User.create({
+      userId: 'valuation-test-user',
       email: 'valuation-test@example.com',
       firstName: 'Test',
       lastName: 'User',
@@ -332,6 +337,7 @@ describe('Valuation Routes Authentication', () => {
     beforeAll(async () => {
       // Create inactive user
       inactiveUser = await User.create({
+        userId: 'valuation-inactive-user',
         email: 'inactive-user@example.com',
         firstName: 'Inactive',
         lastName: 'User',

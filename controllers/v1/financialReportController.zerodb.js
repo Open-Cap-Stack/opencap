@@ -268,7 +268,10 @@ const createFinancialReport = async (req, res) => {
 
     const result = await zerodbService.insertRow('financial_reports', reportData);
 
-    const createdReport = result.rows && result.rows[0] ? result.rows[0] : reportData;
+    // insertRow resolves to { data: [{ row_id, row_data }] }. The row_id is how
+    // every by-id route addresses the report, so it has to be in the response.
+    const inserted = result?.data?.[0];
+    const createdReport = inserted?.row_id ? { ...reportData, row_id: inserted.row_id } : reportData;
     return res.status(201).json(createdReport);
   } catch (error) {
     console.error('Error creating financial report:', error);

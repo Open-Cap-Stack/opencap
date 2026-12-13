@@ -57,6 +57,9 @@
  * currently unmounted is therefore recorded as-is; the guard's job is to stop
  * the set changing silently in either direction.
  */
+
+// silaRoutes refuses to load unless the service is pinned to its sandbox.
+process.env.SILA_ENV = 'sandbox';
 process.env.SKIP_DB_SETUP = 'true';
 
 const fs = require('fs');

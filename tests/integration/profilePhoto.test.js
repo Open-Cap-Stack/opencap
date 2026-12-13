@@ -8,29 +8,35 @@ const request = require('supertest');
 const path = require('path');
 const fs = require('fs');
 const app = require('../../app');
-const User = require('../../models/User');
 const fileStorageService = require('../../services/fileStorageService');
+const { useStatefulZeroDB } = require('../utils/statefulZeroDB');
+const { clearUserCache } = require('../../middleware/userCache');
 
 // Mock file storage service for integration tests
 jest.mock('../../services/fileStorageService');
 
+// The uploads here are placeholder bytes, not decodable images.
+jest.mock('sharp', () => () => ({
+  resize() { return this; },
+  jpeg() { return this; },
+  toBuffer: async () => Buffer.from('thumbnail')
+}));
+
 describe('Profile Photo Upload Integration Tests', () => {
   let authToken;
-  let testUser;
 
-  beforeAll(async () => {
-    // Create a test user
-    testUser = await User.create({
-      userId: 'test_user_photo_123',
-      firstName: 'Test',
-      lastName: 'User',
-      email: 'photo.test@example.com',
-      password: 'hashedPassword123',
-      role: 'employee',
-      status: 'active',
-      companyId: 'company_test_123'
-    });
+  const testUser = {
+    userId: 'test_user_photo_123',
+    firstName: 'Test',
+    lastName: 'User',
+    email: 'photo.test@example.com',
+    password: 'hashedPassword123',
+    role: 'employee',
+    status: 'active',
+    companyId: 'company_test_123'
+  };
 
+  beforeAll(() => {
     // Generate auth token
     const jwt = require('jsonwebtoken');
     authToken = jwt.sign(
@@ -40,22 +46,15 @@ describe('Profile Photo Upload Integration Tests', () => {
         role: testUser.role,
         companyId: testUser.companyId
       },
-      process.env.JWT_SECRET || 'test-secret',
+      process.env.JWT_SECRET,
       { expiresIn: '1h' }
     );
   });
 
-  afterAll(async () => {
-    // Clean up test user
-    try {
-      await User.deleteOne({ userId: testUser.userId });
-    } catch (error) {
-      console.error('Error cleaning up test user:', error);
-    }
-  });
-
   beforeEach(() => {
     jest.clearAllMocks();
+    useStatefulZeroDB().insert('users', { ...testUser });
+    clearUserCache();
 
     // Setup file storage service mocks
     fileStorageService.uploadFile.mockResolvedValue({

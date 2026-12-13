@@ -51,7 +51,7 @@ const MODELS_DIR = path.join(__dirname, '..', '..', 'models');
  */
 const KNOWN_MISMATCHES = new Set([
   'ASC718Expense', 'AccountantQueue', 'AccountingConnection', 'AccountingTransaction',
-  'ApiKey', 'BalanceSheet', 'BulkMessage', 'CapitalReconciliation', 'CashFlowStatement',
+  'ApiKey', 'BulkMessage', 'CapitalReconciliation', 'CashFlowStatement',
   'ClerkyConnection', 'ComparableCompany', 'ConvertibleNote', 'CustomReportField',
   'DigitalSignature', 'DilutionCalculation', 'DilutionScenario', 'DocumentAccessModel',
   'DocumentAuditTrail', 'DocumentEmbeddingModel', 'DocumentTemplate', 'EquityPlanModel',
@@ -69,7 +69,7 @@ const KNOWN_MISMATCHES = new Set([
   // direct cause of #1080 ("totalRaised: 0 despite real SAFE investments"), and
   // it was MASKING #1302's cross-tenant segmentation leak — correcting this
   // mapping alone would have made that leak live.
-  'IncomeStatement', 'InvestorCommunication', 'Invoice', 'KYCAuditLog',
+  'InvestorCommunication', 'Invoice', 'KYCAuditLog',
   'KYCVerification', 'MaterialEvent', 'MessageTrigger', 'Migration', 'ModelScenario',
   // 'Payment' REMOVED by #2166: now mapped to 'payments', the table
   // paymentService and models/Payment.js write.

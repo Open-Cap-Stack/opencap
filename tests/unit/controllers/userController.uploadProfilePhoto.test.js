@@ -198,10 +198,12 @@ describe('User Controller - Profile Photo Upload', () => {
       expect(User.findOneAndUpdate).toHaveBeenCalledWith(
         { userId: 'user_12345' },
         expect.objectContaining({
-          'profile.avatar': 'https://storage.example.com/photos/original.jpg',
-          'profile.avatarThumbnail': 'https://storage.example.com/photos/thumb.jpg',
-          'profile.avatarFileId': 'file_original_123',
-          'profile.avatarThumbnailFileId': 'file_thumb_123'
+          profile: expect.objectContaining({
+            avatar: 'https://storage.example.com/photos/original.jpg',
+            avatarThumbnail: 'https://storage.example.com/photos/thumb.jpg',
+            avatarFileId: 'file_original_123',
+            avatarThumbnailFileId: 'file_thumb_123'
+          })
         }),
         { new: true }
       );
@@ -379,10 +381,12 @@ describe('User Controller - Profile Photo Upload', () => {
       expect(User.findOneAndUpdate).toHaveBeenCalledWith(
         { userId: 'user_12345' },
         expect.objectContaining({
-          'profile.avatar': null,
-          'profile.avatarThumbnail': null,
-          'profile.avatarFileId': null,
-          'profile.avatarThumbnailFileId': null
+          profile: expect.objectContaining({
+            avatar: null,
+            avatarThumbnail: null,
+            avatarFileId: null,
+            avatarThumbnailFileId: null
+          })
         }),
         { new: true }
       );

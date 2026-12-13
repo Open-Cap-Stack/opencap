@@ -194,6 +194,19 @@ describe('API Endpoint Audit', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+
+    // The share-class controller reads and writes through databaseAdapter;
+    // route those calls to the ShareClass mock the cases configure.
+    const databaseAdapter = require('../../services/databaseAdapter');
+    jest.spyOn(databaseAdapter, 'find').mockImplementation(async (model, query) => (
+      model === 'ShareClass' && !query.shareClassId ? ShareClass.find(query) : []
+    ));
+    jest.spyOn(databaseAdapter, 'findById').mockImplementation(async (model, id) => (
+      model === 'ShareClass' ? ShareClass.findById(id) : null
+    ));
+    jest.spyOn(databaseAdapter, 'create').mockImplementation(async (model, data) => (
+      model === 'ShareClass' ? ShareClass.create(data) : data
+    ));
   });
 
   // =========================================================================
@@ -357,8 +370,10 @@ describe('API Endpoint Audit', () => {
     it('should return 500 when database query fails', async () => {
       Stakeholder.find.mockRejectedValue(new Error('DB error'));
 
+      // With a role filter there is one query and its failure surfaces. The
+      // unfiltered list swallows per-role query errors and answers 200.
       const res = await request(app)
-        .get('/api/v1/stakeholders')
+        .get('/api/v1/stakeholders?role=founder')
         .set('Authorization', `Bearer ${authToken}`);
 
       expect(res.status).toBe(500);
@@ -433,8 +448,8 @@ describe('API Endpoint Audit', () => {
         .set('Authorization', `Bearer ${authToken}`);
 
       expect(res.status).toBe(200);
-      expect(Array.isArray(res.body)).toBe(true);
-      expect(res.body.length).toBe(2);
+      expect(Array.isArray(res.body.shareClasses)).toBe(true);
+      expect(res.body.shareClasses.length).toBe(2);
     });
 
     it('should filter by companyId query param', async () => {
@@ -489,7 +504,7 @@ describe('API Endpoint Audit', () => {
         .send(validShareClass);
 
       expect(res.status).toBe(201);
-      expect(res.body).toHaveProperty('name', 'Series B Preferred');
+      expect(res.body.shareClass).toHaveProperty('name', 'Series B Preferred');
     });
 
     it('should return 400 when share class creation fails with a validation error', async () => {

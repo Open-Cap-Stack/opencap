@@ -48,11 +48,14 @@ describe('Company Routes - Auth/RBAC Integration', () => {
     permissions: []
   });
 
+  // Belongs to a company: a user with none may create their first one without
+  // write:companies.
   const readOnlyToken = () => makeToken({
     id: 'user-readonly',
     email: 'reader@test.com',
     role: 'employee',
-    permissions: []
+    permissions: [],
+    companyId: 'COMP-001'
   });
 
   beforeAll(() => {

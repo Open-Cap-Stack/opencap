@@ -85,6 +85,7 @@ const PLATFORM = {
   IntegrationMarketplaceItem: 'marketplace catalogue; per-tenant INSTALLS are scoped separately (#1213)',
   CustomReportField: 'field definitions available to every tenant',
   ReportFilter: 'filter definitions available to every tenant',
+  TermsAcceptance: 'a person accepting a legal document; keyed by user_id, never by company',
 };
 
 /**

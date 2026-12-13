@@ -261,7 +261,7 @@ describe('Database Adapter Service', () => {
         error.message = 'Table not found';
         zerodbService.queryTable.mockRejectedValue(error);
 
-        const result = await databaseAdapter.find('NonExistentModel', {});
+        const result = await databaseAdapter.find('User', {});
 
         expect(result).toEqual([]);
       });
@@ -518,7 +518,7 @@ describe('Database Adapter Service', () => {
         const error = new Error('Table not found');
         zerodbService.queryTable.mockRejectedValue(error);
 
-        const result = await databaseAdapter.count('NonExistent', {});
+        const result = await databaseAdapter.count('User', {});
 
         expect(result).toBe(0);
       });

@@ -79,7 +79,8 @@ function createApp() {
   // Error handling middleware
   app.use((err, req, res, next) => {
     console.error('Test app error:', err);
-    res.status(500).json({
+    // body-parser and friends carry the status (400 for malformed JSON).
+    res.status(err.status || 500).json({
       error: 'Internal server error',
       message: process.env.NODE_ENV === 'test' ? err.message : 'Something went wrong'
     });

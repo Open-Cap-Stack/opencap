@@ -68,6 +68,9 @@
  * permissive allowlist defeats the whole guard.
  */
 
+// silaRoutes refuses to load unless the service is pinned to its sandbox.
+process.env.SILA_ENV = 'sandbox';
+
 process.env.NODE_ENV = 'test';
 process.env.SKIP_DB_SETUP = 'true';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'route-guard-test-secret';

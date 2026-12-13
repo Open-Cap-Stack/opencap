@@ -171,8 +171,6 @@ const KNOWN_DRIFT = {
   EquityPlanModel: 'equity_plan_model',
   ShareClass: 'share_classes',
   ValuationPartner: 'valuation_partner',
-  IncomeStatement: 'income_statement',
-  BalanceSheet: 'balance_sheet',
   CashFlowStatement: 'cash_flow_statement',
   FinancialMetrics: 'financial_metrics',
   financialReport: 'financial_report',
@@ -327,7 +325,8 @@ describe('#1023 — model table names must agree with databaseAdapter', () => {
     // 73 after #2189 DELETED models/ScheduledReport.js (dead report-scheduling
     // subsystem). Same shape as the #2124 decrement — the drift left with the
     // model, not with a migration.
-    expect(drifted).toHaveLength(73);
+    // 71 after #1945 mapped BalanceSheet and IncomeStatement: a real migration.
+    expect(drifted).toHaveLength(71);
   });
 
   it('#1590: the scanner reads declarations, not comments', () => {

@@ -6,8 +6,9 @@ const { authenticate } = require('../../middleware/authMiddleware');
 const { requireUserNotAgent, hasRole } = require('../../middleware/rbacMiddleware');
 const { uploadSingle, handleUploadError } = require('../../middleware/profilePhotoUpload');
 
-// Public routes
-router.post('/', hasRole(['super_admin', 'admin', 'founder', 'accountant', 'manager', 'service_provider', 'investor', 'employee', 'client']), userController.createUser);
+// Creating a user requires a signed-in caller: authenticate has to run before
+// hasRole, which reads req.user.
+router.post('/', authenticate, requireUserNotAgent, hasRole(['super_admin', 'admin', 'founder']), userController.createUser);
 
 // Protected routes — agents are explicitly blocked from user management
 router.use(authenticate);

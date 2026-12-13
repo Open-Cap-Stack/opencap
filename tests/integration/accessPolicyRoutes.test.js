@@ -197,7 +197,8 @@ describe('Access Policy Routes Integration Tests', () => {
           policyId: 'POL-ABC123',
           name: 'Document Read Access',
           resourceType: 'document',
-          actions: ['read', 'download']
+          actions: ['read', 'download'],
+          companyId: testUser.companyId
         }
       };
 
@@ -231,6 +232,7 @@ describe('Access Policy Routes Integration Tests', () => {
           name: updateData.name,
           actions: updateData.actions,
           resourceType: 'document',
+          companyId: testUser.companyId,
           updatedAt: new Date().toISOString()
         }
       };
@@ -250,6 +252,11 @@ describe('Access Policy Routes Integration Tests', () => {
     });
 
     it('Should delete an access policy', async () => {
+      // The handler reads the policy first to check which company owns it.
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-001', row_data: { policyId: 'POL-ABC123', companyId: testUser.companyId } }]
+      });
+
       zerodbService.deleteRows.mockResolvedValue({
         deleted_count: 1
       });

@@ -461,8 +461,10 @@ describe('#1380 the premises behind each fix, pinned against the models', () => 
       path.join(__dirname, '..', '..', '..', 'controllers', 'equityGrantController.js'),
       'utf8'
     );
-    // Resolves savedGrant.employeeId through the Stakeholder table.
-    expect(src).toMatch(/find\('Stakeholder',\s*\{\s*stakeholderId:\s*savedGrant\.employeeId\s*\}\)/);
+    // employeeId is matched against each Stakeholder row's id shapes, the
+    // first of which is stakeholderId.
+    expect(src).toMatch(/for \(const idShape of \[s\.stakeholderId,/);
+    expect(src).toMatch(/nameById\.get\(String\(grant\?\.employeeId/);
   });
 
   it('Document declares uploadedBy, and no stakeholder relation', () => {

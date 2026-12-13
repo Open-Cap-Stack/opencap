@@ -12,6 +12,7 @@
 
 const request = require('supertest');
 const { createApp } = require('../setup/app');
+const { useStatefulZeroDB } = require('../utils/statefulZeroDB');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 
@@ -56,13 +57,15 @@ describe('Document Management Integration Tests', () => {
     process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-key';
     process.env.NODE_ENV = 'test';
 
+    useStatefulZeroDB();
     app = createApp();
 
     // Create user token
     userToken = jwt.sign(
       {
         userId: 'test-user-456',
-        role: 'employee',
+        // Document routes require manager or above.
+        role: 'manager',
         companyId: 'company-123',
         permissions: ['read:documents', 'write:documents', 'delete:documents']
       },
@@ -75,6 +78,7 @@ describe('Document Management Integration Tests', () => {
       {
         userId: 'admin-user-789',
         role: 'admin',
+        companyId: 'company-123',
         permissions: ['admin:all']
       },
       process.env.JWT_SECRET,
@@ -96,13 +100,13 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(201);
-        expect(response.body).toHaveProperty('title', validDocument.title);
-        expect(response.body).toHaveProperty('category', validDocument.category);
-        expect(response.body).toHaveProperty('status', 'active');
-        expect(response.body).toHaveProperty('uploadedAt');
-        expect(response.body).toHaveProperty('createdAt');
+        expect(response.body.data).toHaveProperty('title', validDocument.title);
+        expect(response.body.data).toHaveProperty('category', validDocument.category);
+        expect(response.body.data).toHaveProperty('status', 'active');
+        expect(response.body.data).toHaveProperty('uploadedAt');
+        expect(response.body.data).toHaveProperty('createdAt');
 
-        createdDocumentId = response.body.id || response.body._id;
+        createdDocumentId = response.body.data.id;
       });
 
       it('should create a public document', async () => {
@@ -113,7 +117,7 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(201);
-        expect(response.body).toHaveProperty('accessLevel', 'public');
+        expect(response.body.data).toHaveProperty('accessLevel', 'public');
       });
 
       it('should create document with tags array', async () => {
@@ -130,9 +134,9 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(201);
-        expect(response.body.tags).toContain('finance');
-        expect(response.body.tags).toContain('quarterly');
-        expect(response.body.tags.length).toBe(3);
+        expect(response.body.data.tags).toContain('finance');
+        expect(response.body.data.tags).toContain('quarterly');
+        expect(response.body.data.tags.length).toBe(3);
       });
 
       it('should reject document creation without authentication', async () => {
@@ -185,8 +189,8 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
-        expect(Array.isArray(response.body)).toBe(true);
-        expect(response.body.length).toBeGreaterThanOrEqual(3);
+        expect(Array.isArray(response.body.data.documents)).toBe(true);
+        expect(response.body.data.documents.length).toBeGreaterThanOrEqual(3);
       });
 
       it('should filter documents by category', async () => {
@@ -196,8 +200,8 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
-        if (response.body.length > 0) {
-          response.body.forEach(doc => {
+        if (response.body.data.documents.length > 0) {
+          response.body.data.documents.forEach(doc => {
             expect(doc.category).toBe('legal');
           });
         }
@@ -210,7 +214,7 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
-        expect(Array.isArray(response.body)).toBe(true);
+        expect(Array.isArray(response.body.data.documents)).toBe(true);
       });
 
       it('should paginate results', async () => {
@@ -220,7 +224,7 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
-        expect(response.body.length).toBeLessThanOrEqual(2);
+        expect(response.body.data.documents.length).toBeLessThanOrEqual(2);
       });
 
       it('should sort documents by uploadedAt descending by default', async () => {
@@ -230,9 +234,9 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
-        if (response.body.length > 1) {
+        if (response.body.data.documents.length > 1) {
           // Verify descending order by checking timestamps
-          const timestamps = response.body.map(doc => new Date(doc.uploadedAt).getTime());
+          const timestamps = response.body.data.documents.map(doc => new Date(doc.uploadedAt).getTime());
           for (let i = 1; i < timestamps.length; i++) {
             expect(timestamps[i - 1]).toBeGreaterThanOrEqual(timestamps[i]);
           }
@@ -255,7 +259,7 @@ describe('Document Management Integration Tests', () => {
           .set('Authorization', `Bearer ${adminToken}`)
           .send(validDocument);
 
-        createdDocumentId = createResponse.body.id || createResponse.body._id;
+        createdDocumentId = createResponse.body.data.id || createResponse.body.data._id;
       });
 
       it('should retrieve a specific document by ID', async () => {
@@ -279,7 +283,7 @@ describe('Document Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(404);
-        expect(response.body.message).toContain('not found');
+        expect(response.body.error.message).toContain('not found');
       });
 
       it('should return 400 for invalid document ID format', async () => {
@@ -299,7 +303,7 @@ describe('Document Management Integration Tests', () => {
           .set('Authorization', `Bearer ${adminToken}`)
           .send(validDocument);
 
-        createdDocumentId = createResponse.body.id || createResponse.body._id;
+        createdDocumentId = createResponse.body.data.id || createResponse.body.data._id;
       });
 
       it('should update document metadata', async () => {
@@ -382,7 +386,7 @@ describe('Document Management Integration Tests', () => {
           .set('Authorization', `Bearer ${adminToken}`)
           .send(validDocument);
 
-        createdDocumentId = createResponse.body.id || createResponse.body._id;
+        createdDocumentId = createResponse.body.data.id || createResponse.body.data._id;
       });
 
       it('should delete an existing document', async () => {
@@ -467,7 +471,7 @@ describe('Document Management Integration Tests', () => {
         .expect('Content-Type', /json/);
 
       expect(response.status).toBe(200);
-      expect(Array.isArray(response.body)).toBe(true);
+      expect(Array.isArray(response.body.data.documents)).toBe(true);
     });
 
     it('should filter documents by multiple tags', async () => {
@@ -477,7 +481,7 @@ describe('Document Management Integration Tests', () => {
         .expect('Content-Type', /json/);
 
       expect(response.status).toBe(200);
-      expect(Array.isArray(response.body)).toBe(true);
+      expect(Array.isArray(response.body.data.documents)).toBe(true);
     });
 
     it('should combine category and search filters', async () => {
@@ -487,7 +491,7 @@ describe('Document Management Integration Tests', () => {
         .expect('Content-Type', /json/);
 
       expect(response.status).toBe(200);
-      expect(Array.isArray(response.body)).toBe(true);
+      expect(Array.isArray(response.body.data.documents)).toBe(true);
     });
   });
 
@@ -500,7 +504,7 @@ describe('Document Management Integration Tests', () => {
         .send(validDocument);
 
       expect(createResponse.status).toBe(201);
-      const docId = createResponse.body.id || createResponse.body._id;
+      const docId = createResponse.body.data.id || createResponse.body.data._id;
 
       // 2. READ
       const readResponse = await request(app)
@@ -565,7 +569,7 @@ describe('Document Management Integration Tests', () => {
       const otherUserToken = jwt.sign(
         {
           userId: 'other-user',
-          role: 'employee',
+          role: 'manager',
           companyId: 'other-company'
         },
         process.env.JWT_SECRET,
@@ -597,7 +601,7 @@ describe('Document Management Integration Tests', () => {
         .set('Authorization', `Bearer ${adminToken}`);
 
       expect(response.status).toBe(200);
-      expect(response.body.length).toBeGreaterThanOrEqual(2);
+      expect(response.body.data.documents.length).toBeGreaterThanOrEqual(2);
     });
   });
 });

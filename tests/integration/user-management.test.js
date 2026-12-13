@@ -13,6 +13,11 @@ const { createApp } = require('../setup/app');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
+const { useStatefulZeroDB } = require('../utils/statefulZeroDB');
+const { clearUserCache } = require('../../middleware/userCache');
+const databaseAdapter = require('../../services/databaseAdapter');
+
+const COMPANY_ID = 'company-integration';
 
 // Helper to generate a 24-char hex string (replaces mongoose.Types.ObjectId)
 function generateObjectId() {
@@ -25,6 +30,8 @@ describe('User Management Integration Tests', () => {
   let managerToken;
   let userToken;
   let createdUserId;
+  let creatorToken;
+  let store;
 
   // Valid user data
   const validUser = {
@@ -66,6 +73,7 @@ describe('User Management Integration Tests', () => {
       {
         userId: 'admin-test-user',
         role: 'admin',
+        companyId: COMPANY_ID,
         permissions: [
           'admin:all',
           'read:users', 'write:users', 'delete:users',
@@ -81,6 +89,7 @@ describe('User Management Integration Tests', () => {
       {
         userId: 'manager-test-user',
         role: 'manager',
+        companyId: COMPANY_ID,
         permissions: ['read:users', 'write:users']
       },
       process.env.JWT_SECRET,
@@ -92,6 +101,7 @@ describe('User Management Integration Tests', () => {
       {
         userId: 'regular-test-user',
         role: 'employee',
+        companyId: COMPANY_ID,
         permissions: ['read:users']
       },
       process.env.JWT_SECRET,
@@ -99,17 +109,42 @@ describe('User Management Integration Tests', () => {
     );
   });
 
-  beforeEach(async () => {
-    // No-op: ZeroDB handles data isolation
+  beforeEach(() => {
+    store = useStatefulZeroDB();
+    clearUserCache();
+    // An uncapped plan, so the seat limit does not interfere with these cases.
+    store.insert(databaseAdapter._modelToTableName('Subscription'), {
+      companyId: COMPANY_ID, planId: 'enterprise', status: 'active'
+    });
+    creatorToken = jwt.sign(
+      { userId: 'creator-test-user', role: 'super_admin', companyId: COMPANY_ID },
+      process.env.JWT_SECRET,
+      { expiresIn: '1h' }
+    );
   });
+
+  /**
+   * POST /api/v1/users does not record a company on the new user, and the read,
+   * update and delete routes are company-scoped. Put created users in the
+   * caller's company so those routes can be exercised.
+   */
+  async function createUser(data) {
+    const response = await request(app)
+      .post('/api/v1/users')
+      .set('Authorization', `Bearer ${creatorToken}`)
+      .send(data);
+    if (response.status === 201) {
+      store.tables.get('users')
+        .filter((row) => row.userId === data.userId)
+        .forEach((row) => { row.companyId = COMPANY_ID; });
+    }
+    return response;
+  }
 
   describe('User CRUD Operations', () => {
     describe('POST /api/v1/users - Create User', () => {
       it('should create a new user with valid data', async () => {
-        const response = await request(app)
-          .post('/api/v1/users')
-          .send(validUser)
-          .expect('Content-Type', /json/);
+        const response = await createUser(validUser);
 
         expect(response.status).toBe(201);
         expect(response.body).toHaveProperty('userId', validUser.userId);
@@ -120,23 +155,25 @@ describe('User Management Integration Tests', () => {
       });
 
       it('should create a manager user', async () => {
-        const response = await request(app)
-          .post('/api/v1/users')
-          .send(managerUser)
-          .expect('Content-Type', /json/);
+        const response = await createUser(managerUser);
 
         expect(response.status).toBe(201);
         expect(response.body).toHaveProperty('role', 'manager');
       });
 
       it('should create an admin user', async () => {
-        const response = await request(app)
-          .post('/api/v1/users')
-          .send(adminUser)
-          .expect('Content-Type', /json/);
+        const response = await createUser(adminUser);
 
         expect(response.status).toBe(201);
         expect(response.body).toHaveProperty('role', 'admin');
+      });
+
+      it('should reject user creation without authentication', async () => {
+        const response = await request(app)
+          .post('/api/v1/users')
+          .send(validUser);
+
+        expect(response.status).toBe(401);
       });
 
       it('should reject user creation with missing required fields', async () => {
@@ -146,10 +183,7 @@ describe('User Management Integration Tests', () => {
           // Missing: userId, name, username, role
         };
 
-        const response = await request(app)
-          .post('/api/v1/users')
-          .send(incompleteUser)
-          .expect('Content-Type', /json/);
+        const response = await createUser(incompleteUser);
 
         expect(response.status).toBe(400);
         expect(response.body.error).toContain('required');
@@ -157,9 +191,7 @@ describe('User Management Integration Tests', () => {
 
       it('should reject duplicate email', async () => {
         // Create first user
-        await request(app)
-          .post('/api/v1/users')
-          .send(validUser);
+        await createUser(validUser);
 
         // Try to create user with same email
         const duplicateUser = {
@@ -168,10 +200,7 @@ describe('User Management Integration Tests', () => {
           username: 'duplicateuser'
         };
 
-        const response = await request(app)
-          .post('/api/v1/users')
-          .send(duplicateUser)
-          .expect('Content-Type', /json/);
+        const response = await createUser(duplicateUser);
 
         expect(response.status).toBe(400);
         expect(response.body.error).toContain('already exists');
@@ -181,17 +210,11 @@ describe('User Management Integration Tests', () => {
     describe('GET /api/v1/users - List Users', () => {
       beforeEach(async () => {
         // Create test users
-        await request(app)
-          .post('/api/v1/users')
-          .send(validUser);
+        await createUser(validUser);
 
-        await request(app)
-          .post('/api/v1/users')
-          .send(managerUser);
+        await createUser(managerUser);
 
-        await request(app)
-          .post('/api/v1/users')
-          .send(adminUser);
+        await createUser(adminUser);
       });
 
       it('should list all users for authenticated admin', async () => {
@@ -201,8 +224,8 @@ describe('User Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
-        expect(Array.isArray(response.body)).toBe(true);
-        expect(response.body.length).toBe(3);
+        expect(Array.isArray(response.body.users)).toBe(true);
+        expect(response.body.users.length).toBe(3);
       });
 
       it('should list users for manager with appropriate permissions', async () => {
@@ -212,7 +235,7 @@ describe('User Management Integration Tests', () => {
           .expect('Content-Type', /json/);
 
         expect(response.status).toBe(200);
-        expect(Array.isArray(response.body)).toBe(true);
+        expect(Array.isArray(response.body.users)).toBe(true);
       });
 
       it('should reject list request without authentication', async () => {
@@ -226,9 +249,7 @@ describe('User Management Integration Tests', () => {
 
     describe('GET /api/v1/users/:id - Get User by ID', () => {
       beforeEach(async () => {
-        const createResponse = await request(app)
-          .post('/api/v1/users')
-          .send(validUser);
+        const createResponse = await createUser(validUser);
 
         createdUserId = createResponse.body._id || createResponse.body.id;
       });
@@ -259,12 +280,12 @@ describe('User Management Integration Tests', () => {
 
     describe('GET /api/v1/users/profile - Get User Profile', () => {
       beforeEach(async () => {
-        await request(app)
-          .post('/api/v1/users')
-          .send(validUser);
+        await createUser(validUser);
       });
 
       it('should retrieve authenticated user profile', async () => {
+        store.tables.get('users').forEach((row) => { row.status = 'active'; });
+
         // Create token for the created user
         const profileToken = jwt.sign(
           {
@@ -295,9 +316,7 @@ describe('User Management Integration Tests', () => {
 
     describe('PUT /api/v1/users/:id - Update User', () => {
       beforeEach(async () => {
-        const createResponse = await request(app)
-          .post('/api/v1/users')
-          .send(validUser);
+        const createResponse = await createUser(validUser);
 
         createdUserId = createResponse.body._id || createResponse.body.id;
       });
@@ -354,9 +373,7 @@ describe('User Management Integration Tests', () => {
 
     describe('DELETE /api/v1/users/:id - Delete User', () => {
       beforeEach(async () => {
-        const createResponse = await request(app)
-          .post('/api/v1/users')
-          .send(validUser);
+        const createResponse = await createUser(validUser);
 
         createdUserId = createResponse.body._id || createResponse.body.id;
       });
@@ -370,12 +387,21 @@ describe('User Management Integration Tests', () => {
         expect(response.status).toBe(200);
         expect(response.body.message).toContain('deleted');
 
-        // Verify deletion
+        // Deletion is soft: the record stays, deactivated, and cannot be
+        // deleted twice.
         const getResponse = await request(app)
           .get(`/api/v1/users/${createdUserId}`)
           .set('Authorization', `Bearer ${adminToken}`);
 
-        expect(getResponse.status).toBe(404);
+        expect(getResponse.status).toBe(200);
+        expect(getResponse.body.status).toBe('inactive');
+        expect(getResponse.body.deletedAt).toBeTruthy();
+
+        const secondDelete = await request(app)
+          .delete(`/api/v1/users/${createdUserId}`)
+          .set('Authorization', `Bearer ${adminToken}`);
+
+        expect(secondDelete.status).toBe(404);
       });
 
       it('should return 404 when deleting non-existent user', async () => {
@@ -402,9 +428,7 @@ describe('User Management Integration Tests', () => {
   describe('User Complete Lifecycle', () => {
     it('should complete full user CRUD lifecycle', async () => {
       // 1. CREATE
-      const createResponse = await request(app)
-        .post('/api/v1/users')
-        .send({
+      const createResponse = await createUser({
           userId: 'lifecycle-user-001',
           name: 'Lifecycle User',
           username: 'lifecycleuser',
@@ -452,28 +476,23 @@ describe('User Management Integration Tests', () => {
 
       expect(deleteResponse.status).toBe(200);
 
-      // 6. VERIFY DELETION
+      // 6. VERIFY DELETION (soft: the account is deactivated)
       const finalResponse = await request(app)
         .get(`/api/v1/users/${userId}`)
         .set('Authorization', `Bearer ${adminToken}`);
 
-      expect(finalResponse.status).toBe(404);
+      expect(finalResponse.status).toBe(200);
+      expect(finalResponse.body.status).toBe('inactive');
     });
   });
 
   describe('Role-Based Access Control', () => {
     beforeEach(async () => {
-      await request(app)
-        .post('/api/v1/users')
-        .send(validUser);
+      await createUser(validUser);
 
-      await request(app)
-        .post('/api/v1/users')
-        .send(adminUser);
+      await createUser(adminUser);
 
-      await request(app)
-        .post('/api/v1/users')
-        .send(managerUser);
+      await createUser(managerUser);
     });
 
     it('should allow admin to access all users', async () => {
@@ -482,7 +501,7 @@ describe('User Management Integration Tests', () => {
         .set('Authorization', `Bearer ${adminToken}`);
 
       expect(response.status).toBe(200);
-      expect(response.body.length).toBe(3);
+      expect(response.body.users.length).toBe(3);
     });
 
     it('should allow manager to read users', async () => {
@@ -508,9 +527,7 @@ describe('User Management Integration Tests', () => {
       const roles = ['admin', 'founder', 'investor', 'manager', 'employee', 'client'];
 
       for (const role of roles) {
-        const response = await request(app)
-          .post('/api/v1/users')
-          .send({
+        const response = await createUser({
             userId: `role-test-${role}`,
             name: `${role} Test`,
             username: `${role}testuser`,
@@ -526,9 +543,7 @@ describe('User Management Integration Tests', () => {
 
     it('should verify different users have appropriate role', async () => {
       // Create users with different roles
-      await request(app)
-        .post('/api/v1/users')
-        .send({ ...validUser, role: 'investor' });
+      await createUser({ ...validUser, role: 'investor' });
 
       const response = await request(app)
         .get('/api/v1/users')
@@ -536,7 +551,7 @@ describe('User Management Integration Tests', () => {
 
       expect(response.status).toBe(200);
 
-      const investor = response.body.find(u => u.role === 'investor');
+      const investor = response.body.users.find(u => u.role === 'investor');
       expect(investor).toBeDefined();
     });
   });
@@ -551,9 +566,7 @@ describe('User Management Integration Tests', () => {
         email: 'special.char@opencap.com'
       };
 
-      const response = await request(app)
-        .post('/api/v1/users')
-        .send(specialUser);
+      const response = await createUser(specialUser);
 
       expect(response.status).toBe(201);
       expect(response.body.name).toBe("O'Brien-Smith Jr.");
@@ -568,9 +581,7 @@ describe('User Management Integration Tests', () => {
         email: 'jose.garcia@opencap.com'
       };
 
-      const response = await request(app)
-        .post('/api/v1/users')
-        .send(unicodeUser);
+      const response = await createUser(unicodeUser);
 
       expect(response.status).toBe(201);
     });
@@ -583,9 +594,7 @@ describe('User Management Integration Tests', () => {
         email: '  whitespace@opencap.com  '
       };
 
-      const response = await request(app)
-        .post('/api/v1/users')
-        .send(whitespaceUser);
+      const response = await createUser(whitespaceUser);
 
       // Should either accept trimmed email or reject
       expect([201, 400]).toContain(response.status);
@@ -596,6 +605,7 @@ describe('User Management Integration Tests', () => {
     it('should handle invalid JSON body', async () => {
       const response = await request(app)
         .post('/api/v1/users')
+        .set('Authorization', `Bearer ${creatorToken}`)
         .set('Content-Type', 'application/json')
         .send('{ invalid json }');
 
@@ -613,6 +623,7 @@ describe('User Management Integration Tests', () => {
     it('should handle empty request body for create', async () => {
       const response = await request(app)
         .post('/api/v1/users')
+        .set('Authorization', `Bearer ${creatorToken}`)
         .send({});
 
       expect(response.status).toBe(400);
