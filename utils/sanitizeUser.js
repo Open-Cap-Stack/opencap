@@ -48,6 +48,11 @@ const SENSITIVE_FIELDS = [
   '__v'
 ];
 
+const LEGACY_AVATAR_KEYS = [
+  'profile.avatar', 'profile.avatarThumbnail',
+  'profile.avatarFileId', 'profile.avatarThumbnailFileId'
+];
+
 /**
  * Remove sensitive fields from a user object
  * @param {Object} user - User object (can be Mongoose doc or plain object)
@@ -58,6 +63,16 @@ function sanitizeUser(user) {
 
   // Convert Mongoose document to plain object if needed
   const userObj = user.toObject ? user.toObject() : { ...user };
+
+  // Photos saved before profile writes were fixed sit under literal
+  // 'profile.avatar…' keys. Fold them into `profile` for the response.
+  for (const key of LEGACY_AVATAR_KEYS) {
+    const field = key.slice('profile.'.length);
+    if (userObj[key] && !userObj.profile?.[field]) {
+      userObj.profile = { ...(userObj.profile || {}), [field]: userObj[key] };
+    }
+    delete userObj[key];
+  }
 
   // Remove sensitive fields
   SENSITIVE_FIELDS.forEach(field => {
@@ -92,5 +107,6 @@ module.exports = {
   sanitizeUser,
   sanitizeUsers,
   removePassword,
-  SENSITIVE_FIELDS
+  SENSITIVE_FIELDS,
+  LEGACY_AVATAR_KEYS
 };

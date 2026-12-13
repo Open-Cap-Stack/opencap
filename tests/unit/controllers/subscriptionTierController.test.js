@@ -475,14 +475,9 @@ describe('Subscription Tier Controller', () => {
         sortOrder: 5
       };
 
-      const mockCreatedTier = {
-        id: 'zerodb-id-123',
-        ...mockReq.body,
-        createdAt: new Date().toISOString()
-      };
-
+      // insertRow resolves to { data: [{ row_id, row_data }] }.
       zerodbService.insertRow.mockResolvedValue({
-        rows: [mockCreatedTier]
+        data: [{ row_id: 'row-123' }]
       });
 
       await subscriptionTierController.createTier(mockReq, mockRes);
@@ -491,7 +486,7 @@ describe('Subscription Tier Controller', () => {
       expect(mockRes.status).toHaveBeenCalledWith(201);
       expect(mockRes.json).toHaveBeenCalledWith({
         success: true,
-        data: mockCreatedTier
+        data: expect.objectContaining({ ...mockReq.body, row_id: 'row-123' })
       });
     });
 
@@ -545,9 +540,9 @@ describe('Subscription Tier Controller', () => {
       };
 
       // zerodbService returns snake_case counts (#844).
-      zerodbService.updateRows.mockResolvedValue({
-        modified_count: 1,
-        rows: [mockUpdatedTier]
+      zerodbService.updateRows.mockResolvedValue({ modified_count: 1 });
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_id: 'row-starter', row_data: mockUpdatedTier }]
       });
 
       await subscriptionTierController.updateTier(mockReq, mockRes);
@@ -562,7 +557,7 @@ describe('Subscription Tier Controller', () => {
       expect(mockRes.status).toHaveBeenCalledWith(200);
       expect(mockRes.json).toHaveBeenCalledWith({
         success: true,
-        data: mockUpdatedTier
+        data: { ...mockUpdatedTier, row_id: 'row-starter' }
       });
     });
 

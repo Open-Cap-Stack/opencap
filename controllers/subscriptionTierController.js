@@ -349,7 +349,8 @@ exports.createTier = async (req, res) => {
     };
 
     const result = await zerodbService.insertRow(TABLE_NAME, tierData);
-    const createdTier = result.rows && result.rows[0] ? result.rows[0] : tierData;
+    const rowId = result?.data?.[0]?.row_id;
+    const createdTier = rowId ? { ...tierData, row_id: rowId } : tierData;
 
     res.status(201).json({
       success: true,
@@ -399,7 +400,10 @@ exports.updateTier = async (req, res) => {
       });
     }
 
-    const updatedTier = result.rows && result.rows[0] ? result.rows[0] : null;
+    // updateRows returns counts only, so read the row back for the response.
+    const stored = await zerodbService.queryTable(TABLE_NAME, { filter: { tierId }, limit: 1 });
+    const storedRow = stored?.data?.[0];
+    const updatedTier = storedRow ? { ...(storedRow.row_data || storedRow), row_id: storedRow.row_id } : null;
 
     res.status(200).json({
       success: true,

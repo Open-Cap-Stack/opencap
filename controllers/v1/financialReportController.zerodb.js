@@ -209,6 +209,14 @@ const filterRowsToCompany = (rows, companyId) =>
 /**
  * Create a new financial report
  */
+// Revenue and expense line items are amounts, never negative. The model says
+// the same (min: 0) but this controller writes past the model.
+const hasNegativeAmount = (body) => ['revenue', 'expenses'].some((section) => (
+  body[section] && typeof body[section] === 'object'
+    && Object.values(body[section]).some((amount) => Number(amount) < 0)
+));
+const NEGATIVE_AMOUNT_ERROR = 'Revenue and expense amounts cannot be negative';
+
 const createFinancialReport = async (req, res) => {
   try {
     // Validate authentication
@@ -246,6 +254,9 @@ const createFinancialReport = async (req, res) => {
       return res.status(400).json({
         error: 'Required fields missing: reportType (or type) is required'
       });
+    }
+    if (hasNegativeAmount(body)) {
+      return res.status(400).json({ error: NEGATIVE_AMOUNT_ERROR });
     }
 
     // Derive the totals; a client-supplied total is discarded (#1603 defect 2).
@@ -458,6 +469,10 @@ const updateFinancialReport = async (req, res) => {
     // Validate ID format
     if (!isValidObjectId(id)) {
       return res.status(400).json({ error: 'Invalid financial report ID format' });
+    }
+
+    if (hasNegativeAmount(req.body)) {
+      return res.status(400).json({ error: NEGATIVE_AMOUNT_ERROR });
     }
 
     // Check if report exists — try _id first, then row_id for compatibility

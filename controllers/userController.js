@@ -15,7 +15,12 @@ const StripeCustomer = require('../models/StripeCustomer');
 const bcrypt = require('bcrypt');
 const fileStorageService = require('../services/fileStorageService');
 const sharp = require('sharp');
-const { sanitizeUser, sanitizeUsers } = require('../utils/sanitizeUser');
+const { sanitizeUser, sanitizeUsers, LEGACY_AVATAR_KEYS } = require('../utils/sanitizeUser');
+
+// Clears any pre-fix photo keys, so an old URL cannot come back after a change.
+const clearLegacyAvatarKeys = (user) => Object.fromEntries(
+  LEGACY_AVATAR_KEYS.filter((key) => user[key]).map((key) => [key, null])
+);
 const { refuseNonScalarQueryParams } = require('../utils/queryScalars');
 
 const { getPlanById } = require('../config/stripe');
@@ -791,6 +796,7 @@ const uploadProfilePhoto = async (req, res) => {
     // Update user profile with photo URLs
     // ZeroDB does not expand dotted keys, so write the whole profile object.
     const updateData = {
+      ...clearLegacyAvatarKeys(user),
       profile: {
         ...(user.profile || {}),
         avatar: photoUrl.url,
@@ -878,8 +884,8 @@ const deleteProfilePhoto = async (req, res) => {
     }
 
     // Check if user has a profile photo
-    const avatarFileId = user.profile?.avatarFileId;
-    const avatarThumbnailFileId = user.profile?.avatarThumbnailFileId;
+    const avatarFileId = user.profile?.avatarFileId || user['profile.avatarFileId'];
+    const avatarThumbnailFileId = user.profile?.avatarThumbnailFileId || user['profile.avatarThumbnailFileId'];
 
     if (!avatarFileId) {
       return res.status(404).json({
@@ -901,6 +907,7 @@ const deleteProfilePhoto = async (req, res) => {
 
     // Update user profile to remove photo URLs
     const updateData = {
+      ...clearLegacyAvatarKeys(user),
       profile: {
         ...(user.profile || {}),
         avatar: null,

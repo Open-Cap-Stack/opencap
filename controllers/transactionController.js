@@ -196,7 +196,8 @@ const createTransaction = async (req, res, next) => {
 
     const result = await zerodbService.insertRow('transactions', transactionData);
 
-    const createdTransaction = result.rows && result.rows[0] ? result.rows[0] : transactionData;
+    const rowId = result?.data?.[0]?.row_id;
+    const createdTransaction = rowId ? { ...transactionData, row_id: rowId } : transactionData;
     return res.status(201).json(createdTransaction);
   } catch (error) {
     console.error('Error creating transaction:', error);
@@ -659,7 +660,8 @@ const refundTransaction = async (req, res, next) => {
       update: { status: 'refunded', updatedAt: new Date().toISOString() }
     });
 
-    const createdRefund = result.rows && result.rows[0] ? result.rows[0] : refundTransaction;
+    const rowId = result?.data?.[0]?.row_id;
+    const createdRefund = rowId ? { ...refundTransaction, row_id: rowId } : refundTransaction;
     return res.status(201).json(createdRefund);
   } catch (error) {
     console.error('Error creating refund:', error);

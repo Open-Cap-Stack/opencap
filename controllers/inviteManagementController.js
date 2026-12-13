@@ -9,6 +9,7 @@ const User = require('../models/User');
 const { getPlanById } = require('../config/stripe');
 const invitationService = require('../services/invitationService');
 const { isValidEmailFormat } = require('../utils/emailFormat');
+const { isPlatformRole } = require('../middleware/companyScope');
 
 // Issue #2273: the roles an invite may carry. Mirrors the User model's own
 // role enum (models/User.js) — an invite mints a User, so the invite's role
@@ -146,6 +147,11 @@ exports.createInvite = async (req, res) => {
       return res.status(400).json({ message: validationError.message });
     }
 
+    // A platform role reaches every company, so only a platform caller offers one.
+    if (isPlatformRole(req.body.role) && !isPlatformRole(req.user?.role)) {
+      return res.status(403).json({ message: 'You cannot invite someone with that role' });
+    }
+
     // Enforce user seat limit: count existing users + pending invites against the plan cap
     if (companyId) {
       const planId = await getCompanyPlanId(companyId);
@@ -261,6 +267,9 @@ exports.updateInvite = async (req, res) => {
     // strip, a caller could reassign a pending invite into their own company
     // and then legitimately administer it.
     const updates = stripTenancyFields(req.body, req.user);
+    if (isPlatformRole(updates.role) && !isPlatformRole(req.user?.role)) {
+      return res.status(403).json({ message: 'You cannot invite someone with that role' });
+    }
 
     const updatedInvite = await databaseAdapter.findByIdAndUpdate(MODEL_NAME, req.params.id, updates, { new: true });
     if (!updatedInvite) {
