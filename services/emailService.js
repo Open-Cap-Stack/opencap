@@ -503,6 +503,22 @@ async function sendEmployeeInvite({ to, firstName, companyName, inviteToken }) {
   await send(to, `You've been invited to join ${company} on OpenCap Stack`, html);
 }
 
+// ─── Board member added ──────────────────────────────────────────────────────
+
+// A notification, not an account invite: there is no link to accept and nothing
+// here grants access.
+async function sendBoardMemberAdded({ to, firstName, companyName, boardRole }) {
+  const company = companyName || 'a company';
+  const role = boardRole || 'Director';
+  const html = layout(`
+    <p>Hi ${escapeHtml(firstName || 'there')},</p>
+    <p>You've been added to the board of <strong>${escapeHtml(company)}</strong> on OpenCap Stack as <strong>${escapeHtml(role)}</strong>.</p>
+    <p>There is nothing you need to do. If you weren't expecting this, please contact the company directly.</p>
+  `, "You've been added to a board");
+
+  await send(to, `You've been added to the board of ${company}`, html);
+}
+
 // ─── 5. Service provider invite ───────────────────────────────────────────────
 
 async function sendServiceProviderInvite({ to, firstName, companyName, engagementType, inviteToken }) {
@@ -1121,6 +1137,7 @@ module.exports = {
   sendEmailVerification,
   sendWelcome,
   sendEmployeeInvite,
+  sendBoardMemberAdded,
   sendServiceProviderInvite,
   sendReportReleased,
   sendAccountantQueueNotification,

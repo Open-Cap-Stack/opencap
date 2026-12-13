@@ -22,10 +22,25 @@ const {
 // the GET /activities audit trail populates. Never throws; returns null on
 // failure, so it cannot break the mutation it records.
 const { logActivityFromReq } = require('../../services/activityLogService');
+const emailService = require('../../services/emailService');
+const Company = require('../../models/Company');
 
 router.use(authenticateToken);
 
 const BOARD_ROLES = ['super_admin', 'admin', 'founder', 'manager'];
+
+// One address only: a comma or space would let a single invite mail a list.
+const EMAIL_PATTERN = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+
+async function companyNameFor(companyId) {
+  try {
+    const company = await Company.findByCompanyId(companyId) || await Company.findById(companyId);
+    return company?.CompanyName || company?.name || null;
+  } catch (error) {
+    console.error('[boardMemberRoutes] company lookup failed:', error.message);
+    return null;
+  }
+}
 
 // GET /api/v1/board-members
 router.get('/', hasRole(BOARD_ROLES), async (req, res) => {
@@ -82,6 +97,68 @@ router.post('/', hasRole(BOARD_ROLES), async (req, res) => {
     res.status(201).json(saved);
   } catch (error) {
     res.status(400).json({ error: error.message });
+  }
+});
+
+// POST /api/v1/board-members/invite
+// Adds a director or observer and emails them. It grants no login or data
+// access. `emailSent` tells the caller whether the message actually went out.
+router.post('/invite', hasRole(BOARD_ROLES), async (req, res) => {
+  try {
+    const companyId = requireBoardScope(req, res);
+    if (!companyId) return undefined;
+
+    const [firstName, lastName, email] = ['firstName', 'lastName', 'email']
+      .map((key) => String(req.body[key] || '').trim());
+    if (!firstName || !lastName) {
+      return res.status(400).json({ error: 'firstName and lastName are required' });
+    }
+    if (!EMAIL_PATTERN.test(email)) {
+      return res.status(400).json({ error: 'A valid email is required' });
+    }
+    const normalizedEmail = email.toLowerCase();
+
+    const members = await databaseAdapter.find('BoardMember', { companyId });
+    if (members.some((m) => String(m.email || '').toLowerCase() === normalizedEmail)) {
+      return res.status(409).json({ error: 'That person is already on your board' });
+    }
+
+    // Built field by field so the body cannot set tenancy or account links.
+    const role = req.body.role || 'Director';
+    const saved = await databaseAdapter.create('BoardMember', {
+      firstName,
+      lastName,
+      name: `${firstName} ${lastName}`,
+      email: normalizedEmail,
+      role,
+      appointedDate: req.body.appointedDate || null,
+      companyId,
+      status: 'active',
+      addedBy: req.user?.userId || req.user?.id,
+      createdAt: new Date().toISOString(),
+    });
+    await logActivityFromReq(req, {
+      activityType: 'BoardMemberUpdate',
+      changesMade: `Added board member ${saved.name}`,
+      relatedObjects: [saved._id || saved.id].filter(Boolean),
+    });
+
+    let emailSent = true;
+    try {
+      await emailService.sendBoardMemberAdded({
+        to: normalizedEmail,
+        firstName,
+        companyName: await companyNameFor(companyId),
+        boardRole: role,
+      });
+    } catch (error) {
+      emailSent = false;
+      console.error('[boardMemberRoutes] board email failed:', error.message);
+    }
+
+    return res.status(201).json({ ...saved, emailSent });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
   }
 });
 
