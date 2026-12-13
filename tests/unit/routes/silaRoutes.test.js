@@ -43,6 +43,8 @@ jest.mock('../../../controllers/silaController', () => ({
   getStatus: jest.fn((req, res) => res.status(200).json({ ok: true, env: 'sandbox' })),
   registerEntity: jest.fn((req, res) => res.status(201).json({ handle: req.body.user_handle })),
   getKycStatus: jest.fn((req, res) => res.status(200).json({ handle: req.params.handle })),
+  linkAccount: jest.fn((req, res) => res.status(201).json({})),
+  listAccounts: jest.fn((req, res) => res.status(200).json({ handle: req.params.handle })),
 }));
 
 const silaController = require('../../../controllers/silaController');
@@ -62,6 +64,21 @@ describe('Sila Routes (/api/v1/sila)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockAuthState.user = { userId: 'u1', role: 'admin', companyId: 'c1' };
+  });
+
+  describe('bank accounts (#2288)', () => {
+    it('routes a founder to link and list', async () => {
+      mockAuthState.user = { userId: 'u2', role: 'founder', companyId: 'c1' };
+      expect((await request(app).post('/api/v1/sila/accounts').send({})).status).toBe(201);
+      expect((await request(app).get('/api/v1/sila/accounts/h')).status).toBe(200);
+    });
+
+    it('403s an investor on both', async () => {
+      mockAuthState.user = { userId: 'u4', role: 'investor', companyId: 'c1' };
+      expect((await request(app).post('/api/v1/sila/accounts').send({})).status).toBe(403);
+      expect((await request(app).get('/api/v1/sila/accounts/h')).status).toBe(403);
+      expect(silaController.linkAccount).not.toHaveBeenCalled();
+    });
   });
 
   describe('GET /status', () => {

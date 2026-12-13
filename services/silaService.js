@@ -816,6 +816,155 @@ async function getEntity(userHandle, filter = {}) {
   };
 }
 
+// --- Bank account linking (Issue #2288) ---
+
+const ACCOUNT_TYPES = ['CHECKING', 'SAVINGS'];
+const FUNDING_PROVIDER = 'sila_funding_account';
+
+function _inputError(message, status = 400) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+/** Sila can answer 200/202 with success:false; that is not a linked account. */
+function _assertSilaSuccess(response) {
+  if (response?.success === false) {
+    throw _inputError(`Sila did not accept the request: ${response.message || 'no reason given'}`, 422);
+  }
+  return response;
+}
+
+function _assertPlaidSandbox() {
+  const { PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV } = process.env;
+  if (!PLAID_CLIENT_ID || !PLAID_SECRET || PLAID_ENV !== 'sandbox') {
+    throw _inputError(
+      'Plaid sandbox not configured: PLAID_CLIENT_ID, PLAID_SECRET and PLAID_ENV=sandbox are required',
+      503
+    );
+  }
+}
+
+/**
+ * Link a bank account to a Sila entity, by Plaid processor token ('plaid') or
+ * by account and routing number ('direct', which Sila must approve per app).
+ * The numbers are passed to Sila and never stored or logged here.
+ *
+ * @param {string} userHandle
+ * @param {Object} p - { mode, accountName, processorToken, accountNumber, routingNumber, accountType }
+ */
+async function linkAccount(userHandle, p = {}) {
+  if (!userHandle) throw _inputError('userHandle is required');
+  const { mode, processorToken, accountNumber, routingNumber } = p;
+  const accountName = String(p.accountName || '').trim();
+  if (!accountName || accountName.length > 40) {
+    throw _inputError('accountName is required and must be 40 characters or fewer');
+  }
+  const accountType = String(p.accountType || 'CHECKING').toUpperCase();
+  if (!ACCOUNT_TYPES.includes(accountType)) {
+    throw _inputError(`accountType must be one of ${ACCOUNT_TYPES.join(', ')}`);
+  }
+
+  const body = { message: 'link_account_msg', account_name: accountName, account_type: accountType };
+  if (mode === 'plaid') {
+    _assertPlaidSandbox();
+    if (!processorToken) throw _inputError('processorToken is required for Plaid mode');
+    Object.assign(body, {
+      provider: 'plaid',
+      provider_token: processorToken,
+      provider_token_type: 'processor',
+    });
+  } else if (mode === 'direct') {
+    if (!/^\d{4,17}$/.test(String(accountNumber || ''))) {
+      throw _inputError('accountNumber must be 4 to 17 digits');
+    }
+    if (!/^\d{9}$/.test(String(routingNumber || ''))) {
+      throw _inputError('routingNumber must be 9 digits');
+    }
+    Object.assign(body, {
+      account_number: String(accountNumber),
+      routing_number: String(routingNumber),
+    });
+  } else {
+    throw _inputError("mode must be 'plaid' or 'direct'");
+  }
+
+  return _assertSilaSuccess(await _authedPost('/link_account', body, { userHandle }));
+}
+
+/**
+ * List a Sila entity's linked accounts. Only display fields are returned, and
+ * the account number is cut to its last four digits whatever Sila sends.
+ */
+async function getAccounts(userHandle) {
+  if (!userHandle) throw _inputError('userHandle is required');
+  const response = _assertSilaSuccess(
+    await _authedPost('/get_accounts', { message: 'get_accounts_msg' }, { userHandle })
+  );
+  const accounts = Array.isArray(response) ? response : (response?.accounts || []);
+  return accounts.map((account) => ({
+    accountName: account.account_name,
+    accountType: account.account_type || null,
+    accountNumberLast4: String(account.account_number || '').replace(/\D/g, '').slice(-4) || null,
+    routingNumber: account.routing_number || null,
+    status: account.account_status || null,
+    linkStatus: account.account_link_status || null,
+    active: account.active ?? null,
+  }));
+}
+
+/**
+ * Ask which payment rails a linked account supports. The path is spelled as in
+ * Sila's request example ("capabilites").
+ */
+async function checkBankAccountCapabilities(userHandle, bankAccountId) {
+  if (!bankAccountId) throw _inputError('bankAccountId is required');
+  return _assertSilaSuccess(await _authedPost(
+    '/check_bank_account_capabilites',
+    { bank_account_id: bankAccountId },
+    { userHandle }
+  ));
+}
+
+/** The bank account that funds an SPV, or null. */
+async function getFundingAccount(spvId) {
+  const result = await zerodbService.queryRows(
+    INTEGRATIONS_TABLE,
+    { provider: FUNDING_PROVIDER, spvId },
+    { limit: 1 }
+  );
+  const record = result?.data?.[0]?.row_data;
+  if (!record) return null;
+  return {
+    spvId: record.spvId,
+    userHandle: record.userHandle,
+    accountName: record.accountName,
+    attachedAt: record.attachedAt,
+  };
+}
+
+/** Set (or replace) an SPV's funding account. */
+async function saveFundingAccount({ spvId, companyId, userId, userHandle, accountName }) {
+  const record = {
+    provider: FUNDING_PROVIDER,
+    spvId,
+    companyId: companyId || null,
+    attachedBy: userId,
+    userHandle,
+    accountName,
+    attachedAt: new Date().toISOString(),
+  };
+  if (await getFundingAccount(spvId)) {
+    await zerodbService.updateRows(INTEGRATIONS_TABLE, {
+      filter: { provider: FUNDING_PROVIDER, spvId },
+      update: record,
+    });
+  } else {
+    await zerodbService.insertRow(INTEGRATIONS_TABLE, record);
+  }
+  return { spvId, userHandle, accountName, attachedAt: record.attachedAt };
+}
+
 /**
  * Make ONE real sandbox call to prove the OAuth2 JWT auth works end to end.
  * Does NOT throw on a Sila error — returns a structured result so a caller
@@ -896,6 +1045,11 @@ function _getRateLimitStatus() {
 }
 
 module.exports = {
+  linkAccount,
+  getAccounts,
+  checkBankAccountCapabilities,
+  getFundingAccount,
+  saveFundingAccount,
   checkHandle,
   ping,
   getConnectionStatus,

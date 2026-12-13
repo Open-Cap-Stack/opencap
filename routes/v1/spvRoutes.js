@@ -16,6 +16,7 @@ const SPVInvestorController = require('../../controllers/SPVInvestor');
 const SPVDocumentController = require('../../controllers/SPVDocument');
 const SPVWireController = require('../../controllers/SPVWire');
 const SPVTimelineController = require('../../controllers/SPVTimeline');
+const fundingAccountController = require('../../controllers/spvFundingAccount');
 const { requireAccreditation, requireSPVRoleEligibility } = require('../../middleware/kycVerification');
 const multer = require('multer');
 const path = require('path');
@@ -409,5 +410,9 @@ router.delete('/:id', hasRole(['super_admin', 'admin', 'founder', 'manager', 'se
   }
   next();
 }, SPVController.deleteSPV);
+
+// Issue #2288: the bank account that funds an SPV (Sila sandbox).
+router.post('/:id/funding-account', hasRole(['super_admin', 'admin', 'founder']), fundingAccountController.attachFundingAccount);
+router.get('/:id/funding-account', hasRole(['super_admin', 'admin', 'founder']), fundingAccountController.getFundingAccount);
 
 module.exports = router;

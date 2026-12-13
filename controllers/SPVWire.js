@@ -477,3 +477,7 @@ exports.confirmWireReceived = async (req, res) => {
 
 // Exported for reuse by the lifecycle email work (#752) and for tests.
 exports._internals = { WIRE_FIELDS, REQUIRED_WIRE_FIELDS, WIRE_READABLE_LP_STATUSES };
+
+// Shared with controllers/spvFundingAccount.js so both apply one ownership rule.
+exports.resolveSPV = resolveSPV;
+exports.assertSPVCompany = assertSPVCompany;

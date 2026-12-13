@@ -35,4 +35,10 @@ router.post('/entities', hasRole(ALLOWED_ROLES), silaController.registerEntity);
 // GET  /entities/:handle/kyc   — poll KYC/KYB status for a persisted entity.
 router.get('/entities/:handle/kyc', hasRole(ALLOWED_ROLES), silaController.getKycStatus);
 
+// POST /accounts               — link a bank account to an entity (#2288).
+router.post('/accounts', hasRole(ALLOWED_ROLES), silaController.linkAccount);
+
+// GET  /accounts/:handle       — list an entity's linked accounts (#2288).
+router.get('/accounts/:handle', hasRole(ALLOWED_ROLES), silaController.listAccounts);
+
 module.exports = router;

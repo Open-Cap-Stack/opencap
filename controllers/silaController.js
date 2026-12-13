@@ -82,6 +82,13 @@ exports.registerEntity = async (req, res) => {
     const userId = req.user?.userId;
     const companyId = req.user?.companyId || null;
 
+    // A handle already recorded for someone else must not be claimable here:
+    // the stored row is what authorises access to that entity's bank accounts.
+    const existing = await silaService.getEntity(userHandle);
+    if (existing && existing.userId !== userId) {
+      return errorResponse(res, 409, 'That user_handle is already registered');
+    }
+
     let registered;
     if (type === 'individual') {
       registered = await silaService.registerUser({
@@ -110,9 +117,14 @@ exports.registerEntity = async (req, res) => {
       });
     }
 
+    // A refused registration creates nothing in Sila, so record nothing.
+    if (registered.response?.success === false) {
+      return errorResponse(res, 422, `Sila did not register this entity: ${registered.response.message || 'no reason given'}`);
+    }
+
     // Persist the handle + wallet (private key encrypted) against the OpenCap
-    // entity. Done regardless of the Sila status so a retryable KYC can reuse
-    // the same handle/wallet rather than minting a second entity.
+    // entity before KYC, so a retryable KYC can reuse the same handle/wallet
+    // rather than minting a second entity.
     await silaService.persistEntity({
       userId,
       companyId,
@@ -186,5 +198,71 @@ exports.getKycStatus = async (req, res) => {
       return errorResponse(res, 502, 'Sila rejected the request (signature/auth)', error);
     }
     return errorResponse(res, 500, 'Failed to check Sila KYC status', error);
+  }
+};
+
+/**
+ * The entity row for this handle if the caller owns it, else null (answered
+ * with 404 so handles cannot be probed).
+ */
+async function loadOwnEntity(req, handle) {
+  const userId = req.user?.userId;
+  if (!userId || !handle) return null;
+  return silaService.getEntity(handle, { userId });
+}
+
+function accountError(res, error, fallback) {
+  console.error(`${fallback}:`, error.message);
+  if (error.status) return errorResponse(res, error.status, error.message);
+  if (/authentication/i.test(error.message)) {
+    return errorResponse(res, 502, 'Sila rejected the request (signature/auth)', error);
+  }
+  return errorResponse(res, 500, fallback, error);
+}
+
+/**
+ * POST /accounts — link a bank account (sandbox).
+ * Body: { user_handle, mode: 'plaid'|'direct', account_name, account_type?,
+ *         processor_token | account_number + routing_number }
+ */
+exports.linkAccount = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const handle = body.user_handle || body.userHandle;
+    if (!handle) return errorResponse(res, 400, 'user_handle is required');
+    if (!await loadOwnEntity(req, handle)) {
+      return errorResponse(res, 404, 'Sila entity not found for this handle');
+    }
+
+    const result = await silaService.linkAccount(handle, {
+      mode: body.mode,
+      accountName: body.account_name || body.accountName,
+      accountType: body.account_type || body.accountType,
+      processorToken: body.processor_token || body.processorToken,
+      accountNumber: body.account_number || body.accountNumber,
+      routingNumber: body.routing_number || body.routingNumber,
+    });
+
+    return res.status(201).json({
+      handle,
+      accountName: result?.account_name || body.account_name || body.accountName,
+      paymentInstrumentId: result?.payment_instrument_id || null,
+      status: result?.status || null,
+    });
+  } catch (error) {
+    return accountError(res, error, 'Failed to link bank account');
+  }
+};
+
+/** GET /accounts/:handle — list the entity's linked accounts. */
+exports.listAccounts = async (req, res) => {
+  try {
+    const { handle } = req.params;
+    if (!await loadOwnEntity(req, handle)) {
+      return errorResponse(res, 404, 'Sila entity not found for this handle');
+    }
+    return res.status(200).json({ handle, accounts: await silaService.getAccounts(handle) });
+  } catch (error) {
+    return accountError(res, error, 'Failed to list bank accounts');
   }
 };
