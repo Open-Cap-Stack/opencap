@@ -313,9 +313,22 @@ const LEDGER = {
   'controllers/capitalReconciliationController.js': [105],
   'controllers/employeeSelfServiceController.js': [146, 312],
   'controllers/investorDocumentsController.js': [253, 254],
-  'controllers/quickbooksOAuthController.js': [284],
   'controllers/settingsController.js': [384],
   'controllers/valuation409AExportController.js': [699, 812],
+
+  // --- a detector shape this file's own enclosingFunctionStart() cannot see ---
+  // opencap-frontend#530 moved this call's companyId OFF req.user entirely —
+  // it is `payload.companyId` from the signed, HMAC-verified OAuth state, with
+  // an explicit `if (!companyId) return errorResponse(...)` four lines above
+  // it in the SAME function. That is a real, present guard; it is unguarded
+  // here only because enclosingFunctionStart()'s four patterns (line 173-176)
+  // don't recognise `exports.callback = async (req, res) => {` as a function
+  // start, so the scan's body slice for this read starts at the WRONG
+  // function (or line 0) and never reaches the real guard above it. This is
+  // pre-existing in the detector, not introduced by this change: the same
+  // declaration shape was already on this ledger (at the old line 284)
+  // before opencap-frontend#530 touched this file.
+  'controllers/quickbooksOAuthController.js': [311],
 };
 
 const LEDGER_TOTAL = Object.values(LEDGER).reduce((n, ls) => n + ls.length, 0);
@@ -352,8 +365,19 @@ describe('#1033 unscoped tenancy filter ledger', () => {
     });
 
     it('the ledger total is exactly the measured unguarded population', () => {
-      // 68: the five service reads added above are guarded by their callers,
-      // plus the two entries before them; three left with a deleted model.
+      // Still 68: controllers/quickbooksOAuthController.js:284 moved to :311
+      // (opencap-frontend#530 added a docblock above exports.callback, which
+      // pushed every line below it down). The call's companyId no longer
+      // reads req.user.companyId at all -- it's payload.companyId from the
+      // signed, verified OAuth state, with an explicit `if (!companyId)`
+      // gate four lines above it in the same function -- but the detector
+      // still reports it unguarded because enclosingFunctionStart() doesn't
+      // recognise `exports.callback = async (req, res) => {` as a function
+      // start (same gap this ledger entry already lived with at the old line
+      // number), so its body slice never reaches that real guard. A genuine
+      // fix for THIS entry is a detector change, not a route/controller one;
+      // out of scope for opencap-frontend#530. The line-number update is the
+      // only thing that changed here.
       expect(LEDGER_TOTAL).toBe(68);
       expect(UNGUARDED).toHaveLength(LEDGER_TOTAL);
     });

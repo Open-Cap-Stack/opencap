@@ -350,9 +350,35 @@ describe('#760 callback: actually exchanges the code and stores the connection',
     expect(AccountingConnection.create).not.toHaveBeenCalled();
   });
 
-  it('refuses a state whose company does not match the authenticated caller', async () => {
-    // Even a VALIDLY signed state must not let company A's flow complete into
-    // company B's session.
+  // opencap-frontend#530: /callback is no longer behind authenticateToken --
+  // Intuit's redirect carries no session, so req.user is always absent on
+  // this route in production (this app keeps its session in localStorage,
+  // not a cookie). The signed state's OWN companyId is therefore the sole
+  // source of company identity here; req.user, when present at all, is
+  // ignored by callback(). This replaces the old "state company must match
+  // the authenticated caller's session company" test, whose premise (a
+  // session existing on this route) no longer holds -- the equivalent
+  // protection is now structural: a state signed for company A always
+  // resolves to company A, with no session company for it to be checked
+  // against or leaked into.
+  it('stores the connection under the STATE\'s own companyId, ignoring req.user entirely (no session on this route in production)', async () => {
+    mockExchangeOk();
+    const res = mkRes();
+    await controller.callback(
+      mkReq({
+        user: undefined,
+        query: { code: 'AUTH-CODE', realmId: 'realm-9', state: validState() },
+      }),
+      res
+    );
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(AccountingConnection.create).toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: OWN })
+    );
+  });
+
+  it('a state signed for company A never resolves to any other company, even if req.user names one', async () => {
     mockExchangeOk();
     const res = mkRes();
     await controller.callback(
@@ -363,8 +389,12 @@ describe('#760 callback: actually exchanges the code and stores the connection',
       res
     );
 
-    expect(res.status).toHaveBeenCalledWith(403);
-    expect(AccountingConnection.create).not.toHaveBeenCalled();
+    expect(AccountingConnection.create).toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: OWN })
+    );
+    expect(AccountingConnection.create).not.toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: OTHER })
+    );
   });
 
   it('refuses an EXPIRED state', async () => {

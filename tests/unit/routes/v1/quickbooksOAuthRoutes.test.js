@@ -79,18 +79,52 @@ describe('#760: OAuth routes are mounted', () => {
     expect(statusRoutes).toHaveLength(1);
   });
 
-  it('puts a role gate in front of every OAuth route, not just a handler', () => {
+  it('puts a role gate in front of /connect and disconnect, not just a handler', () => {
     // A bare 1 would mean the route is open to any authenticated caller — THAT
     // is what this guards, so the assertion is ">= 2" rather than "=== 2".
     //
-    // Issue #768 added `auditAction` middleware to these three routes, making
+    // Issue #768 added `auditAction` middleware to these routes, making
     // the chain [hasRole, auditAction, controller] = 3. The original `toBe(2)`
     // failed on a change that made the routes STRICTER, which is the wrong way
     // round for a security test: pinning an exact chain length punishes adding
     // a guard. Asserting the intent instead.
     expect(rolesFor(router, 'GET', '/connect')).toBeGreaterThanOrEqual(2);
-    expect(rolesFor(router, 'GET', '/callback')).toBeGreaterThanOrEqual(2);
     expect(rolesFor(router, 'DELETE', '/')).toBeGreaterThanOrEqual(2);
+  });
+
+  // opencap-frontend#530: /callback is DELIBERATELY NOT behind hasRole or
+  // authenticateToken (see the docblocks on this file and on
+  // quickbooksOAuthController.callback). Intuit's redirect to this route
+  // carries no session — this app keeps its own session in localStorage, not
+  // a cookie — so requiring one here doesn't gate the route, it makes it
+  // permanently unreachable for every real caller. This test exists so that
+  // reintroducing hasRole/authenticateToken on /callback (which would silently
+  // restore that exact unreachable-route bug) fails loudly here, rather than
+  // only being caught by a live end-to-end OAuth attempt.
+  it('does NOT put hasRole/authenticateToken in front of /callback -- the signed state is the gate, not a session', () => {
+    expect(rolesFor(router, 'GET', '/callback')).toBe(2); // [auditAction, controller]
+
+    const callbackLayer = (router.stack || []).find(
+      (l) => l.route && l.route.path === '/callback' && l.route.methods.get
+    );
+    const handlerNames = callbackLayer.route.stack.map((h) => h.name);
+    expect(handlerNames).not.toContain('hasRole');
+    expect(handlerNames.some((n) => /authenticateToken/i.test(n))).toBe(false);
+  });
+
+  it('mounts /callback BEFORE router.use(authenticateToken), so the global gate never applies to it', () => {
+    const globalMiddlewareIndex = (router.stack || []).findIndex(
+      (l) => !l.route && l.name && /authenticateToken/i.test(l.name)
+    );
+    const callbackIndex = (router.stack || []).findIndex(
+      (l) => l.route && l.route.path === '/callback' && l.route.methods.get
+    );
+    expect(callbackIndex).toBeGreaterThanOrEqual(0);
+    // Either there's no bare global authenticateToken layer at all (it was
+    // scoped some other way), or /callback is registered strictly before it.
+    if (globalMiddlewareIndex !== -1) {
+      expect(callbackIndex).toBeLessThan(globalMiddlewareIndex);
+    }
   });
 });
 

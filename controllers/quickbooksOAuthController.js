@@ -226,6 +226,25 @@ exports.connect = async (req, res) => {
 /**
  * GET /callback — exchange the authorization code and store the connection.
  */
+/**
+ * opencap-frontend#530: /callback is reached by Intuit's own server-side
+ * redirect to the end user's browser, which carries no Authorization header
+ * and no session of ours — this app has none to carry (bearer tokens live in
+ * localStorage, not a cookie). `authenticateToken` was removed for this route
+ * specifically (routes/v1/quickbooksRoutes.js) because requiring it meant the
+ * handler could never run for a real user: `resolveTargetCompanyId(req)` below
+ * is entirely `req.user`-derived, so without a session it always resolved to
+ * null and this always 403'd, regardless of what fixed the routing layer.
+ *
+ * The signed `state` (HMAC'd with QUICKBOOKS_OAUTH_STATE_SECRET, bound to the
+ * companyId+userId that started the flow, single-use, time-limited) is
+ * therefore now the sole source of company identity on this one route — this
+ * is the standard OAuth2 pattern (the callback leg is defined to be
+ * unauthenticated; `state` IS the CSRF/identity-binding primitive) and not a
+ * weakening of it: a forged or replayed state still fails verifyState() below
+ * exactly as before, so nothing this route trusts is less verified than it
+ * was when it (incorrectly) also required a session that could never arrive.
+ */
 exports.callback = async (req, res) => {
   try {
     const { code, realmId, state } = req.query || {};
@@ -240,14 +259,9 @@ exports.callback = async (req, res) => {
       return errorResponse(res, 400, 'Invalid or expired OAuth state');
     }
 
-    const companyId = resolveTargetCompanyId(req);
+    const companyId = payload.companyId;
     if (!companyId) {
       return errorResponse(res, 403, 'Access denied: no company scope');
-    }
-
-    // A validly-signed state from company A must not complete inside company B.
-    if (payload.companyId !== companyId) {
-      return errorResponse(res, 403, 'OAuth state does not belong to this company');
     }
 
     // --- exchange -------------------------------------------------------

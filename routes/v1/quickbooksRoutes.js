@@ -40,10 +40,21 @@
  * and every handler re-resolves the company server-side with
  * resolveTargetCompanyId, so the role gate is a floor rather than the boundary.
  *
- * /callback carries the same gate as /connect. It is reached by a browser
- * redirect from Intuit, so it must still be an authenticated session of the
- * company whose signed state it presents — the state check alone would let any
- * authenticated caller complete a flow they did not start.
+ * /callback is NOT behind authenticateToken (opencap-frontend#530). It is
+ * reached by Intuit's OWN redirect straight to the user's browser — a plain
+ * cross-site GET that carries no Authorization header and no session of
+ * ours (this app keeps its session in localStorage, not a cookie, so there
+ * is no session for the browser to present here even in principle). This
+ * router used to apply `authenticateToken` here too, but that meant the
+ * route could never actually complete for a real user: it doesn't gate this
+ * route and fail safe, it makes the state check UNREACHABLE, 100% of the
+ * time, for every caller. Authenticity instead comes entirely from the
+ * signed `state` the controller verifies (HMAC'd with
+ * QUICKBOOKS_OAUTH_STATE_SECRET, bound to the companyId+userId that started
+ * the flow, single-use, time-limited) — the standard OAuth2 pattern, where
+ * the callback leg is defined to be unauthenticated and `state` carries the
+ * CSRF/identity binding instead of a session. See the callback() docblock
+ * in quickbooksOAuthController.js for the full reasoning.
  */
 
 const express = require('express');
@@ -58,6 +69,12 @@ const quickbooksSyncController = require('../../controllers/quickbooksSyncContro
 const quickbooksOAuthController = require('../../controllers/quickbooksOAuthController');
 const accountingTransactionController = require('../../controllers/accountingTransactionController');
 
+// Mounted BEFORE router.use(authenticateToken) below, and with no hasRole
+// gate — hasRole itself 401s on a missing req.user, so it is exactly as
+// unreachable as authenticateToken was for this one route. The controller
+// is the actual gate here, via the signed state (see its docblock).
+router.get('/callback', auditAction('complete_quickbooks_oauth', 'accounting_connection'), quickbooksOAuthController.callback);
+
 router.use(authenticateToken);
 
 const SYNC_ROLES = ['super_admin', 'admin', 'founder', 'accountant'];
@@ -71,7 +88,6 @@ const CONNECT_ROLES = ['super_admin', 'admin', 'founder'];
 // reconciled against, and a disconnect destroys stored tokens — both are
 // exactly the kind of state change the platform audit trail exists for.
 router.get('/connect', hasRole(CONNECT_ROLES), auditAction('connect_quickbooks', 'accounting_connection'), quickbooksOAuthController.connect);
-router.get('/callback', hasRole(CONNECT_ROLES), auditAction('complete_quickbooks_oauth', 'accounting_connection'), quickbooksOAuthController.callback);
 router.delete('/', hasRole(CONNECT_ROLES), auditAction('disconnect_quickbooks', 'accounting_connection'), quickbooksOAuthController.disconnect);
 
 // #763 — sync + status
