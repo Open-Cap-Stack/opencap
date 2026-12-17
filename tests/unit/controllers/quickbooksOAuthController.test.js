@@ -155,6 +155,39 @@ describe('#760 connect: starts the flow with a signed, bound state', () => {
     const decoded = controller._internal.verifyState(url.searchParams.get('state'));
     expect(decoded.companyId).toBe(OWN);
   });
+
+  // opencap-frontend#530: this app stores its session as a bearer token, not
+  // a cookie, so a plain browser navigation to /connect can never carry the
+  // Authorization header the real redirect needs and always 401s before this
+  // handler runs. ?format=json lets an authenticated fetch retrieve the same
+  // signed URL as JSON so the frontend can window.location to it itself.
+  it('returns the signed Intuit URL as JSON instead of redirecting when format=json', async () => {
+    const res = mkRes();
+    await controller.connect(mkReq({ query: { format: 'json' } }), res);
+
+    expect(res.redirect).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(200);
+    const body = res.json.mock.calls[0][0];
+    const url = new URL(body.url);
+
+    expect(url.origin + url.pathname).toBe('https://appcenter.intuit.com/connect/oauth2');
+    expect(url.searchParams.get('state')).toBeTruthy();
+  });
+
+  it('still enforces company scope and Intuit-app config under format=json', async () => {
+    const deniedRes = mkRes();
+    await controller.connect(
+      mkReq({ query: { format: 'json' }, user: { userId: 'u1', role: 'admin' } }),
+      deniedRes
+    );
+    expect(deniedRes.status).toHaveBeenCalledWith(403);
+    expect(deniedRes.json).not.toHaveBeenCalledWith(expect.objectContaining({ url: expect.anything() }));
+
+    quickbooksService.isConfigured.mockReturnValue(false);
+    const unconfiguredRes = mkRes();
+    await controller.connect(mkReq({ query: { format: 'json' } }), unconfiguredRes);
+    expect(unconfiguredRes.status).toHaveBeenCalledWith(503);
+  });
 });
 
 // ---------------------------------------------------------------------------

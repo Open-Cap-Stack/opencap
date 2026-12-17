@@ -179,6 +179,15 @@ function safeProviderError(err) {
 
 /**
  * GET /connect — begin the OAuth flow.
+ *
+ * Returns a 302 to Intuit's consent screen by default. The frontend stores
+ * its session as a bearer token (not a cookie) and cannot attach an
+ * Authorization header to a top-level navigation, so a plain <a href> or
+ * window.location to this route always 401s before this handler ever runs.
+ * `?format=json` (opencap-frontend#530) lets an authenticated fetch/axios
+ * call retrieve the same signed URL as JSON and hand it to window.location
+ * itself. The redirect target and the signed `state` are identical either
+ * way — this only changes how the already-built URL reaches the caller.
  */
 exports.connect = async (req, res) => {
   try {
@@ -202,6 +211,10 @@ exports.connect = async (req, res) => {
     url.searchParams.set('scope', OAUTH_SCOPE);
     url.searchParams.set('redirect_uri', redirectUri());
     url.searchParams.set('state', state);
+
+    if (req.query.format === 'json') {
+      return res.status(200).json({ url: url.toString() });
+    }
 
     return res.redirect(url.toString());
   } catch (error) {
