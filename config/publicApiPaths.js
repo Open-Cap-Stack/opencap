@@ -88,6 +88,20 @@ const UNAUTHENTICATED_PATHS = Object.freeze([
   // endpoint lives under /auth (/auth/me/terms/accept) and keeps its own
   // authenticateToken.
   '/terms',
+  // opencap-frontend#530: Intuit's OAuth redirect lands here as a plain
+  // cross-site GET from the end user's browser — it carries no Authorization
+  // header and no session of ours (this app keeps its session in
+  // localStorage, not a cookie), so there is no token for this global gate to
+  // find even in principle. routes/v1/quickbooksRoutes.js already mounts
+  // /callback ahead of its own router.use(authenticateToken) for the same
+  // reason, but THIS global gate runs first, in app.js, before any router is
+  // reached — fixing only the router left this one still answering 401
+  // first. The signed, HMAC-verified OAuth `state` parameter is this route's
+  // actual credential (see quickbooksOAuthController.callback's docblock) —
+  // deliberately specific (not '/integrations', which would also exempt
+  // /connect, /status, /sync and disconnect, all of which must stay
+  // authenticated).
+  '/integrations/quickbooks/callback',
 ]);
 
 /**

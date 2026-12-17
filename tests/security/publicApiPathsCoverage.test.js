@@ -182,24 +182,49 @@ const ROUTER_LEDGER = {
 const MOUNT_PREFIXES = {
   'serviceProviderRoutes.js': '/service-providers',
   'employeeInviteRoutes.js': '/employees',
+  // opencap-frontend#530: /callback is public for the same reason as the two
+  // above (it IS the thing this file exists to catch) — declared without
+  // authenticateToken in the router, but the global gate 401'd it anyway
+  // because this list didn't know about it. Added here so this exact gap
+  // cannot recur silently for this router again.
+  'quickbooksRoutes.js': '/integrations/quickbooks',
 };
 
 /**
  * Find routes a router declares with no `authenticateToken` on the line.
  *
  * Deliberately crude and source-based: the point is to catch a HUMAN writing a
- * public route and forgetting the list. A router that applies
- * `router.use(authenticateToken)` is skipped, since every route under it is
- * authenticated regardless of its own line.
+ * public route and forgetting the list. A route declared AFTER
+ * `router.use(authenticateToken)` is skipped, since it is authenticated
+ * regardless of its own line.
+ *
+ * opencap-frontend#530: this used to check the whole file for ANY
+ * `router.use(authenticateToken)` and skip every route if found — correct
+ * only when that call has no path argument and sits above every route, which
+ * was true for every router this scan covered until quickbooksRoutes.js
+ * mounted /callback deliberately BEFORE its own blanket gate (so /connect,
+ * /status etc. stay authenticated while /callback, reached by Intuit's own
+ * unauthenticated redirect, is not). A whole-file skip would have reported
+ * quickbooksRoutes.js as having zero public routes and hidden /callback from
+ * this exact check — the one this file exists to run. Position-aware instead:
+ * only routes declared at-or-after the gate are treated as covered by it.
  */
 function publicRoutesIn(file) {
   const src = fs.readFileSync(file, 'utf8');
-  if (/router\.use\(\s*authenticateToken\s*\)/.test(src)) return [];
+  // Anchored to a real statement (optional leading whitespace, then the call,
+  // then `;`), not just the bare substring — otherwise a comment that MENTIONS
+  // `router.use(authenticateToken)` in prose (exactly what this router's own
+  // docblock does, to explain why /callback is mounted ahead of it) is
+  // mistaken for the actual gate and used as the cutoff instead of the real
+  // one further down, hiding every genuinely-public route above the true gate.
+  const gateMatch = /^[ \t]*router\.use\(\s*authenticateToken\s*\);/m.exec(src);
+  const gateIndex = gateMatch ? gateMatch.index : Infinity;
 
   const found = [];
   const re = /router\.(get|post|put|patch|delete)\(\s*(['"`])([^'"`]+)\2([^)]*)\)/g;
   let m;
   while ((m = re.exec(src)) !== null) {
+    if (m.index >= gateIndex) continue;
     const [, , , routePath, rest] = m;
     if (/authenticateToken/.test(rest)) continue;
     found.push(routePath);
@@ -352,6 +377,37 @@ describe('#1563 the real app actually serves the public routes', () => {
     // The other direction: scoping documentVersionRoutes' gate must not have
     // dropped its own routes out of authentication, and the service-provider
     // management endpoints must stay closed.
+    const res = await request(app).get(path);
+    expect(res.status).toBe(401);
+  });
+
+  // opencap-frontend#530 — the live-traffic version of this file's own
+  // warning above: fixing quickbooksRoutes.js's OWN gate (moving /callback
+  // ahead of its router.use(authenticateToken)) was NOT sufficient either,
+  // for the exact same reason documentVersionRoutes wasn't — a gate that runs
+  // BEFORE the matching router is ever reached. Here it was app.js's own
+  // global `app.use('/api/v1', ...)` authenticateToken gate (not a router
+  // mounted at a bare prefix this time, but the same shape: a gate that
+  // intercepts a request before the correctly-fixed router underneath it ever
+  // sees it). A real Intuit production OAuth redirect 401'd with "No token
+  // provided" even after the router fix deployed, confirming this live.
+  test('GET /api/v1/integrations/quickbooks/callback reaches its handler unauthenticated (opencap-frontend#530)', async () => {
+    const res = await request(app).get(
+      '/api/v1/integrations/quickbooks/callback?code=test&realmId=123&state=not-a-real-signed-state'
+    );
+
+    // 400 from the HANDLER ("Invalid or expired OAuth state"), not 401 from a
+    // gate. Asserting "not 401" alone would pass if some other gate 403'd us
+    // instead, so the handler's own answer is what is pinned — same reasoning
+    // as the accept-invite tests above.
+    expect(res.status).toBe(400);
+    expect(res.body.error?.message || res.body.message).toMatch(/invalid or expired oauth state/i);
+  });
+
+  test.each([
+    '/api/v1/integrations/quickbooks/connect',
+    '/api/v1/integrations/quickbooks/status',
+  ])('GET %s still requires authentication (the gate did not swallow its siblings)', async (path) => {
     const res = await request(app).get(path);
     expect(res.status).toBe(401);
   });
