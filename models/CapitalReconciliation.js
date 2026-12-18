@@ -175,10 +175,26 @@ const CapitalReconciliation = {
    * List a company's reconciliations, optionally by status.
    * A falsy companyId returns nothing rather than querying unscoped
    * (#832/#834/#845-858).
+   *
+   * Issue #1683 follow-up: `limit`/`skip` are PAGINATION, not filter fields
+   * -- same bug and same fix as AccountingTransaction.findByCompany. This
+   * used to forward its entire second argument as part of the single
+   * `query` object passed to `baseModel.find(query, options)`, so a caller
+   * passing `{ limit: 1000 }` (accountingTransactionController.
+   * listTransactions does, as of this same issue) asked ZeroDB to match
+   * rows whose `limit` FIELD equals 1000 -- no real row has one -- silently
+   * returning zero rows instead of a large page. `status`-only callers
+   * (listReconciliations, getSummary) were unaffected by this bug but were
+   * silently capped at baseModel.find's default 100 rows; this fix lifts
+   * that cap for them too.
    */
   async findByCompany(companyId, filter = {}) {
     if (!companyId) return [];
-    return baseModel.find.call(baseModel, { companyId, ...filter });
+    const { limit, skip, ...rest } = filter;
+    const options = {};
+    if (limit !== undefined) options.limit = limit;
+    if (skip !== undefined) options.skip = skip;
+    return baseModel.find.call(baseModel, { companyId, ...rest }, options);
   },
 
   /**

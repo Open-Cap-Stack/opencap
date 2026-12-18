@@ -14,8 +14,19 @@
  * The rest is tenancy. #979: ZeroDB substring-matches string fields on reads,
  * so a company filter of `ainative-studio` also returns `ainative-studio-team`
  * rows — and BOTH are real tenants on this platform. Asserted on the list read
- * AND on the per-row reconciliation join, because either one leaking is a
- * cross-tenant read of financial data.
+ * AND on the reconciliation join, because either one leaking is a cross-tenant
+ * read of financial data.
+ *
+ * #1683 follow-up: the reconciliation join used to be ONE `findByTransaction`
+ * CALL PER TRANSACTION (a real N+1, `no-await-in-loop` and all). Confirmed
+ * live: for a company with 133 real synced transactions this endpoint took
+ * 16+ seconds -- long enough that the frontend's React Query cancelled the
+ * in-flight request and re-issued a new one before it ever resolved, which
+ * then also took 16+ seconds and was cancelled in turn, so the Capital
+ * Reconciliation page's transaction list never rendered at all. The join is
+ * now ONE `findByCompany` call, built into a Map keyed by
+ * accountingTransactionId and joined in memory -- same model, same table, no
+ * new read path. These tests mock `findByCompany`, not `findByTransaction`.
  */
 
 jest.mock('../../models/AccountingTransaction', () => ({
@@ -26,7 +37,7 @@ jest.mock('../../models/CapitalReconciliation', () => {
   const actual = jest.requireActual('../../models/CapitalReconciliation');
   return {
     VALID_STATUSES: actual.VALID_STATUSES,
-    findByTransaction: jest.fn(),
+    findByCompany: jest.fn(),
   };
 });
 
@@ -84,13 +95,13 @@ const statusOf = (res) => res.status.mock.calls[0]?.[0];
 
 beforeEach(() => {
   jest.clearAllMocks();
-  CapitalReconciliation.findByTransaction.mockResolvedValue(null);
+  CapitalReconciliation.findByCompany.mockResolvedValue([]);
 });
 
 describe('#1683 — the gap itself: an unmatched transaction is visible', () => {
   it('returns a transaction that has NO reconciliation row', async () => {
     AccountingTransaction.findByCompany.mockResolvedValue([tx()]);
-    CapitalReconciliation.findByTransaction.mockResolvedValue(null);
+    CapitalReconciliation.findByCompany.mockResolvedValue([]);
 
     const { req, res } = mockReqRes(FOUNDER);
     await controller.listTransactions(req, res);
@@ -104,9 +115,11 @@ describe('#1683 — the gap itself: an unmatched transaction is visible', () => 
     expect(transactions[0].reconciliation).toBeNull();
   });
 
-  it('joins the reconciliation row when one exists, in a single call', async () => {
+  it('joins the reconciliation row when one exists, from a single batch call', async () => {
     AccountingTransaction.findByCompany.mockResolvedValue([tx()]);
-    CapitalReconciliation.findByTransaction.mockResolvedValue(rec({ status: 'REVIEW_REQUIRED' }));
+    CapitalReconciliation.findByCompany.mockResolvedValue([
+      rec({ status: 'REVIEW_REQUIRED' }),
+    ]);
 
     const { req, res } = mockReqRes(FOUNDER);
     await controller.listTransactions(req, res);
@@ -114,6 +127,8 @@ describe('#1683 — the gap itself: an unmatched transaction is visible', () => 
     const { transactions } = bodyOf(res).data;
     expect(transactions[0].reconciliationStatus).toBe('REVIEW_REQUIRED');
     expect(transactions[0].reconciliation.reconciliationId).toBe('rec-1');
+    // The whole point of the fix: ONE call for the whole page, not one per row.
+    expect(CapitalReconciliation.findByCompany).toHaveBeenCalledTimes(1);
   });
 
   it('looks the reconciliation up under the id the MATCHER writes', async () => {
@@ -122,22 +137,28 @@ describe('#1683 — the gap itself: an unmatched transaction is visible', () => 
     // other name joins nothing and reports every row as UNRECONCILED, which
     // looks exactly like a company whose sync has matched nothing yet.
     AccountingTransaction.findByCompany.mockResolvedValue([tx()]);
+    CapitalReconciliation.findByCompany.mockResolvedValue([
+      rec({ accountingTransactionId: 'atxn-1', status: 'MATCHED' }),
+    ]);
 
     const { req, res } = mockReqRes(FOUNDER);
     await controller.listTransactions(req, res);
 
-    expect(CapitalReconciliation.findByTransaction).toHaveBeenCalledWith('atxn-1', COMPANY);
+    expect(bodyOf(res).data.transactions[0].reconciliationStatus).toBe('MATCHED');
   });
 
   it('falls back to row_id when a row carries no transactionId', async () => {
     AccountingTransaction.findByCompany.mockResolvedValue([
       tx({ transactionId: undefined, row_id: 'row-99' }),
     ]);
+    CapitalReconciliation.findByCompany.mockResolvedValue([
+      rec({ accountingTransactionId: 'row-99', status: 'MATCHED' }),
+    ]);
 
     const { req, res } = mockReqRes(FOUNDER);
     await controller.listTransactions(req, res);
 
-    expect(CapitalReconciliation.findByTransaction).toHaveBeenCalledWith('row-99', COMPANY);
+    expect(bodyOf(res).data.transactions[0].reconciliationStatus).toBe('MATCHED');
   });
 });
 
@@ -157,18 +178,15 @@ describe('#1683 — tenancy (#979 substring reads)', () => {
     // The sibling must not be counted either — a total that includes it leaks
     // how many transactions the neighbour has.
     expect(total).toBe(1);
-    // And it must never have been joined against: that is a second read of a
-    // foreign row.
-    expect(CapitalReconciliation.findByTransaction)
-      .not.toHaveBeenCalledWith('atxn-theirs', expect.anything());
   });
 
   it('drops a reconciliation row that belongs to a sibling tenant', async () => {
     AccountingTransaction.findByCompany.mockResolvedValue([tx()]);
-    // findByTransaction carries a company term but is still a substring read.
-    CapitalReconciliation.findByTransaction.mockResolvedValue(
-      rec({ reconciliationId: 'rec-theirs', companyId: SIBLING, status: 'RECONCILED' })
-    );
+    // The batch read carries a company term but is still a substring read
+    // (#979) -- a sibling's row can come back in the same page.
+    CapitalReconciliation.findByCompany.mockResolvedValue([
+      rec({ reconciliationId: 'rec-theirs', companyId: SIBLING, status: 'RECONCILED' }),
+    ]);
 
     const { req, res } = mockReqRes(FOUNDER);
     await controller.listTransactions(req, res);
@@ -179,7 +197,9 @@ describe('#1683 — tenancy (#979 substring reads)', () => {
   });
 
   it('never queries with a company the caller did not resolve to', async () => {
-    AccountingTransaction.findByCompany.mockResolvedValue([]);
+    // A non-empty page so the reconciliation batch read actually fires (an
+    // empty page skips it entirely -- see the paging describe block below).
+    AccountingTransaction.findByCompany.mockResolvedValue([tx()]);
 
     const { req, res } = mockReqRes(FOUNDER, { companyId: RIVAL });
     await controller.listTransactions(req, res);
@@ -187,6 +207,8 @@ describe('#1683 — tenancy (#979 substring reads)', () => {
     // A founder is not a platform role, so a query-string companyId must be
     // ignored entirely rather than honoured.
     expect(AccountingTransaction.findByCompany)
+      .toHaveBeenCalledWith(COMPANY, expect.any(Object));
+    expect(CapitalReconciliation.findByCompany)
       .toHaveBeenCalledWith(COMPANY, expect.any(Object));
   });
 
@@ -197,6 +219,7 @@ describe('#1683 — tenancy (#979 substring reads)', () => {
     expect(statusOf(res)).toBe(403);
     // Refused, not fulfilled unscoped (#1203).
     expect(AccountingTransaction.findByCompany).not.toHaveBeenCalled();
+    expect(CapitalReconciliation.findByCompany).not.toHaveBeenCalled();
   });
 });
 
@@ -207,11 +230,11 @@ describe('#1683 — status filter', () => {
       tx({ transactionId: 'atxn-b' }),
       tx({ transactionId: 'atxn-c' }),
     ]);
-    CapitalReconciliation.findByTransaction.mockImplementation(async (id) => {
-      if (id === 'atxn-a') return rec({ accountingTransactionId: 'atxn-a', status: 'RECONCILED' });
-      if (id === 'atxn-b') return rec({ accountingTransactionId: 'atxn-b', status: 'MATCHED' });
-      return null; // atxn-c has no row at all
-    });
+    CapitalReconciliation.findByCompany.mockResolvedValue([
+      rec({ accountingTransactionId: 'atxn-a', status: 'RECONCILED' }),
+      rec({ accountingTransactionId: 'atxn-b', status: 'MATCHED' }),
+      // atxn-c has no row at all
+    ]);
   };
 
   it('actually filters — it does not just echo the parameter back', async () => {
@@ -258,6 +281,7 @@ describe('#1683 — status filter', () => {
     for (const status of CapitalReconciliation.VALID_STATUSES) {
       jest.clearAllMocks();
       AccountingTransaction.findByCompany.mockResolvedValue([]);
+      CapitalReconciliation.findByCompany.mockResolvedValue([]);
       const { req, res } = mockReqRes(FOUNDER, { status });
       // eslint-disable-next-line no-await-in-loop
       await controller.listTransactions(req, res);
@@ -296,12 +320,34 @@ describe('#1683 — paging (#1419: queryTable silently truncates at 100)', () =>
       expect(AccountingTransaction.findByCompany).not.toHaveBeenCalled();
     }
   });
+
+  it('also passes an explicit, generous limit to the reconciliation batch read', async () => {
+    // Same #1419 truncation risk on the OTHER side of the join: a company
+    // with more reconciliation rows than the model's default page size would
+    // silently miss some of them in the Map, misreporting those transactions
+    // as UNRECONCILED instead of their real status.
+    AccountingTransaction.findByCompany.mockResolvedValue([tx()]);
+    const { req, res } = mockReqRes(FOUNDER);
+    await controller.listTransactions(req, res);
+
+    const [, options] = CapitalReconciliation.findByCompany.mock.calls[0];
+    expect(options.limit).toBeGreaterThan(100);
+  });
+
+  it('skips the reconciliation batch read entirely for an empty page', async () => {
+    AccountingTransaction.findByCompany.mockResolvedValue([]);
+    const { req, res } = mockReqRes(FOUNDER);
+    await controller.listTransactions(req, res);
+
+    expect(statusOf(res)).toBe(200);
+    expect(CapitalReconciliation.findByCompany).not.toHaveBeenCalled();
+  });
 });
 
 describe('#1683 — failure modes', () => {
-  it('still returns the transactions when a reconciliation join fails', async () => {
+  it('still returns the transactions when the reconciliation batch read fails', async () => {
     AccountingTransaction.findByCompany.mockResolvedValue([tx()]);
-    CapitalReconciliation.findByTransaction.mockRejectedValue(new Error('zerodb down'));
+    CapitalReconciliation.findByCompany.mockRejectedValue(new Error('zerodb down'));
 
     const { req, res } = mockReqRes(FOUNDER);
     await controller.listTransactions(req, res);
@@ -310,9 +356,24 @@ describe('#1683 — failure modes', () => {
     const { transactions } = bodyOf(res).data;
     expect(transactions).toHaveLength(1);
     // Reported as UNKNOWN, not UNRECONCILED: a lookup failure must not
-    // masquerade as a transaction awaiting manual association, or the user
-    // works a queue built from an outage.
+    // masquerade as every transaction awaiting manual association, or the
+    // user works a queue built from an outage.
     expect(transactions[0].reconciliationStatus).toBeNull();
+  });
+
+  it('reports every row as unknown, not just the first, when the batch read fails', async () => {
+    AccountingTransaction.findByCompany.mockResolvedValue([
+      tx({ transactionId: 'atxn-a' }),
+      tx({ transactionId: 'atxn-b' }),
+    ]);
+    CapitalReconciliation.findByCompany.mockRejectedValue(new Error('zerodb down'));
+
+    const { req, res } = mockReqRes(FOUNDER);
+    await controller.listTransactions(req, res);
+
+    const { transactions } = bodyOf(res).data;
+    expect(transactions).toHaveLength(2);
+    expect(transactions.every((t) => t.reconciliationStatus === null)).toBe(true);
   });
 
   it('500s rather than reporting an empty ledger when the read fails', async () => {

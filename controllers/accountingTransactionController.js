@@ -146,43 +146,66 @@ exports.listTransactions = async (req, res) => {
     // capitalReconciliationController does the same for single rows.
     const owned = rows.filter((row) => String(row?.companyId ?? '') === String(companyId));
 
-    const transactions = [];
-    for (const row of owned) {
-      const txId = transactionKey(row);
-
-      let reconciliation = null;
-      if (txId) {
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          const match = await CapitalReconciliation.findByTransaction(txId, companyId);
-          // #979 again: findByTransaction carries a company term but is still
-          // a substring read, so a sibling tenant's row for a colliding
-          // transaction id must not be attached to this company's transaction.
-          if (match && String(match.companyId ?? '') === String(companyId)) {
-            reconciliation = match;
-          }
-        } catch (joinError) {
-          // The transactions ARE the payload; the join is enrichment. Losing
-          // the enrichment must not lose the data, or this endpoint would be
-          // less reliable than the gap it replaces. Reported as unknown rather
-          // than as UNRECONCILED, so a lookup failure cannot masquerade as a
-          // transaction awaiting manual association.
-          console.error(
-            `[#1683] reconciliation lookup failed for transaction ${txId} `
-            + `(company ${companyId}): ${joinError.message}`
-          );
-          reconciliation = undefined;
+    // #1683 follow-up: this used to look up each transaction's reconciliation
+    // row ONE AT A TIME (`findByTransaction` in a for-await loop) -- a real
+    // N+1. Confirmed live: for a company with 133 real synced transactions,
+    // this endpoint took 16+ seconds, long enough that the frontend's React
+    // Query cancelled the in-flight request and re-issued a new one before it
+    // ever resolved -- which then also took 16+ seconds and was cancelled in
+    // turn, so "Loading transactions..." never cleared at all. Batching into
+    // ONE findByCompany call (same model, same table, no new read path) and
+    // joining in memory turns 133 sequential round trips into 1.
+    //
+    // `reconciliationsByTxId` is keyed defensively: a tenant re-check (#979,
+    // same reasoning as the single-lookup version above) happens before a row
+    // is ever placed in the map, so a lookup on it can never attach a sibling
+    // tenant's row even on a key collision.
+    let reconciliationsByTxId = new Map();
+    let reconciliationLookupFailed = false;
+    // No point reading the reconciliation table at all for an empty page.
+    if (owned.length > 0) {
+      try {
+        const reconciliations = await CapitalReconciliation.findByCompany(companyId, {
+          limit: MAX_PAGE_SIZE,
+        });
+        for (const recon of Array.isArray(reconciliations) ? reconciliations : []) {
+          if (String(recon?.companyId ?? '') !== String(companyId)) continue;
+          if (!recon?.accountingTransactionId) continue;
+          reconciliationsByTxId.set(recon.accountingTransactionId, recon);
         }
+      } catch (joinError) {
+        // The transactions ARE the payload; the join is enrichment. Losing
+        // the enrichment must not lose the data, or this endpoint would be
+        // less reliable than the gap it replaces. Every row below is
+        // reported with an unknown (null) reconciliationStatus rather than
+        // UNRECONCILED, so a lookup failure cannot masquerade as every
+        // transaction awaiting manual association.
+        console.error(
+          `[#1683] reconciliation lookup failed for company ${companyId}: ${joinError.message}`
+        );
+        reconciliationLookupFailed = true;
       }
+    }
 
-      transactions.push({
+    const transactions = owned.map((row) => {
+      const txId = transactionKey(row);
+      // No key at all is a genuine UNRECONCILED (matches the original
+      // single-lookup behaviour exactly: `if (txId)` skipped the lookup
+      // entirely and left `reconciliation` at its `null` initial value) --
+      // only a FAILED lookup reports `undefined` (unknown), never a missing
+      // key.
+      const reconciliation = reconciliationLookupFailed
+        ? undefined
+        : (txId ? reconciliationsByTxId.get(txId) || null : null);
+
+      return {
         ...row,
         reconciliation: reconciliation || null,
         reconciliationStatus: reconciliation === undefined
           ? null
           : (reconciliation?.status || UNRECONCILED),
-      });
-    }
+      };
+    });
 
     const filtered = status === 'all'
       ? transactions

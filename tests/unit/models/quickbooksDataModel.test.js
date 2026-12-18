@@ -470,6 +470,40 @@ describe('QuickBooks data model (#761)', () => {
         expect(await CapitalReconciliation.findByTransaction('atxn-1', undefined)).toBeNull();
         expect(zerodbService.queryTable).not.toHaveBeenCalled();
       });
+    });
+
+    describe('findByCompany pagination (#1683 follow-up)', () => {
+      /**
+       * Same bug and same fix as AccountingTransaction.findByCompany:
+       * accountingTransactionController.listTransactions's reconciliation
+       * join now calls `CapitalReconciliation.findByCompany(companyId,
+       * { limit: MAX_PAGE_SIZE })` for every real request (batched instead
+       * of one findByTransaction call per transaction, to fix a real N+1 --
+       * a company with 133 real synced transactions took 16+ seconds).
+       * Before this fix, `limit` was merged into the ZeroDB query FILTER
+       * instead of forwarded as pagination -- asking ZeroDB to match rows
+       * whose `limit` FIELD equals e.g. 1000, which no real reconciliation
+       * row has, silently returning zero rows.
+       */
+      it('forwards limit as a query OPTION, not a filter field', async () => {
+        await CapitalReconciliation.findByCompany('company-a', { limit: 1000 });
+
+        const [, opts] = zerodbService.queryTable.mock.calls[0];
+        expect(opts.filter).toEqual({ companyId: 'company-a' });
+        expect(opts.filter.limit).toBeUndefined();
+        expect(opts.limit).toBe(1000);
+      });
+
+      it('forwards skip as a query OPTION, not a filter field, alongside a real filter', async () => {
+        await CapitalReconciliation.findByCompany('company-a', {
+          skip: 50,
+          status: 'RECONCILED',
+        });
+
+        const [, opts] = zerodbService.queryTable.mock.calls[0];
+        expect(opts.filter).toEqual({ companyId: 'company-a', status: 'RECONCILED' });
+        expect(opts.skip).toBe(50);
+      });
 
       it('excludes settled rows from the pending queue', async () => {
         zerodbService.queryTable.mockResolvedValue({
