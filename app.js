@@ -641,6 +641,26 @@ function consumeOAuthState(state, expectedProvider) {
   return entry.userId;
 }
 
+// Issue #2316 (google=error&reason=[object Object]): Google's error response
+// bodies are not uniform — the OAuth token endpoint returns a flat string
+// (`{error: "invalid_grant", error_description: "..."}`), but other Google
+// APIs (e.g. userinfo) return a nested object (`{error: {code, message,
+// status}}`). The old `detail` expression picked whichever field was present
+// without checking its type, so a nested `error` object flowed straight into
+// `encodeURIComponent`, which calls `String()` on it and produces the literal
+// text "[object Object]" in the redirect URL. This always prefers a string
+// field, and falls back to the nested object's own `.message` before giving up.
+function extractGoogleOAuthErrorDetail(err) {
+  const data = err.response?.data;
+  const candidates = [
+    data?.error_description,
+    typeof data?.error === 'string' ? data.error : data?.error?.message,
+    data?.message,
+    err.message,
+  ];
+  return candidates.find(c => typeof c === 'string' && c.length > 0) || 'unknown_error';
+}
+
 // These redirect to Google OAuth consent screen; no bearer token needed
 const axios = require('axios');
 
@@ -758,7 +778,7 @@ app.get('/api/v1/connect/google/google-drive/callback', async (req, res) => {
     console.log(`Google connected for ${userInfo.email} (user: ${userId})`);
     res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?google=connected&email=' + encodeURIComponent(userInfo.email));
   } catch (err) {
-    const detail = err.response?.data?.error_description || err.response?.data?.error || err.response?.data?.message || err.message;
+    const detail = extractGoogleOAuthErrorDetail(err);
     console.error('Google Drive connect failed:', { status: err.response?.status, detail, url: err.config?.url });
     res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?google=error&reason=' + encodeURIComponent(detail));
   }
@@ -860,7 +880,7 @@ app.get('/api/v1/connect/google/gmail/callback', async (req, res) => {
     console.log(`Gmail connected for ${userInfo.email} (user: ${userId})`);
     res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?gmail=connected&email=' + encodeURIComponent(userInfo.email));
   } catch (err) {
-    const detail = err.response?.data?.error_description || err.response?.data?.error || err.response?.data?.message || err.message;
+    const detail = extractGoogleOAuthErrorDetail(err);
     console.error('Gmail connect failed:', { status: err.response?.status, detail, url: err.config?.url });
     res.redirect(FRONTEND_URL + '/data-rooms/reconstruct?gmail=error&reason=' + encodeURIComponent(detail));
   }
