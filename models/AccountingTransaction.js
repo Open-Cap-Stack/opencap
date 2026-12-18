@@ -237,10 +237,31 @@ const AccountingTransaction = {
    * companyId is required — a falsy value returns nothing rather than
    * querying unscoped, which is the cross-tenant leak pattern fixed across
    * #832/#834/#845-858.
+   *
+   * Issue #1683 follow-up: `limit`/`skip` are PAGINATION, not filter fields —
+   * `baseModel.find(query, options)` is a two-argument call, and this used to
+   * forward its second argument as part of the single `query` object instead
+   * (`baseModel.find.call(baseModel, { companyId, ...filter })`). A caller
+   * passing `{ limit: 200 }` (accountingTransactionController.listTransactions
+   * does, for every real request) therefore asked ZeroDB to match rows whose
+   * `limit` FIELD equals 200 — no real row has one — which silently returned
+   * zero rows instead of the first 200. Confirmed live: a company with 133
+   * real synced transactions and a real QuickBooks connection rendered "No
+   * transactions imported yet" on the Capital Reconciliation page, even
+   * though the summary cards right above it (a different code path) showed
+   * real totals.
+   *
+   * `limit`/`skip` are pulled out here and forwarded as `options`; everything
+   * else in the caller's object is still merged into the filter exactly as
+   * before (a real filter field like `transactionType` must keep working).
    */
   async findByCompany(companyId, filter = {}) {
     if (!companyId) return [];
-    return baseModel.find.call(baseModel, { companyId, ...filter });
+    const { limit, skip, ...rest } = filter;
+    const options = {};
+    if (limit !== undefined) options.limit = limit;
+    if (skip !== undefined) options.skip = skip;
+    return baseModel.find.call(baseModel, { companyId, ...rest }, options);
   },
 
   /** Transactions belonging to one connection, for a given company. */

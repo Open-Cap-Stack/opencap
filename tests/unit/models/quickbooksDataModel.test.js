@@ -246,6 +246,47 @@ describe('QuickBooks data model (#761)', () => {
           expect.objectContaining({ companyId: 'company-a', transactionType: 'deposit' })
         );
       });
+    });
+
+    describe('findByCompany pagination (#1683 follow-up)', () => {
+      /**
+       * Found live: a company with 133 real synced transactions and a real
+       * QuickBooks connection rendered "No transactions imported yet" on the
+       * Capital Reconciliation page. accountingTransactionController.
+       * listTransactions calls `findByCompany(companyId, { limit })` on
+       * EVERY real request (the frontend never passes an explicit limit, so
+       * this is always hit, not an edge case). Before this fix, `limit` was
+       * merged into the ZeroDB query FILTER instead of forwarded as
+       * pagination -- asking ZeroDB to match rows whose `limit` FIELD
+       * equals e.g. 200, which no real transaction row has, silently
+       * returning zero rows.
+       */
+      it('forwards limit as a query OPTION, not a filter field', async () => {
+        await AccountingTransaction.findByCompany('company-a', { limit: 200 });
+
+        const [, opts] = zerodbService.queryTable.mock.calls[0];
+        expect(opts.filter).toEqual({ companyId: 'company-a' });
+        expect(opts.filter.limit).toBeUndefined();
+        expect(opts.limit).toBe(200);
+      });
+
+      it('forwards skip as a query OPTION, not a filter field, alongside a real filter', async () => {
+        await AccountingTransaction.findByCompany('company-a', {
+          skip: 50,
+          transactionType: 'deposit',
+        });
+
+        const [, opts] = zerodbService.queryTable.mock.calls[0];
+        expect(opts.filter).toEqual({ companyId: 'company-a', transactionType: 'deposit' });
+        expect(opts.skip).toBe(50);
+      });
+
+      it('still works with no options at all', async () => {
+        await AccountingTransaction.findByCompany('company-a');
+
+        const [, opts] = zerodbService.queryTable.mock.calls[0];
+        expect(opts.filter).toEqual({ companyId: 'company-a' });
+      });
 
       it('returns nothing and issues no query without a company', async () => {
         expect(await AccountingTransaction.findByCompany(undefined)).toEqual([]);
