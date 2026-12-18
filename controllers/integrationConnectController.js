@@ -24,6 +24,17 @@ const SUPPORTED_INTEGRATIONS = [
   'stripe'
 ];
 
+// Issue #2319: an OAuth-based integration with no provider configured yet
+// (no client id/secret) must refuse the connect, not silently record a fake
+// "connected" row. `oauthUrls[id] === null` used to mean exactly that, but it
+// was indistinguishable from "this integration needs no OAuth at all" and fell
+// through to the same direct-connect path real non-OAuth integrations use —
+// so clicking Connect for github/slack wrote a fabricated connectedIntegrations
+// entry with zero verification, while showing a normal "connected successfully"
+// UI. Reproduced live: POST .../connect for github returned 200 success with
+// no redirect ever issued to GitHub.
+const UNIMPLEMENTED_OAUTH_INTEGRATIONS = new Set(['github', 'slack']);
+
 /**
  * GET /api/v1/integrations/connected
  * Returns the list of integrations the authenticated user has connected.
@@ -126,24 +137,26 @@ async function connectIntegration(req, res) {
       return res.status(409).json({ error: 'Integration already connected' });
     }
 
+    // Issue #2319: refuse before anything else runs — this must never reach
+    // the direct-connect fallthrough below, which has no way to tell "not
+    // built yet" apart from "doesn't need OAuth".
+    if (UNIMPLEMENTED_OAUTH_INTEGRATIONS.has(integrationId)) {
+      return res.status(501).json({
+        error: `${integrationId} connect is not yet available`,
+      });
+    }
+
     // OAuth-based integrations return a redirectUrl for the consent screen.
     // The frontend does window.location.href = redirectUrl to start the flow.
-    const FRONTEND_URL = process.env.FRONTEND_URL || 'https://opencapstack.com';
     const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.opencapstack.com';
 
     const oauthUrls = {
       'google-drive': `${API_URL}/api/v1/connect/google/google-drive/auth?userId=${userId}`,
-      'slack': null, // TODO: Slack OAuth when SLACK_CLIENT_ID is configured
-      'github': null, // TODO: GitHub OAuth
       'mercury': `${API_URL}/api/v1/connect/mercury/auth?userId=${userId}`,
     };
 
     if (oauthUrls[integrationId] !== undefined) {
-      const redirectUrl = oauthUrls[integrationId];
-      if (redirectUrl) {
-        return res.json({ success: true, redirectUrl });
-      }
-      // No OAuth URL configured — fall through to direct connection
+      return res.json({ success: true, redirectUrl: oauthUrls[integrationId] });
     }
 
     // For non-OAuth integrations, record the connection directly

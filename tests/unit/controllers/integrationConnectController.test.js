@@ -103,7 +103,7 @@ describe('IntegrationConnectController', () => {
 
     it('should return 404 when user not found', async () => {
       req.user = { userId: 'user_123' };
-      req.body = { integrationId: 'github' };
+      req.body = { integrationId: 'quickbooks' };
       User.findOne.mockResolvedValue(null);
 
       await connectIntegration(req, res);
@@ -112,19 +112,33 @@ describe('IntegrationConnectController', () => {
 
     it('should return 409 when integration is already connected', async () => {
       req.user = { userId: 'user_123' };
-      req.body = { integrationId: 'github' };
+      req.body = { integrationId: 'quickbooks' };
       User.findOne.mockResolvedValue({
         userId: 'user_123',
-        connectedIntegrations: [{ id: 'github', name: 'Github', connectedAt: '2026-01-01T00:00:00.000Z' }]
+        connectedIntegrations: [{ id: 'quickbooks', name: 'Quickbooks', connectedAt: '2026-01-01T00:00:00.000Z' }]
       });
 
       await connectIntegration(req, res);
       expect(res.statusCode).toBe(409);
     });
 
+    /**
+     * Issue #2319: github/slack are mapped to a null OAuth URL (not built
+     * yet), which used to fall through to this exact "connect a new
+     * integration successfully" path — a real DB write recording a
+     * fabricated connection with zero OAuth ever performed. Reproduced live
+     * against production: clicking GitHub's Connect button wrote a genuine
+     * connectedIntegrations row and showed "GitHub connected successfully."
+     * with no redirect to GitHub ever issued.
+     *
+     * 'quickbooks' replaces 'slack' as this test's example of a real
+     * non-OAuth connect, since quickbooks is NOT in oauthUrls and has no
+     * not-yet-implemented marker — it is the one case left that is actually
+     * supposed to reach this fallthrough.
+     */
     it('should connect a new integration successfully', async () => {
       req.user = { userId: 'user_123' };
-      req.body = { integrationId: 'slack' };
+      req.body = { integrationId: 'quickbooks' };
       User.findOne.mockResolvedValue({
         userId: 'user_123',
         connectedIntegrations: []
@@ -136,8 +150,8 @@ describe('IntegrationConnectController', () => {
 
       const data = res._getJSONData();
       expect(data.success).toBe(true);
-      expect(data.integration.id).toBe('slack');
-      expect(data.integration.name).toBe('Slack');
+      expect(data.integration.id).toBe('quickbooks');
+      expect(data.integration.name).toBe('Quickbooks');
       expect(data.integration.connectedAt).toBeDefined();
 
       // Verify updateOne was called correctly
@@ -146,11 +160,31 @@ describe('IntegrationConnectController', () => {
         expect.objectContaining({
           $set: expect.objectContaining({
             connectedIntegrations: expect.arrayContaining([
-              expect.objectContaining({ id: 'slack' })
+              expect.objectContaining({ id: 'quickbooks' })
             ])
           })
         })
       );
+    });
+
+    describe('#2319 github/slack must refuse, never fabricate a connection', () => {
+      for (const integrationId of ['github', 'slack']) {
+        it(`${integrationId}: returns 501 and performs NO database write`, async () => {
+          req.user = { userId: 'user_123' };
+          req.body = { integrationId };
+          User.findOne.mockResolvedValue({ userId: 'user_123', connectedIntegrations: [] });
+          User.updateOne.mockResolvedValue({ modifiedCount: 1 });
+
+          await connectIntegration(req, res);
+
+          expect(res.statusCode).toBe(501);
+          expect(res._getJSONData().error).toMatch(new RegExp(`${integrationId}.*not yet available`, 'i'));
+          // The point: not merely the right status, but that no fabricated
+          // connection was ever written — a handler that wrote the row and
+          // THEN answered 501 would still corrupt the user's record.
+          expect(User.updateOne).not.toHaveBeenCalled();
+        });
+      }
     });
 
     it('should format multi-word integration names correctly', async () => {
