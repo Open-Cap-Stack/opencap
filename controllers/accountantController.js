@@ -652,10 +652,20 @@ exports.getStats = async (req, res) => {
 
 // ─── Stripe Connect Payout Onboarding ────────────────────────────────────────
 
+/**
+ * Who may view/start payout onboarding. Must track the route-level gate
+ * (routes/v1/accountantRoutes.js) and the frontend's ALLOWED_ROLES
+ * (app/(dashboard)/accountant/page.jsx) exactly -- this controller used to
+ * re-check with its own narrower, independently-maintained list
+ * ('accountant'/'admin' only), so a super_admin or founder passed the route
+ * middleware and the frontend's own page gate, then was silently 403'd here.
+ */
+const CONNECT_ONBOARDING_ROLES = new Set(['accountant', 'admin', 'super_admin', 'founder']);
+
 exports.createConnectOnboardingLink = async (req, res) => {
   try {
     const { userId, email, role } = req.user;
-    if (role !== 'accountant' && role !== 'admin') {
+    if (!CONNECT_ONBOARDING_ROLES.has(role)) {
       return res.status(403).json({ success: false, error: 'Accountant role required' });
     }
 
@@ -700,7 +710,7 @@ exports.createConnectOnboardingLink = async (req, res) => {
 exports.getConnectStatus = async (req, res) => {
   try {
     const { userId, role } = req.user;
-    if (role !== 'accountant' && role !== 'admin') {
+    if (!CONNECT_ONBOARDING_ROLES.has(role)) {
       return res.status(403).json({ success: false, error: 'Accountant role required' });
     }
 

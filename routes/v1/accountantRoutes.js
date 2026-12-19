@@ -28,8 +28,8 @@ router.post('/valuations/:valuationId/release', hasRole(['super_admin', 'admin',
 router.get('/stats', hasRole(['super_admin', 'admin', 'founder', 'accountant']), accountantController.getStats);
 
 // Stripe Connect payout onboarding
-router.post('/connect/onboard', hasRole(['super_admin', 'admin', 'accountant']), accountantController.createConnectOnboardingLink);
-router.get('/connect/status', hasRole(['super_admin', 'admin', 'accountant']), accountantController.getConnectStatus);
+router.post('/connect/onboard', hasRole(['super_admin', 'admin', 'founder', 'accountant']), accountantController.createConnectOnboardingLink);
+router.get('/connect/status', hasRole(['super_admin', 'admin', 'founder', 'accountant']), accountantController.getConnectStatus);
 
 // Transfer history
 router.get('/transfers', hasRole(['super_admin', 'admin', 'founder', 'accountant']), accountantController.getTransferHistory);
