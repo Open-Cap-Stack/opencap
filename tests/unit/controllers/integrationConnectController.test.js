@@ -185,6 +185,16 @@ describe('IntegrationConnectController', () => {
           expect(User.updateOne).not.toHaveBeenCalled();
         });
       }
+
+      it('capitalizes the integration name in the 501 message instead of showing the raw lowercase id', async () => {
+        req.user = { userId: 'user_123' };
+        req.body = { integrationId: 'slack' };
+        User.findOne.mockResolvedValue({ userId: 'user_123', connectedIntegrations: [] });
+
+        await connectIntegration(req, res);
+
+        expect(res._getJSONData().error).toBe('Slack connect is not yet available');
+      });
     });
 
     it('should format multi-word integration names correctly', async () => {

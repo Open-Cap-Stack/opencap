@@ -141,8 +141,9 @@ async function connectIntegration(req, res) {
     // the direct-connect fallthrough below, which has no way to tell "not
     // built yet" apart from "doesn't need OAuth".
     if (UNIMPLEMENTED_OAUTH_INTEGRATIONS.has(integrationId)) {
+      const label = integrationId.charAt(0).toUpperCase() + integrationId.slice(1);
       return res.status(501).json({
-        error: `${integrationId} connect is not yet available`,
+        error: `${label} connect is not yet available`,
       });
     }
 
