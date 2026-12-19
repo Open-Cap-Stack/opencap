@@ -111,6 +111,10 @@ exports.registerEntity = async (req, res) => {
         naicsCode: body.naics_code !== undefined ? body.naics_code : body.naicsCode,
         doingBusinessAs: body.doing_business_as || body.doingBusinessAs,
         registrationState: body.registration_state || body.registrationState,
+        // Issue #2328: required by Sila, previously never sent -- every
+        // business registration 400s without these.
+        businessWebsite: body.business_website || body.businessWebsite,
+        registrationDate: body.registration_date || body.registrationDate,
         email: body.email,
         phone: body.phone,
         address: body.address,
@@ -159,6 +163,17 @@ exports.registerEntity = async (req, res) => {
     }
     if (/required/i.test(error.message)) {
       return errorResponse(res, 400, error.message, error);
+    }
+    // Issue #2328: _throwSilaError (services/silaService.js) formats a Sila
+    // rejection as "Sila API error (<status>) on <path>: <message>" -- this
+    // used to fall through to the generic 500 below, reducing a specific,
+    // actionable Sila validation reason (reproduced live: duplicate EIN,
+    // invalid NAICS code) to an undiagnosable "Failed to register Sila
+    // entity". Relay it as a 400 (the request was malformed/invalid, not an
+    // OpenCap server fault) with Sila's own message intact.
+    const silaApiError = error.message.match(/^Sila API error \((\d+)\) on .+: (.+)$/);
+    if (silaApiError) {
+      return errorResponse(res, 400, `Sila rejected the registration: ${silaApiError[2]}`, error);
     }
     return errorResponse(res, 500, 'Failed to register Sila entity', error);
   }

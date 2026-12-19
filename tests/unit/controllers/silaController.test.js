@@ -153,10 +153,11 @@ describe('silaController', () => {
       expect(res._getJSONData().kyc.verification_status).toBe('pending');
     });
 
-    it('registers a business (SPV) via registerBusiness', async () => {
+    it('registers a business (SPV) via registerBusiness, passing businessWebsite/registrationDate through (#2328)', async () => {
       req.body = {
         type: 'business', user_handle: 'spv_i', entity_name: 'BUS BVI 10', ein: '123456789',
         business_type: 'corporation', naics_code: 523910,
+        business_website: 'https://spv-fund.example', registration_date: '2022-03-01',
         address: { street_address_1: '1 Market', city: 'Wilmington', state: 'DE', postal_code: '19801', country: 'US' },
       };
       silaService.registerBusiness.mockResolvedValue({
@@ -171,8 +172,31 @@ describe('silaController', () => {
       expect(res.statusCode).toBe(201);
       expect(silaService.registerBusiness).toHaveBeenCalledWith(expect.objectContaining({
         userHandle: 'spv_i', entityName: 'BUS BVI 10', ein: '123456789', naicsCode: 523910,
+        businessWebsite: 'https://spv-fund.example', registrationDate: '2022-03-01',
       }));
       expect(silaService.persistEntity).toHaveBeenCalledWith(expect.objectContaining({ entityType: 'business' }));
+    });
+
+    it('#2328 relays Sila\'s real validation message as a 400 instead of a generic 500', async () => {
+      // Reproduces the exact live failure: a registerBusiness call that
+      // throws the formatted error _throwSilaError produces (services/
+      // silaService.js) for a real Sila 400 -- this used to fall through
+      // every branch of the catch block and land on the generic 500.
+      req.body = {
+        type: 'business', user_handle: 'spv_dup', entity_name: 'Dup EIN SPV', ein: '999999999',
+        business_website: 'https://dup.example', registration_date: '2022-01-01',
+        address: { street_address_1: '1 Market', city: 'Wilmington', state: 'DE', postal_code: '19801', country: 'US' },
+      };
+      silaService.registerBusiness.mockRejectedValue(
+        new Error('Sila API error (400) on /register: Bad request.')
+      );
+
+      await controller.registerEntity(req, res);
+
+      expect(res.statusCode).toBe(400);
+      const body = res._getJSONData();
+      expect(JSON.stringify(body)).toContain('Bad request.');
+      expect(JSON.stringify(body)).not.toMatch(/Failed to register Sila entity/);
     });
 
     it('400s when user_handle is missing', async () => {

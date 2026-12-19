@@ -775,6 +775,8 @@ describe('silaService', () => {
       naicsCode: 523910,
       doingBusinessAs: 'Fund I',
       registrationState: 'DE',
+      businessWebsite: 'https://fund.example',
+      registrationDate: '2020-01-15',
       email: 'ops@fund.example',
       phone: '1234567890',
       address: {
@@ -798,6 +800,10 @@ describe('silaService', () => {
       expect(body.entity.business_type).toBe('corporation');
       expect(body.entity.naics_code).toBe(523910);
       expect(body.entity.registration_state).toBe('DE');
+      // Issue #2328: required by Sila, field names taken verbatim from
+      // Sila's own documented example (docs.silamoney.com/docs/register).
+      expect(body.entity.business_website).toBe('https://fund.example');
+      expect(body.entity.registration_date).toBe('2020-01-15');
       expect(body.identity).toEqual({ identity_alias: 'EIN', identity_value: '123456789' });
       expect(body.crypto_entry.crypto_code).toBe('ETH');
       expect(out.wallet.privateKey).toMatch(/^[0-9a-f]{64}$/);
@@ -809,6 +815,8 @@ describe('silaService', () => {
         userHandle: 'spv_x',
         entityName: 'Acme SPV',
         ein: '111111111',
+        businessWebsite: 'https://acme-spv.example',
+        registrationDate: '2021-06-01',
         address: validBiz.address,
       });
       const body = postedBody('/register');
@@ -821,6 +829,24 @@ describe('silaService', () => {
       const sila = loadSilaFreshWith();
       await expect(sila.registerBusiness({ userHandle: 'h' }))
         .rejects.toThrow(/entityName is required/);
+    });
+
+    describe('#2328 businessWebsite and registrationDate are required', () => {
+      it('throws when businessWebsite is missing, before any Sila API call', async () => {
+        const sila = loadSilaFreshWith();
+        await expect(
+          sila.registerBusiness({ ...validBiz, businessWebsite: undefined })
+        ).rejects.toThrow(/businessWebsite is required/);
+        expect(postCallTo('/register')).toBeUndefined();
+      });
+
+      it('throws when registrationDate is missing, before any Sila API call', async () => {
+        const sila = loadSilaFreshWith();
+        await expect(
+          sila.registerBusiness({ ...validBiz, registrationDate: undefined })
+        ).rejects.toThrow(/registrationDate.*is required/);
+        expect(postCallTo('/register')).toBeUndefined();
+      });
     });
   });
 

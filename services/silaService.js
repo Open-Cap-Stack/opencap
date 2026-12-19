@@ -633,10 +633,20 @@ async function registerUser(p = {}) {
  * App-signed only for the /register step; member/beneficial-owner certification
  * (businesssignature) is a later phase.
  *
+ * Issue #2328: businessWebsite and registrationDate are REQUIRED by Sila for
+ * business registration (docs.silamoney.com/docs/register, "For businesses,
+ * required data includes: ... Business website ... Date of incorporation"),
+ * confirmed live against the sandbox — a registration with every other field
+ * populated correctly still 400s without these two. Field names
+ * (entity.business_website, entity.registration_date) and shapes are taken
+ * verbatim from Sila's own documented example request body, not guessed.
+ *
  * @param {Object} p
  * @param {string} p.userHandle            - desired Sila user_handle for the business
  * @param {string} p.entityName
  * @param {string} p.ein                   - identity_value (SANDBOX test EIN)
+ * @param {string} p.businessWebsite       - required by Sila; entity.business_website
+ * @param {string} p.registrationDate      - required by Sila; entity.registration_date, YYYY-MM-DD (date of incorporation)
  * @param {string} [p.businessType]        - e.g. 'corporation' (name OR uuid)
  * @param {string} [p.businessTypeUuid]
  * @param {number} [p.naicsCode]
@@ -652,9 +662,12 @@ async function registerBusiness(p = {}) {
   const {
     userHandle, entityName, ein, businessType, businessTypeUuid,
     naicsCode, doingBusinessAs, registrationState, email, phone, address,
+    businessWebsite, registrationDate,
   } = p;
   if (!userHandle) throw new Error('userHandle is required to register a business');
   if (!entityName) throw new Error('entityName is required for a business entity');
+  if (!businessWebsite) throw new Error('businessWebsite is required by Sila for business registration');
+  if (!registrationDate) throw new Error('registrationDate (date of incorporation) is required by Sila for business registration');
 
   const walletKey = p.walletKey || _generateWalletKey().privateKey;
   const address0x = _deriveWalletAddress(walletKey);
@@ -663,6 +676,8 @@ async function registerBusiness(p = {}) {
     type: 'business',
     entity_name: entityName,
     doing_business_as: doingBusinessAs || entityName,
+    business_website: businessWebsite,
+    registration_date: registrationDate,
   };
   if (businessType) entity.business_type = businessType;
   if (businessTypeUuid) entity.business_type_uuid = businessTypeUuid;
