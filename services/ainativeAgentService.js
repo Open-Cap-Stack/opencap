@@ -12,16 +12,25 @@ const axios = require('axios');
 const JSON5 = require('json5');
 
 const AINATIVE_BASE = 'https://api.ainative.studio/v1';
-const DEFAULT_MODEL = 'llama-3.1-8b';
+// Issue #2339: llama-3.1-8b reached end-of-life on 2026-08-26 and every
+// model in the old FALLBACK_CHAIN (deepseek-v3, mistral-large) was ALSO
+// dead/unavailable -- confirmed live, every one of them returns a 400/403/503
+// from api.ainative.studio right now, not a 429/402/503/529 the retry loop
+// below recognizes. That combination meant every feature built on this
+// service (data room reconstruction, 409A valuations, Clerky parsing, deal
+// room chat) had been silently 100% broken, discovered only by actually
+// running the pipeline end-to-end rather than by reading the code. Replaced
+// with three models confirmed live against the real API.
+const DEFAULT_MODEL = 'llama-3.3-70b';
 const DEFAULT_TEMPERATURE = 0.3;
 const DEFAULT_MAX_TOKENS = 8192;
 const REQUEST_TIMEOUT_MS = 120000;
 
-// Fallback chain: primary → alternates tried in order on 429/402/503/529
+// Fallback chain: primary → alternates tried in order on a retriable status
 const FALLBACK_CHAIN = [
-  'llama-3.1-8b',
-  'deepseek-v3',
-  'mistral-large'
+  'llama-3.3-70b',
+  'claude-sonnet-4.5',
+  'gpt-oss-120b'
 ];
 
 /**
@@ -91,8 +100,13 @@ async function ainativeChat(messages, options = {}) {
 
     } catch (err) {
       const status = err.response?.status;
-      // Retriable: rate-limited, overloaded, payment required, service unavailable
-      if (status === 429 || status === 402 || status === 503 || status === 529) {
+      // Retriable: rate-limited, overloaded, payment required, service
+      // unavailable -- and 500, which api.ainative.studio uses as its generic
+      // envelope for a provider-side failure (e.g. a deprecated/retired model,
+      // confirmed live: a 410-Gone from the underlying provider arrives here
+      // as a 500). Without 500 in this list a single dead model in the chain
+      // never falls through to the next one; it just throws immediately.
+      if (status === 429 || status === 402 || status === 500 || status === 503 || status === 529) {
         lastErr = err;
         continue;
       }
@@ -228,8 +242,22 @@ async function ainativeChatWithRetry(messages, options = {}, maxRetries = 3) {
   let contextMessages = [...messages];
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    let content;
     try {
-      const content = await ainativeChat(contextMessages, options);
+      content = await ainativeChat(contextMessages, options);
+    } catch (err) {
+      // ainativeChat already exhausted its own fallback chain across every
+      // configured model before this throws -- re-prompting "respond with
+      // valid JSON" below is nonsensical here, since no model ever actually
+      // responded. Surface the real failure immediately instead of burning
+      // the remaining retry attempts on a misdiagnosed JSON error (this is
+      // exactly what happened live when every model was simultaneously
+      // dead: 3 retries, each re-prompting the model about invalid JSON,
+      // for an error that was never about JSON at all).
+      throw err;
+    }
+
+    try {
       const parsed = parseJsonFromResponse(content);
       return { content, parsed };
     } catch (err) {

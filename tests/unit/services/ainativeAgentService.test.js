@@ -56,18 +56,18 @@ describe('ainativeAgentService', () => {
       expect(config.headers.Authorization).toBe('Bearer test-token-abc');
     });
 
-    it('defaults to llama-3.1-8b model', async () => {
+    it('defaults to llama-3.3-70b model', async () => {
       mockSuccess();
       await ainativeChat(messages);
       const [, body] = axios.post.mock.calls[0];
-      expect(body.model).toBe('llama-3.1-8b');
+      expect(body.model).toBe('llama-3.3-70b');
     });
 
     it('uses an override model when specified', async () => {
       mockSuccess();
-      await ainativeChat(messages, { model: 'deepseek-v3' });
+      await ainativeChat(messages, { model: 'claude-sonnet-4.5' });
       const [, body] = axios.post.mock.calls[0];
-      expect(body.model).toBe('deepseek-v3');
+      expect(body.model).toBe('claude-sonnet-4.5');
     });
 
     it('sets default temperature to 0.3', async () => {
@@ -129,13 +129,13 @@ describe('ainativeAgentService', () => {
     });
 
     describe('fallback chain', () => {
-      it('falls back to deepseek-v3 when primary returns 429', async () => {
+      it('falls back to claude-sonnet-4.5 when primary returns 429', async () => {
         const rateLimitErr = Object.assign(new Error('Rate limited'), {
           response: { status: 429 }
         });
         axios.post
-          .mockRejectedValueOnce(rateLimitErr)   // llama-3.1-8b → 429
-          .mockResolvedValueOnce({               // deepseek-v3 → success
+          .mockRejectedValueOnce(rateLimitErr)   // llama-3.3-70b → 429
+          .mockResolvedValueOnce({               // claude-sonnet-4.5 → success
             data: { choices: [{ message: { content: 'Fallback response' } }] }
           });
 
@@ -150,6 +150,24 @@ describe('ainativeAgentService', () => {
         });
         axios.post
           .mockRejectedValueOnce(overloadErr)
+          .mockResolvedValueOnce({
+            data: { choices: [{ message: { content: 'OK' } }] }
+          });
+
+        const result = await ainativeChat(messages);
+        expect(result).toBe('OK');
+      });
+
+      it('falls back on 500 (the generic envelope api.ainative.studio uses for a dead/deprecated model)', async () => {
+        // Issue #2339: a deprecated model (confirmed live: llama-3.1-8b,
+        // retired 2026-08-26) surfaces as a 500 here, not a 4xx -- without
+        // 500 in the retriable set, one dead model in the chain throws
+        // immediately instead of falling through to the next.
+        const deadModelErr = Object.assign(new Error('Internal Server Error'), {
+          response: { status: 500 }
+        });
+        axios.post
+          .mockRejectedValueOnce(deadModelErr)
           .mockResolvedValueOnce({
             data: { choices: [{ message: { content: 'OK' } }] }
           });
@@ -240,6 +258,29 @@ describe('ainativeAgentService', () => {
 
       const messages = [{ role: 'user', content: 'Give me JSON' }];
       await expect(ainativeChatWithRetry(messages, {}, 3)).rejects.toThrow();
+      expect(axios.post).toHaveBeenCalledTimes(3);
+    });
+
+    it('surfaces a hard API failure immediately instead of misdiagnosing it as an unparseable JSON response', async () => {
+      // Issue #2339, reproduced live: every model in the fallback chain was
+      // simultaneously dead, so ainativeChat's own internal fallback loop
+      // exhausted every model and threw -- no model ever actually
+      // responded. The bug: this was caught by the SAME catch block as a
+      // real "the model answered with prose, not JSON" failure, so it
+      // re-prompted a model that was never reached with "please respond
+      // with valid JSON" three times, burning all retries on a
+      // misdiagnosed error before surfacing the real one.
+      // ainativeChat tries DEFAULT_MODEL + the 2 remaining FALLBACK_CHAIN
+      // entries = 3 calls total before it gives up and throws.
+      const deadModelErr = Object.assign(new Error('Internal Server Error'), {
+        response: { status: 500 }
+      });
+      axios.post.mockRejectedValue(deadModelErr);
+
+      const messages = [{ role: 'user', content: 'Give me JSON' }];
+      await expect(ainativeChatWithRetry(messages, {}, 3)).rejects.toThrow('Internal Server Error');
+      // Exactly one retry-loop attempt's worth of calls (ainativeChat's own
+      // 3-model fallback chain), not 3x that for 3 misdiagnosed retries.
       expect(axios.post).toHaveBeenCalledTimes(3);
     });
 
