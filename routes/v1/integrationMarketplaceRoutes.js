@@ -21,6 +21,7 @@ const { hasRole } = require('../../middleware/rbacMiddleware');
 const integrationMarketplaceController = require('../../controllers/integrationMarketplaceController');
 const integrationConnectController = require('../../controllers/integrationConnectController');
 const clerkIntegrationController = require('../../controllers/clerkIntegrationController');
+const githubIntegrationController = require('../../controllers/githubIntegrationController');
 
 // Apply authentication middleware to all routes
 router.use(authenticateToken);
@@ -54,6 +55,14 @@ router.post('/clerk/connect', hasRole(['super_admin', 'admin']), clerkIntegratio
 router.delete('/clerk/disconnect', hasRole(['super_admin', 'admin']), clerkIntegrationController.disconnect);
 // POST /api/v1/integrations/clerk/import  — bulk import with rate-limit safeguards
 router.post('/clerk/import', hasRole(['super_admin', 'admin']), clerkIntegrationController.importUsers);
+
+// --- GitHub integration (Issue #2323) — Personal Access Token, same shape as Clerk ---
+// GET  /api/v1/integrations/github/status
+router.get('/github/status', hasRole(['super_admin', 'admin']), githubIntegrationController.getStatus);
+// POST /api/v1/integrations/github/connect  — customer pastes their ghp_xxx / github_pat_xxx token
+router.post('/github/connect', hasRole(['super_admin', 'admin']), githubIntegrationController.connect);
+// DELETE /api/v1/integrations/github/disconnect
+router.delete('/github/disconnect', hasRole(['super_admin', 'admin']), githubIntegrationController.disconnect);
 
 // Get integration details
 // GET /api/v1/integrations/:id
