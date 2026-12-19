@@ -685,7 +685,14 @@ const GMAIL_REDIRECT = `${process.env.NEXT_PUBLIC_API_URL || 'https://api.openca
 // piece of work.
 app.get('/api/v1/connect/google/google-drive/auth', (req, res) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
-  const scope = encodeURIComponent('https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly');
+  // Issue #2321: the callback below calls Google's userinfo endpoint to look
+  // up the connecting user's email, but userinfo requires its OWN scope
+  // (openid / userinfo.email / userinfo.profile — confirmed against Google's
+  // own discovery doc) which drive.readonly/gmail.readonly do not satisfy.
+  // Every real completed consent therefore got a token that was valid for
+  // Drive/Gmail but rejected by userinfo with a 401 "missing authentication
+  // credential" — reproduced live, log: { status: 401, url: '.../userinfo' }.
+  const scope = encodeURIComponent('https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email');
   // Issue #1529: a missing subject is a client error, not a server error.
   // generateOAuthState throws rather than minting a state bound to nobody, and
   // an unguarded throw surfaced as a 500 with a stack trace on a user-facing
@@ -802,7 +809,9 @@ app.get('/api/v1/connect/google/google-drive/callback', async (req, res) => {
 // piece of work.
 app.get('/api/v1/connect/google/gmail/auth', (req, res) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
-  const scope = encodeURIComponent('https://www.googleapis.com/auth/gmail.readonly');
+  // Issue #2321: same userinfo-scope gap as the google-drive /auth above —
+  // see that comment for the root cause.
+  const scope = encodeURIComponent('https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email');
   // Issue #1529: a missing subject is a client error, not a server error.
   // generateOAuthState throws rather than minting a state bound to nobody, and
   // an unguarded throw surfaced as a 500 with a stack trace on a user-facing
