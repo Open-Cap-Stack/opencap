@@ -5,15 +5,24 @@
 
 // ── Module-level mocks (must be hoisted before any require) ──────────────────
 
-// pdf-parse exports a function (not an object) — factory must return a jest.fn()
-jest.mock('pdf-parse', () => jest.fn());
+// pdf-parse 2.x exports a `PDFParse` class (`new PDFParse({data}).getText()`),
+// not a callable function — the real production call site was still on the
+// v1 shape until this was caught via a live end-to-end run (every PDF, from
+// uploads and from Drive/Gmail alike, silently extracted
+// "[Extraction failed: pdfParse is not a function]"). This mock's shape must
+// track the real class's shape, not the other way around.
+const mockGetText = jest.fn();
+const mockDestroy = jest.fn().mockResolvedValue(undefined);
+jest.mock('pdf-parse', () => ({
+  PDFParse: jest.fn().mockImplementation(() => ({ getText: mockGetText, destroy: mockDestroy })),
+}));
 
 jest.mock('exceljs');
 jest.mock('mammoth');
 jest.mock('csv-parse/sync');
 jest.mock('../../../services/zipExtractionService');
 
-const pdfParse   = require('pdf-parse');
+const { PDFParse: MockPDFParse } = require('pdf-parse');
 const ExcelJS    = require('exceljs');
 const mammoth    = require('mammoth');
 const { parse: csvParse } = require('csv-parse/sync');
@@ -44,14 +53,16 @@ describe('extractTextFromBuffer()', () => {
   beforeEach(() => jest.clearAllMocks());
 
   it('extracts text from a PDF buffer', async () => {
-    pdfParse.mockResolvedValue({ text: 'Hello from PDF' });
+    mockGetText.mockResolvedValue({ text: 'Hello from PDF' });
     const result = await extractTextFromBuffer(Buffer.from(''), 'application/pdf', 'doc.pdf');
     expect(result).toBe('Hello from PDF');
-    expect(pdfParse).toHaveBeenCalledTimes(1);
+    expect(MockPDFParse).toHaveBeenCalledTimes(1);
+    expect(mockGetText).toHaveBeenCalledTimes(1);
+    expect(mockDestroy).toHaveBeenCalledTimes(1);
   });
 
   it('truncates PDF text to 4000 characters', async () => {
-    pdfParse.mockResolvedValue({ text: 'a'.repeat(5000) });
+    mockGetText.mockResolvedValue({ text: 'a'.repeat(5000) });
     const result = await extractTextFromBuffer(Buffer.from(''), 'application/pdf', 'doc.pdf');
     expect(result).toHaveLength(4000);
   });
@@ -115,7 +126,7 @@ describe('extractTextFromBuffer()', () => {
   });
 
   it('returns extraction-failed message instead of throwing on error', async () => {
-    pdfParse.mockRejectedValue(new Error('Corrupt PDF'));
+    mockGetText.mockRejectedValue(new Error('Corrupt PDF'));
     const result = await extractTextFromBuffer(Buffer.from(''), 'application/pdf', 'bad.pdf');
     expect(result).toMatch(/\[Extraction failed: Corrupt PDF\]/);
   });
@@ -147,7 +158,7 @@ describe('normalizeUploadedFiles()', () => {
   });
 
   it('normalizes a PDF file into an AgentInputDocument', async () => {
-    pdfParse.mockResolvedValue({ text: 'Invoice content' });
+    mockGetText.mockResolvedValue({ text: 'Invoice content' });
     const files = [multerFile({ originalname: 'invoice.pdf', mimetype: 'application/pdf', size: 2048 })];
     const docs = await normalizeUploadedFiles(files);
 
@@ -198,7 +209,7 @@ describe('normalizeUploadedFiles()', () => {
       { filename: 'inner.pdf', mimeType: 'application/pdf', buffer: Buffer.from(''), sizeBytes: 500 },
       { filename: 'inner.csv', mimeType: 'text/csv', buffer: Buffer.from(''), sizeBytes: 200 }
     ]);
-    pdfParse.mockResolvedValue({ text: 'PDF from zip' });
+    mockGetText.mockResolvedValue({ text: 'PDF from zip' });
     csvParse.mockReturnValue([['a', 'b']]);
 
     const files = [multerFile({ originalname: 'archive.zip', mimetype: 'application/zip', size: 700 })];
@@ -212,7 +223,7 @@ describe('normalizeUploadedFiles()', () => {
 
   it('skips a ZIP file and continues processing when extractZip throws', async () => {
     extractZip.mockRejectedValue(new Error('Bad ZIP'));
-    pdfParse.mockResolvedValue({ text: 'Other file' });
+    mockGetText.mockResolvedValue({ text: 'Other file' });
 
     const files = [
       multerFile({ originalname: 'bad.zip', mimetype: 'application/zip', size: 100 }),
@@ -225,7 +236,7 @@ describe('normalizeUploadedFiles()', () => {
   });
 
   it('includes all required AgentInputDocument fields', async () => {
-    pdfParse.mockResolvedValue({ text: 'content' });
+    mockGetText.mockResolvedValue({ text: 'content' });
     const files = [multerFile()];
     const docs = await normalizeUploadedFiles(files);
     const doc = docs[0];

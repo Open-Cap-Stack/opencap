@@ -61,9 +61,21 @@ async function extractTextFromBuffer(buffer, mimeType, filename = '') {
   try {
     // PDF
     if (mimeType === 'application/pdf' || ext === '.pdf') {
-      const pdfParse = require('pdf-parse');
-      const result = await pdfParse(buffer);
-      return (result.text || '').slice(0, MAX_TEXT_CHARS);
+      // pdf-parse 2.x replaced the v1 `pdfParse(buffer) => {text}` callable
+      // with a `PDFParse` class (`new PDFParse({ data: buffer }).getText()`).
+      // The package was upgraded without updating this call site, so every
+      // PDF -- uploaded or fetched from Drive/Gmail -- silently extracted
+      // "[Extraction failed: pdfParse is not a function]" instead of its
+      // actual text, which downstream LLM classification then received as
+      // its entire view of the document.
+      const { PDFParse } = require('pdf-parse');
+      const parser = new PDFParse({ data: buffer });
+      try {
+        const result = await parser.getText();
+        return (result.text || '').slice(0, MAX_TEXT_CHARS);
+      } finally {
+        await parser.destroy();
+      }
     }
 
     // XLSX / XLS
