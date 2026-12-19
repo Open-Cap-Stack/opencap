@@ -121,11 +121,24 @@ const SPVInvestor = {
   /**
    * Find all investors for a given SPV
    * @param {string} spvId - SPV identifier
-   * @param {Object} filter - Additional filters (e.g. { status: 'committed' })
+   * @param {Object} filter - Additional filters (e.g. { status: 'committed' }),
+   *   or pagination (limit, skip) — see #2325
    * @returns {Array} Matching investors
    */
   async findBySPV(spvId, filter = {}) {
-    return baseModel.find.call(baseModel, { spvId, ...filter });
+    // Issue #2325: same shape as #2315's findByCompany fix. ZeroDBModel.find
+    // is find(query, options) — options.limit/skip are the real pagination
+    // params. Merging the whole filter into query would ask ZeroDB to match
+    // rows whose `limit` field equals N (no real row has one), silently
+    // returning zero instead of a page. Latent today — every current caller
+    // only passes {}, { status }, or a companyId filter — but the landmine
+    // is identical to #2315's, so it is fixed the same way rather than left
+    // for the next caller that adds pagination to trip over.
+    const { limit, skip, ...rest } = filter;
+    const options = {};
+    if (limit !== undefined) options.limit = limit;
+    if (skip !== undefined) options.skip = skip;
+    return baseModel.find.call(baseModel, { spvId, ...rest }, options);
   },
 
   /**

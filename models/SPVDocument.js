@@ -101,11 +101,18 @@ const SPVDocument = {
   /**
    * Find all documents for a given SPV
    * @param {string} spvId - SPV identifier
-   * @param {Object} filter - Additional filters
+   * @param {Object} filter - Additional filters, or pagination (limit, skip) — see #2325
    * @returns {Array} Matching documents
    */
   async findBySPV(spvId, filter = {}) {
-    return baseModel.find.call(baseModel, { spvId, ...filter });
+    // Issue #2325: same fix as SPVInvestor.findBySPV above — see that
+    // comment for the root cause (ZeroDBModel.find is a two-argument call;
+    // limit/skip belong in options, not merged into the query).
+    const { limit, skip, ...rest } = filter;
+    const options = {};
+    if (limit !== undefined) options.limit = limit;
+    if (skip !== undefined) options.skip = skip;
+    return baseModel.find.call(baseModel, { spvId, ...rest }, options);
   },
 
   // Expose base model methods
