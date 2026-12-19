@@ -156,6 +156,7 @@ exports.startJob = async (req, res) => {
       userId,
       intakeConfig: {
         jobId,  // pipeline reads this to pass to connectors
+        userId, // the real Drive/Gmail connectors need this to look up the user's stored Google token
         companyName,
         founderEmail,
         targetDataRoomId: targetDataRoomId || null,

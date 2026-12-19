@@ -179,6 +179,32 @@ describe('GoogleIntegrationService', () => {
 
       expect(result.connected).toBe(true);
     });
+
+    it('gives each attachment a stable id combining messageId and attachmentId', async () => {
+      // The frontend's selection state keys attachments by `id`, falling back
+      // to a bare filename when absent — which it always was before this,
+      // so two attachments sharing a filename collapsed to one selection key.
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_data: { accessToken: 'token', email: 'a@b.com' } }],
+      });
+      const axios = require('axios');
+      jest.spyOn(axios, 'get').mockImplementation((url) => {
+        if (url.endsWith('/users/me/messages')) return Promise.resolve({ data: { messages: [{ id: 'msg-1' }] } });
+        return Promise.resolve({
+          data: {
+            payload: {
+              headers: [],
+              parts: [{ filename: 'invoice.pdf', mimeType: 'application/pdf', body: { attachmentId: 'att-1', size: 100 } }],
+            },
+          },
+        });
+      });
+
+      const result = await searchGmailAttachments('user_123', { query: 'invoice' });
+
+      expect(result.attachments[0].id).toBe('msg-1:att-1');
+      axios.get.mockRestore();
+    });
   });
 
   // -----------------------------------------------------------------------

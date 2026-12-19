@@ -294,6 +294,15 @@ async function searchGmailAttachments(userId, { query, newerThan, limit = 20 } =
         for (const part of parts) {
           if (part.filename && part.body?.attachmentId) {
             attachments.push({
+              // The frontend's selection state keys attachments by `id` (see
+              // app/(dashboard)/data-rooms/reconstruct/page.jsx `f.id ?? f.name`),
+              // falling back to a bare filename when `id` was absent — which it
+              // always was, so two attachments sharing a filename collapsed to
+              // one selection key. A stable composite of the two fields Gmail
+              // actually needs to re-fetch this exact attachment (messageId +
+              // attachmentId) fixes the collision and gives driveConnector's
+              // Gmail counterpart a key it can parse back apart.
+              id: `${msg.id}:${part.body.attachmentId}`,
               messageId: msg.id,
               attachmentId: part.body.attachmentId,
               fileName: part.filename,

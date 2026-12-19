@@ -1,110 +1,124 @@
 /**
  * Gmail Connector Tests
- * Issue #628: OAuth connector stub for Gmail
+ * Issue #628 (real implementation): fetches the user's actually-selected
+ * Gmail attachments via the real Google OAuth integration instead of
+ * returning hardcoded mock documents regardless of connection state or
+ * attachment selection.
  */
 
+jest.mock('axios');
+// Factory mock — see driveConnector.test.js for why a bare jest.mock(...)
+// here would still load the real googleIntegrationService and crash on its
+// transitive zerodbService require under an auto-mocked axios.
+jest.mock('../../../../services/googleIntegrationService', () => ({
+  checkGoogleConnection: jest.fn(),
+  getStoredToken: jest.fn(),
+}));
+jest.mock('../../../../services/intakeNormalizerService', () => ({
+  extractTextFromBuffer: jest.fn(),
+}));
+
+const axios = require('axios');
+const googleIntegrationService = require('../../../../services/googleIntegrationService');
+const { extractTextFromBuffer } = require('../../../../services/intakeNormalizerService');
 const { connect, fetchDocuments } = require('../../../../services/sourceConnectors/gmailConnector');
 
 describe('gmailConnector', () => {
-  // ── connect() ──────────────────────────────────────────────────────────────
+  beforeEach(() => {
+    jest.clearAllMocks();
+    extractTextFromBuffer.mockResolvedValue('extracted text');
+  });
 
   describe('connect()', () => {
     it('returns connected: true and source: gmail', () => {
-      const result = connect('mock-oauth-code');
-      expect(result).toEqual({ connected: true, source: 'gmail' });
-    });
-
-    it('returns connected even without an oauth code', () => {
-      const result = connect(null);
-      expect(result.connected).toBe(true);
+      expect(connect('mock-oauth-code')).toEqual({ connected: true, source: 'gmail' });
     });
   });
 
-  // ── fetchDocuments() ───────────────────────────────────────────────────────
-
   describe('fetchDocuments()', () => {
-    let result;
-
-    beforeAll(async () => {
-      result = await fetchDocuments(null, 'AINative Studio', 'founder@example.com');
+    it('errors without a userId', async () => {
+      const result = await fetchDocuments(null, 'Co', 'f@co.com', { importIds: ['msg1:att1'] });
+      expect(result.status).toBe('error');
+      expect(result.documents).toEqual([]);
     });
 
-    it('returns status: success', () => {
+    it('returns an empty, successful result when nothing was selected', async () => {
+      const result = await fetchDocuments(null, 'Co', 'f@co.com', { userId: 'u1', importIds: [] });
+      expect(result).toEqual({ source: 'gmail', status: 'success', error: null, documents: [] });
+      expect(googleIntegrationService.checkGoogleConnection).not.toHaveBeenCalled();
+    });
+
+    it('errors when Gmail is not connected', async () => {
+      googleIntegrationService.checkGoogleConnection.mockResolvedValue({ connected: false });
+      const result = await fetchDocuments(null, 'Co', 'f@co.com', { userId: 'u1', importIds: ['msg1:att1'] });
+      expect(result.status).toBe('error');
+      expect(result.error).toMatch(/not connected/i);
+    });
+
+    it('errors when the stored token is missing', async () => {
+      googleIntegrationService.checkGoogleConnection.mockResolvedValue({ connected: true });
+      googleIntegrationService.getStoredToken.mockResolvedValue(null);
+      const result = await fetchDocuments(null, 'Co', 'f@co.com', { userId: 'u1', importIds: ['msg1:att1'] });
+      expect(result.status).toBe('error');
+      expect(result.error).toMatch(/token expired/i);
+    });
+
+    it('skips a key with no parseable messageId:attachmentId separator', async () => {
+      googleIntegrationService.checkGoogleConnection.mockResolvedValue({ connected: true });
+      googleIntegrationService.getStoredToken.mockResolvedValue('tok');
+      const result = await fetchDocuments(null, 'Co', 'f@co.com', { userId: 'u1', importIds: ['just-a-filename.pdf'] });
       expect(result.status).toBe('success');
+      expect(result.documents).toEqual([]);
+      expect(axios.get).not.toHaveBeenCalled();
     });
 
-    it('returns source: gmail', () => {
-      expect(result.source).toBe('gmail');
-    });
-
-    it('returns error: null', () => {
-      expect(result.error).toBeNull();
-    });
-
-    it('returns 4 mock documents', () => {
-      expect(result.documents).toHaveLength(4);
-    });
-
-    it('all documents have source: gmail', () => {
-      expect(result.documents.every(d => d.source === 'gmail')).toBe(true);
-    });
-
-    it('all documents have uuid ids', () => {
-      result.documents.forEach(d => {
-        expect(d.id).toBeDefined();
-        expect(typeof d.id).toBe('string');
-        expect(d.id.length).toBeGreaterThan(0);
+    it('fetches the real attachment bytes and message metadata for a selected attachment', async () => {
+      googleIntegrationService.checkGoogleConnection.mockResolvedValue({ connected: true });
+      googleIntegrationService.getStoredToken.mockResolvedValue('tok_123');
+      axios.get.mockImplementation((url) => {
+        if (url.endsWith('/messages/msg1')) {
+          return Promise.resolve({
+            data: {
+              payload: {
+                headers: [
+                  { name: 'Subject', value: 'Invoice' },
+                  { name: 'From', value: 'billing@vendor.com' },
+                  { name: 'Date', value: '2026-01-01' },
+                ],
+                parts: [{ filename: 'invoice.pdf', mimeType: 'application/pdf', body: { attachmentId: 'att1' } }],
+              },
+            },
+          });
+        }
+        if (url.endsWith('/messages/msg1/attachments/att1')) {
+          return Promise.resolve({ data: { data: Buffer.from('pdf bytes').toString('base64url'), size: 9 } });
+        }
+        throw new Error(`unexpected request: ${url}`);
       });
-    });
 
-    it('includes Brex Invoice document', () => {
-      const doc = result.documents.find(d => d.originalName.includes('Brex'));
-      expect(doc).toBeDefined();
-      expect(doc.textContent).toContain('$45,000');
-    });
+      const result = await fetchDocuments(null, 'Co', 'f@co.com', { userId: 'u1', importIds: ['msg1:att1'] });
 
-    it('includes Stripe Revenue Summary document', () => {
-      const doc = result.documents.find(d => d.originalName.includes('Stripe'));
-      expect(doc).toBeDefined();
-      expect(doc.textContent).toContain('$750,000');
-    });
-
-    it('includes Tax Documents', () => {
-      const doc = result.documents.find(d => d.originalName.includes('Tax'));
-      expect(doc).toBeDefined();
-      expect(doc.textContent).toContain('2023');
-    });
-
-    it('includes Seed Round LOI', () => {
-      const doc = result.documents.find(d => d.originalName.includes('LOI'));
-      expect(doc).toBeDefined();
-      expect(doc.textContent).toContain('$500,000');
-    });
-
-    it('all documents have the required AgentInputDocument fields', () => {
-      result.documents.forEach(doc => {
-        expect(doc).toHaveProperty('id');
-        expect(doc).toHaveProperty('source');
-        expect(doc).toHaveProperty('originalName');
-        expect(doc).toHaveProperty('mimeType');
-        expect(doc).toHaveProperty('textContent');
-        expect(doc).toHaveProperty('metadata');
+      expect(result.status).toBe('success');
+      expect(result.documents).toHaveLength(1);
+      expect(result.documents[0]).toMatchObject({
+        source: 'gmail',
+        originalName: 'invoice.pdf',
+        mimeType: 'application/pdf',
+        textContent: 'extracted text',
+        metadata: expect.objectContaining({ subject: 'Invoice', sender: 'billing@vendor.com', date: '2026-01-01' }),
       });
+      expect(extractTextFromBuffer).toHaveBeenCalledWith(Buffer.from('pdf bytes'), 'application/pdf', 'invoice.pdf');
     });
 
-    it('returns mock data even when token is null', async () => {
-      const noTokenResult = await fetchDocuments(null, 'Co', 'founder@co.com');
-      expect(noTokenResult.status).toBe('success');
-      expect(noTokenResult.documents.length).toBeGreaterThan(0);
-    });
+    it('skips an attachment that fails to fetch rather than failing the whole batch', async () => {
+      googleIntegrationService.checkGoogleConnection.mockResolvedValue({ connected: true });
+      googleIntegrationService.getStoredToken.mockResolvedValue('tok');
+      axios.get.mockRejectedValue(new Error('404'));
 
-    it('generates fresh uuid ids on each call', async () => {
-      const firstCall  = await fetchDocuments(null, 'Co', 'founder@co.com');
-      const secondCall = await fetchDocuments(null, 'Co', 'founder@co.com');
-      const firstIds  = firstCall.documents.map(d => d.id);
-      const secondIds = secondCall.documents.map(d => d.id);
-      // IDs should be different across calls
-      expect(firstIds).not.toEqual(secondIds);
+      const result = await fetchDocuments(null, 'Co', 'f@co.com', { userId: 'u1', importIds: ['msg1:att1'] });
+
+      expect(result.status).toBe('success');
+      expect(result.documents).toEqual([]);
     });
   });
 });

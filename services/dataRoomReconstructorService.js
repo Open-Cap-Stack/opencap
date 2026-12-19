@@ -137,6 +137,8 @@ async function runScoutAgent(sourceName, connector, intakeConfig, gatheredDocume
       const options = {
         jobId: intakeConfig.jobId || null,
         automationMode: sourceConfig.automationMode || null,
+        userId: intakeConfig.userId || null,
+        importIds: sourceConfig.importIds || [],
       };
       const result = await connector.fetchDocuments(
         sourceConfig.oauthCode || null,

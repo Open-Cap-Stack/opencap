@@ -1,121 +1,158 @@
 /**
  * Google Drive Source Connector
- * Issue #628: OAuth connector stub for Google Drive — returns mock documents in MVP
- *
- * In production this would exchange an OAuth code for tokens and
- * list/download real Drive files. In MVP it always returns curated mock data.
+ * Issue #628 (real implementation, closes the MVP mock stub): fetches the
+ * user's actually-selected Drive files via the real, already-working
+ * Google OAuth integration (services/googleIntegrationService.js) instead of
+ * returning the same 5 hardcoded documents regardless of connection state or
+ * file selection.
  */
 
 const { v4: uuidv4 } = require('uuid');
-
-const MOCK_DOCUMENTS = [
-  {
-    originalName: 'Financial Model 2024.xlsx',
-    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    textContent: 'Financial model projections 2024-2026. Revenue: $3M ARR. Burn rate: $42,000/month. Runway: 14 months. Headcount: 8.',
-    metadata: {
-      fileSize: 287400,
-      pageCount: null,
-      sheetNames: ['Revenue', 'Expenses', 'Runway'],
-      subject: null,
-      sender: null,
-      date: '2024-01-15',
-      driveUrl: 'https://drive.google.com/file/d/mock-financial-model'
-    }
-  },
-  {
-    originalName: 'Cap Table v3.2.xlsx',
-    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    textContent: 'Cap table as of March 2024. Total authorized shares: 10,000,000. Outstanding: 5,000,000. Option pool: 1,000,000 (20%).',
-    metadata: {
-      fileSize: 143200,
-      pageCount: null,
-      sheetNames: ['Summary', 'Shareholders', 'Options'],
-      subject: null,
-      sender: null,
-      date: '2024-03-01',
-      driveUrl: 'https://drive.google.com/file/d/mock-cap-table'
-    }
-  },
-  {
-    originalName: 'Board Minutes Q1 2024.docx',
-    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    textContent: 'Board meeting minutes Q1 2024. Approved Series A strategy. Authorized additional option grants. Discussed expansion plans.',
-    metadata: {
-      fileSize: 42800,
-      pageCount: 4,
-      sheetNames: null,
-      subject: null,
-      sender: null,
-      date: '2024-03-31',
-      driveUrl: 'https://drive.google.com/file/d/mock-board-minutes'
-    }
-  },
-  {
-    originalName: 'Cash Flow Forecast 2024.xlsx',
-    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    textContent: '14-month cash flow forecast. Current burn: $42k/month. Projected runway: 14 months. Break-even: Q2 2025.',
-    metadata: {
-      fileSize: 198600,
-      pageCount: null,
-      sheetNames: ['Monthly', 'Assumptions'],
-      subject: null,
-      sender: null,
-      date: '2024-02-01',
-      driveUrl: 'https://drive.google.com/file/d/mock-cash-flow'
-    }
-  },
-  {
-    originalName: 'Enterprise Customer Contracts.pdf',
-    mimeType: 'application/pdf',
-    textContent: '3 enterprise customer contracts. Total ACV: $3,200,000. Customers: Acme Corp, GlobalTech, MegaCorp. All 3-year agreements.',
-    metadata: {
-      fileSize: 512000,
-      pageCount: 47,
-      sheetNames: null,
-      subject: null,
-      sender: null,
-      date: '2024-01-10',
-      driveUrl: 'https://drive.google.com/file/d/mock-contracts'
-    }
-  }
-];
+const axios = require('axios');
+const googleIntegrationService = require('../googleIntegrationService');
+const { extractTextFromBuffer } = require('../intakeNormalizerService');
 
 /**
- * Stub connect — exchanges OAuth code for tokens.
- *
- * @param {string} oauthCode
- * @returns {{ connected: boolean, source: string }}
+ * Native Google Workspace MIME types have no raw bytes to download — Drive's
+ * `alt=media` download 403s on them. They must go through `files.export`
+ * with an explicit target MIME type instead. Exporting to a format
+ * `extractTextFromBuffer` already knows how to read (DOCX/XLSX) lets the
+ * exact same text-extraction path handle both native and uploaded files.
  */
-function connect(oauthCode) {
+const EXPORT_MIME_MAP = {
+  'application/vnd.google-apps.document': {
+    exportMimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    extension: '.docx',
+  },
+  'application/vnd.google-apps.spreadsheet': {
+    exportMimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    extension: '.xlsx',
+  },
+  'application/vnd.google-apps.presentation': {
+    // Drive does not export Slides to pptx with usable extracted text content
+    // without a renderer; PDF keeps pdf-parse in the same reusable path.
+    exportMimeType: 'application/pdf',
+    extension: '.pdf',
+  },
+};
+
+/**
+ * Stub connect — real connection state lives in the `integrations` ZeroDB
+ * table (see googleIntegrationService.checkGoogleConnection), written by the
+ * real OAuth callback in app.js. This function exists only so callers that
+ * still invoke `connector.connect(oauthCode)` do not break; it reports
+ * nothing that could be mistaken for a persisted connection.
+ */
+function connect() {
   return { connected: true, source: 'drive' };
 }
 
 /**
- * Fetch Drive documents for the given company.
- * MVP: always returns mock data regardless of token.
- *
- * @param {string|null} token
- * @param {string} companyName
- * @param {string} founderEmail
- * @returns {Promise<ConnectorResult>}
+ * Download (or export) a single Drive file's content as a Buffer, and the
+ * MIME type/filename extension that content is actually in — which, for a
+ * native Google Doc/Sheet, differs from the file's own Drive mimeType.
  */
-async function fetchDocuments(token, companyName, founderEmail) {
-  const documents = MOCK_DOCUMENTS.map(doc => ({
-    id: uuidv4(),
-    source: 'drive',
-    originalName: doc.originalName,
-    mimeType: doc.mimeType,
-    textContent: doc.textContent,
-    metadata: { ...doc.metadata }
-  }));
+async function downloadDriveFile(token, file) {
+  const exportTarget = EXPORT_MIME_MAP[file.mimeType];
 
-  return {
-    source: 'drive',
-    status: 'success',
-    error: null,
-    documents
-  };
+  if (exportTarget) {
+    const { data } = await axios.get(
+      `https://www.googleapis.com/drive/v3/files/${file.id}/export`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        params: { mimeType: exportTarget.exportMimeType },
+        responseType: 'arraybuffer',
+      }
+    );
+    return {
+      buffer: Buffer.from(data),
+      mimeType: exportTarget.exportMimeType,
+      fileName: file.name.endsWith(exportTarget.extension) ? file.name : `${file.name}${exportTarget.extension}`,
+    };
+  }
+
+  const { data } = await axios.get(
+    `https://www.googleapis.com/drive/v3/files/${file.id}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      params: { alt: 'media' },
+      responseType: 'arraybuffer',
+    }
+  );
+  return { buffer: Buffer.from(data), mimeType: file.mimeType, fileName: file.name };
 }
 
-module.exports = { connect, fetchDocuments };
+/**
+ * Fetch the real content of the Drive files the user selected in the UI.
+ *
+ * @param {string|null} _oauthCode - unused; the real token is looked up by
+ *   userId from the stored integration row (see getStoredToken), not passed
+ *   through this legacy connector argument.
+ * @param {string} companyName
+ * @param {string} founderEmail
+ * @param {object} options
+ * @param {string} options.userId - required to look up the stored Google token
+ * @param {string[]} [options.importIds] - Drive file IDs the user selected;
+ *   an empty/missing list fetches nothing rather than "everything", since a
+ *   silent full-Drive import is a bigger surprise than an empty data room.
+ * @returns {Promise<ConnectorResult>}
+ */
+async function fetchDocuments(_oauthCode, companyName, founderEmail, options = {}) {
+  const { userId, importIds = [] } = options;
+
+  if (!userId) {
+    return { source: 'drive', status: 'error', error: 'userId is required to fetch real Drive documents', documents: [] };
+  }
+  if (!Array.isArray(importIds) || importIds.length === 0) {
+    return { source: 'drive', status: 'success', error: null, documents: [] };
+  }
+
+  const connection = await googleIntegrationService.checkGoogleConnection(userId);
+  if (!connection.connected) {
+    return { source: 'drive', status: 'error', error: 'Google Drive is not connected for this user', documents: [] };
+  }
+
+  const token = await googleIntegrationService.getStoredToken(userId, 'google');
+  if (!token) {
+    return { source: 'drive', status: 'error', error: 'Google token expired — reconnect Google account', documents: [] };
+  }
+
+  const documents = [];
+  for (const fileId of importIds) {
+    try {
+      const { data: file } = await axios.get(
+        `https://www.googleapis.com/drive/v3/files/${fileId}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          params: { fields: 'id,name,mimeType,size,webViewLink' },
+        }
+      );
+
+      const { buffer, mimeType, fileName } = await downloadDriveFile(token, file);
+      const textContent = await extractTextFromBuffer(buffer, mimeType, fileName);
+
+      documents.push({
+        id: uuidv4(),
+        source: 'drive',
+        originalName: fileName,
+        mimeType,
+        textContent,
+        metadata: {
+          fileSize: Number(file.size) || buffer.length,
+          pageCount: null,
+          sheetNames: null,
+          subject: null,
+          sender: null,
+          date: null,
+          driveUrl: file.webViewLink || null,
+        },
+      });
+    } catch (err) {
+      console.warn(`[driveConnector] Failed to fetch Drive file ${fileId}: ${err.response?.data?.error?.message || err.message}`);
+    }
+  }
+
+  return { source: 'drive', status: 'success', error: null, documents };
+}
+
+module.exports = { connect, fetchDocuments, EXPORT_MIME_MAP };
