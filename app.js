@@ -692,7 +692,14 @@ app.get('/api/v1/connect/google/google-drive/auth', (req, res) => {
   // Every real completed consent therefore got a token that was valid for
   // Drive/Gmail but rejected by userinfo with a 401 "missing authentication
   // credential" — reproduced live, log: { status: 401, url: '.../userinfo' }.
-  const scope = encodeURIComponent('https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email');
+  // Issue #2341: Sheets/Docs are themselves Drive files, already findable via
+  // the real driveConnector/searchDriveFiles -- these two scopes add
+  // structured reads (actual cell values / document body) beyond what
+  // Drive's own metadata API exposes. calendar.events.readonly is for the
+  // "upcoming meetings/deadlines" surface in the data room. All three
+  // confirmed registered and enabled on the OAuth consent screen's Data
+  // Access list (Google Auth Platform console) before this was added.
+  const scope = encodeURIComponent('https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/documents.readonly https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/userinfo.email');
   // Issue #1529: a missing subject is a client error, not a server error.
   // generateOAuthState throws rather than minting a state bound to nobody, and
   // an unguarded throw surfaced as a 500 with a stack trace on a user-facing

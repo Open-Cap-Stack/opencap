@@ -22,6 +22,7 @@ const {
   checkGoogleConnection,
   searchDriveFiles,
   searchGmailAttachments,
+  listUpcomingEvents,
   importToDataRoom,
   buildDriveQuery,
   MIME_TYPE_MAP,
@@ -203,6 +204,98 @@ describe('GoogleIntegrationService', () => {
       const result = await searchGmailAttachments('user_123', { query: 'invoice' });
 
       expect(result.attachments[0].id).toBe('msg-1:att-1');
+      axios.get.mockRestore();
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // listUpcomingEvents (issue #2341)
+  // -----------------------------------------------------------------------
+  describe('listUpcomingEvents', () => {
+    it('should return not connected when user has no Google link', async () => {
+      zerodbService.queryTable.mockResolvedValue({ data: [] });
+
+      const result = await listUpcomingEvents('user_123', {});
+
+      expect(result.connected).toBe(false);
+      expect(result.events).toEqual([]);
+    });
+
+    it('maps real Calendar API events into a stable shape', async () => {
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_data: { accessToken: 'token', email: 'a@b.com' } }],
+      });
+      const axios = require('axios');
+      jest.spyOn(axios, 'get').mockResolvedValue({
+        data: {
+          items: [
+            {
+              id: 'evt-1',
+              summary: 'Board meeting',
+              description: 'Q4 review',
+              start: { dateTime: '2026-01-15T10:00:00-08:00' },
+              end: { dateTime: '2026-01-15T11:00:00-08:00' },
+              location: 'Zoom',
+              attendees: [{ email: 'a@b.com' }, { email: 'b@c.com' }],
+              htmlLink: 'https://calendar.google.com/event?eid=1',
+            },
+            {
+              id: 'evt-2',
+              // No summary, no description, no attendees, all-day event.
+              start: { date: '2026-01-20' },
+              end: { date: '2026-01-21' },
+            },
+          ],
+        },
+      });
+
+      const result = await listUpcomingEvents('user_123', { daysAhead: 14, limit: 10 });
+
+      expect(result.connected).toBe(true);
+      expect(result.events).toEqual([
+        {
+          id: 'evt-1',
+          summary: 'Board meeting',
+          description: 'Q4 review',
+          start: '2026-01-15T10:00:00-08:00',
+          end: '2026-01-15T11:00:00-08:00',
+          location: 'Zoom',
+          attendees: ['a@b.com', 'b@c.com'],
+          htmlLink: 'https://calendar.google.com/event?eid=1',
+        },
+        {
+          id: 'evt-2',
+          summary: '(no title)',
+          description: null,
+          start: '2026-01-20',
+          end: '2026-01-21',
+          location: null,
+          attendees: [],
+          htmlLink: null,
+        },
+      ]);
+
+      const [, config] = axios.get.mock.calls[0];
+      expect(config.params.singleEvents).toBe(true);
+      expect(config.params.orderBy).toBe('startTime');
+      expect(config.params.maxResults).toBe(10);
+      axios.get.mockRestore();
+    });
+
+    it('returns connected:true with an error message when the Calendar API call fails', async () => {
+      zerodbService.queryTable.mockResolvedValue({
+        data: [{ row_data: { accessToken: 'token', email: 'a@b.com' } }],
+      });
+      const axios = require('axios');
+      jest.spyOn(axios, 'get').mockRejectedValue(
+        Object.assign(new Error('boom'), { response: { data: { error: { message: 'Calendar unreachable' } } } })
+      );
+
+      const result = await listUpcomingEvents('user_123', {});
+
+      expect(result.connected).toBe(true);
+      expect(result.error).toBe('Calendar unreachable');
+      expect(result.events).toEqual([]);
       axios.get.mockRestore();
     });
   });

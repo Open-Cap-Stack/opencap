@@ -323,6 +323,72 @@ async function searchGmailAttachments(userId, { query, newerThan, limit = 20 } =
 }
 
 /**
+ * List a user's upcoming Calendar events (meetings/deadlines surfaced in the
+ * data room). Google Sheets and Docs are NOT given their own search function
+ * here: they are themselves Drive files (mimeType
+ * application/vnd.google-apps.spreadsheet / .document), already searchable
+ * and importable via searchDriveFiles/driveConnector above -- see issue
+ * #2341.
+ *
+ * @param {string} userId
+ * @param {object} options
+ * @param {number} [options.daysAhead=30] - how far into the future to look
+ * @param {number} [options.limit=20] - max events to return
+ * @returns {Promise<object>}
+ */
+async function listUpcomingEvents(userId, { daysAhead = 30, limit = 20 } = {}) {
+  const connection = await checkGoogleConnection(userId);
+
+  if (!connection.connected) {
+    return {
+      connected: false,
+      message: 'Connect your Google account to see upcoming calendar events',
+      events: [],
+    };
+  }
+
+  const token = await getStoredToken(userId, 'google');
+  if (!token) {
+    return { connected: true, message: 'Token expired — reconnect Google account', events: [] };
+  }
+
+  try {
+    const axios = require('axios');
+    const now = new Date();
+    const timeMax = new Date(now.getTime() + daysAhead * 24 * 60 * 60 * 1000);
+    const { data } = await axios.get(
+      'https://www.googleapis.com/calendar/v3/calendars/primary/events',
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        params: {
+          timeMin: now.toISOString(),
+          timeMax: timeMax.toISOString(),
+          maxResults: limit,
+          singleEvents: true,
+          orderBy: 'startTime',
+        },
+      }
+    );
+
+    const events = (data.items || []).map((event) => ({
+      id: event.id,
+      summary: event.summary || '(no title)',
+      description: event.description || null,
+      start: event.start?.dateTime || event.start?.date || null,
+      end: event.end?.dateTime || event.end?.date || null,
+      location: event.location || null,
+      attendees: (event.attendees || []).map((a) => a.email).filter(Boolean),
+      htmlLink: event.htmlLink || null,
+    }));
+
+    return { connected: true, events };
+  } catch (err) {
+    console.error('Google Calendar API error:', err.response?.data?.error?.message || err.message);
+    return { connected: true, error: err.response?.data?.error?.message || err.message, events: [] };
+  }
+}
+
+/**
  * Import a file (from Google Drive or Gmail) into a data room.
  *
  * The frontend passes base64-encoded file content and metadata.
@@ -427,6 +493,7 @@ module.exports = {
   getStoredToken,
   searchDriveFiles,
   searchGmailAttachments,
+  listUpcomingEvents,
   importToDataRoom,
   buildDriveQuery,
   MIME_TYPE_MAP,

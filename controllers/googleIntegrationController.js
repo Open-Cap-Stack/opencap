@@ -150,6 +150,31 @@ exports.searchGmailAttachments = async (req, res) => {
 };
 
 /**
+ * GET /calendar/events
+ * List the authenticated user's upcoming Calendar events.
+ *
+ * Query params:
+ *   days_ahead — how many days into the future to look (default 30)
+ *   limit      — max results (default 20)
+ */
+exports.listUpcomingEvents = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+    const { days_ahead: daysAhead, limit } = req.query;
+
+    const result = await googleIntegrationService.listUpcomingEvents(userId, {
+      daysAhead: daysAhead ? parseInt(daysAhead, 10) : 30,
+      limit: limit ? parseInt(limit, 10) : 20,
+    });
+
+    res.status(200).json(result);
+  } catch (error) {
+    console.error('Calendar events list failed:', error.message);
+    errorResponse(res, 500, 'Failed to list upcoming calendar events', error);
+  }
+};
+
+/**
  * POST /gmail/import
  * Import a Gmail attachment into a data room.
  *

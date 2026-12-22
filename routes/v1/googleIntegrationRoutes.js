@@ -10,6 +10,7 @@
  *   POST /google-drive/import     — Import a Drive file into a data room
  *   GET  /gmail/attachments       — Search Gmail attachments
  *   POST /gmail/import            — Import a Gmail attachment into a data room
+ *   GET  /calendar/events         — List upcoming Calendar events (issue #2341)
  */
 
 const express = require('express');
@@ -67,5 +68,9 @@ router.post('/google-drive/import', hasRole(ALLOWED_ROLES), googleIntegrationCon
 // Gmail
 router.get('/gmail/attachments', hasRole(ALLOWED_ROLES), googleIntegrationController.searchGmailAttachments);
 router.post('/gmail/import', hasRole(ALLOWED_ROLES), googleIntegrationController.importGmailAttachment);
+
+// Calendar (issue #2341) — Sheets/Docs have no dedicated endpoints: they are
+// Drive files, already covered by /google-drive/files and /google-drive/import.
+router.get('/calendar/events', hasRole(ALLOWED_ROLES), googleIntegrationController.listUpcomingEvents);
 
 module.exports = router;

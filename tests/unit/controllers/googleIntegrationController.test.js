@@ -242,6 +242,52 @@ describe('GoogleIntegrationController', () => {
   });
 
   // -----------------------------------------------------------------------
+  // GET /calendar/events (issue #2341)
+  // -----------------------------------------------------------------------
+  describe('listUpcomingEvents', () => {
+    it('should return not-connected status when Google is not linked', async () => {
+      googleIntegrationService.listUpcomingEvents.mockResolvedValue({
+        connected: false,
+        message: 'Connect your Google account to see upcoming calendar events',
+        events: [],
+      });
+
+      req.query = { days_ahead: '14' };
+      await controller.listUpcomingEvents(req, res);
+
+      expect(res.statusCode).toBe(200);
+      const data = res._getJSONData();
+      expect(data.connected).toBe(false);
+      expect(data.events).toEqual([]);
+      expect(googleIntegrationService.listUpcomingEvents).toHaveBeenCalledWith('user_123', {
+        daysAhead: 14,
+        limit: 20,
+      });
+    });
+
+    it('defaults daysAhead to 30 and limit to 20 when not supplied', async () => {
+      googleIntegrationService.listUpcomingEvents.mockResolvedValue({ connected: true, events: [] });
+
+      req.query = {};
+      await controller.listUpcomingEvents(req, res);
+
+      expect(googleIntegrationService.listUpcomingEvents).toHaveBeenCalledWith('user_123', {
+        daysAhead: 30,
+        limit: 20,
+      });
+    });
+
+    it('should return 500 on service error', async () => {
+      googleIntegrationService.listUpcomingEvents.mockRejectedValue(new Error('API error'));
+
+      req.query = {};
+      await controller.listUpcomingEvents(req, res);
+
+      expect(res.statusCode).toBe(500);
+    });
+  });
+
+  // -----------------------------------------------------------------------
   // POST /gmail/import
   // -----------------------------------------------------------------------
   describe('importGmailAttachment', () => {
