@@ -12,9 +12,17 @@
  */
 
 jest.mock('../../../services/ainativeAgentService');
+jest.mock('../../../models/Document', () => ({
+  create: jest.fn(),
+}));
+jest.mock('../../../models/DataRoom', () => ({
+  create: jest.fn(),
+  addDocument: jest.fn(),
+}));
 
 const {
   reconstructDataRoom,
+  finalizeReconstructionResult,
   scoutGmailAgent,
   scoutDriveAgent,
   scoutCartaAgent,
@@ -32,6 +40,8 @@ const {
 } = require('../../../services/dataRoomReconstructorService');
 
 const { ainativeChatWithRetry } = require('../../../services/ainativeAgentService');
+const Document = require('../../../models/Document');
+const DataRoom = require('../../../models/DataRoom');
 
 // ─── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -739,5 +749,110 @@ describe('ainativeChatWithRetry retry behavior', () => {
     ainativeChatWithRetry.mockResolvedValue({ content: JSON.stringify(CLASSIFICATION_FIXTURE), parsed: CLASSIFICATION_FIXTURE });
     await classifierAgent(SAMPLE_DOCS);
     expect(ainativeChatWithRetry).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─── finalizeReconstructionResult (issue #2343) ────────────────────────────────
+
+describe('finalizeReconstructionResult', () => {
+  const JOB = { jobId: 'job-1', companyId: 'comp-1', userId: 'user-1', intakeConfig: {} };
+
+  function makeResult(documents) {
+    return {
+      companyName: 'Acme Co',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      dataRoom: { documents },
+      gapAnalysis: { criticalGaps: ['409A Valuation'] },
+      summary: { finalReadinessScore: 80 },
+    };
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    Document.create.mockImplementation(async (data) => ({ ...data, documentId: `doc-${data.name}` }));
+    DataRoom.addDocument.mockResolvedValue({});
+  });
+
+  it('creates a new data room when no targetDataRoomId was supplied', async () => {
+    DataRoom.create.mockResolvedValue({ dataRoomId: 'dr_new' });
+    const result = makeResult([]);
+
+    const out = await finalizeReconstructionResult(JOB, result);
+
+    expect(DataRoom.create).toHaveBeenCalledWith(
+      expect.objectContaining({ ownerCompany: 'comp-1', createdBy: 'user-1' })
+    );
+    expect(out.dataRoomId).toBe('dr_new');
+  });
+
+  it('reuses job.intakeConfig.targetDataRoomId instead of creating a new room', async () => {
+    const job = { ...JOB, intakeConfig: { targetDataRoomId: 'dr_existing' } };
+    const out = await finalizeReconstructionResult(job, makeResult([]));
+
+    expect(DataRoom.create).not.toHaveBeenCalled();
+    expect(out.dataRoomId).toBe('dr_existing');
+  });
+
+  it('creates one real Document per consolidated document, with its extracted text as content, and attaches it to the data room', async () => {
+    DataRoom.create.mockResolvedValue({ dataRoomId: 'dr_1' });
+    const documents = [
+      {
+        originalName: 'Cap Table.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        textContent: 'Sheets: Summary\n[Sheet: Summary]\nTotal\t1000000',
+        source: 'drive',
+        metadata: { fileSize: 2048 },
+      },
+      {
+        originalName: 'Board Minutes.pdf',
+        mimeType: 'application/pdf',
+        textContent: 'Board approved the Series A term sheet.',
+        source: 'gmail',
+        metadata: { fileSize: 4096 },
+      },
+    ];
+
+    const out = await finalizeReconstructionResult(JOB, makeResult(documents));
+
+    expect(Document.create).toHaveBeenCalledTimes(2);
+    expect(Document.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Cap Table.xlsx',
+        originalFilename: 'Cap Table.xlsx',
+        content: 'Sheets: Summary\n[Sheet: Summary]\nTotal\t1000000',
+        category: 'imported_drive',
+        uploadedBy: 'user-1',
+        ownerCompany: 'comp-1',
+        size: 2048,
+      })
+    );
+    expect(Document.create).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'Board Minutes.pdf', category: 'imported_gmail' })
+    );
+    expect(DataRoom.addDocument).toHaveBeenCalledTimes(2);
+    expect(DataRoom.addDocument).toHaveBeenCalledWith('dr_1', 'doc-Cap Table.xlsx', 'user-1');
+    expect(out.documentsCreated).toBe(2);
+  });
+
+  it('tolerates one document failing to persist without failing the whole finalize', async () => {
+    DataRoom.create.mockResolvedValue({ dataRoomId: 'dr_1' });
+    Document.create
+      .mockRejectedValueOnce(new Error('ZeroDB write failed'))
+      .mockImplementationOnce(async (data) => ({ ...data, documentId: 'doc-ok' }));
+    const documents = [
+      { originalName: 'bad.pdf', mimeType: 'application/pdf', textContent: '', source: 'drive', metadata: {} },
+      { originalName: 'good.pdf', mimeType: 'application/pdf', textContent: 'ok', source: 'drive', metadata: {} },
+    ];
+
+    const out = await finalizeReconstructionResult(JOB, makeResult(documents));
+
+    expect(out.documentsCreated).toBe(1);
+    expect(DataRoom.addDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it('still returns stakeholdersCreated: 0 -- cap table persistence is explicitly out of scope here', async () => {
+    DataRoom.create.mockResolvedValue({ dataRoomId: 'dr_1' });
+    const out = await finalizeReconstructionResult(JOB, makeResult([]));
+    expect(out.stakeholdersCreated).toBe(0);
   });
 });
