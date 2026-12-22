@@ -829,8 +829,26 @@ describe('finalizeReconstructionResult', () => {
     expect(Document.create).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'Board Minutes.pdf', category: 'imported_gmail' })
     );
+
+    // Issue #2345: controllers/documentController.js's
+    // findDocumentById looks the row up by a field literally named `id` --
+    // Document.create()'s own schema only defines `documentId`, and the base
+    // ZeroDBModel only ever sets `_id`, so a document created without an
+    // explicit `id` is a real row the document-serving API can never find
+    // (reproduced live: GET /api/v1/documents/:id 404'd on a document this
+    // exact code path had just created). Every call must set `id` and
+    // `documentId` to the SAME value, matching the established pattern in
+    // googleIntegrationService.js's importToDataRoom().
+    const [firstCall, secondCall] = Document.create.mock.calls;
+    expect(firstCall[0].id).toBeDefined();
+    expect(firstCall[0].id).toBe(firstCall[0].documentId);
+    expect(secondCall[0].id).toBeDefined();
+    expect(secondCall[0].id).toBe(secondCall[0].documentId);
+    expect(firstCall[0].id).not.toBe(secondCall[0].id);
+
     expect(DataRoom.addDocument).toHaveBeenCalledTimes(2);
-    expect(DataRoom.addDocument).toHaveBeenCalledWith('dr_1', 'doc-Cap Table.xlsx', 'user-1');
+    expect(DataRoom.addDocument).toHaveBeenNthCalledWith(1, 'dr_1', firstCall[0].id, 'user-1');
+    expect(DataRoom.addDocument).toHaveBeenNthCalledWith(2, 'dr_1', secondCall[0].id, 'user-1');
     expect(out.documentsCreated).toBe(2);
   });
 

@@ -11,6 +11,7 @@
  * Phase 4 — Gap Fixer + Cap Table Export (parallel, cap table is deterministic)
  */
 
+const crypto = require('crypto');
 const { ainativeChatWithRetry } = require('./ainativeAgentService');
 const gmailConnector  = require('./sourceConnectors/gmailConnector');
 const driveConnector  = require('./sourceConnectors/driveConnector');
@@ -804,7 +805,22 @@ async function finalizeReconstructionResult(job, result) {
   let documentsCreated = 0;
   for (const doc of documents) {
     try {
+      // Issue #2345 (found live, immediately after #2344 merged): controllers/documentController.js's
+      // findDocumentById looks the row up by a field literally named `id`
+      // (see its GET /api/v1/documents/:id handler) -- Document.create() /
+      // the base ZeroDBModel only ever set `_id` and the schema's own
+      // `documentId`, never `id`. Every document this created was a real row
+      // but was unreachable through the real document-serving API: a 404 on
+      // GET, and DataRoom's own document list fell back to rendering the raw
+      // UUID as the name (controllers/dataRoomController.js:159,
+      // `doc.documentName || doc.documentId`) because the referenced document
+      // could never actually be looked up to read its real name. The
+      // existing importToDataRoom() in googleIntegrationService.js already
+      // sets `id` explicitly for exactly this reason -- matching that here.
+      const documentId = crypto.randomUUID();
       const created = await Document.create({
+        id: documentId,
+        documentId,
         name: doc.originalName,
         originalFilename: doc.originalName,
         mimeType: doc.mimeType || 'application/octet-stream',
@@ -824,7 +840,7 @@ async function finalizeReconstructionResult(job, result) {
           ...(doc.metadata || {}),
         },
       });
-      await DataRoom.addDocument(dataRoomId, created.documentId, userId);
+      await DataRoom.addDocument(dataRoomId, created.id || documentId, userId);
       documentsCreated += 1;
     } catch (err) {
       console.error(`[DataRoomReconstructor] Failed to persist document "${doc.originalName}": ${err.message}`);
