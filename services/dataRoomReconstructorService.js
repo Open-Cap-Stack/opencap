@@ -11,7 +11,6 @@
  * Phase 4 — Gap Fixer + Cap Table Export (parallel, cap table is deterministic)
  */
 
-const crypto = require('crypto');
 const { ainativeChatWithRetry } = require('./ainativeAgentService');
 const gmailConnector  = require('./sourceConnectors/gmailConnector');
 const driveConnector  = require('./sourceConnectors/driveConnector');
@@ -805,22 +804,21 @@ async function finalizeReconstructionResult(job, result) {
   let documentsCreated = 0;
   for (const doc of documents) {
     try {
-      // Issue #2345 (found live, immediately after #2344 merged): controllers/documentController.js's
-      // findDocumentById looks the row up by a field literally named `id`
-      // (see its GET /api/v1/documents/:id handler) -- Document.create() /
-      // the base ZeroDBModel only ever set `_id` and the schema's own
-      // `documentId`, never `id`. Every document this created was a real row
-      // but was unreachable through the real document-serving API: a 404 on
-      // GET, and DataRoom's own document list fell back to rendering the raw
-      // UUID as the name (controllers/dataRoomController.js:159,
-      // `doc.documentName || doc.documentId`) because the referenced document
-      // could never actually be looked up to read its real name. The
-      // existing importToDataRoom() in googleIntegrationService.js already
-      // sets `id` explicitly for exactly this reason -- matching that here.
-      const documentId = crypto.randomUUID();
+      // Issue #2347 (found live: #2345/#2346's fix -- setting `id` alone -- still 404'd on
+      // GET /api/v1/documents/:id). The real cause, per documentController.js's
+      // own findDocumentById comment: ZeroDB cannot filter inside `row_data`,
+      // so the `filter: { id: documentId }` fast path there can never match
+      // anything -- resolution ALWAYS falls through to its page-scanning
+      // fallback, which matches on `row_id` (ZeroDB's own row identifier),
+      // not any client-supplied `id` field. `row_id` is what
+      // unwrapZeroDBResponse resolves every list/get response's `id` to, and
+      // what createDocument (#806) deliberately returns as the canonical id
+      // for that same reason. The fix: use the REAL `row_id` ZeroDBModel's
+      // create() already returns, not a self-minted UUID. (dataRoomController's
+      // own document-list hydration happens to key its map by BOTH a stored
+      // `id` field and `row_id` -- which is why that one read path looked
+      // correct even with the wrong id, masking this for the first test.)
       const created = await Document.create({
-        id: documentId,
-        documentId,
         name: doc.originalName,
         originalFilename: doc.originalName,
         mimeType: doc.mimeType || 'application/octet-stream',
@@ -840,7 +838,7 @@ async function finalizeReconstructionResult(job, result) {
           ...(doc.metadata || {}),
         },
       });
-      await DataRoom.addDocument(dataRoomId, created.id || documentId, userId);
+      await DataRoom.addDocument(dataRoomId, created.row_id, userId);
       documentsCreated += 1;
     } catch (err) {
       console.error(`[DataRoomReconstructor] Failed to persist document "${doc.originalName}": ${err.message}`);

@@ -769,7 +769,10 @@ describe('finalizeReconstructionResult', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    Document.create.mockImplementation(async (data) => ({ ...data, documentId: `doc-${data.name}` }));
+    // Matches ZeroDBModel.create()'s real return shape: row_id is ZeroDB's
+    // own identifier, separate from any client-supplied id/documentId field.
+    let rowCounter = 0;
+    Document.create.mockImplementation(async (data) => ({ ...data, row_id: `row-${++rowCounter}` }));
     DataRoom.addDocument.mockResolvedValue({});
   });
 
@@ -830,25 +833,21 @@ describe('finalizeReconstructionResult', () => {
       expect.objectContaining({ name: 'Board Minutes.pdf', category: 'imported_gmail' })
     );
 
-    // Issue #2345: controllers/documentController.js's
-    // findDocumentById looks the row up by a field literally named `id` --
-    // Document.create()'s own schema only defines `documentId`, and the base
-    // ZeroDBModel only ever sets `_id`, so a document created without an
-    // explicit `id` is a real row the document-serving API can never find
-    // (reproduced live: GET /api/v1/documents/:id 404'd on a document this
-    // exact code path had just created). Every call must set `id` and
-    // `documentId` to the SAME value, matching the established pattern in
-    // googleIntegrationService.js's importToDataRoom().
-    const [firstCall, secondCall] = Document.create.mock.calls;
-    expect(firstCall[0].id).toBeDefined();
-    expect(firstCall[0].id).toBe(firstCall[0].documentId);
-    expect(secondCall[0].id).toBeDefined();
-    expect(secondCall[0].id).toBe(secondCall[0].documentId);
-    expect(firstCall[0].id).not.toBe(secondCall[0].id);
-
+    // Issue #2347: documentController.js's findDocumentById can never match
+    // its own `filter: { id: documentId }` fast path -- ZeroDB cannot filter
+    // inside stored row_data -- so resolution always falls through to its
+    // page-scanning fallback, which matches on `row_id` (ZeroDB's own row
+    // identifier). `row_id` is what unwrapZeroDBResponse resolves every real
+    // list/get response's `id` to, and what createDocument (#806) deliberately
+    // returns as the canonical id for that same reason. A self-minted UUID
+    // passed as `id` on the write looked like it worked (the data room's own
+    // document-list hydration happens to key its map by BOTH a stored `id`
+    // and `row_id`) but GET /api/v1/documents/:id still 404'd, reproduced
+    // live. The real fix: use the row_id ZeroDBModel's create() already
+    // returns.
     expect(DataRoom.addDocument).toHaveBeenCalledTimes(2);
-    expect(DataRoom.addDocument).toHaveBeenNthCalledWith(1, 'dr_1', firstCall[0].id, 'user-1');
-    expect(DataRoom.addDocument).toHaveBeenNthCalledWith(2, 'dr_1', secondCall[0].id, 'user-1');
+    expect(DataRoom.addDocument).toHaveBeenNthCalledWith(1, 'dr_1', 'row-1', 'user-1');
+    expect(DataRoom.addDocument).toHaveBeenNthCalledWith(2, 'dr_1', 'row-2', 'user-1');
     expect(out.documentsCreated).toBe(2);
   });
 
@@ -856,7 +855,7 @@ describe('finalizeReconstructionResult', () => {
     DataRoom.create.mockResolvedValue({ dataRoomId: 'dr_1' });
     Document.create
       .mockRejectedValueOnce(new Error('ZeroDB write failed'))
-      .mockImplementationOnce(async (data) => ({ ...data, documentId: 'doc-ok' }));
+      .mockImplementationOnce(async (data) => ({ ...data, row_id: 'row-ok' }));
     const documents = [
       { originalName: 'bad.pdf', mimeType: 'application/pdf', textContent: '', source: 'drive', metadata: {} },
       { originalName: 'good.pdf', mimeType: 'application/pdf', textContent: 'ok', source: 'drive', metadata: {} },
