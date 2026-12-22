@@ -263,6 +263,11 @@ async function searchGmailAttachments(userId, { query, newerThan, limit = 20 } =
     };
   }
 
+  // Issue #2350: the Gmail OAuth callback used to store its row under
+  // provider:'gmail' while Drive/Calendar only ever looked for 'google' —
+  // both callbacks now write 'google' (app.js), but the 'gmail' fallback
+  // stays here so a row written before that fix is still found rather than
+  // silently orphaned.
   const token = await getStoredToken(userId, 'google') || await getStoredToken(userId, 'gmail');
   if (!token) {
     return { connected: true, message: 'Token expired — reconnect Google account', attachments: [] };
@@ -485,6 +490,24 @@ async function importToDataRoom({
   return responseDoc;
 }
 
+/**
+ * Disconnect the user's Google account — deletes the stored OAuth credential
+ * so Drive/Gmail/Calendar/Sheets/Docs all report "not connected" again and a
+ * subsequent connect starts a clean OAuth consent (issue #2349).
+ *
+ * Also clears any legacy provider:'gmail' row (issue #2350's old write path)
+ * so a pre-fix row from the same user can't resurrect a stale connection
+ * after this disconnect.
+ *
+ * @param {string} userId
+ * @returns {Promise<{disconnected: boolean}>}
+ */
+async function disconnectGoogle(userId) {
+  await zerodbService.deleteRows('integrations', { filter: { userId, provider: 'google' } });
+  await zerodbService.deleteRows('integrations', { filter: { userId, provider: 'gmail' } });
+  return { disconnected: true };
+}
+
 module.exports = {
   checkGoogleConnection,
   // Issue #1715: exported so the token-decryption contract can be asserted at
@@ -496,5 +519,6 @@ module.exports = {
   listUpcomingEvents,
   importToDataRoom,
   buildDriveQuery,
+  disconnectGoogle,
   MIME_TYPE_MAP,
 };

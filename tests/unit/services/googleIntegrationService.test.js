@@ -9,6 +9,7 @@ process.env.SKIP_DB_SETUP = 'true';
 jest.mock('../../../services/zerodbService', () => ({
   queryTable: jest.fn(),
   insertRow: jest.fn(),
+  deleteRows: jest.fn(),
 }));
 
 // Mock DataRoom model
@@ -25,6 +26,7 @@ const {
   listUpcomingEvents,
   importToDataRoom,
   buildDriveQuery,
+  disconnectGoogle,
   MIME_TYPE_MAP,
 } = require('../../../services/googleIntegrationService');
 
@@ -432,6 +434,28 @@ describe('GoogleIntegrationService', () => {
       expect(MIME_TYPE_MAP.pdf).toBe('application/pdf');
       expect(MIME_TYPE_MAP.csv).toBe('text/csv');
       expect(MIME_TYPE_MAP.xlsx).toBeDefined();
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // disconnectGoogle (issue #2349)
+  // -----------------------------------------------------------------------
+  describe('disconnectGoogle', () => {
+    it('deletes the provider:google row for the user', async () => {
+      zerodbService.deleteRows.mockResolvedValue({ deleted: 1 });
+      const result = await disconnectGoogle('user-1');
+      expect(zerodbService.deleteRows).toHaveBeenCalledWith('integrations', {
+        filter: { userId: 'user-1', provider: 'google' },
+      });
+      expect(result).toEqual({ disconnected: true });
+    });
+
+    it('also deletes any legacy provider:gmail row from before issue #2350', async () => {
+      zerodbService.deleteRows.mockResolvedValue({ deleted: 1 });
+      await disconnectGoogle('user-1');
+      expect(zerodbService.deleteRows).toHaveBeenCalledWith('integrations', {
+        filter: { userId: 'user-1', provider: 'gmail' },
+      });
     });
   });
 });

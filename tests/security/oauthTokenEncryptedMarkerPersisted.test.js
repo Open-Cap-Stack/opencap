@@ -137,7 +137,12 @@ describe('#1742 tokenEncrypted marker, persisted end-to-end', () => {
       .get(`/api/v1/connect/google/gmail/callback?code=abc&state=${encodeURIComponent(state)}`)
       .redirects(0);
 
-    const row = await latestIntegrationRow('gmail');
+    // Issue #2350: the gmail callback now stores under provider:'google', the
+    // same value the google-drive callback uses — both buttons authenticate
+    // the same Google account, and searchDriveFiles/listUpcomingEvents only
+    // ever look for provider:'google', so a gmail-only connect must land
+    // there too rather than under a separate 'gmail' value.
+    const row = await latestIntegrationRow('google');
     expect(row.tokenEncrypted).toBe(true);
   });
 });

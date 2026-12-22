@@ -78,6 +78,30 @@ describe('GoogleIntegrationController', () => {
   });
 
   // -----------------------------------------------------------------------
+  // DELETE /disconnect (issue #2349)
+  // -----------------------------------------------------------------------
+  describe('disconnect', () => {
+    it('should disconnect the authenticated user\'s Google account', async () => {
+      googleIntegrationService.disconnectGoogle.mockResolvedValue({ disconnected: true });
+
+      await controller.disconnect(req, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(res._getJSONData()).toEqual({ disconnected: true });
+      expect(googleIntegrationService.disconnectGoogle).toHaveBeenCalledWith('user_123');
+    });
+
+    it('should return 500 on service error', async () => {
+      googleIntegrationService.disconnectGoogle.mockRejectedValue(new Error('DB down'));
+
+      await controller.disconnect(req, res);
+
+      expect(res.statusCode).toBe(500);
+      expect(res._getJSONData().success).toBe(false);
+    });
+  });
+
+  // -----------------------------------------------------------------------
   // GET /google-drive/files
   // -----------------------------------------------------------------------
   describe('searchDriveFiles', () => {

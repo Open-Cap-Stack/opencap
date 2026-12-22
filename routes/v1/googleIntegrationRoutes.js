@@ -11,6 +11,7 @@
  *   GET  /gmail/attachments       — Search Gmail attachments
  *   POST /gmail/import            — Import a Gmail attachment into a data room
  *   GET  /calendar/events         — List upcoming Calendar events (issue #2341)
+ *   DELETE /disconnect            — Disconnect the Google account (issue #2349)
  */
 
 const express = require('express');
@@ -60,6 +61,9 @@ const ALLOWED_ROLES = ['super_admin', 'admin', 'founder', 'manager', 'service_pr
 
 // Integration status
 router.get('/status', hasRole(ALLOWED_ROLES), googleIntegrationController.getStatus);
+
+// Disconnect (issue #2349)
+router.delete('/disconnect', hasRole(ALLOWED_ROLES), googleIntegrationController.disconnect);
 
 // Google Drive
 router.get('/google-drive/files', hasRole(ALLOWED_ROLES), googleIntegrationController.searchDriveFiles);

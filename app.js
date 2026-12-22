@@ -771,6 +771,15 @@ app.get('/api/v1/connect/google/google-drive/callback', async (req, res) => {
     const encRefresh = tokens.refresh_token
       ? encryptTokenForStorageWithStatus(tokens.refresh_token)
       : { value: null, encrypted: encAccess.encrypted };
+    // Issue #2349: delete any existing row for this user/provider before
+    // inserting the new one. Previously this was an unconditional insertRow,
+    // so reconnecting with a DIFFERENT Google account (e.g. switching from
+    // toby@opencapstack.com to toby@ainative.studio) appended a second row
+    // rather than replacing the first. checkGoogleConnection/getStoredToken
+    // then read back via a `limit: 1` query with no ordering guarantee, so
+    // which account's token actually got used after a reconnect was
+    // effectively arbitrary.
+    await zerodbService.deleteRows('integrations', { filter: { userId, provider: 'google' } });
     await zerodbService.insertRow('integrations', {
       userId,
       provider: 'google',
@@ -880,9 +889,19 @@ app.get('/api/v1/connect/google/gmail/callback', async (req, res) => {
     const encRefresh = tokens.refresh_token
       ? encryptTokenForStorageWithStatus(tokens.refresh_token)
       : { value: null, encrypted: encAccess.encrypted };
+    // Issue #2350: store under the SAME provider value ('google') the Drive
+    // callback uses, not 'gmail'. Both buttons authenticate the same Google
+    // account — searchDriveFiles/listUpcomingEvents only ever look for
+    // provider:'google', so a user who connects exclusively via this Gmail
+    // toggle previously left Drive/Calendar reporting "not connected" despite
+    // having a valid token. Issue #2349: delete any existing row for this
+    // user/provider first so reconnecting (e.g. with a different Google
+    // account) replaces the stored credential instead of appending a second,
+    // non-deterministically-read row.
+    await zerodbService.deleteRows('integrations', { filter: { userId, provider: 'google' } });
     await zerodbService.insertRow('integrations', {
       userId,
-      provider: 'gmail',
+      provider: 'google',
       accessToken: encAccess.value,
       refreshToken: encRefresh.value,
       tokenEncrypted: encAccess.encrypted,

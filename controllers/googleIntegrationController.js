@@ -37,6 +37,23 @@ exports.getStatus = async (req, res) => {
 };
 
 /**
+ * DELETE /disconnect
+ * Issue #2349: disconnect the authenticated user's Google account so Drive,
+ * Gmail, Calendar, Sheets and Docs all report "not connected" and a
+ * subsequent connect starts a clean OAuth consent (e.g. to switch accounts).
+ */
+exports.disconnect = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+    const result = await googleIntegrationService.disconnectGoogle(userId);
+    res.status(200).json(result);
+  } catch (error) {
+    console.error('Google disconnect failed:', error.message);
+    errorResponse(res, 500, 'Failed to disconnect Google account', error);
+  }
+};
+
+/**
  * GET /google-drive/files
  * Search Google Drive for documents.
  *
