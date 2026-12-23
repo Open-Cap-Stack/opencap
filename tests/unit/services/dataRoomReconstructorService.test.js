@@ -1,6 +1,7 @@
 /**
  * Data Room Reconstructor Service Tests
- * Issue #629: 10-agent parallel pipeline
+ * Issue #629: 11-agent parallel pipeline (#541/#2357 added
+ * companyFactsExtractorAgent to Phase 2)
  *
  * Tests cover:
  * - All 4 phases execute and produce correct output
@@ -19,6 +20,10 @@ jest.mock('../../../models/DataRoom', () => ({
   create: jest.fn(),
   addDocument: jest.fn(),
 }));
+jest.mock('../../../models/Company', () => ({
+  findByCompanyId: jest.fn(),
+  updateOne: jest.fn(),
+}));
 
 const {
   reconstructDataRoom,
@@ -30,6 +35,8 @@ const {
   consolidateScoutResults,
   classifierAgent,
   extractorAgent,
+  companyFactsExtractorAgent,
+  applyCompanyFacts,
   gapAnalyzerAgent,
   synthesizerAgent,
   gapFixerAgent,
@@ -42,6 +49,7 @@ const {
 const { ainativeChatWithRetry } = require('../../../services/ainativeAgentService');
 const Document = require('../../../models/Document');
 const DataRoom = require('../../../models/DataRoom');
+const Company = require('../../../models/Company');
 
 // ─── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -128,6 +136,16 @@ const GAP_FIX_FIXTURE = {
   ],
   gapsClosed: 2,
   newInvestorReadinessScore: 55
+};
+
+// Issue #541/#2357
+const COMPANY_FACTS_FIXTURE = {
+  ein: '12-3456789',
+  entityType: 'DELAWARE_C_CORP',
+  stateOfIncorporation: 'DE',
+  dateOfIncorporation: '2022-01-15',
+  registeredAgentName: 'Legalinc Corporate Services',
+  sourceDocument: 'Certificate of Incorporation.pdf'
 };
 
 // ─── Setup ────────────────────────────────────────────────────────────────────
@@ -345,6 +363,123 @@ describe('extractorAgent()', () => {
     expect(result.mrr).toBe(250000);
     expect(result.arr).toBe(3000000);
     expect(result.burnRate).toBe(42000);
+  });
+});
+
+// Issue #541/#2357
+describe('companyFactsExtractorAgent()', () => {
+  it('returns null without calling the LLM when there are no documents', async () => {
+    const result = await companyFactsExtractorAgent([]);
+    expect(result).toBeNull();
+    expect(ainativeChatWithRetry).not.toHaveBeenCalled();
+  });
+
+  it('returns the parsed company facts on a successful extraction', async () => {
+    ainativeChatWithRetry.mockResolvedValue({
+      content: JSON.stringify(COMPANY_FACTS_FIXTURE),
+      parsed: COMPANY_FACTS_FIXTURE,
+    });
+    const result = await companyFactsExtractorAgent(SAMPLE_DOCS);
+    expect(result.ein).toBe('12-3456789');
+    expect(result.entityType).toBe('DELAWARE_C_CORP');
+    expect(result.registeredAgentName).toBe('Legalinc Corporate Services');
+  });
+
+  it('returns null (never throws) when the LLM call fails', async () => {
+    ainativeChatWithRetry.mockRejectedValue(new Error('LLM unavailable'));
+    await expect(companyFactsExtractorAgent(SAMPLE_DOCS)).resolves.toBeNull();
+  });
+
+  it('prioritizes documents whose name looks like a formation document over unrelated ones', async () => {
+    const docs = [
+      makeDoc('Random Slide Deck.pptx'),
+      { ...makeDoc('Certificate of Incorporation.pdf'), textContent: 'EIN: 98-7654321' },
+    ];
+    let capturedPrompt = '';
+    ainativeChatWithRetry.mockImplementation(async (msgs) => {
+      capturedPrompt = msgs[0].content;
+      return { content: JSON.stringify(COMPANY_FACTS_FIXTURE), parsed: COMPANY_FACTS_FIXTURE };
+    });
+    await companyFactsExtractorAgent(docs);
+    expect(capturedPrompt).toContain('Certificate of Incorporation.pdf');
+    expect(capturedPrompt).toContain('98-7654321');
+  });
+});
+
+// Issue #541/#2357
+describe('applyCompanyFacts()', () => {
+  beforeEach(() => {
+    Company.findByCompanyId.mockReset();
+    Company.updateOne.mockReset();
+  });
+
+  it('returns [] and writes nothing when companyFacts is null', async () => {
+    const written = await applyCompanyFacts('COMP-001', null);
+    expect(written).toEqual([]);
+    expect(Company.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('writes a real extracted EIN onto a company whose TaxID is the placeholder "TBD"', async () => {
+    Company.findByCompanyId.mockResolvedValue({ companyId: 'COMP-001', TaxID: 'TBD', ein: undefined });
+    const written = await applyCompanyFacts('COMP-001', COMPANY_FACTS_FIXTURE);
+
+    expect(written).toContain('ein');
+    expect(Company.updateOne).toHaveBeenCalledWith(
+      { companyId: 'COMP-001' },
+      { $set: expect.objectContaining({ ein: '12-3456789' }) }
+    );
+  });
+
+  it('never overwrites a field that already holds a real value — the core safety guarantee', async () => {
+    Company.findByCompanyId.mockResolvedValue({
+      companyId: 'COMP-001',
+      ein: '00-0000001', // a real value a human already entered
+      entityType: null,
+    });
+    const written = await applyCompanyFacts('COMP-001', COMPANY_FACTS_FIXTURE);
+
+    expect(written).not.toContain('ein');
+    expect(written).toContain('entityType');
+    const [, update] = Company.updateOne.mock.calls[0];
+    expect(update.$set.ein).toBeUndefined();
+    expect(update.$set.entityType).toBe('DELAWARE_C_CORP');
+  });
+
+  it('writes nothing and does not call updateOne when every target field already has a real value', async () => {
+    Company.findByCompanyId.mockResolvedValue({
+      companyId: 'COMP-001',
+      ein: '00-0000001',
+      entityType: 'LLC',
+      stateOfIncorporation: 'CA',
+      dateOfIncorporation: '2020-01-01',
+      registeredAgentName: 'Existing Agent LLC',
+    });
+    const written = await applyCompanyFacts('COMP-001', COMPANY_FACTS_FIXTURE);
+
+    expect(written).toEqual([]);
+    expect(Company.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing when the extraction itself found nothing real (all-null facts)', async () => {
+    Company.findByCompanyId.mockResolvedValue({ companyId: 'COMP-001', ein: 'TBD' });
+    const written = await applyCompanyFacts('COMP-001', {
+      ein: null, entityType: null, stateOfIncorporation: null,
+      dateOfIncorporation: null, registeredAgentName: null, sourceDocument: null,
+    });
+
+    expect(written).toEqual([]);
+    expect(Company.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('returns [] without throwing when the company cannot be found', async () => {
+    Company.findByCompanyId.mockResolvedValue(null);
+    const written = await applyCompanyFacts('COMP-GONE', COMPANY_FACTS_FIXTURE);
+    expect(written).toEqual([]);
+  });
+
+  it('returns [] without throwing on a datastore error', async () => {
+    Company.findByCompanyId.mockRejectedValue(new Error('ZeroDB unavailable'));
+    await expect(applyCompanyFacts('COMP-001', COMPANY_FACTS_FIXTURE)).resolves.toEqual([]);
   });
 });
 
@@ -616,12 +751,37 @@ describe('generateSummary()', () => {
 describe('reconstructDataRoom()', () => {
   beforeEach(() => {
     jest.resetAllMocks();
-    ainativeChatWithRetry
-      .mockResolvedValueOnce({ content: JSON.stringify(CLASSIFICATION_FIXTURE), parsed: CLASSIFICATION_FIXTURE })
-      .mockResolvedValueOnce({ content: JSON.stringify(FINANCIAL_METRICS_FIXTURE), parsed: FINANCIAL_METRICS_FIXTURE })
-      .mockResolvedValueOnce({ content: JSON.stringify(GAP_ANALYSIS_FIXTURE), parsed: GAP_ANALYSIS_FIXTURE })
-      .mockResolvedValueOnce({ content: JSON.stringify(SYNTHESIS_FIXTURE), parsed: SYNTHESIS_FIXTURE })
-      .mockResolvedValueOnce({ content: JSON.stringify(GAP_FIX_FIXTURE), parsed: GAP_FIX_FIXTURE });
+    // Issue #541/#2357: Phase 2 now runs THREE agents concurrently in the same
+    // Promise.all (classifier, extractor, companyFactsExtractor). A
+    // positional mockResolvedValueOnce queue assumes each agent's call lands
+    // in a fixed slot, but three concurrent callers racing for a FIFO queue
+    // have no such guarantee -- confirmed directly: adding the third
+    // concurrent caller silently shifted every later agent (gapAnalyzer,
+    // synthesizer, gapFixer) onto a WRONG fixture while every assertion in
+    // this describe block kept passing, because none of them checked which
+    // fixture an agent actually received, only that some object came back.
+    // Matching on prompt content (the same pattern already used below in
+    // "Phase 2 classifier and extractor both run") is correct regardless of
+    // call order.
+    ainativeChatWithRetry.mockImplementation(async (msgs) => {
+      const content = msgs[0]?.content || '';
+      if (content.includes('classifying startup documents')) {
+        return { content: JSON.stringify(CLASSIFICATION_FIXTURE), parsed: CLASSIFICATION_FIXTURE };
+      }
+      if (content.includes('extracting KPIs')) {
+        return { content: JSON.stringify(FINANCIAL_METRICS_FIXTURE), parsed: FINANCIAL_METRICS_FIXTURE };
+      }
+      if (content.includes('formation facts')) {
+        return { content: JSON.stringify(COMPANY_FACTS_FIXTURE), parsed: COMPANY_FACTS_FIXTURE };
+      }
+      if (content.includes('due diligence') && /checklist/i.test(content)) {
+        return { content: JSON.stringify(GAP_ANALYSIS_FIXTURE), parsed: GAP_ANALYSIS_FIXTURE };
+      }
+      if (content.includes('synthesiz')) {
+        return { content: JSON.stringify(SYNTHESIS_FIXTURE), parsed: SYNTHESIS_FIXTURE };
+      }
+      return { content: JSON.stringify(GAP_FIX_FIXTURE), parsed: GAP_FIX_FIXTURE };
+    });
   });
 
   it('runs all 4 phases and returns a ReconstructionResult', async () => {
@@ -630,16 +790,17 @@ describe('reconstructDataRoom()', () => {
     expect(result.founderEmail).toBe(INTAKE_CONFIG.founderEmail);
     expect(result.companyName).toBe(INTAKE_CONFIG.companyName);
     expect(result.timestamp).toBeDefined();
-    expect(result.agentsExecuted).toHaveLength(10);
+    expect(result.agentsExecuted).toHaveLength(11);
     expect(result.dataRoom).toBeDefined();
     expect(result.gapAnalysis).toBeDefined();
     expect(result.summary).toBeDefined();
   });
 
-  it('calls ainativeChatWithRetry for classifier, extractor, gapAnalyzer, synthesizer, gapFixer', async () => {
+  it('calls ainativeChatWithRetry for classifier, extractor, companyFactsExtractor, gapAnalyzer, synthesizer, gapFixer', async () => {
     await reconstructDataRoom(INTAKE_CONFIG, SAMPLE_DOCS, null);
-    // 5 LLM-calling agents (classifier, extractor, gapAnalyzer, synthesizer, gapFixer)
-    expect(ainativeChatWithRetry).toHaveBeenCalledTimes(5);
+    // 6 LLM-calling agents (classifier, extractor, companyFactsExtractor [#541],
+    // gapAnalyzer, synthesizer, gapFixer)
+    expect(ainativeChatWithRetry).toHaveBeenCalledTimes(6);
   });
 
   it('capTableExportAgent produces data_room_index with 61 entries', async () => {
@@ -655,8 +816,9 @@ describe('reconstructDataRoom()', () => {
 
     await reconstructDataRoom(INTAKE_CONFIG, SAMPLE_DOCS, onProgress);
 
-    // Should be called 10 times (one per agent)
-    expect(onProgress).toHaveBeenCalledTimes(10);
+    // Should be called 11 times (one per agent, including #541/#2357's
+    // company_facts_extractor added to Phase 2)
+    expect(onProgress).toHaveBeenCalledTimes(11);
 
     // Phase 1 agents
     expect(progressCalls.some(c => c.phase === 1 && c.agentName === 'scout_gmail')).toBe(true);
@@ -706,7 +868,7 @@ describe('reconstructDataRoom()', () => {
     expect(['high', 'medium', 'low', 'unknown']).toContain(result.gapAnalysis.dueDiligenceRisk);
   });
 
-  it('agentsExecuted has 10 entries, one per agent', async () => {
+  it('agentsExecuted has 11 entries, one per agent', async () => {
     const result = await reconstructDataRoom(INTAKE_CONFIG, SAMPLE_DOCS, null);
     const agentNames = result.agentsExecuted.map(a => a.name);
     expect(agentNames).toContain('scout_gmail');
@@ -715,6 +877,7 @@ describe('reconstructDataRoom()', () => {
     expect(agentNames).toContain('scout_stripe');
     expect(agentNames).toContain('classifier');
     expect(agentNames).toContain('extractor');
+    expect(agentNames).toContain('company_facts_extractor');
     expect(agentNames).toContain('gap_analyzer');
     expect(agentNames).toContain('synthesizer');
     expect(agentNames).toContain('gap_fixer');
@@ -756,8 +919,9 @@ describe('reconstructDataRoom()', () => {
     });
 
     await reconstructDataRoom(INTAKE_CONFIG, SAMPLE_DOCS, null);
-    // Both classifier and extractor should have been called
-    expect(ainativeChatWithRetry).toHaveBeenCalledTimes(5);
+    // classifier, extractor, companyFactsExtractor [#541], gapAnalyzer,
+    // synthesizer, gapFixer
+    expect(ainativeChatWithRetry).toHaveBeenCalledTimes(6);
   });
 });
 
@@ -916,5 +1080,33 @@ describe('finalizeReconstructionResult', () => {
     DataRoom.create.mockResolvedValue({ dataRoomId: 'dr_1' });
     const out = await finalizeReconstructionResult(JOB, makeResult([]));
     expect(out.stakeholdersCreated).toBe(0);
+  });
+
+  // Issue #541/#2357: finalize is the real end-to-end point this whole
+  // feature exists to close -- a reconstruction that found real company
+  // facts must actually write them, not just return them in the in-memory
+  // result object that nothing else reads.
+  it('writes extracted company facts onto the Company record and reports which fields were written', async () => {
+    DataRoom.create.mockResolvedValue({ dataRoomId: 'dr_1' });
+    Company.findByCompanyId.mockResolvedValue({ companyId: 'comp-1', ein: 'TBD' });
+
+    const result = {
+      ...makeResult([]),
+      dataRoom: { documents: [], companyFacts: COMPANY_FACTS_FIXTURE },
+    };
+    const out = await finalizeReconstructionResult(JOB, result);
+
+    expect(Company.updateOne).toHaveBeenCalledWith(
+      { companyId: 'comp-1' },
+      { $set: expect.objectContaining({ ein: '12-3456789' }) }
+    );
+    expect(out.companyFactsWritten).toContain('ein');
+  });
+
+  it('reports an empty companyFactsWritten when the extractor found nothing (no uploaded formation docs)', async () => {
+    DataRoom.create.mockResolvedValue({ dataRoomId: 'dr_1' });
+    const out = await finalizeReconstructionResult(JOB, makeResult([])); // no companyFacts on dataRoom
+    expect(out.companyFactsWritten).toEqual([]);
+    expect(Company.updateOne).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,7 @@
 /**
  * Data Room Reconstructor Service
- * Issue #629: 10-agent parallel pipeline for AI-powered data room reconstruction
+ * Issue #629: 11-agent parallel pipeline for AI-powered data room reconstruction
+ * (Issue #541/#2357 added the 11th -- companyFactsExtractorAgent in Phase 2)
  *
  * Ports the 4-phase parallel pipeline from the Python/Gemini reference
  * (google-io-hackathon-data-room) into Node.js/AINative.
@@ -18,6 +19,7 @@ const cartaConnector  = require('./sourceConnectors/cartaConnector');
 const stripeConnector = require('./sourceConnectors/stripeConnector');
 const Document  = require('../models/Document');
 const DataRoom  = require('../models/DataRoom');
+const Company   = require('../models/Company');
 
 // ─── 63-Document Investor Checklist ──────────────────────────────────────────
 // intakeConfig shape (for reference):
@@ -291,6 +293,72 @@ Return JSON with this exact structure:
     { temperature: 0.2, max_tokens: 2048 }
   );
   return parsed;
+}
+
+/**
+ * Formation/legal documents (Certificate of Incorporation, EIN confirmation
+ * letters, etc.) are typically several pages, and the field the agent needs
+ * (EIN, entity type, registered agent) can appear anywhere in the first page
+ * or two — buildDocSummary's 200-char truncation (built for the lighter
+ * classifier/financial-extractor prompts) is too aggressive for this. Uses a
+ * much larger per-document budget and only includes documents a real
+ * caller would plausibly have this data in, rather than every connected
+ * source, to keep the prompt bounded.
+ */
+function buildFormationDocSummary(docs) {
+  const LEGAL_LIKE = /certificate|incorporation|ein|tax|formation|registered.?agent|articles/i;
+  const candidates = docs.filter(d => LEGAL_LIKE.test(d.originalName || ''));
+  const pool = candidates.length > 0 ? candidates : docs;
+  return pool
+    .slice(0, 8)
+    .map((d, i) => `[${i + 1}] ${d.originalName} (${d.source}):\n${(d.textContent || '').slice(0, 3000)}`)
+    .join('\n\n');
+}
+
+/**
+ * companyFactsExtractorAgent — issue #541/#2357: reads consolidated
+ * documents (uploaded files, Drive/Gmail imports) for the company's own
+ * identity/formation facts -- EIN, entity type, state/date of
+ * incorporation, registered agent -- so a real formation document (a
+ * Stripe Atlas ZIP, a Cooley GO Certificate of Incorporation, etc.)
+ * actually populates the Data Wallet instead of leaving it on "TBD"
+ * forever. Returns null fields (never a fabricated guess) for anything not
+ * actually found in the documents.
+ *
+ * @param {AgentInputDocument[]} consolidated
+ * @returns {Promise<CompanyFacts|null>}
+ */
+async function companyFactsExtractorAgent(consolidated) {
+  if (!Array.isArray(consolidated) || consolidated.length === 0) return null;
+
+  const docList = buildFormationDocSummary(consolidated);
+  const prompt = `You are a paralegal extracting company formation facts from startup documents.
+
+Documents:
+${docList}
+
+Extract the company's own EIN/Tax ID, entity type, state and date of incorporation, and registered agent, ONLY if explicitly present in the text above. Do not guess, infer from context, or fabricate a value for anything not actually stated in the documents -- use null instead.
+
+Return JSON with this exact structure:
+{
+  "ein": "<string like 12-3456789, or null>",
+  "entityType": "<one of C_CORP|S_CORP|LLC|LP|DELAWARE_C_CORP|DELAWARE_LLC, or null>",
+  "stateOfIncorporation": "<two-letter US state code, or null>",
+  "dateOfIncorporation": "<YYYY-MM-DD, or null>",
+  "registeredAgentName": "<string, or null>",
+  "sourceDocument": "<the originalName of the document this came from, or null>"
+}`;
+
+  try {
+    const { parsed } = await ainativeChatWithRetry(
+      [{ role: 'user', content: prompt }],
+      { temperature: 0.1, max_tokens: 512 }
+    );
+    return parsed;
+  } catch (err) {
+    console.warn(`[DataRoomReconstructor] companyFactsExtractorAgent failed (non-fatal): ${err.message}`);
+    return null;
+  }
 }
 
 /**
@@ -636,7 +704,7 @@ function generateSummary(phases) {
 // ─── Main Orchestrator ────────────────────────────────────────────────────────
 
 /**
- * reconstructDataRoom — runs the 4-phase 10-agent parallel pipeline.
+ * reconstructDataRoom — runs the 4-phase 11-agent parallel pipeline.
  *
  * @param {Object} intakeConfig - { companyName, founderEmail, targetDataRoomId, sources }
  * @param {AgentInputDocument[]} gatheredDocuments - normalized docs from intakeNormalizerService
@@ -678,16 +746,19 @@ async function reconstructDataRoom(intakeConfig, gatheredDocuments, onProgress) 
   // ── Phase 2: Classify + Extract (parallel) ───────────────────────────────
   console.log('[DataRoomReconstructor] Phase 2: Classifying and extracting...');
 
-  const [classification, financialMetrics] = await Promise.all([
+  const [classification, financialMetrics, companyFacts] = await Promise.all([
     classifierAgent(consolidated),
     extractorAgent(consolidated),
+    companyFactsExtractorAgent(consolidated),
   ]);
 
   artifacts.classification   = classification;
   artifacts.financialMetrics = financialMetrics;
+  artifacts.companyFacts     = companyFacts;
 
   await progress(2, 'classifier', 'complete');
   await progress(2, 'extractor',  'complete');
+  await progress(2, 'company_facts_extractor', 'complete');
 
   console.log('[DataRoomReconstructor] Phase 2 complete.');
 
@@ -731,6 +802,7 @@ async function reconstructDataRoom(intakeConfig, gatheredDocuments, onProgress) 
     { name: 'scout_stripe',       status: stripeResult.status, documentCount: stripeResult.documents?.length || 0 },
     { name: 'classifier',         status: 'complete', documentCount: consolidated.length },
     { name: 'extractor',          status: 'complete', documentCount: 0 },
+    { name: 'company_facts_extractor', status: companyFacts ? 'complete' : 'skipped', documentCount: 0 },
     { name: 'gap_analyzer',       status: 'complete', documentCount: 0 },
     { name: 'synthesizer',        status: 'complete', documentCount: 0 },
     { name: 'gap_fixer',          status: 'complete', documentCount: gapFixes?.generatedDocuments?.length || 0 },
@@ -752,6 +824,7 @@ async function reconstructDataRoom(intakeConfig, gatheredDocuments, onProgress) 
       documents:        consolidated,
       classification,
       financialMetrics,
+      companyFacts,
       synthesis,
       gapFixes,
       capTableExport
@@ -864,12 +937,68 @@ async function finalizeReconstructionResult(job, result) {
     }
   }
 
+  // Issue #541/#2357: write any real EIN/entity-type/formation facts the
+  // companyFactsExtractorAgent found in the uploaded/connected documents
+  // onto the Company record, so the Data Wallet actually surfaces them
+  // instead of staying on "TBD" forever even when a real Certificate of
+  // Incorporation was uploaded.
+  const companyFactsWritten = await applyCompanyFacts(companyId, result.dataRoom?.companyFacts);
+
   return {
     documentsCreated,
     stakeholdersCreated:  0,
     dataRoomId,
+    companyFactsWritten,
     message: `Reconstruction result for "${result.companyName}" saved to data room ${dataRoomId} (${documentsCreated}/${documents.length} documents). Manual review required for ${result.gapAnalysis?.criticalGaps?.length || 0} critical gaps.`,
   };
+}
+
+/**
+ * Merge extracted company facts onto the Company record -- NEVER
+ * overwriting a field that already holds a real (non-empty, non-placeholder)
+ * value. "TBD" is this codebase's own placeholder for an unset TaxID (see
+ * the real company record this was found against), so it's treated the
+ * same as empty/null for this purpose -- an extracted real EIN is allowed
+ * to fill it, but never to clobber a value someone already entered.
+ *
+ * @param {string} companyId
+ * @param {Object|null} companyFacts - companyFactsExtractorAgent's output
+ * @returns {Promise<string[]>} field names actually written
+ */
+async function applyCompanyFacts(companyId, companyFacts) {
+  if (!companyId || !companyFacts) return [];
+
+  const FIELD_MAP = {
+    ein: 'ein',
+    entityType: 'entityType',
+    stateOfIncorporation: 'stateOfIncorporation',
+    dateOfIncorporation: 'dateOfIncorporation',
+    registeredAgentName: 'registeredAgentName',
+  };
+
+  const isBlank = (v) => v === undefined || v === null || v === '' || String(v).trim().toUpperCase() === 'TBD';
+
+  try {
+    const company = await Company.findByCompanyId(companyId);
+    if (!company) return [];
+
+    const updates = {};
+    for (const [factKey, companyField] of Object.entries(FIELD_MAP)) {
+      const extracted = companyFacts[factKey];
+      if (isBlank(extracted)) continue; // nothing real was extracted for this field
+      if (!isBlank(company[companyField])) continue; // a real value already exists -- never overwrite
+      updates[companyField] = extracted;
+    }
+
+    if (Object.keys(updates).length === 0) return [];
+
+    await Company.updateOne({ companyId }, { $set: updates });
+    console.log(`[DataRoomReconstructor] Wrote company facts for ${companyId} from "${companyFacts.sourceDocument || 'unknown document'}": ${Object.keys(updates).join(', ')}`);
+    return Object.keys(updates);
+  } catch (err) {
+    console.error(`[DataRoomReconstructor] Failed to apply company facts for ${companyId}: ${err.message}`);
+    return [];
+  }
 }
 
 module.exports = {
@@ -883,6 +1012,8 @@ module.exports = {
   consolidateScoutResults,
   classifierAgent,
   extractorAgent,
+  companyFactsExtractorAgent,
+  applyCompanyFacts,
   gapAnalyzerAgent,
   synthesizerAgent,
   gapFixerAgent,
