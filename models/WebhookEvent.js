@@ -41,12 +41,28 @@ const WebhookEvent = {
   },
 
   /**
-   * Record a new event as pending
+   * Record an event as pending, ready for (re)processing.
+   *
+   * `create()` enforces no uniqueness at all (schema's `unique: true` is
+   * declarative only — see createWithUniquenessCheck for the one path that
+   * actually checks). A Stripe retry of a previously-FAILED event id would
+   * otherwise insert a second row with the same eventId on every retry,
+   * which breaks isProcessed()'s findOne() the moment two rows share an id.
+   * This makes a retry reuse and reset the existing row instead of creating
+   * a new one, so there is ever at most one row per eventId.
    * @param {string} eventId - Stripe event ID
    * @param {string} type - Event type
-   * @returns {Object} Created event record
+   * @returns {Object} Created or reset event record
    */
   async recordEvent(eventId, type) {
+    const existing = await baseModel.findOne.call(baseModel, { eventId });
+    if (existing) {
+      await baseModel.updateOne.call(baseModel,
+        { eventId },
+        { $set: { status: 'pending', error: null, processedAt: null } }
+      );
+      return { ...existing, status: 'pending', error: null, processedAt: null };
+    }
     return baseModel.create.call(baseModel, {
       eventId,
       type,

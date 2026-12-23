@@ -811,9 +811,24 @@ async function handleStripeWebhook(req, res) {
       return res.status(400).json({ error: 'Invalid signature' });
     }
 
-    const result = await BillingService.handleWebhookEvent(event);
+    let result;
+    try {
+      result = await BillingService.handleWebhookEvent(event);
+    } catch (processingError) {
+      // A processing failure (e.g. a transient ZeroDB write error) must come
+      // back as 5xx so Stripe retries the SAME event — returning 200 here
+      // tells Stripe delivery succeeded, so it never retries and the event
+      // is lost for good. handleWebhookEvent has already recorded the
+      // failure (WebhookEvent.markFailed) before rethrowing, and
+      // recordEvent() resets that row on the next attempt rather than
+      // inserting a duplicate, so this is safe to retry indefinitely.
+      console.error('Webhook event processing failed, returning 5xx for Stripe to retry:', processingError);
+      return res.status(502).json({ error: 'Webhook processing failed, please retry' });
+    }
 
-    // Track purchase conversion for completed checkouts (fire-and-forget)
+    // Track purchase conversion for completed checkouts (fire-and-forget) —
+    // best-effort analytics, must never turn a successfully processed event
+    // into a retry.
     if (event.type === 'checkout.session.completed') {
       const session = event.data.object;
       const webhookUserId = session.metadata?.userId || session.metadata?.companyId || session.customer;
@@ -825,9 +840,12 @@ async function handleStripeWebhook(req, res) {
 
     return res.status(200).json({ received: true, ...result });
   } catch (error) {
-    console.error('Webhook processing error:', error);
-    // Always return 200 to prevent Stripe retries for non-transient errors
-    return res.status(200).json({ received: true, error: clientSafeErrorMessage(error, 500) });
+    // Anything here happened BEFORE event processing (signature/config
+    // checks above already return their own specific status), so this is an
+    // unexpected bug in this handler itself, not a Stripe delivery issue —
+    // 500 so it is visible rather than silently acknowledged.
+    console.error('Webhook handler error:', error);
+    return res.status(500).json({ error: clientSafeErrorMessage(error, 500) });
   }
 }
 
