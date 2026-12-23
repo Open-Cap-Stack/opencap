@@ -92,6 +92,60 @@ const billingRowKey = (row) => (
   ?? row?.paymentMethodId
 );
 
+/**
+ * Resolve a Stripe Subscription's current billing period.
+ *
+ * Issue #2367: the pinned API version (2026-01-28.clover, confirmed against
+ * node_modules/stripe/types/*.d.ts) moved current_period_start/end off the
+ * top-level Subscription object onto subscription.items.data[] — a bare
+ * `stripeSub.current_period_start` is `undefined` there, and
+ * `new Date(undefined * 1000).toISOString()` throws `RangeError: Invalid
+ * time value`, failing every subscription sync.
+ *
+ * Order: the current API version's real location (items.data[0]) first,
+ * then the deprecated top-level fields (a webhook payload signed under an
+ * older configured API version could still carry them), then the
+ * previously-stored value on an update (never invent a date), then null for
+ * a brand-new row with no signal at all — never throw.
+ * @param {Object} stripeSub - Stripe Subscription object
+ * @param {Object|null} existing - the local Subscription row, if one exists
+ * @returns {{currentPeriodStart: string|null, currentPeriodEnd: string|null}}
+ */
+function resolveSubscriptionPeriod(stripeSub, existing) {
+  const item = stripeSub.items?.data?.[0];
+  const start = item?.current_period_start ?? stripeSub.current_period_start;
+  const end = item?.current_period_end ?? stripeSub.current_period_end;
+
+  return {
+    currentPeriodStart: typeof start === 'number'
+      ? new Date(start * 1000).toISOString()
+      : (existing?.currentPeriodStart ?? null),
+    currentPeriodEnd: typeof end === 'number'
+      ? new Date(end * 1000).toISOString()
+      : (existing?.currentPeriodEnd ?? null),
+  };
+}
+
+/**
+ * Resolve an invoice's total tax amount (in major currency units).
+ *
+ * Issue #2367: the pinned API version removed the flat Invoice.tax number —
+ * confirmed absent in node_modules/stripe/types/Invoices.d.ts — replacing it
+ * with a structured total_taxes array, each entry carrying its own `amount`
+ * (in cents). A bare `stripeInvoice.tax` is now always undefined, so the old
+ * `(stripeInvoice.tax || 0) / 100` silently recorded 0 tax on every invoice
+ * rather than throwing — summing total_taxes[].amount is the real value.
+ * @param {Object} stripeInvoice - Stripe Invoice object
+ * @returns {number} total tax in major currency units (e.g. dollars)
+ */
+function resolveInvoiceTaxAmount(stripeInvoice) {
+  if (Array.isArray(stripeInvoice.total_taxes)) {
+    const totalCents = stripeInvoice.total_taxes.reduce((sum, t) => sum + (t?.amount || 0), 0);
+    return totalCents / 100;
+  }
+  return (stripeInvoice.tax || 0) / 100;
+}
+
 class BillingService {
   /**
    * Get current plan for a company
@@ -1062,14 +1116,20 @@ class BillingService {
       // Stripe handles proration; schedule change at period end
       const stripe = stripeService.getStripe();
       const stripeSub = await stripe.subscriptions.retrieve(subscription.stripeSubscriptionId);
+      // Issue #2367: current_period_start/end live on the subscription ITEM
+      // in the pinned API version, not on the Subscription object itself —
+      // a bare stripeSub.current_period_start is undefined there.
+      const currentItem = stripeSub.items.data[0];
+      const periodStart = currentItem?.current_period_start ?? stripeSub.current_period_start;
+      const periodEnd = currentItem?.current_period_end ?? stripeSub.current_period_end;
 
       await stripe.subscriptionSchedules.create({
         from_subscription: subscription.stripeSubscriptionId,
         phases: [
           {
-            items: [{ price: stripeSub.items.data[0].price.id, quantity: 1 }],
-            start_date: stripeSub.current_period_start,
-            end_date: stripeSub.current_period_end
+            items: [{ price: currentItem.price.id, quantity: 1 }],
+            start_date: periodStart,
+            end_date: periodEnd
           },
           {
             items: [{ price: newPlan.stripePriceId, quantity: 1 }]
@@ -1503,14 +1563,16 @@ class BillingService {
       stripeSubscriptionId: stripeSub.id
     });
 
+    const periods = resolveSubscriptionPeriod(stripeSub, existing);
+
     const subData = {
       status,
       stripeSubscriptionId: stripeSub.id,
       stripeCustomerId: stripeSub.customer,
       stripePriceId: priceId || null,
       planId: plan?.planId || existing?.planId || 'unknown',
-      currentPeriodStart: new Date(stripeSub.current_period_start * 1000).toISOString(),
-      currentPeriodEnd: new Date(stripeSub.current_period_end * 1000).toISOString(),
+      currentPeriodStart: periods.currentPeriodStart,
+      currentPeriodEnd: periods.currentPeriodEnd,
       cancelAtPeriodEnd: stripeSub.cancel_at_period_end || false
     };
 
@@ -1693,7 +1755,7 @@ class BillingService {
         amount: (stripeInvoice.amount_paid || 0) / 100,
         amountPaid: (stripeInvoice.amount_paid || 0) / 100,
         amountDue: 0,
-        taxAmount: (stripeInvoice.tax || 0) / 100,
+        taxAmount: resolveInvoiceTaxAmount(stripeInvoice),
         paidAt: new Date().toISOString(),
         issueDate: new Date().toISOString(),
         dueDate: stripeInvoice.due_date
