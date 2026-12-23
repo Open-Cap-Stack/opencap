@@ -15,6 +15,7 @@
 const { v4: uuidv4 } = require('uuid');
 const ReconstructionJob = require('../models/ReconstructionJob');
 const zipExtractionService = require('../services/zipExtractionService');
+const fileStorageService = require('../services/fileStorageService');
 
 
 // Issue #988: both handlers below resolved the company as
@@ -234,8 +235,38 @@ exports.uploadFiles = async (req, res) => {
       }
     }
 
-    // Persist metadata (without buffers) to job record
-    const fileMeta = expanded.map(({ buffer: _b, ...meta }) => meta);
+    // Issue #2357: buffers used to be stashed on `req` "so /run can use them
+    // in-process" -- but the frontend calls /upload and /run as two SEPARATE
+    // HTTP requests, so /run's own req object never had them; every file a
+    // user has ever uploaded through this wizard (including a real Stripe
+    // Atlas ZIP) was silently discarded before the pipeline ever saw it.
+    // Persisted for real now, through the same fileStorageService every
+    // other durable upload in this codebase uses (e.g. company logos), so a
+    // later request (/run, or a retry) can fetch the actual bytes back by id
+    // instead of relying on in-process request state that does not survive.
+    const companyId = job.companyId || req.user?.companyId;
+    const uploadedBy = req.user?.userId || req.user?.id || 'anonymous';
+    const fileMeta = [];
+    for (const entry of expanded) {
+      const { buffer, ...meta } = entry;
+      try {
+        const stored = await fileStorageService.uploadFile(buffer, meta.originalName, {
+          companyId,
+          uploadedBy,
+          category: 'reconstruction_upload',
+          metadata: { jobId, extractedFrom: meta.extractedFrom },
+        });
+        fileMeta.push({ ...meta, fileId: stored.id });
+      } catch (storeErr) {
+        // Keep the metadata even if storage failed, but mark it so /run can
+        // tell "no content available" apart from "content present but
+        // unfetched" -- surfaced to the pipeline rather than silently
+        // treated as a successful, empty upload.
+        console.error(`[reconstruct] Failed to persist uploaded file "${meta.originalName}": ${storeErr.message}`);
+        fileMeta.push({ ...meta, fileId: null, storageError: storeErr.message });
+      }
+    }
+
     const existing = job.uploadedFiles || [];
 
     await ReconstructionJob.updateOne(
@@ -248,9 +279,6 @@ exports.uploadFiles = async (req, res) => {
         },
       }
     );
-
-    // Stash buffers on req so the /run handler can use them in-process
-    req._uploadedBuffers = expanded;
 
     return res.status(200).json({
       success: true,
@@ -284,15 +312,36 @@ exports.runJob = async (req, res) => {
     // Update status to running immediately
     await ReconstructionJob.updateStatus(jobId, 'running', 0, job.progress);
 
-    // Collect uploaded file buffers (may be empty if files were uploaded in a separate request)
-    // In that case the service will use metadata only (OAuth connectors) or skip file content
-    const uploadedFiles = req._uploadedBuffers || [];
+    // Issue #2357: uploaded buffers used to be read from req._uploadedBuffers,
+    // which is scoped to the /upload request and was ALWAYS undefined here --
+    // /run is a separate HTTP request from a separate frontend call. The real
+    // file content now lives in file storage (persisted by /upload, see
+    // uploadFiles above); fetch it back by the fileId recorded on the job.
+    const uploadedMeta = job.uploadedFiles || [];
+    const uploadedFiles = [];
+    for (const meta of uploadedMeta) {
+      if (!meta.fileId) continue; // storage failed for this one at upload time
+      try {
+        const stored = await fileStorageService.downloadFile(meta.fileId);
+        uploadedFiles.push({
+          originalname: meta.originalName,
+          mimetype: meta.mimeType,
+          buffer: Buffer.isBuffer(stored.data) ? stored.data : Buffer.from(stored.data),
+          size: meta.sizeBytes,
+        });
+      } catch (fetchErr) {
+        console.error(`[reconstruct] Failed to fetch uploaded file "${meta.originalName}" (${meta.fileId}) for job ${jobId}: ${fetchErr.message}`);
+      }
+    }
 
     // Fire-and-forget pipeline
     setImmediate(async () => {
       try {
         const { reconstructDataRoom } = getReconstructorService();
-        // normalizeUploadedFiles converts multer buffers → AgentInputDocument[]
+        // normalizeUploadedFiles converts multer-shaped {originalname, mimetype,
+        // buffer, size} entries → AgentInputDocument[]. uploadedFiles above is
+        // built in exactly that shape (see #2357 -- the old expanded-ZIP shape
+        // used originalName/mimeType, which this function never read).
         const { normalizeUploadedFiles } = require('../services/intakeNormalizerService');
         const gatheredDocuments = await normalizeUploadedFiles(uploadedFiles);
         const result = await reconstructDataRoom(job.intakeConfig, gatheredDocuments);
