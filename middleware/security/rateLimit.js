@@ -25,9 +25,18 @@ const tierLimits = {
 };
 
 // Create a rate limiter middleware
+//
+// Issue #2354: 200/15min (per IP, applied to every route via app.use) was
+// tight enough to trip on ordinary UI usage, not just abuse -- a single
+// Dashboard page load alone fires ~8-10 API calls, and a handful of page
+// visits in one session (or several users behind one office/shared IP)
+// could plausibly exhaust 200 requests well inside the 15-minute window.
+// Raised to a more generous ceiling for normal dashboard-heavy SPA traffic;
+// authRateLimiter below (login/auth endpoints specifically) is unrelated
+// and intentionally stays strict for brute-force protection.
 const rateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: process.env.NODE_ENV === 'production' ? 200 : 10000,
+  max: process.env.NODE_ENV === 'production' ? 1000 : 10000,
   standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
   legacyHeaders: true, // Add X-RateLimit headers for older compatibility
   message: {
