@@ -1541,56 +1541,69 @@ class BillingService {
     // ── 409A one-time payment ────────────────────────────────────────────────
     const valuationId = session.metadata?.valuationId;
     if (valuationId && session.mode === 'payment') {
-      try {
-        const Valuation409A = require('../models/Valuation409A');
-        let val = await Valuation409A.findOne({ valuationId });
-        if (!val) val = await Valuation409A.findOne({ row_id: valuationId });
-        if (val) {
-          const fk = val.valuationId ? { valuationId: val.valuationId } : { row_id: val.row_id };
-          const now = new Date().toISOString();
-
-          // Mark paid
-          await Valuation409A.updateOne(fk, {
-            $set: {
-              paymentStatus: 'paid',
-              paidAt: now,
-              stripeSessionId: session.id,
-              status: 'ai_processing',
-              aiStatus: 'researching',
-              updatedAt: now
-            }
-          });
-
-          const resolvedId = val.valuationId || valuationId;
-
-          // Send payment confirmation email to the requesting user's email
-          // (best-effort — don't throw if email fails)
-          try {
-            const User = require('../models/User');
-            const user = await User.findOne({ userId: val.requestedBy });
-            if (user?.email) {
-              const emailSvc = require('./valuation409AEmailService');
-              await emailSvc.sendPaymentConfirmed({
-                to: user.email,
-                companyId: val.companyId,
-                valuationId: resolvedId,
-              });
-            }
-          } catch (emailErr) {
-            console.warn('[409A webhook] Email send failed:', emailErr.message);
-          }
-
-          // Fire AI agent asynchronously
-          const { runValuationAgent } = require('./valuation409AAgentService');
-          runValuationAgent(resolvedId).catch(err =>
-            console.error(`[409A webhook] Agent failed for ${resolvedId}:`, err.message)
-          );
-
-          console.log(`[Webhook] 409A payment confirmed, AI started for ${resolvedId}`);
-          return; // done — skip subscription sync
+      const Valuation409A = require('../models/Valuation409A');
+      let val = await Valuation409A.findOne({ valuationId });
+      if (!val) val = await Valuation409A.findOne({ row_id: valuationId });
+      if (val) {
+        // Retry safety (post-#2362, Stripe can now genuinely retry this
+        // event): a previous delivery may have already marked this
+        // valuation paid and launched the agent. Re-running the update is
+        // harmless on its own, but re-sending the confirmation email and
+        // re-launching the AI agent on every retry is not — so a retry of
+        // an already-paid valuation is a clean no-op here.
+        if (val.paymentStatus === 'paid') {
+          console.log(`[Webhook] 409A valuation ${valuationId} already paid — skipping duplicate processing on retry`);
+          return;
         }
-      } catch (err) {
-        console.error('[Webhook] 409A payment handling error:', err.message);
+
+        const fk = val.valuationId ? { valuationId: val.valuationId } : { row_id: val.row_id };
+        const now = new Date().toISOString();
+
+        // Mark paid. Deliberately NOT caught here: a write failure (e.g. a
+        // transient ZeroDB error) must propagate to handleWebhookEvent's own
+        // try/catch so the event is marked failed and Stripe retries —
+        // swallowing it here previously let a genuinely paid session never
+        // start its valuation, with no retry and no visible failure.
+        await Valuation409A.updateOne(fk, {
+          $set: {
+            paymentStatus: 'paid',
+            paidAt: now,
+            stripeSessionId: session.id,
+            status: 'ai_processing',
+            aiStatus: 'researching',
+            updatedAt: now
+          }
+        });
+
+        const resolvedId = val.valuationId || valuationId;
+
+        // Send payment confirmation email to the requesting user's email
+        // (best-effort — don't throw if email fails; the payment is already
+        // durably recorded above, so a retry from here on is the
+        // already-paid no-op branch, not a duplicate email).
+        try {
+          const User = require('../models/User');
+          const user = await User.findOne({ userId: val.requestedBy });
+          if (user?.email) {
+            const emailSvc = require('./valuation409AEmailService');
+            await emailSvc.sendPaymentConfirmed({
+              to: user.email,
+              companyId: val.companyId,
+              valuationId: resolvedId,
+            });
+          }
+        } catch (emailErr) {
+          console.warn('[409A webhook] Email send failed:', emailErr.message);
+        }
+
+        // Fire AI agent asynchronously
+        const { runValuationAgent } = require('./valuation409AAgentService');
+        runValuationAgent(resolvedId).catch(err =>
+          console.error(`[409A webhook] Agent failed for ${resolvedId}:`, err.message)
+        );
+
+        console.log(`[Webhook] 409A payment confirmed, AI started for ${resolvedId}`);
+        return; // done — skip subscription sync
       }
     }
     // ── Subscription checkout (existing path) ────────────────────────────────
