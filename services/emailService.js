@@ -433,6 +433,21 @@ async function sendPasswordReset({ to, resetUrl }) {
   await send(to, 'OpenCap Stack — Password Reset', html);
 }
 
+// ─── 1a. AINative account-link confirmation (#2369) ───────────────────────────
+
+async function sendAinativeLinkConfirmation({ to, confirmUrl }) {
+  const html = layout(`
+    <p>Hi there,</p>
+    <p>Someone signed in with AINative using this email address and asked to link it to your existing OpenCap Stack account.</p>
+    <div class="highlight">
+      <div>If this was you, click below to confirm the link. This link expires in 10 minutes.</div>
+    </div>
+    <a class="btn" href="${confirmUrl}">Confirm Account Link →</a>
+    <p>If you didn't request this, you can safely ignore this email — nothing will be linked without your confirmation.</p>
+  `, 'OpenCap Stack — Confirm AINative Account Link');
+  await send(to, 'OpenCap Stack — Confirm AINative Account Link', html);
+}
+
 // ─── 2. Email verification ────────────────────────────────────────────────────
 
 async function sendEmailVerification({ to, firstName, verificationUrl }) {
@@ -1133,6 +1148,7 @@ module.exports = {
   isBlockedTestRecipient,
   blockedRecipientReason,
   sendPasswordReset,
+  sendAinativeLinkConfirmation,
   sendCompanyClaimInvite,
   sendEmailVerification,
   sendWelcome,

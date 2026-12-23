@@ -62,6 +62,22 @@ const userSchema = {
     passwordResetExpires: { type: 'date', default: null },
     connectedIntegrations: { type: 'array', default: [] },
     deletedAt: { type: 'date', default: null },
+    // authProvider/ainativeId were written by provisionAINativeUser
+    // (middleware/authMiddleware.js) since that function's introduction but
+    // never declared here — ZeroDBModel.create() passes undeclared fields
+    // through untouched, so they already persist; declaring them makes that
+    // contract explicit rather than implicit in one write site.
+    authProvider: { type: 'string', default: null },
+    ainativeId: { type: 'string', default: null },
+    // Account-linking proof (fix for provisionAINativeUser's prior email-only
+    // match): a single-use token proving control of a local password account
+    // before an AINative login is allowed to link to it. Same jti-based,
+    // single-use shape as passwordResetToken/passwordResetExpires, kept as a
+    // SEPARATE field pair rather than reused — a pending password reset and a
+    // pending account-link are independent requests, and sharing state would
+    // let completing one silently invalidate the other.
+    ainativeLinkToken: { type: 'string', default: null },
+    ainativeLinkExpires: { type: 'date', default: null },
     createdAt: { type: 'date' },
     updatedAt: { type: 'date' }
 };
@@ -270,6 +286,22 @@ const User = {
      */
     async findByEmail(email) {
         return baseModel.findOne.call(baseModel, { email });
+    },
+
+    /**
+     * Find user by their linked AINative account id.
+     *
+     * This is the TRUSTED match for a returning AINative login — unlike
+     * email, an ainativeId was only ever set after an explicit link (either
+     * first-time provisioning, or a confirmed link per issue #2369), so a
+     * match here does not need re-verification on every login the way an
+     * email match would.
+     * @param {string} ainativeId - AINative account id
+     * @returns {Object|null} User or null
+     */
+    async findByAinativeId(ainativeId) {
+        if (!ainativeId) return null;
+        return baseModel.findOne.call(baseModel, { ainativeId });
     },
 
     /**

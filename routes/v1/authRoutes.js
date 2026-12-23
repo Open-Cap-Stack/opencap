@@ -54,6 +54,20 @@ router.get(
   authController.ainativeOAuthCallback
 );
 
+// Issue #2369: linking an AINative login to an existing local password
+// account requires proof of the local account first. Rate-limited the same
+// as every other unauthenticated auth route here.
+router.post(
+  '/ainative/link/request-token',
+  createEndpointRateLimiter('/api/v1/auth/login'),
+  authController.requestAinativeLinkToken
+);
+router.post(
+  '/ainative/link/confirm',
+  createEndpointRateLimiter('/api/v1/auth/login'),
+  authController.confirmAinativeLink
+);
+
 // New routes for OCAE-203
 // Token management
 router.post('/token/refresh', createEndpointRateLimiter('/api/v1/auth/login'), authController.refreshToken);

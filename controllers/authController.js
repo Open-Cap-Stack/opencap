@@ -151,6 +151,22 @@ const PASSWORD_RESET_TOKEN_TYPE = 'password_reset';
 const EMAIL_VERIFICATION_TOKEN_TYPE = 'email_verification';
 
 /**
+ * Issue #2369 — a short-lived, purpose-scoped token carrying a VERIFIED
+ * AINative identity through the OAuth-callback redirect to the frontend's
+ * link-confirmation step, when provisionAINativeUser returns
+ * `requiresLinking`.
+ *
+ * Carries only { ainativeUserId, email, type, exp }, never a session claim
+ * (no role/permissions/companyId) — confirmAinativeLink re-derives the
+ * candidate local account server-side from (email, ainativeUserId) rather
+ * than trusting anything else in this token, and the account is still only
+ * linked after the caller separately proves control of it (password or
+ * emailed one-time token). This token proves "an AINative login for this
+ * email just succeeded," nothing more.
+ */
+const AINATIVE_LINK_PENDING_TOKEN_TYPE = 'ainative_link_pending';
+
+/**
  * Verifies a password-reset token, returning { decoded } or { error }.
  *
  * Shared by verifyResetToken and resetPassword so the two cannot drift — the
@@ -1973,6 +1989,19 @@ const exchangeAINativeToken = async (req, res) => {
     // Provision or retrieve local user record
     const localUser = await provisionAINativeUser(ainativeUser);
 
+    // Issue #2369: never mint a session for a pending-link or refused
+    // identity — no proof yet that this AINative login owns the
+    // email-matched local account.
+    if (localUser.refused) {
+      return res.status(409).json({ message: 'This AINative account is linked to a different OpenCapStack account' });
+    }
+    if (localUser.requiresLinking) {
+      return res.status(409).json({
+        message: 'An OpenCapStack account already exists for this email. Confirm linking to continue.',
+        requiresLinking: true,
+      });
+    }
+
     const userId = localUser.userId;
     const displayName = localUser.displayName || localUser.name || ainativeUser.name;
 
@@ -2061,6 +2090,18 @@ const ainativeLogin = async (req, res) => {
     }
 
     const localUser = await provisionAINativeUser(ainativeUser);
+
+    // Issue #2369: no session for a pending-link or refused identity.
+    if (localUser.refused) {
+      return res.status(409).json({ message: 'This AINative account is linked to a different OpenCapStack account' });
+    }
+    if (localUser.requiresLinking) {
+      return res.status(409).json({
+        message: 'An OpenCapStack account already exists for this email. Confirm linking to continue.',
+        requiresLinking: true,
+      });
+    }
+
     const userId = localUser.userId;
 
     const accessToken = jwt.sign(
@@ -2471,6 +2512,23 @@ const ainativeOAuthCallback = async (req, res) => {
     }
 
     const localUser = await provisionAINativeUser(ainativeUser);
+
+    // Issue #2369: a redirect-based flow has no JSON body to carry a 409 in
+    // — route to a dedicated frontend page instead. The token proves this
+    // specific AINative login succeeded, nothing more; see
+    // AINATIVE_LINK_PENDING_TOKEN_TYPE above.
+    if (localUser.refused) {
+      return res.redirect(`${frontendUrl}/login?error=ainative_identity_mismatch`);
+    }
+    if (localUser.requiresLinking) {
+      const linkPendingToken = jwt.sign(
+        { ainativeUserId: ainativeUser.userId, email: ainativeUser.email, type: AINATIVE_LINK_PENDING_TOKEN_TYPE },
+        process.env.JWT_SECRET,
+        { expiresIn: '10m' }
+      );
+      return res.redirect(`${frontendUrl}/auth/ainative/confirm-link?token=${linkPendingToken}`);
+    }
+
     const userId = localUser.userId;
 
     const accessToken = jwt.sign(
@@ -2498,6 +2556,155 @@ const ainativeOAuthCallback = async (req, res) => {
   }
 };
 
+const AINATIVE_LINK_CONFIRM_TOKEN_TYPE = 'ainative_link_confirm';
+
+/**
+ * Verifies an ainative_link_pending token (issue #2369), returning the
+ * decoded claims or an error. Shared by both endpoints below so neither can
+ * drift on what counts as a valid pending-link token.
+ */
+function verifyPendingLinkToken(token) {
+  if (!token) return { error: 'Missing pendingToken' };
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.type !== AINATIVE_LINK_PENDING_TOKEN_TYPE) {
+      return { error: 'Invalid token' };
+    }
+    return { decoded };
+  } catch (err) {
+    return { error: 'Invalid or expired token' };
+  }
+}
+
+/**
+ * POST /auth/ainative/link/request-token
+ *
+ * Issue #2369: sends a one-time confirmation link to the CANDIDATE
+ * ACCOUNT'S OWN email address — never a client-supplied one, and never
+ * echoed back in the response — so this cannot be used to send a
+ * confirmation link to an attacker-controlled address, and (like
+ * requestPasswordReset) returns 200 whether or not a matching account
+ * exists, to avoid confirming account existence by email.
+ */
+const requestAinativeLinkToken = async (req, res) => {
+  try {
+    const { pendingToken } = req.body;
+    const { decoded, error: tokenError } = verifyPendingLinkToken(pendingToken);
+    if (tokenError) {
+      return res.status(400).json({ message: tokenError });
+    }
+
+    const candidate = await User.findByEmail(decoded.email);
+    if (candidate && candidate.authProvider !== 'ainative') {
+      const linkJti = crypto.randomBytes(16).toString('hex');
+      const confirmToken = jwt.sign(
+        { email: candidate.email, type: AINATIVE_LINK_CONFIRM_TOKEN_TYPE, jti: linkJti },
+        process.env.JWT_SECRET,
+        { expiresIn: '10m' }
+      );
+
+      await User.findOneAndUpdate(
+        { userId: candidate.userId || candidate._id },
+        { ainativeLinkToken: linkJti, ainativeLinkExpires: new Date(Date.now() + 10 * 60 * 1000) },
+        { new: true }
+      );
+
+      const confirmUrl = `${process.env.FRONTEND_URL || 'https://opencapstack.com'}/auth/ainative/confirm-link?pendingToken=${encodeURIComponent(pendingToken)}&confirmToken=${encodeURIComponent(confirmToken)}`;
+      await emailService.sendAinativeLinkConfirmation({ to: candidate.email, confirmUrl });
+    }
+
+    return res.status(200).json({
+      message: 'If an account exists for this email, a confirmation link has been sent',
+    });
+  } catch (error) {
+    console.error('requestAinativeLinkToken error:', error.message);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+/**
+ * POST /auth/ainative/link/confirm
+ *
+ * Issue #2369: the other half of the fix in provisionAINativeUser. Links an
+ * AINative identity to an existing local password account ONLY after proof
+ * of that account's ownership — the account's current password, or the
+ * one-time token emailed by requestAinativeLinkToken above. The candidate
+ * account is re-derived here from the verified pendingToken's email, never
+ * trusted from any client-supplied id, so this cannot be used to link an
+ * arbitrary account by guessing an id.
+ */
+const confirmAinativeLink = async (req, res) => {
+  try {
+    const { pendingToken, password, confirmToken } = req.body;
+    const { decoded, error: tokenError } = verifyPendingLinkToken(pendingToken);
+    if (tokenError) {
+      return res.status(400).json({ message: tokenError });
+    }
+
+    if (!password && !confirmToken) {
+      return res.status(400).json({ message: 'Either password or confirmToken is required' });
+    }
+
+    const candidate = await User.findByEmail(decoded.email);
+    if (!candidate) {
+      return res.status(404).json({ message: 'No account found for this email' });
+    }
+
+    if (password) {
+      const isPasswordValid = await bcrypt.compare(password, candidate.password);
+      if (!isPasswordValid) {
+        return res.status(401).json({ message: 'Incorrect password' });
+      }
+    } else {
+      let decodedConfirm;
+      try {
+        decodedConfirm = jwt.verify(confirmToken, process.env.JWT_SECRET);
+      } catch {
+        return res.status(400).json({ message: 'Invalid or expired token' });
+      }
+      // Single-use, same shape as resetTokenIsUnused: the stored jti must
+      // match exactly, so a previously-consumed or stale link is rejected.
+      if (
+        decodedConfirm.type !== AINATIVE_LINK_CONFIRM_TOKEN_TYPE ||
+        decodedConfirm.jti !== candidate.ainativeLinkToken
+      ) {
+        return res.status(400).json({ message: 'Invalid or expired token' });
+      }
+    }
+
+    // Issue #1549's lesson applied here too: a conditional, version-guarded
+    // write, not a blind one — two concurrent confirmations for the same
+    // candidate must not both believe they won.
+    let updated;
+    try {
+      updated = await User.findOneAndUpdate(
+        { userId: candidate.userId || candidate._id },
+        {
+          ainativeId: decoded.ainativeUserId,
+          authProvider: 'ainative',
+          ainativeLinkToken: null,
+          ainativeLinkExpires: null,
+        },
+        { requireVersionGuard: true, new: true }
+      );
+    } catch (writeError) {
+      if (writeError && writeError.code === 'VERSION_CONFLICT') {
+        return res.status(409).json({ message: 'This account was just modified, please try again' });
+      }
+      throw writeError;
+    }
+
+    if (!updated) {
+      return res.status(409).json({ message: 'This account was just modified, please try again' });
+    }
+
+    return res.status(200).json({ message: 'Account linked successfully' });
+  } catch (error) {
+    console.error('confirmAinativeLink error:', error.message);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
 // Export all controller functions
 module.exports = {
   registerUser,
@@ -2517,6 +2724,8 @@ module.exports = {
   ainativeLogin,
   ainativeOAuthStart,
   ainativeOAuthCallback,
+  requestAinativeLinkToken,
+  confirmAinativeLink,
   // Issue #1751: exported for the tests that pin redirect_uri is not taken
   // from a request header, and the state-gate behaviour.
   _internal: { ainativeCallbackUri, AINATIVE_STATE_SECRET_VAR },
