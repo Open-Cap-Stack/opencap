@@ -254,6 +254,59 @@ describe('Company Routes - Auth/RBAC Integration', () => {
     });
   });
 
+  describe('Data Wallet (issue #541)', () => {
+    const founderToken = () => makeToken({
+      id: 'user-founder',
+      email: 'founder@test.com',
+      role: 'founder',
+      companyId: 'COMP-001',
+      permissions: [],
+    });
+    const investorToken = () => makeToken({
+      id: 'user-investor',
+      email: 'investor@test.com',
+      role: 'investor',
+      companyId: 'COMP-001',
+      permissions: [],
+    });
+
+    it('GET /api/v1/companies/me/data-wallet reaches the data-wallet handler, not the :id route (route-ordering)', async () => {
+      // The whole point of mounting /me/data-wallet BEFORE /:id in
+      // companyRoutes.js: if Express matched /:id first, "me" would be
+      // read as a company's _id and this would 404/500 from a bad lookup
+      // instead of ever reaching getDataWallet's own role gate and
+      // companyId-from-session logic.
+      const res = await request(app)
+        .get('/api/v1/companies/me/data-wallet')
+        .set('Authorization', `Bearer ${founderToken()}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body).toHaveProperty('hasData');
+    });
+
+    it('a founder can read their own Data Wallet', async () => {
+      const res = await request(app)
+        .get('/api/v1/companies/me/data-wallet')
+        .set('Authorization', `Bearer ${founderToken()}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.companyId).toBe('COMP-001');
+    });
+
+    it('an investor (who DOES have read:companies) is refused the Data Wallet — tighter gate than the generic company read', async () => {
+      const res = await request(app)
+        .get('/api/v1/companies/me/data-wallet')
+        .set('Authorization', `Bearer ${investorToken()}`);
+
+      expect(res.status).toBe(404);
+    });
+
+    it('returns 401 with no token', async () => {
+      const res = await request(app).get('/api/v1/companies/me/data-wallet');
+      expect(res.status).toBe(401);
+    });
+  });
+
   describe('Permission Matrix Summary', () => {
     it('should enforce correct permission for each route', async () => {
       // This test verifies the route->permission mapping in companyRoutes.js

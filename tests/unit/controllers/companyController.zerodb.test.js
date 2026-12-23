@@ -20,6 +20,12 @@ jest.mock('../../../models/User', () => ({
   updateOne: jest.fn()
 }));
 
+// Issue #541: getDataWallet requires this lazily to log a DATA_ACCESS event.
+jest.mock('../../../middleware/securityAuditLogger', () => ({
+  securityLogger: { logAuditEvent: jest.fn() },
+  SECURITY_EVENTS: { DATA_ACCESS: 'data.access' },
+}));
+
 const zerodbService = require('../../../services/zerodbService');
 const User = require('../../../models/User');
 const companyController = require('../../../controllers/Company');
@@ -1142,6 +1148,122 @@ describe('Company Controller - ZeroDB Migration', () => {
       zerodbService.deleteRows.mockResolvedValue({ deletedCount: 1 });
       await companyController.deleteCompanyById(mockReq, mockRes);
       expect(zerodbService.deleteRows).toHaveBeenCalledWith('companies', expect.any(Object));
+    });
+  });
+
+  // ── getDataWallet (issue #541) ────────────────────────────────────────────
+  describe('getDataWallet', () => {
+    const { securityLogger } = require('../../../middleware/securityAuditLogger');
+
+    const mockCompanyRow = {
+      _id: 'zerodb-id-123',
+      companyId: 'COMP-001',
+      CompanyName: 'Test Corporation',
+      ein: '12-3456789',
+      entityType: 'DELAWARE_C_CORP',
+      stateOfIncorporation: 'DE',
+      dateOfIncorporation: '2022-01-15',
+      registeredAgentName: 'Agent Co',
+      registeredAgentAddress: { street: '1 Agent Way', city: 'Wilmington', state: 'DE', zip: '19801', country: 'USA' },
+      taxStatus: 'ACTIVE',
+      // Fields the allowlist must never surface:
+      stripeCustomerId: 'cus_secret123',
+      claimTokenHash: 'should-never-leak',
+    };
+
+    it('returns the Data Wallet fields for an admin/founder/super_admin caller', async () => {
+      mockReq.user = { userId: 'u1', role: 'founder', companyId: 'COMP-001' };
+      zerodbService.queryTable.mockResolvedValue([mockCompanyRow]);
+
+      await companyController.getDataWallet(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      const payload = mockRes.json.mock.calls[0][0];
+      expect(payload.hasData).toBe(true);
+      expect(payload.fields.ein).toBe('12-3456789');
+      expect(payload.fields.registeredAgentName).toBe('Agent Co');
+      // The allowlist is the whole point of this endpoint -- fields not on
+      // it must never reach the client even though they're on the row.
+      expect(payload.fields.stripeCustomerId).toBeUndefined();
+      expect(payload.fields.claimTokenHash).toBeUndefined();
+    });
+
+    it('logs a DATA_ACCESS audit event on every successful view', async () => {
+      mockReq.user = { userId: 'u1', role: 'admin', companyId: 'COMP-001' };
+      zerodbService.queryTable.mockResolvedValue([mockCompanyRow]);
+
+      await companyController.getDataWallet(mockReq, mockRes);
+
+      expect(securityLogger.logAuditEvent).toHaveBeenCalledWith(
+        'data.access',
+        expect.objectContaining({ action: 'data_wallet_view', companyId: 'COMP-001' }),
+        mockReq
+      );
+    });
+
+    // Issue #541's own acceptance criteria: role-gated tighter than the
+    // generic read:companies permission, which also reaches these roles.
+    it.each(['investor', 'accountant', 'employee', 'client', 'manager', 'service_provider'])(
+      'refuses a %s caller with 404, not the company data',
+      async (role) => {
+        mockReq.user = { userId: 'u1', role, companyId: 'COMP-001' };
+        zerodbService.queryTable.mockResolvedValue([mockCompanyRow]);
+
+        await companyController.getDataWallet(mockReq, mockRes);
+
+        expect(mockRes.status).toHaveBeenCalledWith(404);
+        expect(zerodbService.queryTable).not.toHaveBeenCalled();
+      }
+    );
+
+    it('allows super_admin', async () => {
+      mockReq.user = { userId: 'u1', role: 'super_admin', companyId: 'COMP-001' };
+      zerodbService.queryTable.mockResolvedValue([mockCompanyRow]);
+
+      await companyController.getDataWallet(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+    });
+
+    it('returns hasData:false (not an error) when the caller has no company yet', async () => {
+      mockReq.user = { userId: 'u1', role: 'founder', companyId: null };
+
+      await companyController.getDataWallet(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      expect(mockRes.json).toHaveBeenCalledWith({ companyId: null, fields: {}, hasData: false });
+      expect(zerodbService.queryTable).not.toHaveBeenCalled();
+    });
+
+    it('returns hasData:false when the company row cannot be found', async () => {
+      mockReq.user = { userId: 'u1', role: 'founder', companyId: 'COMP-GONE' };
+      zerodbService.queryTable.mockResolvedValue([]);
+
+      await companyController.getDataWallet(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      expect(mockRes.json).toHaveBeenCalledWith({ companyId: 'COMP-GONE', fields: {}, hasData: false });
+    });
+
+    it('never calls the caller\'s own company a "foreign" one -- resolves from the session, not a path param', async () => {
+      // No req.params.id at all -- this endpoint must work purely from
+      // req.user.companyId, unlike getCompanyById/getCompanyByCompanyId.
+      mockReq.params = {};
+      mockReq.user = { userId: 'u1', role: 'admin', companyId: 'COMP-001' };
+      zerodbService.queryTable.mockResolvedValue([mockCompanyRow]);
+
+      await companyController.getDataWallet(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+    });
+
+    it('returns 500 on a datastore error', async () => {
+      mockReq.user = { userId: 'u1', role: 'founder', companyId: 'COMP-001' };
+      zerodbService.queryTable.mockRejectedValue(new Error('Database error'));
+
+      await companyController.getDataWallet(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(500);
     });
   });
 });

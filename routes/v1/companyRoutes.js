@@ -68,6 +68,18 @@ router.get('/by-company-id/:companyId',
   companyController.getCompanyByCompanyId
 );
 
+// GET /api/companies/me/data-wallet - Issue #541: EIN/formation/registered-agent
+// facts for the caller's own company. Mounted BEFORE /:id so the literal
+// 'me' segment is never swallowed by the :id param route below. Role-gated
+// inside the controller itself (admin/founder/super_admin only) -- deliberately
+// tighter than hasPermission('read:companies'), which also reaches investor/
+// accountant/manager/employee/client (see controllers/Company.js's
+// DATA_WALLET_ROLES comment).
+router.get('/me/data-wallet',
+  authenticateToken,
+  companyController.getDataWallet
+);
+
 // GET /api/companies/:id - Get company by ID
 // Requires: read:companies permission
 router.get('/:id',

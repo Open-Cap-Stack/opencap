@@ -675,6 +675,103 @@ exports.getCompanyByCompanyId = async (req, res) => {
 };
 
 /**
+ * Fields the Data Wallet surfaces (issue #541). Deliberately a hand-picked
+ * allowlist rather than the full company row: the wallet is a facts layer
+ * for frequently-needed identity/formation info, not a generic company
+ * export, and must never leak fields like stripeCustomerId or claim
+ * residue just because a new field gets added to the model later.
+ */
+const DATA_WALLET_FIELDS = [
+  'companyId', 'CompanyName', 'ein', 'TaxID', 'entityType',
+  'stateOfIncorporation', 'dateOfIncorporation', 'corporationDate',
+  'registeredAgentName', 'registeredAgentAddress', 'RegisteredAddress',
+  'taxStatus', 'fiscalYearEnd',
+];
+
+/**
+ * Roles allowed to view the Data Wallet. Issue #541: deliberately NARROWER
+ * than the `read:companies` permission the underlying company-read routes
+ * use (that permission also reaches investor/accountant/manager/employee/
+ * client — see the file-level comment above denyForeignCompany for why
+ * read:companies is that broad). EIN and registered-agent info are the
+ * kind of identity data this epic's own spec says should be admin/founder-
+ * only, not visible to an investor or outside accountant.
+ */
+const DATA_WALLET_ROLES = new Set(['super_admin', 'admin', 'founder']);
+
+/**
+ * GET /api/v1/companies/me/data-wallet
+ * Issue #541: one-click access to EIN, formation docs, and other
+ * frequently-needed company facts for the caller's OWN company.
+ *
+ * Resolves the caller's own companyId from the authenticated session
+ * rather than a path parameter — the Data Wallet has no legitimate
+ * cross-tenant use, so there is no id to guess or enumerate here at all.
+ */
+exports.getDataWallet = async (req, res) => {
+  try {
+    const role = String(req.user?.role || '').toLowerCase();
+    if (!DATA_WALLET_ROLES.has(role)) {
+      // 404, matching this file's existing anti-enumeration convention
+      // (see denyForeignCompany) rather than 403, so a lower-privilege
+      // caller cannot distinguish "not your role" from "no company yet".
+      return res.status(404).json({ message: 'Not found' });
+    }
+
+    const companyId = req.user?.companyId;
+    if (!companyId) {
+      return res.status(200).json({ companyId: null, fields: {}, hasData: false });
+    }
+
+    const PAGE_SIZE = 500;
+    const MAX_PAGES = 40;
+    let found = null;
+    for (let page = 0; page < MAX_PAGES && !found; page += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const result = await zerodbService.queryTable(TABLE_NAME, {
+        limit: PAGE_SIZE,
+        skip: page * PAGE_SIZE
+      });
+      const rows = unwrapZeroDBResponse(result);
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      found = excludePendingClaim(rows).find(row => row.companyId === companyId) || null;
+      if (rows.length < PAGE_SIZE) break;
+    }
+
+    if (!found) {
+      return res.status(200).json({ companyId, fields: {}, hasData: false });
+    }
+
+    const fields = {};
+    for (const key of DATA_WALLET_FIELDS) {
+      if (found[key] !== undefined && found[key] !== null) {
+        fields[key] = found[key];
+      }
+    }
+
+    // Issue #541's own spec: viewing EIN must be audit-logged, same as any
+    // other sensitive-field access in this codebase.
+    try {
+      const { securityLogger, SECURITY_EVENTS } = require('../middleware/securityAuditLogger');
+      securityLogger.logAuditEvent(
+        SECURITY_EVENTS.DATA_ACCESS,
+        { action: 'data_wallet_view', companyId, userId: req.user?.userId || req.user?.id },
+        req
+      );
+    } catch (auditErr) {
+      // Best-effort, matches this logger's own documented contract — an
+      // audit failure must never break the request being audited.
+      console.warn('Data wallet audit log failed:', auditErr.message);
+    }
+
+    res.status(200).json({ companyId, fields, hasData: Object.keys(fields).length > 0 });
+  } catch (error) {
+    console.error('Error getting company data wallet:', error.message);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+/**
  * Get companies by type
  * @route GET /api/companies/by-type/:type
  */
