@@ -59,6 +59,15 @@ describe('cartaConnector', () => {
       expect(doc.textContent).toContain('$25M');
     });
 
+    // Issue #2352: with no credentials supplied at all (as in this describe
+    // block's beforeAll call), the mock documents above are returned but
+    // MUST be flagged as such -- this is the exact case that previously
+    // looked identical to a real success.
+    it('flags the result as mock data with a real explanation (#2352)', () => {
+      expect(result.isMockData).toBe(true);
+      expect(result.error).toMatch(/no carta credentials/i);
+    });
+
     it('all documents have required AgentInputDocument fields', () => {
       result.documents.forEach(doc => {
         expect(doc).toHaveProperty('id');
@@ -107,9 +116,12 @@ describe('cartaConnector', () => {
       expect(result.source).toBe('carta');
       expect(result.documents).toBe(realDocs);
       expect(automateCartaFetch).toHaveBeenCalledWith('rj-browser-001', 'AcmeCo');
+      // Issue #2352: a genuine real-automation result must NOT be flagged as mock.
+      expect(result.isMockData).toBe(false);
+      expect(result.error).toBeNull();
     });
 
-    it('automationMode browser + service returns null → returns mock docs', async () => {
+    it('automationMode browser + service returns null → returns mock docs, flagged (#2352)', async () => {
       automateCartaFetch.mockResolvedValue(null);
 
       const result = await fetchDocuments(null, 'AcmeCo', 'founder@acme.com', {
@@ -121,9 +133,13 @@ describe('cartaConnector', () => {
       expect(result.source).toBe('carta');
       expect(result.documents).toHaveLength(3); // mock documents
       expect(result.documents[0].originalName).toContain('Cap Table');
+      // The core #2352 regression guard: an empty automation result must be
+      // distinguishable from a real success, not silently indistinguishable.
+      expect(result.isMockData).toBe(true);
+      expect(result.error).toMatch(/no documents/i);
     });
 
-    it('automationMode browser + service throws → returns mock docs', async () => {
+    it('automationMode browser + service throws → returns mock docs, flagged with the real error (#2352)', async () => {
       automateCartaFetch.mockRejectedValue(new Error('Playwright crashed'));
 
       const result = await fetchDocuments(null, 'AcmeCo', 'founder@acme.com', {
@@ -134,6 +150,8 @@ describe('cartaConnector', () => {
       expect(result.status).toBe('success');
       expect(result.source).toBe('carta');
       expect(result.documents).toHaveLength(3); // mock documents
+      expect(result.isMockData).toBe(true);
+      expect(result.error).toMatch(/Playwright crashed/);
     });
   });
 });

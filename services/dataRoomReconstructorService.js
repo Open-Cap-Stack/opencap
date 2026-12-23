@@ -132,6 +132,13 @@ async function runScoutAgent(sourceName, connector, intakeConfig, gatheredDocume
   const sourceConfig = intakeConfig.sources?.[sourceName] || {};
 
   let connectorDocs = [];
+  // Issue #2352: a connector (currently only cartaConnector) can report that
+  // the documents it returned are a mock-data fallback, not real data, when
+  // real extraction failed or was never attempted. Propagated into this
+  // agent's own result so generateSummary can warn the user rather than
+  // silently merging fabricated data in under the same shape as a real
+  // success.
+  let mockDataWarning = null;
 
   if (sourceConfig.enabled) {
     try {
@@ -150,6 +157,9 @@ async function runScoutAgent(sourceName, connector, intakeConfig, gatheredDocume
       );
       if (result && result.status === 'success' && Array.isArray(result.documents)) {
         connectorDocs = result.documents;
+        if (result.isMockData) {
+          mockDataWarning = result.error || `${sourceName} returned mock/placeholder data instead of a real connection.`;
+        }
       }
     } catch (err) {
       console.warn(`[${agentName}] Connector fetch failed: ${err.message}`);
@@ -192,7 +202,8 @@ Extract key metrics found in these documents. Return JSON:
     agentName,
     status: 'complete',
     documents: allDocs,
-    keyMetrics
+    keyMetrics,
+    mockDataWarning
   };
 }
 
@@ -602,9 +613,17 @@ function generateSummary(phases) {
     (stripeResult?.documents?.length || 0)
   );
 
+  // Issue #2352: surface any source that returned mock/placeholder data
+  // instead of a real connection, so the user sees it in the job result
+  // rather than the fabricated documents being presented as real findings.
+  const mockDataWarnings = [gmailResult, driveResult, cartaResult, stripeResult]
+    .map((r) => r?.mockDataWarning)
+    .filter(Boolean);
+
   return {
     documentsFound,
     sourcesCovered,
+    mockDataWarnings,
     investorReadinessScore: synthesis?.investorReadinessScore || 0,
     finalReadinessScore: gapFixes?.newInvestorReadinessScore || synthesis?.investorReadinessScore || 0,
     redFlagsCount: (gapAnalysis?.redFlags || []).length,

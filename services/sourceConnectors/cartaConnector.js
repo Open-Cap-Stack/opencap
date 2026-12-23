@@ -68,9 +68,19 @@ function connect(oauthCode) {
 
 /**
  * Fetch Carta documents for the given company.
- * MVP: returns mock data by default.
- * When options.automationMode === 'browser' and options.jobId is present,
- * attempts real Playwright-based extraction first; falls back to mock on failure.
+ * When options.automationMode === 'browser' and options.jobId is present
+ * (set only when the user actually supplied real Carta credentials — see
+ * dataRoomReconstructController.js's startJob), attempts real
+ * Playwright-based extraction.
+ *
+ * Issue #2352: a failed/empty automation attempt, OR no credentials having
+ * been supplied at all, used to fall through to MOCK_DOCUMENTS under
+ * `status: 'success'` with no way for the caller to tell it apart from a
+ * real result — a fictional cap table (a fabricated "Sequoia Capital"/
+ * "Kleiner Perkins" 409A) silently merged into a real, investor-facing data
+ * room. Both fallback paths now return `isMockData: true` and a real
+ * `error` describing why, so the pipeline (dataRoomReconstructorService.js)
+ * can warn the user instead of presenting fabricated data as real.
  *
  * @param {string|null} token
  * @param {string} companyName
@@ -80,6 +90,7 @@ function connect(oauthCode) {
  */
 async function fetchDocuments(token, companyName, founderEmail, options = {}) {
   const { jobId, automationMode } = options;
+  let automationError = null;
 
   if (automationMode === 'browser' && jobId) {
     try {
@@ -89,12 +100,16 @@ async function fetchDocuments(token, companyName, founderEmail, options = {}) {
           source: 'carta',
           status: 'success',
           error: null,
+          isMockData: false,
           documents: result
         };
       }
-    } catch {
-      // Automation failed — fall through to mock data
+      automationError = 'Carta browser automation returned no documents (session may have expired or the page layout changed).';
+    } catch (err) {
+      automationError = `Carta browser automation failed: ${err.message}`;
     }
+  } else {
+    automationError = 'No Carta credentials were provided — nothing real to connect to.';
   }
 
   const documents = MOCK_DOCUMENTS.map(doc => ({
@@ -109,7 +124,8 @@ async function fetchDocuments(token, companyName, founderEmail, options = {}) {
   return {
     source: 'carta',
     status: 'success',
-    error: null,
+    error: automationError,
+    isMockData: true,
     documents
   };
 }

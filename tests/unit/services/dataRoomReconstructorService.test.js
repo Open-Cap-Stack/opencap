@@ -259,6 +259,23 @@ describe('scout agents', () => {
     expect(result.status).toBe('complete');
   });
 
+  // Issue #2352: enabling Carta with no credentials used to merge a
+  // fabricated cap table into the reconstruction with no way to tell it
+  // apart from real documents. scoutCartaAgent must now carry that forward
+  // as mockDataWarning so generateSummary (and ultimately the user) sees it.
+  it('scoutCartaAgent sets mockDataWarning when Carta is enabled with no credentials (#2352)', async () => {
+    const config = { ...INTAKE_CONFIG, sources: { ...INTAKE_CONFIG.sources, carta: { enabled: true, oauthCode: null } } };
+    const result = await scoutCartaAgent(config, []);
+    expect(result.status).toBe('complete');
+    expect(result.documents.length).toBeGreaterThan(0); // the mock documents are still returned...
+    expect(result.mockDataWarning).toMatch(/no carta credentials/i); // ...but clearly flagged as fake
+  });
+
+  it('scoutCartaAgent sets no mockDataWarning when Carta is disabled (nothing was fetched at all)', async () => {
+    const result = await scoutCartaAgent(INTAKE_CONFIG, []); // carta.enabled: false
+    expect(result.mockDataWarning).toBeNull();
+  });
+
   it('scoutStripeAgent returns complete status with agentName scout_stripe', async () => {
     const result = await scoutStripeAgent(INTAKE_CONFIG, []);
     expect(result.agentName).toBe('scout_stripe');
@@ -563,6 +580,34 @@ describe('generateSummary()', () => {
   it('returns capTableExportReady true when opencap_export present', () => {
     const summary = generateSummary(buildPhases());
     expect(summary.capTableExportReady).toBe(true);
+  });
+
+  // Issue #2352: a scout result flagged with mockDataWarning (e.g. Carta's
+  // automation failing and falling back to fabricated documents) must
+  // surface in the summary the user actually sees, not be silently dropped.
+  it('returns mockDataWarnings empty when no scout reported one', () => {
+    const summary = generateSummary(buildPhases());
+    expect(summary.mockDataWarnings).toEqual([]);
+  });
+
+  it('collects mockDataWarning from any scout result that set one', () => {
+    const phases = buildPhases();
+    phases.cartaResult.mockDataWarning = 'No Carta credentials were provided — nothing real to connect to.';
+    const summary = generateSummary(phases);
+    expect(summary.mockDataWarnings).toEqual([
+      'No Carta credentials were provided — nothing real to connect to.',
+    ]);
+  });
+
+  it('collects warnings from multiple sources, not just the first', () => {
+    const phases = buildPhases();
+    phases.cartaResult.mockDataWarning = 'Carta mock fallback.';
+    phases.stripeResult.mockDataWarning = 'Stripe mock fallback.';
+    const summary = generateSummary(phases);
+    expect(summary.mockDataWarnings).toHaveLength(2);
+    expect(summary.mockDataWarnings).toEqual(
+      expect.arrayContaining(['Carta mock fallback.', 'Stripe mock fallback.'])
+    );
   });
 });
 
