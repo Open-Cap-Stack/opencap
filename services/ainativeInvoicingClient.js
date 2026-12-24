@@ -23,6 +23,17 @@
 
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * True for as long as this module is the in-memory mock. config's
+ * isAinativeInvoicingEnabled() reads this to refuse enabling the flag in
+ * production while it is true — a paid invoice written to this in-memory
+ * store would be silently lost at the next process restart, which is a
+ * real-money correctness bug, not a cosmetic one. Flip to false (delete
+ * this export, or set it false) only when this file is swapped for a real
+ * HTTP client against core#12737.
+ */
+const IS_MOCK = true;
+
 /** @type {Map<string, object>} invoiceId -> invoice record */
 const invoicesById = new Map();
 /** @type {Map<string, string>} idempotencyKey -> invoiceId, so a repeat create resolves to the SAME invoice. */
@@ -35,6 +46,23 @@ function nextInvoiceNumber() {
     inv.invoiceNumber.startsWith(`${yearMonth}-`)
   ).length;
   return `${yearMonth}-${String(countThisMonth + 1).padStart(4, '0')}`;
+}
+
+/**
+ * Strips pdfUrl/hostedInvoiceUrl before an invoice is handed back from
+ * listInvoices()/getInvoice() (review of #2375): #2370 decision 2 already
+ * keeps the raw URL out of the dedicated download path, but the read paths
+ * (list/get) were still handing the full record straight to the controller,
+ * which JSONs it straight to the browser — the same leak through a
+ * different door. The raw URL stays on the record kept in `invoicesById`
+ * (a real client's internals may still need it for the download fetch);
+ * only the COPY returned to a caller here is missing it.
+ * @param {object} invoice
+ * @returns {object} a shallow copy without pdfUrl/hostedInvoiceUrl
+ */
+function stripPdfUrls(invoice) {
+  const { pdfUrl, hostedInvoiceUrl, ...rest } = invoice;
+  return rest;
 }
 
 /**
@@ -95,7 +123,7 @@ async function listInvoices({ companyId, page = 1, limit = 10, status } = {}) {
   if (status) matching = matching.filter((inv) => inv.status === status);
 
   const start = (page - 1) * limit;
-  const invoices = matching.slice(start, start + limit);
+  const invoices = matching.slice(start, start + limit).map(stripPdfUrls);
 
   return { invoices, total: matching.length, page, limit };
 }
@@ -114,7 +142,7 @@ async function getInvoice({ invoiceId, companyId }) {
 
   const invoice = invoicesById.get(invoiceId);
   if (!invoice || invoice.companyId !== companyId) return null;
-  return invoice;
+  return stripPdfUrls(invoice);
 }
 
 /**
@@ -129,8 +157,13 @@ async function getInvoice({ invoiceId, companyId }) {
  * @returns {Promise<{buffer: Buffer, filename: string}>}
  */
 async function downloadInvoicePdf({ invoiceId, companyId }) {
-  const invoice = await getInvoice({ invoiceId, companyId });
-  if (!invoice) {
+  // Reads the RAW record (not the public getInvoice(), which now strips
+  // pdfUrl per the #2375 review) — this is the one function that is
+  // actually allowed to see pdfUrl internally, since fetching it
+  // server-side is the whole point. It still re-checks ownership itself
+  // rather than trusting the caller.
+  const invoice = invoicesById.get(invoiceId);
+  if (!invoice || invoice.companyId !== companyId) {
     throw new Error('Invoice not found or does not belong to this company');
   }
 
@@ -142,6 +175,7 @@ async function downloadInvoicePdf({ invoiceId, companyId }) {
 }
 
 module.exports = {
+  IS_MOCK,
   createInvoice,
   listInvoices,
   getInvoice,

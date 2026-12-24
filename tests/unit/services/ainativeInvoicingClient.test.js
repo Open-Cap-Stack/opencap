@@ -105,4 +105,38 @@ describe('ainativeInvoicingClient (mock, pre-core#12737)', () => {
       downloadInvoicePdf({ invoiceId: created.invoiceId, companyId: 'comp_2' })
     ).rejects.toThrow();
   });
+
+  describe('listInvoices()/getInvoice() never hand pdfUrl/hostedInvoiceUrl to the caller (review of #2375)', () => {
+    it('getInvoice() strips pdfUrl and hostedInvoiceUrl', async () => {
+      const created = await createInvoice({ ...baseCreateInput, idempotencyKey: 'evt_g', companyId: 'comp_1' });
+
+      const result = await getInvoice({ invoiceId: created.invoiceId, companyId: 'comp_1' });
+
+      expect(result.pdfUrl).toBeUndefined();
+      expect(result.hostedInvoiceUrl).toBeUndefined();
+      // The rest of the invoice is still there.
+      expect(result.invoiceId).toBe(created.invoiceId);
+      expect(result.total).toBe(2500);
+    });
+
+    it('listInvoices() strips pdfUrl and hostedInvoiceUrl from every item', async () => {
+      await createInvoice({ ...baseCreateInput, idempotencyKey: 'evt_h', companyId: 'comp_1' });
+
+      const { invoices } = await listInvoices({ companyId: 'comp_1' });
+
+      expect(invoices.length).toBeGreaterThan(0);
+      for (const inv of invoices) {
+        expect(inv.pdfUrl).toBeUndefined();
+        expect(inv.hostedInvoiceUrl).toBeUndefined();
+      }
+    });
+
+    it('downloadInvoicePdf() still works after the strip (does not depend on getInvoice()\'s returned pdfUrl)', async () => {
+      const created = await createInvoice({ ...baseCreateInput, idempotencyKey: 'evt_i', companyId: 'comp_1' });
+
+      const result = await downloadInvoicePdf({ invoiceId: created.invoiceId, companyId: 'comp_1' });
+
+      expect(Buffer.isBuffer(result.buffer)).toBe(true);
+    });
+  });
 });

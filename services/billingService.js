@@ -599,13 +599,20 @@ class BillingService {
     const invoice = await this.getInvoiceById(invoiceId, companyId);
 
     // Issue #2374 (prep for #2370), decision 2: an AINative-sourced invoice
-    // (identified by carrying pdfUrl -- only ever set by
-    // ainativeInvoicingClient) is fetched and proxied here, server-side.
-    // pdfUrl itself is NEVER part of what this function returns -- only raw
-    // bytes -- so nothing downstream (the controller, the HTTP response) can
-    // hand that URL to a browser directly. getInvoiceById above has already
-    // re-confirmed this invoice belongs to `companyId` before this runs.
-    if (invoice.pdfUrl) {
+    // is fetched and proxied here, server-side -- raw bytes only, nothing
+    // downstream (the controller, the HTTP response) can ever hand a URL to
+    // a browser. getInvoiceById above has already re-confirmed this invoice
+    // belongs to `companyId`.
+    //
+    // Review of #2375: getInvoiceById's result no longer carries pdfUrl
+    // (listInvoices()/getInvoice() strip it before returning, so the
+    // controller's `{ invoice }` JSON response can't leak it either), so
+    // "AINative-sourced" is no longer determined by that field's presence.
+    // Checked the OTHER way instead: a local Invoice row either exists for
+    // this id or it does not -- that fact does not depend on anything the
+    // client returns at all.
+    const localInvoice = await databaseAdapter.findOne('Invoice', { invoiceId });
+    if (!localInvoice) {
       const ainativeInvoicingClient = require('./ainativeInvoicingClient');
       return ainativeInvoicingClient.downloadInvoicePdf({ invoiceId, companyId });
     }
