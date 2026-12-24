@@ -61,6 +61,16 @@ describe('AuthController', () => {
     // Default bcrypt behavior
     bcrypt.hash.mockResolvedValue('hashed_password');
     bcrypt.compare.mockResolvedValue(true);
+
+    // core#12459 phase 1: registerUser now calls core's own /register before
+    // creating a local account. Default to a successful AINative account
+    // creation so existing registerUser tests (which predate this and do not
+    // set up axios.post themselves) keep exercising the LOCAL behavior they
+    // were written to test, rather than failing on an unmocked core call.
+    axios.post.mockResolvedValue({
+      status: 201,
+      data: { user: { id: 'ainative-test-id', email_verified: true } },
+    });
   });
 
   afterEach(() => {

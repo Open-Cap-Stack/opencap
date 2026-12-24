@@ -438,8 +438,41 @@ const registerUser = async (req, res) => {
       return res.status(400).json({ message: 'User already exists' });
     }
 
-    // Hash password (User.create also checks, but we hash here to control salt rounds)
-    const hashedPassword = await bcrypt.hash(password, 10);
+    // core#12459 phase 1: every new OpenCapStack sign-up also becomes a real
+    // AINative account. Core's account is created FIRST and is the
+    // authoritative check for "does this email already have an AINative
+    // identity" — local validation above does not know about AINative
+    // accounts at all. No local User row is created unless this call
+    // visibly succeeds (201), so a failure here leaves NO half-made account
+    // on either side.
+    let ainativeUser;
+    try {
+      const coreResponse = await axios.post(
+        `${AINATIVE_API_URL}/api/v1/auth/register`,
+        {
+          email,
+          password,
+          name: `${firstName} ${lastName}`.trim(),
+          signup_source: 'opencapstack',
+        },
+        { timeout: 10000 }
+      );
+      ainativeUser = coreResponse.data?.user;
+      if (!ainativeUser?.id) {
+        throw new Error('AINative registration returned no user id');
+      }
+    } catch (coreError) {
+      if (coreError.response?.status === 409) {
+        return res.status(409).json({
+          message: 'An AINative account already exists for this email. Please sign in with AINative to continue.',
+          code: 'AINATIVE_ACCOUNT_EXISTS',
+        });
+      }
+      console.error('AINative registration failed during signup:', coreError.message);
+      return res.status(502).json({
+        message: 'Could not create your account right now, please try again.',
+      });
+    }
 
     // Check if we're in development mode
     const isDevelopment = process.env.NODE_ENV === 'development';
@@ -457,7 +490,14 @@ const registerUser = async (req, res) => {
     // (local dev, test, a misconfigured environment) we fall back to the previous
     // auto-active behaviour rather than creating an unreachable account.
     const canSendEmail = Boolean(process.env.EMAIL_PASS || process.env.RESEND_API_KEY);
-    const requireVerification = canSendEmail && !isDevelopment;
+    // core#12459 phase 1: the account is not verified until BOTH sides agree
+    // it is. Core's own /register already enforces its own email-ownership
+    // gate (email_verification_required in its response) independent of
+    // this app's; requiring verification whenever EITHER side has not yet
+    // confirmed it is the only choice that cannot under-gate the account —
+    // OR-ing in the wrong direction (only OpenCapStack's gate) would let a
+    // core-unverified account get an OpenCapStack session, and vice versa.
+    const requireVerification = (canSendEmail && !isDevelopment) || ainativeUser.email_verified === false;
 
     // Create user object
     const userData = {
@@ -465,7 +505,15 @@ const registerUser = async (req, res) => {
       firstName,
       lastName,
       email,
-      password: hashedPassword,
+      // core#12459 phase 1: this account signs in through AINative going
+      // forward, exactly like an existing SSO-provisioned account
+      // (provisionAINativeUser uses the identical pattern). The real
+      // password lives on core's side, hashed there — storing it again
+      // here, even hashed, would be a second copy of a credential this app
+      // must never be asked to verify directly.
+      password: crypto.randomBytes(32).toString('hex'),
+      ainativeId: ainativeUser.id,
+      authProvider: 'ainative',
       role,
       // Issue #1197: companyId was destructured straight from req.body and
       // written here unmodified, with nothing validating that the registering
@@ -606,7 +654,16 @@ const registerUser = async (req, res) => {
      */
     let verificationSent = false;
     let verificationStatus = 'not_required';
-    if (requireVerification) {
+    // core#12459 phase 1 (review of #2373): when core's /register itself
+    // already sends a verification email (the normal case for a fresh
+    // ainative-linked account that core reports unverified), OpenCapStack
+    // must not ALSO send its own -- two emails from two senders, one of
+    // which would point at a link that doesn't correspond to the account's
+    // real, core-owned verification state at all. `verificationStatus`
+    // stays 'not_required' here deliberately: it is not that no
+    // verification is needed, but that this app does not own sending it
+    // for this account.
+    if (requireVerification && !(user.authProvider === 'ainative' && user.ainativeId)) {
       try {
         await sendVerificationEmailToUser(user);
         verificationSent = true;
@@ -795,14 +852,131 @@ const loginUser = async (req, res) => {
       return res.status(401).json({ message: 'Invalid credentials' });
     }
 
-    // Compare passwords
-    const isPasswordValid = await bcrypt.compare(password, user.password);
-    if (!isPasswordValid) {
-      return res.status(401).json({ message: 'Invalid credentials' });
+    // core#12459 phase 1 blocker (found in review of #2373): an account
+    // created through registerUser's AINative path (authProvider:'ainative')
+    // stores a RANDOM, locally-unusable password marker -- the real password
+    // lives on core's side. bcrypt.compare against that marker can never
+    // succeed for any password, which permanently locked out every account
+    // created this way. Verified against core instead, NEVER falling back to
+    // the local hash for these accounts.
+    // core#12459 phase 1: once core confirms this login, its state is what
+    // OpenCapStack's local status/emailVerified follow for this account —
+    // registerUser's values were only ever a signup-TIME snapshot of core's
+    // verification state, not a live gate. Set below, inside the
+    // ainative-login branch, once core's own check (which itself 403s
+    // AUTH_EMAIL_NOT_VERIFIED on a correct password with an unverified
+    // email) has passed.
+    let justVerifiedByCore = false;
+
+    if (user.authProvider === 'ainative' && user.ainativeId) {
+      let coreToken;
+      try {
+        const { data } = await axios.post(
+          `${AINATIVE_API_URL}/api/v1/auth/login`,
+          { email, password },
+          { timeout: 10000 }
+        );
+        coreToken = data.access_token;
+      } catch (coreError) {
+        const status = coreError.response?.status;
+        if (status === 403 && coreError.response?.data?.error_code === 'AUTH_EMAIL_NOT_VERIFIED') {
+          // Correct password, but core has not verified this email yet —
+          // the normal state for every fresh phase-1 signup. Distinct from
+          // a wrong password: the same code/shape OpenCapStack's own local
+          // verification gate already uses below, so the frontend handles
+          // both account types identically.
+          return res.status(403).json({
+            message: 'Please verify your email before logging in. Check your inbox for the verification link.',
+            code: 'EMAIL_NOT_VERIFIED',
+          });
+        }
+        if (status === 429) {
+          // A rate limit is not a wrong password — must not be reported as
+          // one, or a legitimate user gets told their password is wrong
+          // while they are simply being throttled.
+          return res.status(429).json({ message: 'Too many attempts, please try again later' });
+        }
+        if (status >= 500) {
+          // A server error is not a wrong password either.
+          return res.status(503).json({ message: 'Unable to verify credentials, please try again' });
+        }
+        if (status) {
+          // Any other 4xx (401, or an unrecognized 403) — the SAME generic
+          // message a local-account failure gets, so a caller cannot tell
+          // the two apart by response shape.
+          return res.status(401).json({ message: 'Invalid credentials' });
+        }
+        // No response at all (network error, timeout, DNS, etc.) -- core is
+        // unreachable, which is not the same fact as "wrong password". Never
+        // silently fall through to the local hash, which is meaningless for
+        // this account.
+        return res.status(503).json({ message: 'Unable to verify credentials, please try again' });
+      }
+
+      let coreUser;
+      try {
+        const { data } = await axios.get(`${AINATIVE_API_URL}/api/v1/auth/me`, {
+          headers: { Authorization: `Bearer ${coreToken}` },
+          timeout: 10000,
+        });
+        coreUser = data;
+      } catch {
+        return res.status(503).json({ message: 'Unable to verify credentials, please try again' });
+      }
+
+      // Anti-spoofing: core authenticated SOME AINative account with this
+      // email+password, but that is only safe to accept if it is the SAME
+      // identity this local row is linked to. Without this check, a
+      // different AINative account that happens to reach this exact email
+      // address check (e.g. via a race on a not-yet-linked row) could be
+      // accepted as this local user. The email itself is not logged here —
+      // it is the one piece of this message a log should not carry.
+      if (coreUser.id !== user.ainativeId) {
+        console.error(
+          `[core#12459] AINative identity mismatch at login: core returned ${coreUser.id}, ` +
+          `local row is linked to ${user.ainativeId}.`
+        );
+        return res.status(401).json({ message: 'Invalid credentials' });
+      }
+
+      // core's own login just succeeded, which core only allows once this
+      // email is verified (confirmed above: an unverified email 403s before
+      // reaching here) -- so this account's verification state is now
+      // definitively resolved, regardless of what registerUser snapshotted
+      // at signup time. ONLY overrides the specific 'pending'
+      // (awaiting-verification) status -- an administrative 'inactive' or
+      // 'suspended' status is a DIFFERENT fact than email verification and
+      // must never be silently cleared just because core's login succeeded.
+      justVerifiedByCore = user.status === 'pending' || !user.emailVerified;
+    } else {
+      // Local (non-AINative) account: unchanged behavior, exactly as before.
+      const isPasswordValid = await bcrypt.compare(password, user.password);
+      if (!isPasswordValid) {
+        return res.status(401).json({ message: 'Invalid credentials' });
+      }
+    }
+
+    if (justVerifiedByCore) {
+      // Never touch an administrative 'inactive'/'suspended' status here —
+      // only the specific 'pending' (awaiting-email-verification) value
+      // means what core's successful login just resolved.
+      const syncUpdate = { emailVerified: true };
+      if (user.status === 'pending') syncUpdate.status = 'active';
+      Object.assign(user, syncUpdate);
+      User.findOneAndUpdate(
+        { userId: user.userId || user._id },
+        syncUpdate
+      ).catch((err) => console.error('Failed to sync verification state from core:', err.message));
     }
 
     // Reject login for unverified accounts (password was correct but account not active)
-    if (user.status === 'pending') {
+    //
+    // core#12459 phase 1: skipped for an ainative-linked account -- core's
+    // own login call above is the live gate for these (it already 403s
+    // AUTH_EMAIL_NOT_VERIFIED before this point), so a stale local
+    // status:'pending' snapshot from signup time must not re-block a login
+    // core itself just allowed.
+    if (user.status === 'pending' && !(user.authProvider === 'ainative' && user.ainativeId)) {
       return res.status(401).json({
         message: 'Please verify your email before logging in.',
         code: 'EMAIL_NOT_VERIFIED'
@@ -1258,7 +1432,33 @@ const requestPasswordReset = async (req, res) => {
 
     // Find user by email
     const user = await User.findOne({ email });
-    
+
+    // core#12459 phase 1 (review of #2373): an AINative-linked account has
+    // no local password for a reset to be meaningful -- loginUser never
+    // consults it. Minting a local reset token here would let someone set a
+    // password that is simply never checked, which is worse than doing
+    // nothing: it looks like it worked. Core's own POST /forgot-password is
+    // called instead -- confirmed against core's real endpoints/auth.py:
+    // always 200, sends an email whose link points at AINative's own reset
+    // page (no page address needed on this side), rate-limited 3/hour on
+    // core's side. The HTTP response here stays the SAME generic 200
+    // either way (including if this call fails), so this branch cannot be
+    // used to learn whether an email has an account at all, let alone
+    // which kind.
+    if (user && user.authProvider === 'ainative' && user.ainativeId) {
+      try {
+        await axios.post(`${AINATIVE_API_URL}/api/v1/auth/forgot-password`, { email }, { timeout: 10000 });
+      } catch (coreError) {
+        // Best-effort: never let a core outage turn into a response that
+        // reveals anything about this email, and never log the address
+        // itself.
+        console.error('AINative forgot-password request failed:', coreError.message);
+      }
+      return res.status(200).json({
+        message: 'If an account exists with that email, a password reset link has been sent'
+      });
+    }
+
     // Only generate token and send email if user exists
     if (user) {
       // Generate reset token
@@ -1403,6 +1603,17 @@ const resetPassword = async (req, res) => {
     // Issue #1233: single-use. Deliberately the same 400 as an invalid token,
     // so a consumed link is indistinguishable from a forged one.
     if (!resetTokenIsUnused(decoded, user)) {
+      return res.status(400).json({ message: 'Invalid or expired token' });
+    }
+
+    // core#12459 phase 1 (review of #2373): requestPasswordReset no longer
+    // mints a token for an ainative-linked account, so this should be
+    // unreachable via the normal flow -- defensive only. A well-formed
+    // token naming such a user (however it was obtained) must still be
+    // refused rather than silently setting a local password loginUser will
+    // never check. Same indistinguishable 400 as every other rejection
+    // above, for the same anti-enumeration reason.
+    if (user.authProvider === 'ainative' && user.ainativeId) {
       return res.status(400).json({ message: 'Invalid or expired token' });
     }
 
