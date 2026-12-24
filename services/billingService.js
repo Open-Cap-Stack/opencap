@@ -348,6 +348,32 @@ class BillingService {
       throw new Error('amount must be positive');
     }
 
+    // Issue #2374 (prep for #2370): a manually-created invoice goes through
+    // the same flag as the Stripe-webhook path. There is no Stripe event id
+    // for a manual create, so a fresh UUID is minted as the idempotencyKey
+    // -- unlike the webhook path, a manual create has no natural "same
+    // request delivered twice" to dedupe, so a per-call key is correct here
+    // (it still satisfies the client's idempotency CONTRACT; it just never
+    // collides for this caller).
+    const ainativeInvoicing = require('../config/ainativeInvoicing');
+    if (ainativeInvoicing.isAinativeInvoicingEnabled()) {
+      const ainativeInvoicingClient = require('./ainativeInvoicingClient');
+      return ainativeInvoicingClient.createInvoice({
+        companyId: data.companyId,
+        idempotencyKey: uuidv4(),
+        currency: data.currency || 'USD',
+        lineItems: data.lineItems || [],
+        subtotal: data.subtotal || data.amount,
+        taxAmount: data.taxAmount || 0,
+        discountAmount: data.discountAmount || 0,
+        total: data.total || data.amount,
+        billingDetails: data.billingDetails || null,
+        dueDate: data.dueDate || this._calculateDueDate(),
+        notes: data.notes || '',
+        source: { type: 'manual' },
+      });
+    }
+
     // Generate invoice ID and number
     const invoiceId = `INV-${uuidv4().slice(0, 8).toUpperCase()}`;
 
@@ -440,6 +466,30 @@ class BillingService {
     const totalCount = (Number(datedCount) || 0) + legacy.length;
     const totalPages = Math.ceil(totalCount / limit);
 
+    // Issue #2374 (prep for #2370): behind the default-off flag, invoices
+    // created through the AINative invoicing service are read and merged in
+    // too (#2370 decision 3: read both local and AINative-sourced invoices,
+    // never migrate existing ones). KNOWN LIMITATION while this stays
+    // behind an off-by-default flag with no real caller yet: this merges
+    // the AINative page onto the END of the local page rather than
+    // interleaving both sources by date across pages — exact at single-page
+    // scale (the only scale this flag has today), but a company with enough
+    // invoices from BOTH sources to span multiple pages could see one
+    // source's invoices out of date order across a page boundary. Revisit
+    // once core#12737 exists and real traffic through this flag is
+    // possible.
+    const ainativeInvoicing = require('../config/ainativeInvoicing');
+    if (ainativeInvoicing.isAinativeInvoicingEnabled()) {
+      const ainativeInvoicingClient = require('./ainativeInvoicingClient');
+      const ainativeResult = await ainativeInvoicingClient.listInvoices({ companyId, page, limit, status });
+      return {
+        invoices: pageInvoices.concat(ainativeResult.invoices || []),
+        totalCount: totalCount + (ainativeResult.total || 0),
+        currentPage: page,
+        totalPages: Math.ceil((totalCount + (ainativeResult.total || 0)) / limit),
+      };
+    }
+
     return {
       invoices: pageInvoices,
       totalCount,
@@ -517,15 +567,26 @@ class BillingService {
   static async getInvoiceById(invoiceId, companyId) {
     const invoice = await databaseAdapter.findOne('Invoice', { invoiceId });
 
-    if (!invoice) {
-      throw new Error('Invoice not found');
+    if (invoice) {
+      if (invoice.companyId !== companyId) {
+        throw new Error('Invoice not found');
+      }
+      return invoice;
     }
 
-    if (invoice.companyId !== companyId) {
-      throw new Error('Invoice not found');
+    // Issue #2374 (prep for #2370): not in the local table does not mean
+    // genuinely not found -- it may be AINative-sourced (#2370 decision 3:
+    // read both, don't migrate). Only checked behind the flag, so a
+    // disabled integration never adds a network call to a lookup that used
+    // to be purely local.
+    const ainativeInvoicing = require('../config/ainativeInvoicing');
+    if (ainativeInvoicing.isAinativeInvoicingEnabled()) {
+      const ainativeInvoicingClient = require('./ainativeInvoicingClient');
+      const ainativeInvoice = await ainativeInvoicingClient.getInvoice({ invoiceId, companyId });
+      if (ainativeInvoice) return ainativeInvoice;
     }
 
-    return invoice;
+    throw new Error('Invoice not found');
   }
 
   /**
@@ -536,6 +597,25 @@ class BillingService {
    */
   static async generateInvoicePDF(invoiceId, companyId) {
     const invoice = await this.getInvoiceById(invoiceId, companyId);
+
+    // Issue #2374 (prep for #2370), decision 2: an AINative-sourced invoice
+    // is fetched and proxied here, server-side -- raw bytes only, nothing
+    // downstream (the controller, the HTTP response) can ever hand a URL to
+    // a browser. getInvoiceById above has already re-confirmed this invoice
+    // belongs to `companyId`.
+    //
+    // Review of #2375: getInvoiceById's result no longer carries pdfUrl
+    // (listInvoices()/getInvoice() strip it before returning, so the
+    // controller's `{ invoice }` JSON response can't leak it either), so
+    // "AINative-sourced" is no longer determined by that field's presence.
+    // Checked the OTHER way instead: a local Invoice row either exists for
+    // this id or it does not -- that fact does not depend on anything the
+    // client returns at all.
+    const localInvoice = await databaseAdapter.findOne('Invoice', { invoiceId });
+    if (!localInvoice) {
+      const ainativeInvoicingClient = require('./ainativeInvoicingClient');
+      return ainativeInvoicingClient.downloadInvoicePdf({ invoiceId, companyId });
+    }
 
     // Try to load pdfkit
     let PDFDocument;
@@ -1511,7 +1591,7 @@ class BillingService {
           await this._handleSubscriptionDeleted(event.data.object);
           break;
         case 'invoice.paid':
-          await this._handleInvoicePaid(event.data.object);
+          await this._handleInvoicePaid(event.data.object, event.id);
           break;
         case 'invoice.payment_failed':
           await this._handleInvoicePaymentFailed(event.data.object);
@@ -1714,12 +1794,39 @@ class BillingService {
    * Handle invoice.paid webhook
    * @private
    */
-  static async _handleInvoicePaid(stripeInvoice) {
+  static async _handleInvoicePaid(stripeInvoice, stripeEventId) {
     const customerMapping = await databaseAdapter.findOne('StripeCustomer', {
       stripeCustomerId: stripeInvoice.customer
     });
 
     if (!customerMapping) return;
+
+    // Issue #2374 (prep for #2370): behind a default-off flag, a new
+    // invoice is created through the AINative invoicing service instead of
+    // the local Invoice table. The Stripe EVENT id is the idempotencyKey
+    // (#2370 decision 1) -- a retried delivery of the SAME event resolves to
+    // the SAME invoice there, which is what makes "a payment closes exactly
+    // one invoice, also when Stripe repeats an event" hold without a second
+    // dedup layer here. Existing local Invoice rows are read unchanged
+    // regardless of this flag (#2370 decision 3: read both, don't migrate)
+    // -- this branch only concerns NEW invoices from this point forward.
+    const ainativeInvoicing = require('../config/ainativeInvoicing');
+    if (ainativeInvoicing.isAinativeInvoicingEnabled()) {
+      const ainativeInvoicingClient = require('./ainativeInvoicingClient');
+      await ainativeInvoicingClient.createInvoice({
+        companyId: customerMapping.companyId,
+        idempotencyKey: stripeEventId,
+        currency: (stripeInvoice.currency || 'usd').toUpperCase(),
+        subtotal: (stripeInvoice.subtotal || 0) / 100,
+        taxAmount: resolveInvoiceTaxAmount(stripeInvoice),
+        total: (stripeInvoice.total || 0) / 100,
+        dueDate: stripeInvoice.due_date
+          ? new Date(stripeInvoice.due_date * 1000).toISOString()
+          : null,
+        source: { type: 'stripe_payment', stripePaymentIntentId: stripeInvoice.payment_intent || null },
+      });
+      return;
+    }
 
     // Check if we already have this invoice
     const existing = await databaseAdapter.findOne('Invoice', {
