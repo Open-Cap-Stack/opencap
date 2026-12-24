@@ -44,7 +44,27 @@ describe('ainativeInvoicingClient (mock, pre-core#12737)', () => {
     expect(invoice.status).toEqual(expect.any(String));
     expect(invoice.total).toBe(2500);
     expect(invoice.currency).toBe('USD');
-    expect(invoice.pdfUrl).toEqual(expect.any(String));
+  });
+
+  // Review of #2375 (second pass): the manual-create controller does
+  // res.json(invoice) with createInvoice()'s return directly, same leak
+  // shape as listInvoices()/getInvoice() before their own fix. Stripped
+  // here too, with the SAME stripPdfUrls() helper, so create/list/get are
+  // now all consistent -- only downloadInvoicePdf() (which reads the raw
+  // internal store, not this return value) ever sees the real URL.
+  it('create() does NOT return pdfUrl or hostedInvoiceUrl (review of #2375, second pass)', async () => {
+    const invoice = await createInvoice(baseCreateInput);
+
+    expect(invoice.pdfUrl).toBeUndefined();
+    expect(invoice.hostedInvoiceUrl).toBeUndefined();
+  });
+
+  it('create() called twice with the SAME idempotencyKey still returns a stripped invoice on the second call (the cached-return branch)', async () => {
+    await createInvoice({ ...baseCreateInput, idempotencyKey: 'evt_cached_strip' });
+    const second = await createInvoice({ ...baseCreateInput, idempotencyKey: 'evt_cached_strip' });
+
+    expect(second.pdfUrl).toBeUndefined();
+    expect(second.hostedInvoiceUrl).toBeUndefined();
   });
 
   it('THE IDEMPOTENCY GUARANTEE: create() called twice with the SAME idempotencyKey returns the SAME invoice, not a duplicate', async () => {

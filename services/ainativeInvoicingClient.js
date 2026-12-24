@@ -78,9 +78,16 @@ async function createInvoice(input) {
   if (!input.companyId) throw new Error('companyId is required');
   if (!input.idempotencyKey) throw new Error('idempotencyKey is required');
 
+  // Review of #2375 (second pass): the manual-create controller
+  // (POST /invoices) does res.json(invoice) with this function's return
+  // directly, same leak shape listInvoices()/getInvoice() had. Stripped on
+  // BOTH return paths below -- the idempotent-replay branch here returns
+  // the raw stored record just as directly as the freshly-created one
+  // does, so stripping only one of them would have left the URL reachable
+  // on a retried create.
   const existingId = invoiceIdByIdempotencyKey.get(input.idempotencyKey);
   if (existingId) {
-    return invoicesById.get(existingId);
+    return stripPdfUrls(invoicesById.get(existingId));
   }
 
   const invoiceId = `ainv_${uuidv4()}`;
@@ -106,7 +113,7 @@ async function createInvoice(input) {
   invoicesById.set(invoiceId, invoice);
   invoiceIdByIdempotencyKey.set(input.idempotencyKey, invoiceId);
 
-  return invoice;
+  return stripPdfUrls(invoice);
 }
 
 /**
