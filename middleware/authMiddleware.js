@@ -284,6 +284,13 @@ const authenticateToken = async (req, res, next) => {
           // Provision or retrieve local user record
           const localUser = await provisionAINativeUser(ainativeUser);
 
+          // Issue #2369: a pending-link or refused identity must never reach
+          // req.user — this is request authentication, not a login flow with
+          // a UI to resolve it. Fail closed, exactly like an invalid token.
+          if (localUser.requiresLinking || localUser.refused) {
+            return res.status(401).json({ message: 'AINative account requires linking before use' });
+          }
+
           // Set user from local record (same shape as normal auth path)
           req.user = {
             userId: localUser.userId,
@@ -425,13 +432,53 @@ const provisionUserFromToken = async (decoded) => {
  */
 const provisionAINativeUser = async (ainativeUser) => {
   try {
-    // Check if user already exists by email
-    let localUser = await User.findByEmail(ainativeUser.email);
+    // Issue #2369: a returning AINative user is matched by ainativeId FIRST,
+    // never by email alone. ainativeId is only ever set after an explicit
+    // link (first-time provisioning below, or a confirmed link via
+    // confirmAinativeLink), so a match here needs no re-verification.
+    const linkedUser = await User.findByAinativeId(ainativeUser.userId);
+    if (linkedUser) {
+      await User.updateLastLogin(linkedUser.userId);
+      return linkedUser;
+    }
 
-    if (localUser) {
-      // Existing user - update last login
-      await User.updateLastLogin(localUser.userId);
-      return localUser;
+    // No linked account yet for this AINative identity. An email match now
+    // is NOT sufficient proof the two belong to the same person — that was
+    // the vulnerability (#2369): the account owning this email may be an
+    // unrelated local password account, or even a DIFFERENT AINative
+    // identity's linked account.
+    const emailMatch = await User.findByEmail(ainativeUser.email);
+
+    if (emailMatch) {
+      if (emailMatch.authProvider === 'ainative') {
+        // This account is already linked to AINative, but not to THIS
+        // AINative identity (if it were, findByAinativeId above would have
+        // matched it). Refuse outright rather than silently resolving
+        // either way, and log it — this is a real identity mismatch, not a
+        // normal login failure.
+        console.error(
+          `[#2369] AINative identity mismatch: login for ainativeId=${ainativeUser.userId} ` +
+          `matched an email already linked to a different ainativeId on user ${emailMatch.userId}.`
+        );
+        return { refused: true, reason: 'ainative_identity_mismatch' };
+      }
+
+      // A genuine local password account shares this email. Do not sign
+      // into it and do not touch it — the AINative login has not yet proven
+      // it belongs to the same person. Linking requires separate proof
+      // (the account's current password, or a one-time emailed token) via
+      // confirmAinativeLink, which re-derives the candidate account
+      // server-side from (email, ainativeId) rather than trusting a client-
+      // supplied id — this result deliberately does NOT expose
+      // emailMatch.userId, so an unauthenticated AINative login response can
+      // never be used to enumerate which local account id an email maps to.
+      return {
+        requiresLinking: true,
+        userId: null,
+        email: ainativeUser.email,
+        ainativeUserId: ainativeUser.userId,
+        ainativeDisplayName: ainativeUser.name,
+      };
     }
 
     // First-time login - create new user record
