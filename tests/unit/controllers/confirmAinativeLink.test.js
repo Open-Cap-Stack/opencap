@@ -47,9 +47,11 @@ jest.mock('google-auth-library', () => ({
 const httpMocks = require('node-mocks-http');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
+const axios = require('axios');
 const authController = require('../../../controllers/authController');
 const User = require('../../../models/User');
 const emailService = require('../../../services/emailService');
+const { provisionAINativeUser } = require('../../../middleware/authMiddleware');
 
 jest.spyOn(jwt, 'verify');
 jest.spyOn(jwt, 'sign');
@@ -104,6 +106,31 @@ describe('Account-linking proof endpoints (#2369)', () => {
       expect(res.statusCode).toBe(200);
       expect(emailService.sendAinativeLinkConfirmation).not.toHaveBeenCalled();
     });
+
+    it('FIX #1: the emailed confirmUrl must NOT contain pendingToken — only the browser that started the login may hold it', async () => {
+      // THE ATTACK this closes: an attacker starts their own AINative login
+      // (getting their own valid pendingToken), then tricks the real
+      // account owner into clicking a link carrying the ATTACKER's
+      // pendingToken. If that token reached the email, the owner's own
+      // click -- no credential of theirs needed -- would link the
+      // attacker's AINative identity. The confirm-link page must read
+      // pendingToken only from its own browser's sessionStorage (set when
+      // the OAuth callback first landed there), never from a clicked link.
+      const pendingToken = validPendingToken();
+      req.body = { pendingToken };
+      User.findByEmail.mockResolvedValue({
+        userId: 'local-victim',
+        email: 'shared@example.com',
+        authProvider: 'jwt',
+      });
+      User.findOneAndUpdate.mockResolvedValue({ userId: 'local-victim' });
+
+      await authController.requestAinativeLinkToken(req, res);
+
+      const [{ confirmUrl }] = emailService.sendAinativeLinkConfirmation.mock.calls[0];
+      expect(confirmUrl).not.toContain(pendingToken);
+      expect(confirmUrl).not.toContain('pendingToken');
+    });
   });
 
   describe('confirmAinativeLink', () => {
@@ -144,8 +171,8 @@ describe('Account-linking proof endpoints (#2369)', () => {
       expect(User.findOneAndUpdate).not.toHaveBeenCalled();
     });
 
-    const realConfirmToken = (jti) => jwt.sign(
-      { email: 'shared@example.com', type: 'ainative_link_confirm', jti },
+    const realConfirmToken = (jti, ainativeUserId = 'ainative-uuid-1') => jwt.sign(
+      { email: 'shared@example.com', ainativeUserId, type: 'ainative_link_confirm', jti },
       process.env.JWT_SECRET,
       { expiresIn: '10m' }
     );
@@ -181,6 +208,30 @@ describe('Account-linking proof endpoints (#2369)', () => {
       expect(User.findOneAndUpdate).not.toHaveBeenCalled();
     });
 
+    it('FIX #2: rejects an emailed token issued for a DIFFERENT pending AINative login for the same email (two concurrent pending logins)', async () => {
+      // The confirm token was minted for ainativeUserId 'attacker-uuid', but
+      // THIS request's pendingToken (from validPendingToken()) is for
+      // 'ainative-uuid-1' -- e.g. the real owner's own in-progress login.
+      // Without binding the two together, the attacker's emailed/leaked
+      // token could confirm a link to the real owner's pending login.
+      const linkJti = 'link-jti-shared-email';
+      req.body = {
+        pendingToken: validPendingToken(), // ainativeUserId: 'ainative-uuid-1'
+        confirmToken: realConfirmToken(linkJti, 'attacker-uuid'),
+      };
+      User.findByEmail.mockResolvedValue({
+        userId: 'local-victim',
+        email: 'shared@example.com',
+        authProvider: 'jwt',
+        ainativeLinkToken: linkJti,
+      });
+
+      await authController.confirmAinativeLink(req, res);
+
+      expect(res.statusCode).toBe(400);
+      expect(User.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
     it('returns 400 for an invalid or expired pending token, before any proof is even checked', async () => {
       req.body = { pendingToken: 'garbage', password: 'whatever' };
       await authController.confirmAinativeLink(req, res);
@@ -199,6 +250,82 @@ describe('Account-linking proof endpoints (#2369)', () => {
       User.findByEmail.mockResolvedValue(null);
       await authController.confirmAinativeLink(req, res);
       expect(res.statusCode).toBe(404);
+    });
+
+    it('FIX #3a: refuses an already-ainative-linked account even with a CORRECT password', async () => {
+      req.body = { pendingToken: validPendingToken(), password: 'correct-password' };
+      User.findByEmail.mockResolvedValue({
+        userId: 'local-other',
+        email: 'shared@example.com',
+        authProvider: 'ainative',
+        ainativeId: 'some-other-ainative-id',
+        password: '$2b$10$hashedvalue',
+      });
+      bcrypt.compare.mockResolvedValue(true); // even if it WOULD match
+
+      await authController.confirmAinativeLink(req, res);
+
+      expect(res.statusCode).toBe(409);
+      expect(bcrypt.compare).not.toHaveBeenCalled();
+      expect(User.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('FIX #3b: a candidate with no password hash at all is refused cleanly (401), not a 500 from bcrypt throwing', async () => {
+      req.body = { pendingToken: validPendingToken(), password: 'anything' };
+      User.findByEmail.mockResolvedValue({
+        userId: 'local-victim',
+        email: 'shared@example.com',
+        authProvider: 'jwt',
+        password: undefined,
+      });
+
+      await authController.confirmAinativeLink(req, res);
+
+      expect(res.statusCode).toBe(401);
+      expect(User.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('FIX #4: exchangeAINativeToken and ainativeLogin must return pendingToken so the caller can ever reach confirmAinativeLink', () => {
+    it('exchangeAINativeToken: a 409 requiresLinking response carries a usable pendingToken', async () => {
+      req.body = { ainativeToken: 'valid-ainative-token' };
+      axios.get.mockResolvedValue({
+        data: { sub: 'ainative-uuid-1', email: 'shared@example.com', name: 'Real Owner' },
+      });
+      provisionAINativeUser.mockResolvedValue({ requiresLinking: true, email: 'shared@example.com' });
+
+      await authController.exchangeAINativeToken(req, res);
+
+      expect(res.statusCode).toBe(409);
+      const data = JSON.parse(res._getData());
+      expect(data.requiresLinking).toBe(true);
+      expect(typeof data.pendingToken).toBe('string');
+
+      // The token must actually be usable — decode it the same way
+      // verifyPendingLinkToken does, and it must carry the right identity.
+      const decoded = jwt.verify(data.pendingToken, process.env.JWT_SECRET);
+      expect(decoded.type).toBe('ainative_link_pending');
+      expect(decoded.email).toBe('shared@example.com');
+    });
+
+    it('ainativeLogin: a 409 requiresLinking response carries a usable pendingToken', async () => {
+      req.body = { email: 'shared@example.com', password: 'whatever' };
+      axios.post.mockResolvedValue({ data: { access_token: 'ainative-access-token' } });
+      axios.get.mockResolvedValue({
+        data: { id: 'ainative-uuid-1', email: 'shared@example.com', name: 'Real Owner' },
+      });
+      provisionAINativeUser.mockResolvedValue({ requiresLinking: true, email: 'shared@example.com' });
+
+      await authController.ainativeLogin(req, res);
+
+      expect(res.statusCode).toBe(409);
+      const data = JSON.parse(res._getData());
+      expect(data.requiresLinking).toBe(true);
+      expect(typeof data.pendingToken).toBe('string');
+
+      const decoded = jwt.verify(data.pendingToken, process.env.JWT_SECRET);
+      expect(decoded.type).toBe('ainative_link_pending');
+      expect(decoded.email).toBe('shared@example.com');
     });
   });
 });

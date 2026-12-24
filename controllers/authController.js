@@ -1996,9 +1996,20 @@ const exchangeAINativeToken = async (req, res) => {
       return res.status(409).json({ message: 'This AINative account is linked to a different OpenCapStack account' });
     }
     if (localUser.requiresLinking) {
+      // Issue #2369 review: without pendingToken here, this caller has no
+      // way to ever reach confirmAinativeLink — the 409 alone left them
+      // permanently unable to finish. Minted fresh rather than reused from
+      // provisionAINativeUser's return value, so this stays the one place
+      // that signs this specific claim shape.
+      const linkPendingToken = jwt.sign(
+        { ainativeUserId: ainativeUser.userId, email: ainativeUser.email, type: AINATIVE_LINK_PENDING_TOKEN_TYPE },
+        process.env.JWT_SECRET,
+        { expiresIn: '10m' }
+      );
       return res.status(409).json({
         message: 'An OpenCapStack account already exists for this email. Confirm linking to continue.',
         requiresLinking: true,
+        pendingToken: linkPendingToken,
       });
     }
 
@@ -2096,9 +2107,17 @@ const ainativeLogin = async (req, res) => {
       return res.status(409).json({ message: 'This AINative account is linked to a different OpenCapStack account' });
     }
     if (localUser.requiresLinking) {
+      // Issue #2369 review: same reasoning as exchangeAINativeToken above —
+      // without this, the caller can never reach confirmAinativeLink.
+      const linkPendingToken = jwt.sign(
+        { ainativeUserId: ainativeUser.userId, email: ainativeUser.email, type: AINATIVE_LINK_PENDING_TOKEN_TYPE },
+        process.env.JWT_SECRET,
+        { expiresIn: '10m' }
+      );
       return res.status(409).json({
         message: 'An OpenCapStack account already exists for this email. Confirm linking to continue.',
         requiresLinking: true,
+        pendingToken: linkPendingToken,
       });
     }
 
@@ -2526,7 +2545,7 @@ const ainativeOAuthCallback = async (req, res) => {
         process.env.JWT_SECRET,
         { expiresIn: '10m' }
       );
-      return res.redirect(`${frontendUrl}/auth/ainative/confirm-link?token=${linkPendingToken}`);
+      return res.redirect(`${frontendUrl}/auth/ainative/confirm-link?pendingToken=${encodeURIComponent(linkPendingToken)}`);
     }
 
     const userId = localUser.userId;
@@ -2597,8 +2616,18 @@ const requestAinativeLinkToken = async (req, res) => {
     const candidate = await User.findByEmail(decoded.email);
     if (candidate && candidate.authProvider !== 'ainative') {
       const linkJti = crypto.randomBytes(16).toString('hex');
+      // Issue #2369 review: bound to the SPECIFIC pending AINative login that
+      // requested it (ainativeUserId), not just the email. Two different
+      // AINative identities can have pending logins for the same email at
+      // once (attacker's own, and the real owner's) — without this, either
+      // one's emailed token would confirm the other's link.
       const confirmToken = jwt.sign(
-        { email: candidate.email, type: AINATIVE_LINK_CONFIRM_TOKEN_TYPE, jti: linkJti },
+        {
+          email: candidate.email,
+          ainativeUserId: decoded.ainativeUserId,
+          type: AINATIVE_LINK_CONFIRM_TOKEN_TYPE,
+          jti: linkJti,
+        },
         process.env.JWT_SECRET,
         { expiresIn: '10m' }
       );
@@ -2609,7 +2638,18 @@ const requestAinativeLinkToken = async (req, res) => {
         { new: true }
       );
 
-      const confirmUrl = `${process.env.FRONTEND_URL || 'https://opencapstack.com'}/auth/ainative/confirm-link?pendingToken=${encodeURIComponent(pendingToken)}&confirmToken=${encodeURIComponent(confirmToken)}`;
+      // Issue #2369 review: pendingToken is NOT included here. It proves "an
+      // AINative login for this email is in progress", and whoever holds it
+      // controls which local account a successful confirm links to —
+      // putting it in an emailed URL would let an ATTACKER who merely starts
+      // their own AINative login (getting their own pendingToken) trick the
+      // real account owner into clicking a link that confirms the
+      // ATTACKER's identity, just by the owner opening their email. The
+      // confirm-link page must already hold pendingToken from the SAME
+      // BROWSER that started the login (sessionStorage, set when the OAuth
+      // callback first redirected there) — never from a clicked link's query
+      // string, which could have been sent by anyone.
+      const confirmUrl = `${process.env.FRONTEND_URL || 'https://opencapstack.com'}/auth/ainative/confirm-link?confirmToken=${encodeURIComponent(confirmToken)}`;
       await emailService.sendAinativeLinkConfirmation({ to: candidate.email, confirmUrl });
     }
 
@@ -2650,8 +2690,24 @@ const confirmAinativeLink = async (req, res) => {
       return res.status(404).json({ message: 'No account found for this email' });
     }
 
+    // Issue #2369 review: an account already linked to AINative must be
+    // refused here regardless of proof — a correct password does not
+    // override the fact that this identity question was already answered
+    // (and by a DIFFERENT ainativeId, since findByAinativeId in
+    // provisionAINativeUser would already have matched if it were the same
+    // one). Checked before either proof path runs.
+    if (candidate.authProvider === 'ainative') {
+      return res.status(409).json({ message: 'This account is already linked to a different AINative identity' });
+    }
+
     if (password) {
-      const isPasswordValid = await bcrypt.compare(password, candidate.password);
+      // candidate.password can be absent on a row that never went through
+      // the normal create path — bcrypt.compare throws (not resolves false)
+      // on a missing hash, which must not surface as a 500 for what is
+      // really just "this proof doesn't work for this account."
+      const isPasswordValid = candidate.password
+        ? await bcrypt.compare(password, candidate.password)
+        : false;
       if (!isPasswordValid) {
         return res.status(401).json({ message: 'Incorrect password' });
       }
@@ -2664,9 +2720,13 @@ const confirmAinativeLink = async (req, res) => {
       }
       // Single-use, same shape as resetTokenIsUnused: the stored jti must
       // match exactly, so a previously-consumed or stale link is rejected.
+      // Also bound to the SAME pending AINative login (ainativeUserId) that
+      // requested this confirm token — two different pending logins for the
+      // same email must never be interchangeable.
       if (
         decodedConfirm.type !== AINATIVE_LINK_CONFIRM_TOKEN_TYPE ||
-        decodedConfirm.jti !== candidate.ainativeLinkToken
+        decodedConfirm.jti !== candidate.ainativeLinkToken ||
+        decodedConfirm.ainativeUserId !== decoded.ainativeUserId
       ) {
         return res.status(400).json({ message: 'Invalid or expired token' });
       }
