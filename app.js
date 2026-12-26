@@ -340,6 +340,9 @@ app.use('/', nlwebAskRoutes);
 const agentOnboardingRoutes = require('./routes/v1/agentOnboardingRoutes');
 app.use('/api/v1/agents', agentOnboardingRoutes);
 
+// core#12459: service-to-service only; see routes/internalRoutes.js.
+app.use('/internal', adminRateLimiter, require('./routes/internalRoutes'));
+
 // Company claim (public, no auth required) — the single-use claim token is the
 // credential, same arrangement as /api/v1/employees/accept-invite. Mounted here,
 // ahead of companyRoutes' blanket authenticateToken, so that an unauthenticated
