@@ -80,196 +80,48 @@ class WaterfallAnalysisService {
     // Calculate fully diluted shares
     const fullyDilutedShares = this._calculateFullyDiluted(shareClasses);
 
-    // Step 1: Apply liquidation preferences in seniority order
-    const preferenceResult = this.applyLiquidationPreferences(preferredClasses, netProceeds);
-    let remainingAfterPreferences = preferenceResult.remainingProceeds;
+    // Step 1: Decide which preferred classes are better off converting to common
+    const converted = this._resolveConversions(preferredClasses, commonClasses, netProceeds);
 
-    // Track allocations
-    const allocations = { ...preferenceResult.allocations };
+    // Step 2: Pay preferences, then share what is left, given those decisions
+    const payouts = this._distributeWithConversions(
+      preferredClasses,
+      commonClasses,
+      netProceeds,
+      converted
+    );
 
-    // Initialize common allocations
-    commonClasses.forEach(sc => {
-      allocations[sc.shareClassId] = 0;
-    });
+    const shareClassResults = [...preferredClasses, ...commonClasses].map(sc => {
+      const payout = payouts.get(sc);
+      const isCommon = sc.preferenceType === 'common';
+      const conversionElected = converted.has(sc);
+      const totalProceeds = payout.preference + payout.residual;
+      const investment = this._investmentOf(sc);
 
-    // Step 2: Handle participation and conversion decisions
-    const shareClassResults = [];
-    let totalToPreferred = 0;
-    let totalToCommon = 0;
-
-    // Process each preferred class for conversion/participation decision
-    for (const sc of preferredClasses) {
-      const preferenceAmount = allocations[sc.shareClassId] || 0;
-      const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
-
-      // Calculate what they'd get with conversion (pro-rata of entire exit)
-      const conversionProRata = (sc.totalShares / fullyDilutedShares) * netProceeds;
-
-      let result = {
+      return {
         shareClassId: sc.shareClassId,
         shareClassName: sc.name || sc.shareClassId,
         totalShares: sc.totalShares,
-        preferenceAmount: 0,
-        participationAmount: 0,
-        conversionAmount: 0,
-        totalProceeds: 0,
-        percentageOfExit: 0,
-        effectiveMultiple: 0,
-        conversionElected: false
+        preferenceAmount: payout.preference,
+        participationAmount: isCommon || conversionElected ? 0 : payout.residual,
+        conversionAmount: conversionElected ? payout.residual : 0,
+        totalProceeds,
+        percentageOfExit: (totalProceeds / netProceeds) * 100,
+        effectiveMultiple: !isCommon && investment > 0 ? totalProceeds / investment : 0,
+        conversionElected
       };
-
-      if (sc.preferenceType === 'non_participating') {
-        // Non-participating: choose max of (preference, conversion)
-        if (conversionProRata > preferenceAmount) {
-          result.conversionElected = true;
-          result.conversionAmount = conversionProRata;
-          result.totalProceeds = conversionProRata;
-          // Add back the preference to remaining pool for pro-rata
-          remainingAfterPreferences += preferenceAmount;
-          allocations[sc.shareClassId] = 0;
-        } else {
-          result.preferenceAmount = preferenceAmount;
-          result.totalProceeds = preferenceAmount;
-        }
-      } else if (sc.preferenceType === 'participating') {
-        // Participating: preference + pro-rata of remainder
-        result.preferenceAmount = preferenceAmount;
-
-        // Calculate participation in remaining proceeds
-        if (remainingAfterPreferences > 0) {
-          const participationShare = sc.totalShares / fullyDilutedShares;
-          result.participationAmount = participationShare * remainingAfterPreferences;
-        }
-        result.totalProceeds = result.preferenceAmount + result.participationAmount;
-      } else if (sc.preferenceType === 'participating_capped') {
-        // Participating with cap: preference + pro-rata up to cap
-        result.preferenceAmount = preferenceAmount;
-
-        const maxReturn = (sc.participationCap || 1) * investment;
-        const remainingToMax = maxReturn - result.preferenceAmount;
-
-        if (remainingToMax > 0 && remainingAfterPreferences > 0) {
-          const participationShare = sc.totalShares / fullyDilutedShares;
-          const uncappedParticipation = participationShare * remainingAfterPreferences;
-          result.participationAmount = Math.min(uncappedParticipation, remainingToMax);
-        }
-        result.totalProceeds = result.preferenceAmount + result.participationAmount;
-      }
-
-      result.percentageOfExit = netProceeds > 0 ? (result.totalProceeds / netProceeds) * 100 : 0;
-      result.effectiveMultiple = investment > 0 ? result.totalProceeds / investment : 0;
-      totalToPreferred += result.totalProceeds;
-      shareClassResults.push(result);
-    }
-
-    // Step 3: Distribute remaining to common (and converted preferred)
-    let proceedsForCommon = netProceeds - totalToPreferred;
-
-    // Recalculate if any preferred converted
-    const convertedShares = shareClassResults
-      .filter(r => r.conversionElected)
-      .reduce((sum, r) => sum + (shareClasses.find(sc => sc.shareClassId === r.shareClassId)?.totalShares || 0), 0);
-
-    const commonTotalShares = commonClasses.reduce((sum, sc) => sum + sc.totalShares, 0);
-    const sharesForDistribution = commonTotalShares + convertedShares;
-
-    // If no conversion happened, distribute remaining to common only
-    if (convertedShares === 0 && proceedsForCommon > 0) {
-      for (const sc of commonClasses) {
-        // Fall back to equal split when no share counts provided
-        const shareRatio = commonTotalShares > 0 ? sc.totalShares / commonTotalShares : (1 / commonClasses.length);
-        const proceeds = shareRatio * proceedsForCommon;
-
-        shareClassResults.push({
-          shareClassId: sc.shareClassId,
-          shareClassName: sc.name || sc.shareClassId,
-          totalShares: sc.totalShares,
-          preferenceAmount: 0,
-          participationAmount: 0,
-          conversionAmount: 0,
-          totalProceeds: proceeds,
-          percentageOfExit: netProceeds > 0 ? (proceeds / netProceeds) * 100 : 0,
-          effectiveMultiple: 0,
-          conversionElected: false
-        });
-        totalToCommon += proceeds;
-      }
-    } else if (convertedShares > 0) {
-      // Some preferred converted - recalculate pro-rata for all converting + common
-      // First, remove the conversion amounts from results (we'll recalculate)
-      const nonConvertingPreferred = shareClassResults.filter(r => !r.conversionElected);
-      const convertingPreferred = shareClassResults.filter(r => r.conversionElected);
-
-      // Reset conversion amounts
-      convertingPreferred.forEach(r => {
-        totalToPreferred -= r.totalProceeds;
-        r.totalProceeds = 0;
-        r.conversionAmount = 0;
-      });
-
-      // Recalculate proceeds available after non-converting preferred
-      const proceedsAfterNonConverting = netProceeds - nonConvertingPreferred.reduce((sum, r) => sum + r.totalProceeds, 0);
-
-      // Distribute pro-rata to common and converting preferred
-      for (const sc of commonClasses) {
-        const shareRatio = sharesForDistribution > 0 ? sc.totalShares / sharesForDistribution : 0;
-        const proceeds = shareRatio * proceedsAfterNonConverting;
-
-        shareClassResults.push({
-          shareClassId: sc.shareClassId,
-          shareClassName: sc.name || sc.shareClassId,
-          totalShares: sc.totalShares,
-          preferenceAmount: 0,
-          participationAmount: 0,
-          conversionAmount: 0,
-          totalProceeds: proceeds,
-          percentageOfExit: netProceeds > 0 ? (proceeds / netProceeds) * 100 : 0,
-          effectiveMultiple: 0,
-          conversionElected: false
-        });
-        totalToCommon += proceeds;
-      }
-
-      // Update converting preferred with their pro-rata share
-      for (const result of convertingPreferred) {
-        const sc = shareClasses.find(s => s.shareClassId === result.shareClassId);
-        if (sc) {
-          const shareRatio = sharesForDistribution > 0 ? sc.totalShares / sharesForDistribution : 0;
-          result.conversionAmount = shareRatio * proceedsAfterNonConverting;
-          result.totalProceeds = result.conversionAmount;
-          result.percentageOfExit = netProceeds > 0 ? (result.totalProceeds / netProceeds) * 100 : 0;
-          const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
-          result.effectiveMultiple = investment > 0 ? result.totalProceeds / investment : 0;
-        }
-      }
-    } else {
-      // No proceeds left for common
-      for (const sc of commonClasses) {
-        shareClassResults.push({
-          shareClassId: sc.shareClassId,
-          shareClassName: sc.name || sc.shareClassId,
-          totalShares: sc.totalShares,
-          preferenceAmount: 0,
-          participationAmount: 0,
-          conversionAmount: 0,
-          totalProceeds: 0,
-          percentageOfExit: 0,
-          effectiveMultiple: 0,
-          conversionElected: false
-        });
-      }
-    }
+    });
 
     // Calculate final totals
     const totalDistributed = shareClassResults.reduce((sum, r) => sum + r.totalProceeds, 0);
-    totalToPreferred = shareClassResults
+    const totalToPreferred = shareClassResults
       .filter(r => {
         const sc = shareClasses.find(s => s.shareClassId === r.shareClassId);
         return sc && sc.preferenceType !== 'common';
       })
       .reduce((sum, r) => sum + r.totalProceeds, 0);
 
-    totalToCommon = shareClassResults
+    const totalToCommon = shareClassResults
       .filter(r => {
         const sc = shareClasses.find(s => s.shareClassId === r.shareClassId);
         return sc && sc.preferenceType === 'common';
@@ -318,21 +170,21 @@ class WaterfallAnalysisService {
 
       // Calculate total preference needed for this seniority level
       const totalPreferenceNeeded = group.reduce((sum, sc) => {
-        const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+        const investment = this._investmentOf(sc);
         return sum + (investment * (sc.liquidationMultiple || 1));
       }, 0);
 
       if (remainingProceeds >= totalPreferenceNeeded) {
         // Enough for full preferences at this level
         group.forEach(sc => {
-          const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+          const investment = this._investmentOf(sc);
           allocations[sc.shareClassId] = investment * (sc.liquidationMultiple || 1);
         });
         remainingProceeds -= totalPreferenceNeeded;
       } else {
         // Not enough - split pro-rata within this seniority level
         group.forEach(sc => {
-          const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+          const investment = this._investmentOf(sc);
           const preferenceAmount = investment * (sc.liquidationMultiple || 1);
           const proRataShare = totalPreferenceNeeded > 0 ? preferenceAmount / totalPreferenceNeeded : 0;
           allocations[sc.shareClassId] = proRataShare * remainingProceeds;
@@ -466,11 +318,164 @@ class WaterfallAnalysisService {
   }
 
   /**
+   * Amount originally invested in a share class
+   * @private
+   */
+  static _investmentOf(sc) {
+    return sc.originalInvestment || ((sc.totalShares || 0) * (sc.pricePerShare || 0));
+  }
+
+  /**
+   * Decide which preferred classes convert to common.
+   *
+   * A class converts only if it ends up with more than it gets by holding its
+   * preference, given what every other class does. The most a holder can keep per
+   * share is its preference, or its cap for capped participating preferred. The
+   * class with the lowest such amount is the first to gain from converting as the
+   * exit grows, so classes are tested in that order. Uncapped participating
+   * preferred already shares in the upside and never converts.
+   *
+   * @private
+   * @param {Array} preferredClasses - Preferred classes sorted by seniority
+   * @param {Array} commonClasses - Common classes
+   * @param {number} netProceeds - Proceeds available to shareholders
+   * @returns {Set} Share classes that convert
+   */
+  static _resolveConversions(preferredClasses, commonClasses, netProceeds) {
+    const converted = new Set();
+
+    const mostKeptPerShare = sc => {
+      const preference = this._investmentOf(sc) * (sc.liquidationMultiple || 1);
+      const ceiling = sc.preferenceType === 'participating_capped'
+        ? Math.max(preference, this._participationCeiling(sc))
+        : preference;
+      return ceiling / sc.totalShares;
+    };
+
+    const candidates = preferredClasses
+      .filter(sc => sc.totalShares > 0 &&
+        (sc.preferenceType === 'non_participating' || sc.preferenceType === 'participating_capped'))
+      .sort((a, b) => mostKeptPerShare(a) - mostKeptPerShare(b));
+
+    const proceedsOf = (sc, decisions) => {
+      const payout = this._distributeWithConversions(
+        preferredClasses,
+        commonClasses,
+        netProceeds,
+        decisions
+      ).get(sc);
+      return payout.preference + payout.residual;
+    };
+
+    // On a tie the class keeps its preference; the tolerance absorbs rounding noise
+    const tolerance = netProceeds * 1e-12;
+
+    for (const sc of candidates) {
+      const held = proceedsOf(sc, converted);
+      const asCommon = proceedsOf(sc, new Set([...converted, sc]));
+      if (asCommon > held + tolerance) {
+        converted.add(sc);
+      }
+    }
+
+    return converted;
+  }
+
+  /**
+   * Most a capped participating class can receive in total without converting
+   * @private
+   */
+  static _participationCeiling(sc) {
+    return (sc.participationCap || 1) * this._investmentOf(sc);
+  }
+
+  /**
+   * Distribute proceeds for a given set of conversion decisions
+   *
+   * Converted classes give up their preference, so it goes to the next classes in
+   * line. What is left after preferences is shared per share between common,
+   * converted and participating classes. Non-participating classes that keep their
+   * preference take no part in it, and their shares do not count.
+   *
+   * @private
+   * @returns {Map} Preference and residual amounts by share class
+   */
+  static _distributeWithConversions(preferredClasses, commonClasses, netProceeds, converted) {
+    const holders = preferredClasses.filter(sc => !converted.has(sc));
+    const { allocations, remainingProceeds } = this.applyLiquidationPreferences(holders, netProceeds);
+
+    const payouts = new Map();
+    holders.forEach(sc => {
+      payouts.set(sc, { preference: allocations[sc.shareClassId] || 0, residual: 0 });
+    });
+    [...converted, ...commonClasses].forEach(sc => {
+      payouts.set(sc, { preference: 0, residual: 0 });
+    });
+
+    const claims = [...commonClasses, ...converted].map(sc => ({ sc, limit: Infinity }));
+    holders.forEach(sc => {
+      if (sc.preferenceType === 'participating') {
+        claims.push({ sc, limit: Infinity });
+      } else if (sc.preferenceType === 'participating_capped') {
+        const limit = Math.max(0, this._participationCeiling(sc) - payouts.get(sc).preference);
+        claims.push({ sc, limit });
+      }
+    });
+
+    this._shareResidual(claims, remainingProceeds).forEach((amount, sc) => {
+      payouts.get(sc).residual = amount;
+    });
+
+    // Fall back to an equal split between common classes when no share counts are provided
+    const hasShares = claims.some(({ sc }) => sc.totalShares > 0);
+    if (!hasShares) {
+      commonClasses.forEach(sc => {
+        payouts.get(sc).residual = remainingProceeds / commonClasses.length;
+      });
+    }
+
+    return payouts;
+  }
+
+  /**
+   * Share an amount pro-rata by share count, respecting each claim's limit.
+   * What a capped claim cannot take goes to the remaining claims.
+   * @private
+   * @param {Array} claims - Objects with a share class (sc) and its limit
+   * @param {number} amount - Amount to share
+   * @returns {Map} Amount by share class
+   */
+  static _shareResidual(claims, amount) {
+    const shared = new Map();
+    let remaining = amount;
+    let shares = claims.reduce((sum, { sc }) => sum + (sc.totalShares || 0), 0);
+
+    // Claims that reach their limit at the lowest price per share are settled first
+    const ordered = claims
+      .filter(({ sc }) => sc.totalShares > 0)
+      .sort((a, b) => {
+        const limitA = a.limit / a.sc.totalShares;
+        const limitB = b.limit / b.sc.totalShares;
+        return limitA === limitB ? 0 : limitA - limitB;
+      });
+
+    for (const { sc, limit } of ordered) {
+      const proRata = (remaining / shares) * sc.totalShares;
+      const received = Math.min(proRata, limit);
+      shared.set(sc, received);
+      remaining -= received;
+      shares -= sc.totalShares;
+    }
+
+    return shared;
+  }
+
+  /**
    * Calculate fully diluted share count
    * @private
    */
   static _calculateFullyDiluted(shareClasses) {
-    return shareClasses.reduce((sum, sc) => sum + sc.totalShares, 0);
+    return shareClasses.reduce((sum, sc) => sum + (sc.totalShares || 0), 0);
   }
 
   /**
@@ -483,7 +488,7 @@ class WaterfallAnalysisService {
 
     for (const sc of shareClasses) {
       if (sc.preferenceType !== 'common') {
-        const investment = sc.originalInvestment || (sc.totalShares * sc.pricePerShare);
+        const investment = this._investmentOf(sc);
         totalInvestment += investment;
 
         const result = results.find(r => r.shareClassId === sc.shareClassId);
