@@ -146,15 +146,16 @@ describe('WaterfallAnalysisService', () => {
             originalInvestment: 2000000
           }
         ],
-        exitValuation: 50000000
+        exitValuation: 25000000
       };
 
       const result = WaterfallAnalysisService.calculateWaterfall(analysis);
 
-      // With 3x cap on $2M investment, max return is $6M
-      // Check if capped correctly
+      // Uncapped: $2M + 20% of $23M = $6.6M. The 3x cap on $2M stops it at $6M,
+      // which still beats converting (20% of $25M = $5M)
       const seriesAResult = result.shareClassResults.find(r => r.shareClassId === 'series-a');
-      expect(seriesAResult.totalProceeds).toBeLessThanOrEqual(6000000);
+      expect(seriesAResult.conversionElected).toBe(false);
+      expect(seriesAResult.totalProceeds).toBeCloseTo(6000000, 2);
     });
 
     it('should handle multiple preference rounds with seniority', () => {
@@ -599,7 +600,7 @@ describe('WaterfallAnalysisService', () => {
 
     it('should handle participating_capped with cap already reached', () => {
       const analysis = {
-        exitValuation: 100000000, // $100M
+        exitValuation: 12000000, // $12M
         shareClasses: [
           { shareClassId: 'common', name: 'Common', preferenceType: 'common', totalShares: 8000000, pricePerShare: 0.001 },
           {
@@ -613,9 +614,10 @@ describe('WaterfallAnalysisService', () => {
 
       const result = WaterfallAnalysisService.calculateWaterfall(analysis);
 
-      // Max return = 1.5 * $2M = $3M
+      // Max return = 1.5 * $2M = $3M, more than converting (20% of $12M = $2.4M)
       const seriesAResult = result.shareClassResults.find(r => r.shareClassId === 'series-a');
-      expect(seriesAResult.totalProceeds).toBeLessThanOrEqual(3000000);
+      expect(seriesAResult.conversionElected).toBe(false);
+      expect(seriesAResult.totalProceeds).toBeCloseTo(3000000, 2);
     });
 
     it('should handle participating preferred with zero remaining', () => {
